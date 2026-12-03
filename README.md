@@ -6,7 +6,7 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**[Download OptiScan 3.42](https://github.com/dhucul/OptiScan/releases/latest)** — choose `OptiScan-3.42-Setup.exe`, the 64-bit installer for Windows 10 or later. It installs the Microsoft Visual C++ 2015–2022 runtime when needed, so setup requires administrator rights.
+**[Download OptiScan 3.42](https://github.com/dhucul/OptiScan/releases/latest)** — choose `OptiScan-3.42-Setup.exe`, the 64-bit installer for Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
 
 > [!IMPORTANT]
 > **Drive compatibility is not universal.** OptiScan relies on low-level SCSI/MMC and vendor-specific optical-drive commands, so support depends on the exact drive model, firmware, chipset, USB bridge, and media type. A drive may work for normal ripping but still fail features such as pregap detection, subchannel reading/writing, CD-Text writing, C2/C1 reporting, or hardware quality scans.
@@ -23,7 +23,7 @@ OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC comma
 >
 > Unsupported or untested drives should be treated as experimental. Always run **Drive capabilities & characterization** first and verify results before relying on a rip, burn, or quality report.
 
-The original command-line workflow has been ported to a native Win32 GUI: every menu item is a button, output streams into an in-window console pane, and prompts (drive selection, output directory, numeric inputs, yes/no confirmations) appear as modal dialogs. Folder and file paths are picked through the standard Windows folder picker rather than typed by hand.
+The native Win32 interface uses command cards and an in-window console. Windows file and folder pickers handle paths, while modal dialogs handle drive selection, numeric input, and confirmations.
 
 ---
 
@@ -38,7 +38,7 @@ The original command-line workflow has been ported to a native Win32 GUI: every 
 - **Hidden track detection** — detects hidden audio before Track 1 (HTOA) and after the last track
 - **Subchannel reading** with integrity verification
 - **Whole-disc raw subchannel capture** for both audio and mixed-mode data sectors
-- **CD-Text and ISRC extraction**
+- **CD-Text extraction** and optional **ISRC extraction**
 - **CUE sheet generation**
 - **Archival preservation manifests** — CRC32, MD5, SHA-1, and SHA-256 for every rip artifact
 - **Raw data-track validation** — automatic Mode 1, original formless Mode 2, and Mode 2 XA detection with the checks each format actually carries
@@ -83,7 +83,7 @@ The original command-line workflow has been ported to a native Win32 GUI: every 
 - **Speed comparison test** — reads sectors at two speeds to detect surface instability
 - **Seek time analysis** — measures seek latency to detect mechanical issues
 - **Chipset identification** — identifies the drive's internal chipset/controller, interface type, and USB bridge
-- **Disc balance check** — detects vibration and wobble by sweeping read speed from 4× to 40×
+- **Disc balance check** — compares read stability at six requested speeds from 4× to 40× and suggests a ripping speed when measurements support one
 
 ### Utility
 - **Rescan disc** — re-reads disc TOC and metadata; supports switching between multiple drives
@@ -91,7 +91,7 @@ The original command-line workflow has been ported to a native Win32 GUI: every 
 - **Help** — built-in test descriptions
 - **Pioneer CD Check** — hardware audio-quality measurement on supported Pioneer drives (`WRITE/READ BUFFER 0xE6`) with Quick 0.05 mm radial sampling or a full-range pass, reporting C1/C2 uncorrectable counts and tracking-error peaks with Pioneer's A/B/C/D grading
 - **Jitter / beta scan** — LiteOn/MediaTek vendor scan (`0xDF/0x1B`) reporting per-time-slice EFM jitter and pit/land asymmetry
-- **Batch run** — runs multiple menu items in succession with a single shared pre-scan (TOC + CD-Text + ISRC) at the start, instead of re-reading the disc between each operation
+- **Batch run** — runs several operations in sequence and reuses the TOC and metadata pre-scan while the same source disc can be confirmed
 - **Clear info box** — clears the GUI output pane when idle; doubles as Cancel for the active workflow (or current batch step) while a workflow is running
 
 ---
@@ -102,7 +102,7 @@ OptiScan's main window has a **navigation rail** down the left with six pages �
 
 Clicking a card runs that operation on a background worker thread; the console streams progress while a status line and progress meter track long-running reads/writes. Only one workflow runs at a time — the **Clear output** card doubles as a Cancel while a workflow is in flight.
 
-The table below lists every operation with the number shown on its card. That number is stable across pages and matches the **Operations** menu, so it is the reliable way to refer to a command.
+The table lists each operation by its command number. The **Operations** menu shows the same numbers for commands 1–35. **View ▸ Clear output** and **File ▸ Exit** provide menu access to commands 36 and 37.
 
 | # | Page | Operation |
 |---|---|---|
@@ -140,13 +140,15 @@ The table below lists every operation with the number shown on its card. That nu
 | 32 | Drive Tools | Erase CD-RW (rewritable) |
 | 33 | Drive Tools | FE/TE servo scan (experimental, LiteOn) |
 | 34 | Disc Quality | Check CD against AccurateRip |
-| 35 | Utilities | Batch run (multiple ops, 1 prescan) |
+| 35 | Utilities | Batch run (multiple operations) |
 | 36 | Utilities | Clear info box |
 | 37 | Utilities | Exit |
 
-Operations marked with **\*** in the Operations menu use pre-gap analysis (scan range includes pregap sectors). Some cards shorten the full name to fit — the Operations menu always carries the complete wording.
+Batch runs refresh the source-disc pre-scan when the source changes, when OptiScan cannot confirm the disc is still the same, or when a previous step invalidates the scan.
 
 **Clear info box** (card caption: *Clear output*) clears the console when idle and acts as a Cancel for the active workflow — or for the current step of a batch — while one is running.
+
+**ISRC scanning** is disabled by default. To read track ISRCs from a source disc, clear **Disable scanning of ISRC codes** under **Global Options**. OptiScan remembers this setting for your Windows user account. CD-Text and media catalogue number (MCN) reads remain enabled.
 
 **Check CD against AccurateRip** reads the audio session on enhanced CDs while retaining the complete TOC for the database lookup. In a batch, it refreshes the current source disc before checking, except when it is the first step immediately after a fresh open. Cancellation during checksum calculation takes effect when the existing verifier returns.
 
@@ -158,7 +160,7 @@ OptiScan is usable with screen readers (NVDA, JAWS, Narrator) and fully operable
 
 - **Accessible output mode** — *View ▸ Accessible output* (**Ctrl+Shift+A**) replaces the custom-drawn log panel with a standard read-only multiline text box that screen readers read natively, and that supports caret review and copy. It **turns on automatically** when a screen reader is detected at startup. In this mode the C1/C2/CU graphs, heatmaps, and score bars are written as plain-text numeric summaries instead of Unicode bar art, and the synthesized menu-click sound is silenced. It honours Windows High Contrast themes; otherwise it matches the app's dark console theme.
 - **Keyboard navigation** — **Tab / Shift+Tab** move focus between the command buttons and the output box (the focused button shows a bright border); **Space** or **Enter** activates the focused button.
-- **Operations menu** — every command is also available from the **Operations** menu (press **Alt**, then use the arrow keys or the underlined access keys), grouped the same way as the on-screen buttons, so the whole option set is reachable without tabbing across the grid. **File**, **View**, and **Help** menus cover app commands; *View ▸ Clear output* mirrors the Clear button.
+- **Menu navigation** — press **Alt**, then use the arrow keys or underlined access keys to choose a command. **Operations** groups the workflows under Ripping, Disc Quality, Disc Info, Drive, and Utility. Use **View ▸ Clear output** to clear or cancel and **File ▸ Exit** to close OptiScan.
 - **Spoken status** — with a screen reader running, the program announces when an operation starts, progress milestones (25/50/75/100%), and completion, via UI Automation notification events.
 - **Dialogs** — drive selection, folder pickers, and text/confirmation prompts are standard keyboard-accessible dialogs (Tab, Enter, Esc).
 
@@ -200,7 +202,7 @@ All secure modes use C2 error pointers when available — a clean C2 read is tru
 
 Full-disc copy reports extraction completion separately from verification as **VERIFIED**, **NOT VERIFIED** (a checksum mismatch), or **UNVERIFIED** (no conclusive AccurateRip decision). A saved mismatch or inconclusive result is still a completed extraction, not a workflow failure. A later quality scan describes the disc/drive measurement only; it never retroactively validates a previously mismatched copy. In selected-track **Test & Copy**, a track is verified only after the saved rip and an independent physical re-read are byte-identical. If an earlier verification pass mismatched or had read errors before a retry matched, the rip remains verified but is prominently marked **VERIFIED WITH CAUTION — intermittent read instability**. Preservation manifests record the verification status, method, explanatory note, and affected track numbers so the warning survives beyond console output.
 
-For discs that fail even Secure Paranoid — or when the drive's C2 reporting can't be trusted — use the separate **[Recovery Rip](#recovery-rip-drive-independent)** engine (menu option 5), which rebuilds hard sectors from cross-read consensus instead of relying on the drive's C2.
+For discs that fail even Secure Paranoid — or when the drive's C2 reporting can't be trusted — use the separate **[Recovery Rip](#recovery-rip-drive-independent)** engine (option 6), which rebuilds hard sectors from cross-read consensus instead of relying on the drive's C2.
 
 ### Pioneer Real-Time PureRead diagnostics
 
@@ -273,7 +275,7 @@ Three command sets are supported:
 | **Pioneer** (DVR/BDR families, including BDR-S13U where firmware permits) | Vendor `WRITE/READ BUFFER` `0x3B/0x3C`, reporting BLER plus diagnostic E22; CU/E32 requires separate CD Check support | Auto-probed after Plextor Q-Check |
 | **LiteOn / MediaTek-based** (LiteOn, ASUS, some Plextor OEM) | LiteOn vendor commands `0xF3` (new) or `0xDF` (old) | Auto-probed if Q-Check is unavailable |
 
-If none of these command sets is supported by the drive, the scan reports the incompatibility and suggests using the BLER scan (option 8) instead.
+If none of these command sets is supported, the hardware scan reports that limitation. On drives with functional C2 error pointers, **C2 error scan** (option 8) and **BLER scan (detailed)** (option 9) can collect read-based error measurements. The LiteOn backend checks probe and sample response lengths before using their counters.
 
 When a Plextor/LiteOn primary pass reports C2 activity, OptiScan automatically runs a full verification pass. Both passes are retained. A clean verification pass is reported as **INTERMITTENT READ INSTABILITY**, not used to erase the original count or validate an earlier extraction; C2 on both passes is reported as **REPRODUCIBLE C2 ACTIVITY**. A pass can be called clean only after it completes with usable measurement samples. If a recheck stalls, is cancelled, or loses communication, any C2/CU already measured still contributes to the verdict and the pass is labeled incomplete; 30 seconds without LBA progress stops polling. Because read behavior depends on the media, drive, firmware, and speed together, the warning describes the disc/drive/speed combination rather than declaring the physical disc alone defective.
 
@@ -466,7 +468,7 @@ Valid observations with unknown duration retain all raw C1/C2/CU counts, whether
 
 A verified hardware C2 rate above the existing 0.5/sec recommendation threshold limits the suggested speed independently of the relative C1 baseline. Missing baseline counters or insufficient timing at that hardware speed cannot remove the warning. The limit uses the actual hardware-phase speed; Pioneer E22 does not trigger it. If there is no qualifying measured speed below the warning, the report shows **NOT ESTABLISHED** instead of recommending an unsafe or zero-valued speed.
 
-The main report puts the balance score and extraction advice first, followed by compact tables with one row per pass. Hardware rows retain the requested setting, the hardware pass's own speed readback, raw target counts, C1 rate/band when available, and covered audio duration. Timing and READ CD rows use their own timing-phase readbacks. Requests such as 4× and 8× that both run at approximately 10× remain separate observations; counts are never pooled. Missing measurements use `--`. Repeated limitations are explained once. A zero-only pass is described as a possibly quiet region with unverified counter activity, rather than implying that known audio coverage is missing. The saved report retains the detailed speed groups, startup evidence, telemetry and raw sample rows.
+The main report puts the balance score and extraction advice first, followed by compact tables with one row per pass. Hardware rows retain the requested setting, the hardware pass's own speed readback, raw target counts, C1 rate/band when available, and covered audio duration. A separate **Startup observations** table shows the startup counts outside the target totals. Timing and READ CD rows use their own timing-phase readbacks. Requests such as 4× and 8× that both run at approximately 10× remain separate observations; counts are never pooled. Missing measurements use `--`. Repeated limitations are explained once. A zero-only pass is described as a possibly quiet region with unverified counter activity, rather than implying that known audio coverage is missing. The saved report retains the detailed speed groups, startup evidence, telemetry and raw sample rows.
 
 Positive target C2 from an **unrated LiteOn hardware pass** also remains an extraction warning and withholds the suggested setting. Missing/changing speed, incomplete coverage, unknown duration or failed cache preparation cannot erase those raw observations. These counts do not invent a verified speed limit or alter the mechanical score. Qualified hardware passes retain the existing measured-speed recommendation rule; Pioneer E22 remains diagnostic-only.
 
@@ -540,7 +542,7 @@ When ripping, OptiScan asks whether to include subchannel data. Enabling it crea
 
 ### How to decide
 
-If you are unsure whether a disc has subchannel content worth preserving, run **option 17 — Verify Subchannel Burn Status** before ripping. This samples sectors across the disc and reports:
+If you are unsure whether a disc has subchannel content worth preserving, run **option 18 — Verify Subchannel Burn Status** before ripping. This samples sectors across the disc and reports:
 
 - Whether Q-channel CRC data is valid (indicating reliable subchannel data was mastered/burned)
 - Whether R–W channels contain CD-G graphics or CD-TEXT metadata
@@ -820,7 +822,7 @@ The workflow detects the drive's read offset (from the AccurateRip drive databas
 3. **Manual entry** — if you've calibrated the combined offset for your specific burner.
 4. **No compensation (0)** — only correct for drives with a true zero combined offset.
 
-After the burn, run **option 12 — Compare disc CRCs (Original vs. Copy)** to confirm the detected sample offset is zero. If it's non-zero, that's the residual you should add to the next burn's compensation value.
+After the burn, run **option 13 — Compare disc CRCs (Original vs. Copy)** to confirm the detected sample offset is zero. If it's non-zero, that's the residual you should add to the next burn's compensation value.
 
 The shift is applied to the in-memory BIN sector list (peak ≈3× audio size during the shift). Shifted samples that fall off the start/end of the disc are zero-padded; for typical drive offsets (≤500 samples) this falls well inside AccurateRip's skip window (5 sectors at each disc boundary).
 
@@ -1072,7 +1074,7 @@ Linked against `winmm.lib`.
 
 | API | Used for |
 |---|---|
-| `CreateProcessW` (with `CREATE_NO_WINDOW`), `CloseHandle` | Launches `flac.exe` to decode FLAC inputs to temporary WAV during the Write-Tracks workflow |
+| `CreateProcessW` (with `CREATE_NO_WINDOW`), `CloseHandle` | Launches `flac.exe` to encode track rips or decode FLAC inputs for burning |
 | `GetModuleFileNameW`, `GetCurrentDirectoryW` | Determines the working/output directory |
 | `CreateDirectoryW`, `GetFileAttributesW`, `DeleteFileW` | Recursive output-directory creation and temp-file cleanup |
 | `FindFirstFileW`/`FindNextFileW`/`FindClose` (`WIN32_FIND_DATAW`) | Enumerating ripped track files in a folder |
@@ -1099,38 +1101,43 @@ The target Windows platform is taken from the installed SDK (`SDKDDKVer.h`), and
 
 ## Building
 
-Requires **Visual Studio** with the **Desktop development with C++** workload and a Windows 10 or later SDK. The project targets x64, uses C++20, and currently selects the `v145` platform toolset.
+Requires **Visual Studio 2026** with the **Desktop development with C++** workload, the MSVC `v145` toolset, and a Windows 10 or 11 SDK. The project targets x64 and uses C++20.
 
-Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuration, or run the following from a Developer PowerShell:
+Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuration, or run the following from a Visual Studio Developer PowerShell configured for an x64 host and target:
 
 ```powershell
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The normal Release output is written to `x64\Release`. The solution also contains `tests\OptiScan.Tests.vcxproj`.
+The Release build writes `OptiScan.exe` and four test executables to `x64\Release`. Run the test suites from the repository root after building.
+
+```powershell
+.\x64\Release\OptiScan.Tests.exe
+.\x64\Release\OptiScan.Isrc.Tests.exe
+.\x64\Release\OptiScan.LiteOn.Tests.exe
+.\x64\Release\OptiScan.QCheck.Tests.exe
+```
 
 There are no third-party link dependencies — everything links against import libraries supplied by the Windows SDK. These include `gdiplus.lib` and `comctl32.lib` (UI rendering and common controls), `winhttp.lib` and `wininet.lib` (AccurateRip lookups and the GitHub update check), `ole32.lib` (the folder picker and the IMAPI2 disc-burning fallback), `uiautomationcore.lib` (screen-reader announcements), and `winmm.lib` (the UI click sound).
 
 ### Building the installer
 
-Installer builds additionally require **Inno Setup 6** and `installer\redist\vc_redist.x64.exe`. From the repository root, run:
+Installer builds also require **Inno Setup** (`ISCC.exe`) and the bundled `installer\redist\vc_redist.x64.exe`. Run this command from the repository root.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
-The script discovers MSBuild with `vswhere`, rebuilds `Release | x64` into `x64\Release`, and packages that same executable into the versioned setup in `installer\Output`. This is the only application Release output folder. Close OptiScan before rebuilding if you are running it from this folder.
+The script finds MSBuild with `vswhere` and selects the newest Inno Setup major version it finds in Program Files or `%LOCALAPPDATA%\Programs`. It rebuilds `Release | x64` and packages the executable from `x64\Release` into `installer\Output\OptiScan-<version>-Setup.exe`. Close any copy of OptiScan running from `x64\Release` before rebuilding.
 
 Before producing a release, keep the version synchronized in `installer\OptiScan.iss`, `OptiScan.rc`, and `UpdateChecker.cpp`. The installer filename is derived from the version in `installer\OptiScan.iss`.
 
-### Optional runtime dependency: `flac.exe`
+### FLAC support
 
-The core program has no runtime dependencies. The one exception is FLAC handling, which is delegated to the external `flac.exe` command-line encoder rather than an internal codec, so `flac.exe` must be on the system `PATH` for FLAC to work. Two workflows use it:
+FLAC input and output require `flac.exe` on `PATH`. Install the command-line tools from the [FLAC project](https://xiph.org/flac/).
 
-- **Rip tracks (option 2)** — when FLAC output is selected, each track is ripped to a temporary WAV and then encoded to FLAC via `flac.exe`. If `flac.exe` isn't found, OptiScan warns and saves the tracks as WAV instead.
-- **Write tracks (option 4)** — when any source file is a FLAC, it is decoded to a temporary WAV via `flac.exe` before being burned. Here a missing `flac.exe` aborts the workflow.
-
-WAV ripping and all other operations work without it. Install it from the [FLAC project](https://xiph.org/flac/) and ensure `flac.exe` is on `PATH` if you need FLAC support.
+- **Rip tracks (option 2)** first rips each track to a temporary WAV and then encodes it to FLAC. If encoding is unavailable or fails, OptiScan keeps the WAV for that track.
+- **Write tracks (option 4)** and **Write disc from CUE sheet + audio files (option 5)** decode FLAC inputs to temporary WAV files before burning. If the decoder is unavailable, supply WAV files or install `flac.exe` before burning.
 
 ---
 
@@ -1146,21 +1153,21 @@ Q-Check, Disc Balance and Disc Rot's hardware-quality phase record drive-reporte
 
 Quality workflows retain valid early C1/C2/CU observations even when duration is unknown, reject invalid/overlapping positions, and ignore duplicate observations. Q-Check and Disc Rot no longer infer in-pass speed from the requested setting. These changes make the measurement rules consistent; they do not guarantee identical counts from independent reads or establish the physical cause of differing counts.
 
-Reports include a disc-layout key to help avoid comparing an older log from another disc. The working folder receives `qcheck_scan.csv`, `discrot_report.txt`, and now `disc_balance_report.txt`. Balance and Disc Rot save per-position raw hardware counts and elapsed milliseconds, and Q-Check includes elapsed milliseconds per sample. Files are replaced by later successful reports with the same name. Compare matching disc layouts, scan methods, reported speeds and sampled positions; full-disc averages and short-window averages are different measurements.
+Reports include a disc-layout key to help avoid comparing an older log from another disc. The working folder receives `qcheck_scan.csv`, `discrot_report.txt`, and `disc_balance_report.txt`. Balance and Disc Rot save per-position raw hardware counts and elapsed milliseconds, and Q-Check includes elapsed milliseconds per sample. Files are replaced by later successful reports with the same name. Compare matching disc layouts, scan methods, reported speeds and sampled positions; full-disc averages and short-window averages are different measurements.
 
 Balance's rip advice distinguishes the **requested setting** from the **observed drive speed** (for example, request **8x**, drive reports **10x**). A C2 warning takes precedence over reassuring mechanical-score wording for extraction advice. Positive LiteOn CU counts or valid Pioneer CD Check uncorrectable observations suppress speed recommendations and override playback/extraction advice, including when a pass was partial. The mechanical score remains separate.
 
 ## Usage
 
-Launch `OptiScan.exe` (from the build output or via Visual Studio). The main window appears with the button grid. Insert an audio CD into your drive — on the first button click that needs one, OptiScan auto-detects drives, opens the chosen drive, reads the TOC, queries AccurateRip, and runs the requested workflow. Operations that don't need an audio source (Write Disc) skip the audio-CD wait.
+Launch OptiScan from the Start menu after installation, or run `x64\Release\OptiScan.exe` from a source build. For ripping and disc diagnostics, insert an audio CD and choose an operation on the appropriate page or in the **Operations** menu. OptiScan detects the available drives and reads the source disc's table of contents before running disc-dependent workflows. **Write disc** (option 3) and **Write disc from CUE sheet + audio files** (option 5) use files as their source, so you can start with writable media in the burner.
 
-Workflows that prompt for paths use the standard **Windows folder picker**; numeric and text prompts use modal input dialogs. Click **Clear info box** at any time during a workflow to request cancellation at the next safe checkpoint.
+Use **Clear output** or **View ▸ Clear output** to request cancellation at the next safe checkpoint.
 
 ---
 
 ## License
 
-This project is provided as-is for personal and educational use.
+OptiScan is distributed under the [GNU General Public License, version 3](LICENSE.txt).
 
 ## Acknowledgments
 
