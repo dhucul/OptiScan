@@ -33,7 +33,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Burst, standard, and secure ripping** with configurable multi-pass verification and cache defeat
 - **Drive-independent recovery rip** — rebuilds hard sectors from cross-read consensus (per-byte majority voting + jitter alignment) instead of trusting the drive's C2; outputs a `.bin`/`.cue`(/`.sub`) image plus a recovery report
 - **Drive read offset correction** with auto-detection (AccurateRip database, pregap analysis, or manual)
-- **AccurateRip V1** checksum calculation and online verification (V2 data is received from the server but not yet used for verification)
+- **AccurateRip V1 and V2** checksum calculation and online verification. Either full-track checksum can match a reference in the AccurateRip database.
 - **Pre-gap extraction** (include in image, skip, or extract separately)
 - **Hidden track detection** — detects hidden audio before Track 1 (HTOA) and after the last track
 - **Subchannel reading** with integrity verification
@@ -1175,7 +1175,7 @@ OptiScan is distributed under the [GNU General Public License, version 3](LICENS
 
 - **cdparanoia / paranoia libraries** — influential for robust read-verification strategies and jitter correction. OptiScan's paranoid and multi-pass verification concepts draw from the reliability goals established by the paranoia toolset.
 
-- **[AccurateRip](http://www.accuraterip.com/)** — OptiScan calculates AccurateRip V1 checksums and queries the AccurateRip online database to verify rip accuracy against submissions from other users worldwide. The AccurateRip database and protocol were created by Illustrate, the developers of dBpoweramp.
+- **[AccurateRip](http://www.accuraterip.com/)** — OptiScan calculates AccurateRip V1 and V2 checksums and queries the AccurateRip online database to verify rip accuracy against submissions from other users worldwide. The AccurateRip database and protocol were created by Illustrate, the developers of dBpoweramp.
 
 - **[Exact Audio Copy (EAC)](https://www.exactaudiocopy.de/)** by André Wiethoff — the pioneering CD ripper that defined secure ripping methodology. EAC established the practices of multi-pass sector reading, C2 error pointer detection, drive cache defeat, read offset correction, overreading into lead-in/lead-out, and paranoid-mode extraction with bit-level verification. OptiScan's secure rip implementation, error handling strategy, and overall approach to verifiable extraction are directly informed by the standards EAC set.
 
