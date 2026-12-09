@@ -44,6 +44,10 @@ namespace {
     };
     std::deque<QueueItem> g_queue;      // output waiting for the UI thread
     bool g_drainPending = false;
+    size_t g_queuedChars = 0;
+    bool g_omittedOutput = false;
+    constexpr size_t kQueueChars = 1024 * 1024;
+    constexpr size_t kQueueItems = 16384;
 
     // UI-thread parser state. CR ('\r') starts a "progress" line; the chars
     // that follow accumulate into g_progressLine and are routed to the
@@ -62,6 +66,10 @@ namespace {
     // can split an escape from the text it colours.
     COLORREF g_sgrColor    = 0;
     bool     g_sgrExplicit = false;
+    enum class Escape { Text, Start, Params };
+    Escape g_escape = Escape::Text;
+    std::wstring g_params;
+    bool g_invalidParams = false;
 
     // Default colour for non-explicit runs. The actual rendered colour is
     // re-derived per line by OutputControl, so this is only a fallback; kept
@@ -161,7 +169,7 @@ namespace {
         int cur = 0;
         bool any = false;
         for (wchar_t c : body) {
-            if (c >= L'0' && c <= L'9') { cur = cur * 10 + (c - L'0'); any = true; }
+            if (c >= L'0' && c <= L'9') { cur = (std::min)(256, cur * 10 + static_cast<int>(c - L'0')); any = true; }
             else if (c == L';') { out.push_back(any ? cur : 0); cur = 0; any = false; }
         }
         if (any) out.push_back(cur);
@@ -227,28 +235,33 @@ namespace {
         while (p < end) {
             wchar_t ch = *p;
 
-            // CSI sequence: ESC [ params final.
-            if (ch == 0x1B && p + 1 < end && p[1] == L'[') {
-                p += 2;
-                std::wstring body;
-                wchar_t finalByte = 0;
-                while (p < end) {
-                    wchar_t d = *p++;
-                    if (d >= 0x40 && d <= 0x7E) { finalByte = d; break; }
-                    body.push_back(d);
-                }
-                if (finalByte == L'm') {
-                    flushPending();
-                    std::vector<int> params;
-                    ParseParams(body, params);
-                    ApplySgr(params, sgr);
-                }
+            if (g_escape == Escape::Start) {
+                g_escape = ch == L'[' ? Escape::Params : Escape::Text;
+                ++p;
                 continue;
             }
-            // Other ESC: skip ESC + one byte.
-            if (ch == 0x1B) {
-                p++;
-                if (p < end) p++;
+            if (g_escape == Escape::Params) {
+                if (ch >= 0x40 && ch <= 0x7e) {
+                    if (ch == L'm' && !g_invalidParams) {
+                        flushPending();
+                        std::vector<int> params;
+                        ParseParams(g_params, params);
+                        ApplySgr(params, sgr);
+                    }
+                    g_escape = Escape::Text;
+                } else if (g_params.size() < 128) {
+                    g_params.push_back(ch);
+                } else {
+                    g_invalidParams = true;
+                }
+                ++p;
+                continue;
+            }
+            if (ch == 0x1b) {
+                g_escape = Escape::Start;
+                g_params.clear();
+                g_invalidParams = false;
+                ++p;
                 continue;
             }
 
@@ -369,20 +382,18 @@ namespace {
     // ----------------------------------------------------------------------
     void EnqueueItem(QueueItem item) {
         if (item.text.empty()) return;
-        HWND hWnd = nullptr;
-        UINT msg = 0;
-        bool needPost = false;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_hDrainWindow || !g_drainMessage) return;
+        if (g_omittedOutput || g_queue.size() >= kQueueItems ||
+            item.text.size() > kQueueChars - g_queuedChars) {
+            g_omittedOutput = true;
+        } else {
+            g_queuedChars += item.text.size();
             g_queue.push_back(std::move(item));
-            hWnd = g_hDrainWindow;
-            msg = g_drainMessage;
-            if (!g_drainPending && hWnd && msg) {
-                g_drainPending = true;
-                needPost = true;
-            }
         }
-        if (needPost) PostMessageW(hWnd, msg, 0, 0);
+        if (!g_drainPending) {
+            g_drainPending = PostMessageW(g_hDrainWindow, g_drainMessage, 0, 0) != FALSE;
+        }
     }
 
     void EnqueueAndNotify(std::wstring text) {
@@ -490,6 +501,7 @@ namespace GuiSink {
         g_progressLine.clear();
         g_sgrColor = 0;
         g_sgrExplicit = false;
+        g_escape = Escape::Text;
     }
 
     HWND GetOutputWindow() {
@@ -549,6 +561,10 @@ namespace GuiSink {
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             local.swap(g_queue);
+            if (g_omittedOutput)
+                local.push_back({L"\r\n[Output omitted while the display was busy.]\r\n", true, 0, true});
+            g_queuedChars = 0;
+            g_omittedOutput = false;
             g_drainPending = false;
         }
         if (local.empty()) return;
@@ -588,6 +604,8 @@ namespace GuiSink {
             std::lock_guard<std::mutex> lock(g_mutex);
             hOut = g_hOutput;
             g_queue.clear();
+            g_queuedChars = 0;
+            g_omittedOutput = false;
         }
         if (hOut) OutputControl::Clear(hOut);
         if (g_hAccessibleEdit) SetWindowTextW(g_hAccessibleEdit, L"");
@@ -595,6 +613,7 @@ namespace GuiSink {
         g_progressLine.clear();
         g_sgrColor = 0;
         g_sgrExplicit = false;
+        g_escape = Escape::Text;
         ClearProgressUiThread();
     }
 

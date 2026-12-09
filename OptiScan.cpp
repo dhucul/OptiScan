@@ -21,6 +21,7 @@
 #include "GlobalOptions.h"
 #include <commctrl.h>
 #include <string>
+#include <mutex>
 #include <vector>
 
 // Progress.h (pulled in via OptiScanWorkflowHost.h) does `#undef min` / `#undef max`,
@@ -43,6 +44,23 @@ static bool          g_isClosing = false;
 static constexpr UINT_PTR kDeferredExitTimer = 0x4F50;
 
 static void RequestCleanShutdown(HWND hWnd);
+static constexpr UINT_PTR kWorkerPoll = 0x4F51;
+static std::mutex g_completionMutex;
+struct CompletedJob {
+    uint64_t id = 0;
+    int outcome = 1;
+};
+static CompletedJob g_completed;
+
+static void NotifyCompletion(HWND window, uint64_t id, int outcome) {
+    {
+        std::lock_guard<std::mutex> lock(g_completionMutex);
+        g_completed = {id, outcome};
+    }
+    // The UI timer also checks the mailbox if the queue rejects this wakeup.
+    PostMessageW(window, WM_APP_WORKER_DONE, 0, 0);
+}
+
 
 // Keep each batch result visibly separate, including its name and outcome.
 // AppendInfoText shares the stream's FIFO and accessible output mirror.
@@ -546,6 +564,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
     case WM_CREATE:
         UpdateUiScale(hWnd, GetDpiForWindow(hWnd));
+        if (!SetTimer(hWnd, kWorkerPoll, 250, nullptr)) return -1;
         CreateMainControls(hWnd);
         break;
     case WM_GETOBJECT:
@@ -624,6 +643,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         return TRUE;
     case WM_COMMAND:
         {
+            if (g_isClosing) return 0;
             int wmId = LOWORD(wParam);
 
             // Click sound picks share a reserved contiguous command-id range
@@ -853,7 +873,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                             Console::Error(("Batch stopped — " + msg).c_str());
                                     }
                                 }, [hWndCopy](uint64_t id, int outcome) {
-                                    PostMessageW(hWndCopy, WM_APP_WORKER_DONE, static_cast<WPARAM>(id), outcome);
+                                    NotifyCompletion(hWndCopy, id, outcome);
                                 });
                             if (!started) {
                                 SetMenuButtonsEnabled(true);
@@ -958,7 +978,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                                            g_audioDrive, g_hasTOC, choice));
                                     }
                                 }, [hWndCopy](uint64_t id, int outcome) {
-                                    PostMessageW(hWndCopy, WM_APP_WORKER_DONE, static_cast<WPARAM>(id), outcome);
+                                    NotifyCompletion(hWndCopy, id, outcome);
                                 });
                             if (!started) {
                                 // Couldn't claim the worker (shouldn't happen on the
@@ -1040,15 +1060,31 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         GuiSink::DrainOutputQueue();
         return 0;
     case WM_APP_WORKER_DONE:
-        if (g_isClosing || static_cast<uint64_t>(wParam) != GuiWorker::CurrentJobId()) return 0;
-        // Make sure any final output is visible before joining the worker.
+    {
+        CompletedJob completed;
+        {
+            std::lock_guard<std::mutex> lock(g_completionMutex);
+            completed = g_completed;
+            g_completed = {};
+        }
+        if (!completed.id || completed.id != GuiWorker::CurrentJobId()) return 0;
         GuiSink::DrainOutputQueue();
         GuiWorker::ReapIfDone();
+        if (g_isClosing) {
+            DestroyWindow(hWnd);
+            return 0;
+        }
         SetMenuButtonsEnabled(true);
-        AccessibleAnnounce::Announce(lParam == 0 ? L"Operation completed." :
-            (lParam == 2 ? L"Operation cancelled." : L"Operation failed or incomplete. See the output."));
+        AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
+            (completed.outcome == 2 ? L"Operation cancelled." : L"Operation failed or incomplete. See the output."));
         return 0;
+    }
     case WM_TIMER:
+        if (wParam == kWorkerPoll) {
+            GuiSink::DrainOutputQueue();
+            SendMessageW(hWnd, WM_APP_WORKER_DONE, 0, 0);
+            return 0;
+        }
         if (wParam == kDeferredExitTimer) {
             KillTimer(hWnd, kDeferredExitTimer);
             RequestCleanShutdown(hWnd);
@@ -1111,8 +1147,10 @@ static void RequestCleanShutdown(HWND hWnd) {
 
     if (GuiWorker::IsRunning()) {
         GuiWorker::RequestCancel();
+        SetWindowTextW(hWnd, L"OptiScan - waiting for the operation to stop");
+        return;
     }
-
+    GuiWorker::ReapIfDone();
     DestroyWindow(hWnd);
 }
 

@@ -241,7 +241,11 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 		std::vector<bool> c2Clean;   // meaningful only when c2Opinion is true
 		bool c2Opinion = false;      // this pass fetched a usable C2 bitmap
 	};
-	std::vector<Pass> passes;
+    struct Votes {
+        std::map<BYTE, int> tally, cleanTally;
+        int c2Opinions = 0, c2Bad = 0;
+    };
+    std::vector<Votes> votes(A);
 	std::vector<BYTE> reference;     // frame anchor = first successful center
 
 	int passesUsed = 0;
@@ -319,7 +323,7 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 			}
 		}
 
-		passes.push_back(std::move(p));
+
 
 		// Vote each byte. Consensus is PRIMARY: the value with the most agreeing
 		// reads across ALL passes wins. C2 only breaks a tie between values that
@@ -329,18 +333,16 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 		int confirmed = 0;
 		int c2Flagged = 0;
 		for (int i = 0; i < A; i++) {
-			std::map<BYTE, int> tally;       // all passes
-			std::map<BYTE, int> cleanTally;  // C2-clean passes only (tie-break)
-			int c2Opinions = 0, c2Bad = 0;   // C2 verdicts for this byte
-			for (const auto& pp : passes) {
-				tally[pp.audio[i]]++;
-				if (pp.c2Opinion && pp.c2Clean[i])
-					cleanTally[pp.audio[i]]++;
-				if (pp.c2Opinion) {
-					c2Opinions++;
-					if (!pp.c2Clean[i]) c2Bad++;
-				}
-			}
+            auto& v = votes[i];
+            auto& tally = v.tally;
+            auto& cleanTally = v.cleanTally;
+            ++tally[p.audio[i]];
+            if (p.c2Opinion) {
+                ++v.c2Opinions;
+                if (p.c2Clean[i]) ++cleanTally[p.audio[i]];
+                else ++v.c2Bad;
+            }
+            const int c2Opinions = v.c2Opinions, c2Bad = v.c2Bad;
 
 			int topCount = 0;
 			for (const auto& kv : tally)
@@ -415,7 +417,11 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		}
 		total64 += count;
 	}
-	DWORD total = static_cast<DWORD>(total64);
+    if (total64 == 0 || total64 > INT_MAX) {
+        std::cerr << "Error: No representable recovery range selected\n";
+        return false;
+    }
+    DWORD total = static_cast<DWORD>(total64);
 
 	result = RecoveryRipResult{};
 	result.totalSectors = static_cast<int>(total);

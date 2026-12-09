@@ -12,6 +12,8 @@
 bool OpticalDrive::ReadSectorWithRetry(DWORD lba, BYTE* data, int sectorSize,
 	bool isAudio, bool includeSubchannel, int& retryCount, bool detectC2, int* c2Errors) {
 	if (c2Errors) *c2Errors = 0;
+    const int needed = includeSubchannel ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE;
+    if (!data || sectorSize < needed) return false;
 	const WORD entrySpeed = m_drive.GetCurrentSpeed();
 	auto restoreEntrySpeed = [&]() {
 		m_drive.SetSpeed(entrySpeed == CD_SPEED_MAX ? 0
@@ -52,9 +54,10 @@ bool OpticalDrive::ReadSectorWithRetry(DWORD lba, BYTE* data, int sectorSize,
 		if (attempt == 0) m_drive.SetSpeed(RETRY_SPEED_REDUCTION);
 
 		// Shorter backoff for CD-R media to avoid excessive slowdown
-		Sleep(5 << attempt);  // 5, 10, 20, 40, 80ms (was 10, 20, 40, 80, 160ms)
+		if (attempt + 1 < MAX_RETRIES) Sleep(5 << attempt);  // 5, 10, 20, 40, 80ms (was 10, 20, 40, 80, 160ms)
 	}
 
+	retryCount += MAX_RETRIES - 1;
 	restoreEntrySpeed();
 	return false;
 }

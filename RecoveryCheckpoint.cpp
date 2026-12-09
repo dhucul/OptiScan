@@ -220,9 +220,11 @@ bool RecoveryCheckpoint::LoadExisting(const DiscInfo& disc, DWORD totalSectors,
 	std::streamoff partialBytes = m_partial.tellg();
 	m_partial.clear();
 
-	for (size_t i = 0; i < m_entries.size(); ++i) {
+	// Header read left the state stream positioned at entry zero.
+    // Sparse checkpoint payloads may still require seeking over missing slots.
+    size_t nextPayload = SIZE_MAX;
+    for (size_t i = 0; i < m_entries.size(); ++i) {
 		DiskEntry disk{};
-		m_state.seekg(EntryOffset(i));
 		m_state.read(reinterpret_cast<char*>(&disk), sizeof(disk));
 		if (!m_state) {
 			m_state.clear();
@@ -234,13 +236,15 @@ bool RecoveryCheckpoint::LoadExisting(const DiscInfo& disc, DWORD totalSectors,
 		if (entry.status != CheckpointSectorStatus::Empty &&
 			partialBytes >= DataOffset(i) + RAW_SECTOR_SIZE) {
 			std::array<BYTE, RAW_SECTOR_SIZE> storage{};
-			m_partial.seekg(DataOffset(i));
+			if (i != nextPayload) m_partial.seekg(DataOffset(i));
 			m_partial.read(reinterpret_cast<char*>(storage.data()), storage.size());
 			if (!m_partial) {
 				m_partial.clear();
+                nextPayload = SIZE_MAX;
 				continue;
 			}
-			if (PreservationCRC32(storage.data(), storage.size()) !=
+			nextPayload = i + 1;
+            if (PreservationCRC32(storage.data(), storage.size()) !=
 				disk.payloadCrc32) {
 				continue;
 			}

@@ -20,6 +20,7 @@
 #define NOMINMAX
 #include "WriteFromCueWorkflow.h"
 #include "AudioFileSource.h"
+#include "ArtifactTransaction.h"
 #include "ConsoleColors.h"
 #include "Constants.h"
 #include "CueSheetImport.h"
@@ -44,18 +45,6 @@
 #include <windows.h>
 
 namespace {
-
-// Deletes everything it was handed, on every path out of the workflow. The
-// sibling write-tracks workflow uses a removeTemps() lambda called at each
-// early return instead, which is one forgotten `return` away from leaving a
-// 700 MB image behind.
-struct TempFiles {
-	std::vector<std::wstring> paths;
-	void Track(const std::wstring& p) { paths.push_back(p); }
-	~TempFiles() {
-		for (const auto& p : paths) DeleteFileW(p.c_str());
-	}
-};
 
 bool Cancelled() {
 	return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey();
@@ -238,7 +227,14 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	wchar_t& audioDrive, bool* outCompleted) {
 
 	if (outCompleted) *outCompleted = false;
-	TempFiles temps;
+    ArtifactTransaction scratch(std::filesystem::path(workDir) / L"burn");
+    const auto binPath = scratch.ScratchFile(L"image.bin").wstring();
+    const auto cueOutPath = scratch.ScratchFile(L"image.cue").wstring();
+    if (binPath.empty() || cueOutPath.empty()) {
+        Console::Error("Cannot create a private folder for burn preparation.\n");
+        return;
+    }
+
 
 	Console::BoxHeading("Write Disc from CUE Sheet");
 	Console::Info("Burns an audio CD from a CUE sheet and the WAV/FLAC files it\n"
@@ -321,16 +317,8 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	for (size_t i = 0; i < sheet.files.size(); i++) {
 		if (Cancelled()) { Console::Warning("Cancelled.\n"); return; }
 
-		wchar_t tempName[64];
-		swprintf_s(tempName, L"\\_writecue_in_%zu.wav", i);
-		const std::wstring tempWav = workDir + tempName;
-
-		// Register the decode target BEFORE decoding. flac.exe creates the
-		// output file as it runs, so a decode that fails or is cancelled --
-		// and a successful decode whose WAV then fails the format probe --
-		// leaves a partial file behind. Tracking it only on success leaked
-		// that file, which for a single-FILE album is several hundred MB.
-		if (EndsWithLower(sheet.files[i].path, L".flac")) temps.Track(tempWav);
+        const auto tempWav = scratch.ScratchFile(
+            L"input-" + std::to_wstring(i) + L".wav").wstring();
 
 		std::string fileErr;
 		if (!PrepareAudioFile(sheet.files[i].path, tempWav, payloads[i], fileErr)) {
@@ -473,12 +461,6 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	// ── 6. Materialize the temp image and cue ───────────────────────────
-	const std::wstring binPath = workDir + L"\\_writecue_temp.bin";
-	const std::wstring cueOutPath = workDir + L"\\_writecue_temp.cue";
-	temps.Track(binPath);
-	temps.Track(cueOutPath);
-	temps.Track(binPath + L".offset");   // ApplyFileSampleOffset's scratch file
-
 	if (!WriteSegmentsToBin(binPath, segments, payloads, totalSectors)) {
 		if (Cancelled()) Console::Warning("Cancelled.\n");
 		return;
@@ -496,6 +478,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 
 	// The decoded WAVs are dead weight now that the image exists, and for a
 	// single-FILE FLAC that is ~700 MB sitting idle through the whole burn.
+    if (!copier.ValidatePreparedImage(binPath, cueOutPath)) return;
 	CleanupTempWavs(payloads);
 
 	// ── 7. Media state and blanking ─────────────────────────────────────

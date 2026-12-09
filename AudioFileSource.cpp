@@ -59,14 +59,31 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
         err = "not a RIFF/WAVE file"; return false;
     }
 
+    uint32_t riffSize = 0;
+    memcpy(&riffSize, riff + 4, sizeof(riffSize));
+    const uint64_t riffEnd = uint64_t{8} + riffSize;
+    f.seekg(0, std::ios::end);
+    const std::streamoff fileEnd = f.tellg();
+    if (riffEnd < 12 || fileEnd < 0 || riffEnd > static_cast<uint64_t>(fileEnd)) {
+        err = "invalid or truncated RIFF extent"; return false;
+    }
+    f.seekg(12);
+    uint64_t cursor = 12;
     bool fmtSeen = false;
-    while (f) {
+    while (f && riffEnd - cursor >= 8) {
         char chunkId[4];
         uint32_t chunkSize = 0;
         f.read(chunkId, 4);
         if (f.gcount() != 4) break;
         f.read(reinterpret_cast<char*>(&chunkSize), 4);
         if (f.gcount() != 4) break;
+
+        cursor += 8;
+        const uint64_t padded = static_cast<uint64_t>(chunkSize) + (chunkSize & 1u);
+        if (padded > riffEnd - cursor) {
+            err = "chunk extends beyond RIFF"; return false;
+        }
+        cursor += padded;
 
         if (memcmp(chunkId, "fmt ", 4) == 0) {
 			if (chunkSize < 16 || chunkSize > 1024 * 1024) {
@@ -86,10 +103,18 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
 			memcpy(&sampleRate, fmtData.data() + 4, sizeof(sampleRate));
 			memcpy(&bps, fmtData.data() + 14, sizeof(bps));
 
+            uint32_t byteRate = 0;
+            uint16_t blockAlign = 0;
+            memcpy(&byteRate, fmtData.data() + 8, sizeof(byteRate));
+            memcpy(&blockAlign, fmtData.data() + 12, sizeof(blockAlign));
             if (audioFmt != 1) { err = "not PCM (compressed WAV unsupported)"; return false; }
             if (channels != 2) { err = "not stereo"; return false; }
             if (sampleRate != 44100) { err = "sample rate is not 44100 Hz"; return false; }
             if (bps != 16) { err = "not 16-bit"; return false; }
+
+            if (byteRate != 176400 || blockAlign != 4) {
+                err = "inconsistent stereo PCM format"; return false;
+            }
 
             // Pad odd-sized chunks
             if (chunkSize & 1) f.seekg(1, std::ios::cur);
@@ -103,12 +128,15 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
 				return false;
 			}
 			ts.dataOffset = static_cast<DWORD>(dataOffset);
+            if (chunkSize % 4 != 0 || chunkSize == 0) {
+                err = "data chunk must contain whole stereo frames"; return false;
+            }
             ts.dataBytes = chunkSize;
             return true;
         }
         else {
             // Skip unknown chunk (and pad byte for odd sizes)
-            f.seekg(chunkSize + (chunkSize & 1), std::ios::cur);
+            f.seekg(static_cast<std::streamoff>(padded), std::ios::cur);
         }
     }
     err = "data chunk not found";
@@ -385,9 +413,8 @@ bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
 
     if (!ProbeWavFile(out.wavPath, out, err)) return false;
 
-    // ceil(dataBytes / 2352) without overflowing: dataBytes is a DWORD, and a
-    // full 99-minute disc is only ~450k sectors, so the sum cannot wrap.
-    out.sectorCount = (out.dataBytes + AUDIO_SECTOR_SIZE - 1) / AUDIO_SECTOR_SIZE;
+    out.sectorCount = out.dataBytes / AUDIO_SECTOR_SIZE +
+        (out.dataBytes % AUDIO_SECTOR_SIZE != 0);
     if (out.sectorCount == 0) {
         err = "file contains no audio";
         return false;

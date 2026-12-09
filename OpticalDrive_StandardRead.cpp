@@ -29,13 +29,15 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
 				<< disc.tracks[i].trackNumber << "\n";
 			return false;
 		}
-		DWORD count = disc.tracks[i].endLBA - start + 1;
-		if (total > UINT32_MAX - count) {
+		const uint64_t count = uint64_t{disc.tracks[i].endLBA} - start + 1;
+		if (count > static_cast<uint64_t>(INT_MAX) - total) {
 			std::cerr << "Error: Disc too large\n";
 			return false;
 		}
-		total += count;
+		total += static_cast<DWORD>(count);
 	}
+
+    if (total == 0) return false;
 
 	try {
 		disc.rawSectors.clear();
@@ -77,7 +79,7 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
 		// Allocate once outside the sector loop
 		std::vector<BYTE> sec(sectorSize, 0);
 
-		for (DWORD lba = start; lba <= t.endLBA; lba++) {
+		for (DWORD lba = start;; ++lba) {
 			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
 				g_interrupt.SetInterrupted(true);
 				std::cout << "\n\n*** Read cancelled ***\n";
@@ -107,6 +109,7 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
 			}
 
 			if (!ok) {
+                std::fill(sec.begin(), sec.end(), 0);
 				disc.errorCount++;
 				disc.badSectors.push_back(lba);
 				std::cerr << "\n  Read error at LBA " << lba << " (Track " << t.trackNumber << ")";
@@ -124,6 +127,7 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
 			disc.rawSectors.push_back(sec);
 			cur++;
 			if (progress && (cur & 63) == 0) progress(cur, total);
+            if (lba == t.endLBA) break;
 		}
 	}
 

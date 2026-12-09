@@ -8,6 +8,13 @@
 #include <vector>
 
 namespace {
+bool ReadExact(ScsiDrive& drive, BYTE* cdb, BYTE length, void* data, DWORD wanted,
+    BYTE* sense = nullptr, BYTE* asc = nullptr, BYTE* ascq = nullptr, DWORD timeout = 60) {
+    DWORD actual = 0;
+    return data && wanted && drive.SendSCSIWithSense(cdb, length, data, wanted,
+        sense, asc, ascq, true, timeout, &actual) && actual == wanted;
+}
+
 bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize) {
 	if (!buffer || bufferSize < AUDIO_SECTOR_SIZE) return false;
 	for (DWORD i = 0; i < AUDIO_SECTOR_SIZE; i++) {
@@ -29,6 +36,7 @@ bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize) {
 // number and index from ADR=1 (position) frames.
 
 bool ScsiDrive::ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex) {
+    if (!sub) return false;
 	BYTE qchannel[12] = {};
 	for (int i = 0; i < 96; i++) {
 		int byteIdx = i / 8;
@@ -90,7 +98,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 	// sense key <= 0x01 both return true); it additionally surfaces the sense
 	// bytes so a hard rejection can be reported and steered, not just guessed.
 	BYTE sk = 0, asc = 0, ascq = 0;
-	if (SendSCSIWithSense(cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
+	if (ReadExact(*this, cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
 		// GOOD status confirms this CDB form (sector type + main channel) is
 		// accepted — enough for the subchannel/pregap/C2 paths to adopt it.
 		m_cddaFormDiscovered = true;
@@ -104,7 +112,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 		// zeroed data buffer. Probe the canonical CD-DA form before trusting it.
 		cdb[9] = 0x10;
 		std::vector<BYTE> alt(bufferSize, 0);
-		if (SendSCSIWithSense(cdb, 12, alt.data(), bufferSize, &sk, &asc, &ascq)) {
+		if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &sk, &asc, &ascq)) {
 			memcpy(buffer, alt.data(), bufferSize);
 			if (!IsAllZeroAudio(buffer, bufferSize)) {
 				m_cddaMainChannelFlags = 0x10;
@@ -145,7 +153,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 			}
 			cdb[1] = f.sectorType;
 			cdb[9] = f.mainChannel;
-			if (SendSCSIWithSense(cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
+			if (ReadExact(*this, cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
 				m_cddaSectorType = f.sectorType;
 				m_cddaMainChannelFlags = f.mainChannel;
 				m_cddaReadFormProbed = true;
@@ -200,7 +208,7 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 		cdb[8] = 1;
 		cdb[9] = f.mainChannel;
 		cdb[10] = 0x00;  // main channel only — no subchannel needed to probe form
-		if (SendSCSIWithSense(cdb, 12, tmp, AUDIO_SECTOR_SIZE, &sk, &asc, &ascq)) {
+		if (ReadExact(*this, cdb, 12, tmp, AUDIO_SECTOR_SIZE, &sk, &asc, &ascq)) {
 			m_cddaSectorType = f.sectorType;
 			m_cddaMainChannelFlags = f.mainChannel;
 			m_cddaFormDiscovered = true;
@@ -216,6 +224,7 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 // buffers.
 
 bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* subchannel) {
+    if (!audio || !subchannel) return false;
 	std::vector<BYTE> buffer(RAW_SECTOR_SIZE);
 
 	if (!ReadCdAudio(lba, 1, 0x01, buffer.data(), RAW_SECTOR_SIZE)) return false;
@@ -245,6 +254,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	int* outC1BlockErrors, int* outC2BlockErrors) {
 
 	c2Errors = 0;
+    if (!audio) return false;
 	if (c2Raw) memset(c2Raw, 0, C2_ERROR_SIZE);
 	if (outC1BlockErrors) *outC1BlockErrors = 0;
 	if (outC2BlockErrors) *outC2BlockErrors = 0;
@@ -300,13 +310,13 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		cdb[9] = m_cddaMainChannelFlags | c2Bits;
 		cdb[10] = subchannel ? 0x01 : 0x00;
 		useErrorBlock = true;
-		bool ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+		bool ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
 		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
 			IsAllZeroAudio(buffer.data(), bufferSize)) {
 			cdb[9] = 0x10 | c2Bits;
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (SendSCSIWithSense(cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
+			if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
 				buffer.swap(alt);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
@@ -317,18 +327,18 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 				}
 			}
 		}
-		if (!ok && senseKey != 0x01) {
+		if (!ok) {
 			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
-				if (ok || senseKey == 0x01) {
+				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
 					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2; "
 						"switched to 0x10+C2 for this session.\n");
 				}
 			}
-			if (!ok && senseKey != 0x01) {
+			if (!ok) {
 				if (outSenseKey) *outSenseKey = senseKey;
 				if (outASC) *outASC = asc;
 				if (outASCQ) *outASCQ = ascq;
@@ -344,13 +354,13 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		cdb[9] = m_cddaMainChannelFlags | c2Bits;
 		cdb[10] = subchannel ? 0x01 : 0x00;
 
-		bool ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+		bool ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
 		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
 			IsAllZeroAudio(buffer.data(), bufferSize)) {
 			cdb[9] = 0x10 | c2Bits;
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (SendSCSIWithSense(cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
+			if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
 				buffer.swap(alt);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
@@ -361,11 +371,11 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 				}
 			}
 		}
-		if (!ok && senseKey != 0x01) {
+		if (!ok) {
 			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
-				if (ok || senseKey == 0x01) {
+				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
 					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2; "
@@ -373,7 +383,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 				}
 			}
 		}
-		if (!ok && senseKey != 0x01) {
+		if (!ok) {
 			// First mode failed — try fallback
 			c2Bits = 0x02;
 			c2Bytes = C2_POINTER_BYTES;
@@ -382,18 +392,18 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 			cdb[9] = m_cddaMainChannelFlags | c2Bits;
 			cdb[10] = subchannel ? 0x01 : 0x00;
 
-			ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
-			if (!ok && senseKey != 0x01 && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
+			ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+			if (!ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = SendSCSIWithSense(cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
-				if (ok || senseKey == 0x01) {
+				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
 					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2 fallback; "
 						"switched to 0x10+C2 for this session.\n");
 				}
 			}
-			if (!ok && senseKey != 0x01) {
+			if (!ok) {
 				if (outSenseKey) *outSenseKey = senseKey;
 				if (outASC) *outASC = asc;
 				if (outASCQ) *outASCQ = ascq;
@@ -477,7 +487,9 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 	int& c2Errors, BYTE* c2Raw, const C2ReadOptions& options,
 	BYTE* outSenseKey, BYTE* outASC, BYTE* outASCQ) {
 
-	std::vector<BYTE> bestAudio(AUDIO_SECTOR_SIZE);
+    if (!audio || options.passCount <= 0) return false;
+    BYTE passSub[SUBCHANNEL_SIZE]{}, bestSub[SUBCHANNEL_SIZE]{};
+    std::vector<BYTE> bestAudio(AUDIO_SECTOR_SIZE);
 	std::vector<BYTE> aggregatedC2(C2_ERROR_SIZE, 0);
 	int minPassErrors = INT_MAX;
 	BYTE worstSenseKey = 0x00;
@@ -503,7 +515,7 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 		singleOpts.defeatCache = false;
 		singleOpts.countBytes = options.countBytes;
 
-		if (!ReadSectorWithC2Ex(lba, passAudio, subchannel, passErrors, passC2, singleOpts,
+		if (!ReadSectorWithC2Ex(lba, passAudio, subchannel ? passSub : nullptr, passErrors, passC2, singleOpts,
 			&passSenseKey, &passASC, &passASCQ)) {
 			if (outSenseKey) *outSenseKey = passSenseKey;
 			if (outASC) *outASC = passASC;
@@ -520,10 +532,16 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 
 		// Only merge the actual C2 pointer bytes, not the block error stats
 		for (int i = 0; i < C2_POINTER_BYTES; i++) {
-			aggregatedC2[i] |= passC2[i];
+			if (!options.countBytes) {
+                aggregatedC2[i] |= passC2[i];
+            } else if (passC2[i] != 0 && passC2[i] != 0xFF && aggregatedC2[i] == 0) {
+                // In byte-count mode retain one actual error observation at each position.
+                aggregatedC2[i] = passC2[i];
+            }
 		}
 
 		if (passErrors < minPassErrors) {
+			if (subchannel) memcpy(bestSub, passSub, SUBCHANNEL_SIZE);
 			memcpy(bestAudio.data(), passAudio, AUDIO_SECTOR_SIZE);
 			minPassErrors = passErrors;
 		}
@@ -547,6 +565,7 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 	if (outASC) *outASC = worstASC;
 	if (outASCQ) *outASCQ = worstASCQ;
 
+	if (subchannel) memcpy(subchannel, bestSub, SUBCHANNEL_SIZE);
 	memcpy(audio, bestAudio.data(), AUDIO_SECTOR_SIZE);
 	if (c2Raw) memcpy(c2Raw, aggregatedC2.data(), C2_POINTER_BYTES);
 
@@ -556,6 +575,7 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw, bool countBytes,
 	BYTE* outSenseKey, BYTE* outASC, BYTE* outASCQ,
 	int* outC1BlockErrors, int* outC2BlockErrors) {
+	if (!audio) return false;
 	BYTE cdb[12] = {};
 	std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
 
@@ -568,7 +588,7 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	cdb[9] = 0x02;
 
 	BYTE senseKey = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buffer.data(), SECTOR_WITH_C2_SIZE,
+	bool ok = ReadExact(*this, cdb, 12, buffer.data(), SECTOR_WITH_C2_SIZE,
 		&senseKey, &asc, &ascq);
 
 	if (outSenseKey) *outSenseKey = senseKey;
@@ -578,7 +598,7 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	// Accept No Sense (0x00) and Recovered Error (0x01) — many Plextor
 	// drives return CHECK CONDITION with sense key 0x00 on vendor D8 reads.
 	// The data buffer is valid in both cases.
-	if (!ok && senseKey > 0x01) {
+	if (!ok) {
 		return false;
 	}
 
@@ -687,10 +707,11 @@ bool ScsiDrive::ReadDataSector(DWORD lba, BYTE* data) {
 	cdb[8] = 1;
 	cdb[9] = 0xF8;
 	cdb[10] = 0x00;
-	return SendSCSI(cdb, 12, data, AUDIO_SECTOR_SIZE);
+	return ReadExact(*this, cdb, 12, data, AUDIO_SECTOR_SIZE);
 }
 
 bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD lba, BYTE* data, BYTE* subchannel) {
+    if (!data || !subchannel) return false;
 	BYTE cdb[12] = {};
 	std::vector<BYTE> buffer(RAW_SECTOR_SIZE);
 	cdb[0] = SCSI_READ_CD;
@@ -702,7 +723,7 @@ bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD lba, BYTE* data, BYTE* subcha
 	cdb[8] = 1;
 	cdb[9] = 0xF8;
 	cdb[10] = 0x01; // raw P-W
-	if (!SendSCSI(cdb, 12, buffer.data(), static_cast<DWORD>(buffer.size())))
+	if (!ReadExact(*this, cdb, 12, buffer.data(), static_cast<DWORD>(buffer.size())))
 		return false;
 	memcpy(data, buffer.data(), AUDIO_SECTOR_SIZE);
 	memcpy(subchannel, buffer.data() + AUDIO_SECTOR_SIZE, SUBCHANNEL_SIZE);
@@ -731,7 +752,7 @@ bool ScsiDrive::ReadSectorQRaw(DWORD lba, int& qTrack, int& qIndex) {
 	// Retry once on CRC failure — transient subchannel errors are common
 	for (int attempt = 0; attempt < 2; attempt++) {
 		// In ReadSectorQRaw — subchannel reads should complete in <5 seconds
-		if (!SendSCSI(cdb, 12, buffer, RAW_SECTOR_SIZE, true, 5)) return false;
+		if (!ReadExact(*this, cdb, 12, buffer, RAW_SECTOR_SIZE, nullptr, nullptr, nullptr, 5)) return false;
 		if (ParseRawSubchannel(buffer + AUDIO_SECTOR_SIZE, qTrack, qIndex)) return true;
 	}
 	return false;
@@ -760,7 +781,7 @@ bool ScsiDrive::ReadSectorQControl(DWORD lba, int& control) {
 
 	// Retry once on CRC failure — transient subchannel errors are common.
 	for (int attempt = 0; attempt < 2; attempt++) {
-		if (!SendSCSI(cdb, 12, buffer, RAW_SECTOR_SIZE, true, 5)) return false;
+		if (!ReadExact(*this, cdb, 12, buffer, RAW_SECTOR_SIZE, nullptr, nullptr, nullptr, 5)) return false;
 
 		// De-interleave the 96-byte raw P-W block into the 12-byte Q channel
 		// (same bit extraction ParseRawSubchannel uses).
@@ -806,7 +827,7 @@ bool ScsiDrive::ReadSectorQSingle(DWORD lba, int& qTrack, int& qIndex) {
 	cdb[9] = m_cddaMainChannelFlags;
 	cdb[10] = 0x02;  // Formatted Q subchannel
 
-	if (!SendSCSI(cdb, 12, buffer, AUDIO_SECTOR_SIZE + 16, true, 5)) {
+	if (!ReadExact(*this, cdb, 12, buffer, AUDIO_SECTOR_SIZE + 16, nullptr, nullptr, nullptr, 5)) {
 		// Both raw and formatted failed — seek away to reset drive
 		// head position, then retry raw once more
 		DWORD resetLBA = (lba > 150) ? lba - 150 : lba + 150;
@@ -821,7 +842,7 @@ bool ScsiDrive::ReadSectorQSingle(DWORD lba, int& qTrack, int& qIndex) {
 		seekCdb[9] = m_cddaMainChannelFlags;
 		seekCdb[10] = 0x01;
 		BYTE dummy[RAW_SECTOR_SIZE];
-		SendSCSI(seekCdb, 12, dummy, RAW_SECTOR_SIZE, true, 5);
+		ReadExact(*this, seekCdb, 12, dummy, RAW_SECTOR_SIZE, nullptr, nullptr, nullptr, 5);
 
 		// Retry the original sector
 		return ReadSectorQRaw(lba, qTrack, qIndex);
@@ -964,7 +985,7 @@ bool ScsiDrive::ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex) {
 	cdb[9] = 0x00;                  // No user data, no header, no EDC
 	cdb[10] = 0x02;                 // Formatted Q subchannel only
 
-	if (!SendSCSI(cdb, 12, buffer, 16)) return false;
+	if (!ReadExact(*this, cdb, 12, buffer, 16)) return false;
 
 	BYTE adr = buffer[0] & 0x0F;
 	if (adr != 1) return false;

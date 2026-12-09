@@ -182,54 +182,15 @@ bool ScsiDrive::Reopen() {
 
 bool ScsiDrive::SendSCSI(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
 	bool dataIn, DWORD timeoutSec) {
-	if (m_handle == INVALID_HANDLE_VALUE) return false;
-
-	constexpr DWORD SENSE_SIZE = 32;
-	std::vector<BYTE> sptdBuffer(sizeof(SCSI_PASS_THROUGH_DIRECT) + SENSE_SIZE);
-	auto* sptd = reinterpret_cast<SCSI_PASS_THROUGH_DIRECT*>(sptdBuffer.data());
-	ZeroMemory(sptd, sptdBuffer.size());
-
-	sptd->Length = sizeof(SCSI_PASS_THROUGH_DIRECT);
-	sptd->CdbLength = cdbLength;
-	sptd->SenseInfoLength = SENSE_SIZE;
-	// When buffer is null or size is 0, use SCSI_IOCTL_DATA_UNSPECIFIED — using
-	// DATA_OUT with a null buffer causes some SCSI miniport drivers to silently
-	// fail or drop the command entirely. SEND OPC INFORMATION (0x54) hits this
-	// path. Same fix already applied to SendSCSIWithSense below.
-	if (buffer == nullptr || bufferSize == 0) {
-		sptd->DataIn = SCSI_IOCTL_DATA_UNSPECIFIED;
-		sptd->DataTransferLength = 0;
-		sptd->DataBuffer = nullptr;
-	}
-	else {
-		sptd->DataIn = dataIn ? SCSI_IOCTL_DATA_IN : SCSI_IOCTL_DATA_OUT;
-		sptd->DataTransferLength = bufferSize;
-		sptd->DataBuffer = buffer;
-	}
-	sptd->TimeOutValue = timeoutSec;
-	sptd->SenseInfoOffset = sizeof(SCSI_PASS_THROUGH_DIRECT);
-	memcpy(sptd->Cdb, cdb, cdbLength);
-
-	DWORD bytesReturned;
-	BOOL result = DeviceIoControl(m_handle, IOCTL_SCSI_PASS_THROUGH_DIRECT,
-		sptd, static_cast<DWORD>(sptdBuffer.size()),
-		sptd, static_cast<DWORD>(sptdBuffer.size()),
-		&bytesReturned, nullptr);
-
-	if (!result) return false;
-	if (sptd->ScsiStatus == 0) return true;
-	if (sptd->ScsiStatus == 0x02) {
-		BYTE* sense = sptdBuffer.data() + sizeof(SCSI_PASS_THROUGH_DIRECT);
-		BYTE sk = sense[2] & 0x0F;
-		return sk <= 0x01;
-	}
-	return false;
+    return SendSCSIWithSense(cdb, cdbLength, buffer, bufferSize,
+        nullptr, nullptr, nullptr, dataIn, timeoutSec);
 }
 
 bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
 	BYTE* senseKey, BYTE* asc, BYTE* ascq, bool dataIn, DWORD timeoutSec, DWORD* transferredBytes) {
 	if (transferredBytes) *transferredBytes = 0;
-	if (m_handle == INVALID_HANDLE_VALUE) {
+	if (m_handle == INVALID_HANDLE_VALUE || !cdb || cdbLength == 0 ||
+        cdbLength > sizeof(SCSI_PASS_THROUGH_DIRECT::Cdb) || (!buffer && bufferSize != 0)) {
         if (senseKey) *senseKey = 0xFF;
         if (asc) *asc = 0;
         if (ascq) *ascq = 0;
@@ -279,17 +240,35 @@ bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE cdbLength, void* buffer, DWORD
 		if (ascq) *ascq = 0;
 		return false;
 	}
-	if (senseKey) *senseKey = sense[2] & 0x0F;
-	if (asc) *asc = sense[12];
-	if (ascq) *ascq = sense[13];
-
-	// GOOD or recovered/no-sense CHECK CONDITION can still be a short transfer.
-	// DataTransferLength is updated by the port driver on underrun; bytesReturned
-	// describes the pass-through structure, not the separately transferred data.
-	const bool accepted = sptd->ScsiStatus == 0 ||
-		(sptd->ScsiStatus == 0x02 && (sense[2] & 0x0F) <= 0x01);
-	if (accepted && transferredBytes) *transferredBytes = sptd->DataTransferLength;
-	return accepted;
+    BYTE key = 0, code = 0, qualifier = 0;
+    bool accepted = sptd->ScsiStatus == 0;
+    if (bytesReturned < sizeof(*sptd)) {
+        accepted = false;
+        key = 0xFF;
+    } else if (!accepted) {
+        key = 0xFF;
+        const size_t available = (std::min<size_t>)(sptd->SenseInfoLength,
+            (std::min<size_t>)(SENSE_SIZE, bytesReturned - sizeof(*sptd)));
+        if (sptd->ScsiStatus == 0x02 && available >= 8) {
+            const auto response = sense[0] & 0x7F;
+            if (response == 0x70 || response == 0x71) {
+                key = sense[2] & 0x0F;
+                const size_t valid = (std::min<size_t>)(available, 8u + sense[7]);
+                if (valid > 12) code = sense[12];
+                if (valid > 13) qualifier = sense[13];
+            } else if (response == 0x72 || response == 0x73) {
+                key = sense[1] & 0x0F;
+                code = sense[2];
+                qualifier = sense[3];
+            }
+            accepted = key <= 1;
+        }
+    }
+    if (senseKey) *senseKey = key;
+    if (asc) *asc = code;
+    if (ascq) *ascq = qualifier;
+    if (accepted && transferredBytes) *transferredBytes = sptd->DataTransferLength;
+    return accepted;
 }
 
 void ScsiDrive::SetSpeed(int multiplier, int writeMultiplier) {

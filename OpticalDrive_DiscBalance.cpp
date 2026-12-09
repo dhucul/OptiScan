@@ -247,15 +247,18 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 				trimN++;
 			}
 
-			double trimMean = trimSum / trimN;
-			double trimVarSum = 0.0;
-			for (size_t i = trimCount; i < sorted.size() - trimCount; i++) {
-				double diff = sorted[i] - trimMean;
-				trimVarSum += diff * diff;
+			// Sample variance requires at least two retained timings.
+			if (trimN >= 2) {
+				const double trimMean = trimSum / trimN;
+				double trimVarSum = 0.0;
+				for (size_t i = trimCount; i < sorted.size() - trimCount; i++) {
+					const double diff = sorted[i] - trimMean;
+					trimVarSum += diff * diff;
+				}
+				const double trimStddev = std::sqrt(trimVarSum / (trimN - 1));
+				jitterCoeffVar[s] = (trimMean > 0.001) ? (trimStddev / trimMean) : 0.0;
+				avgReadTimeMs[s] = trimMean;
 			}
-			double trimStddev = std::sqrt(trimVarSum / (trimN - 1));
-			jitterCoeffVar[s] = (trimMean > 0.001) ? (trimStddev / trimMean) : 0.0;
-			avgReadTimeMs[s] = trimMean;
 		}
 		else if (readTimesMs.size() >= 2) {
 			// Too few samples to trim — fall back to raw stats

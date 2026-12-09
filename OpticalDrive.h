@@ -276,6 +276,13 @@ public:
         const std::wstring& subFile, std::vector<TrackWriteInfo>& tracks,
         DWORD& totalSectors, std::string& discTitle, std::string& discPerformer,
         std::string& discMCN);
+    bool ValidatePreparedImage(const std::wstring& bin, const std::wstring& cue) {
+        std::vector<TrackWriteInfo> tracks;
+        DWORD sectors = 0;
+        std::string title, performer, catalog;
+        return LoadWriteSource(bin, cue, L"", tracks, sectors, title, performer, catalog);
+    }
+
 	bool ParseCueSheet(const std::wstring& cueFile,
 		std::vector<TrackWriteInfo>& tracks);
 	// Overload that also extracts disc-level CD-Text metadata and MCN

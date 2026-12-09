@@ -21,14 +21,15 @@ static constexpr size_t MAX_BAD_SECTOR_ENTRIES = 500;
 
 // Helper function to calculate total audio sectors
 DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
-	DWORD totalSectors = 0;
-	for (const auto& t : disc.tracks) {
-		if (t.isAudio) {
-			DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-			totalSectors += t.endLBA - start + 1;
-		}
-	}
-	return totalSectors;
+    uint64_t total = 0;
+    for (const auto& t : disc.tracks) {
+        if (!t.isAudio) continue;
+        const DWORD start = t.trackNumber == 1 ? 0 : t.pregapLBA;
+        if (t.endLBA < start) continue;  // Matches the surface scan's skipped ranges.
+        total += uint64_t{t.endLBA} - start + 1;
+        if (total > INT_MAX) return 0;  // Progress callbacks take signed int.
+    }
+    return static_cast<DWORD>(total);
 }
 
 // C2 accuracy validation

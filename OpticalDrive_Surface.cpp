@@ -184,7 +184,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 			continue;
 		}
 
-		for (DWORD lba = start; lba <= t.endLBA; lba++) {
+		for (DWORD lba = start;; ++lba) {
 			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
 				if (mapFile.is_open()) mapFile.flush();
 				m_drive.SetSpeed(0);
@@ -238,6 +238,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 
 			scannedSectors++;
 			progress.Update(static_cast<int>(scannedSectors), static_cast<int>(totalSectors));
+            if (lba == t.endLBA) break;
 		}
 	}
 

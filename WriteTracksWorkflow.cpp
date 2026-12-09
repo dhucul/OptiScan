@@ -22,6 +22,7 @@
 #define NOMINMAX
 #include "WriteTracksWorkflow.h"
 #include "AudioFileSource.h"
+#include "ArtifactTransaction.h"
 #include "ConsoleColors.h"
 #include "Constants.h"
 #include "Drive.h"
@@ -564,6 +565,14 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
     }
 
     // ── 5. Probe / decode each file ────────────────────────────────────
+    ArtifactTransaction scratch(std::filesystem::path(workDir) / L"burn");
+    const auto binPath = scratch.ScratchFile(L"image.bin").wstring();
+    const auto cuePath = scratch.ScratchFile(L"image.cue").wstring();
+    if (binPath.empty() || cuePath.empty()) {
+        Console::Error("Cannot create a private folder for burn preparation.\n");
+        return;
+    }
+
     std::vector<TrackSource> sources(files.size());
     bool anyMismatch = false;
     for (size_t i = 0; i < files.size(); i++) {
@@ -571,8 +580,8 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         ts.originalPath = files[i];
 
         if (EndsWithLower(files[i], L".flac")) {
-            std::wstring tempWav = workDir + L"\\_writetracks_in_" +
-                std::to_wstring(i) + L".wav";
+            const auto tempWav = scratch.ScratchFile(
+                L"input-" + std::to_wstring(i) + L".wav").wstring();
             Console::Info("Decoding ");
             size_t slash = files[i].find_last_of(L"\\/");
             std::wcout << (slash == std::wstring::npos ? files[i] : files[i].substr(slash + 1));
@@ -802,9 +811,6 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         << " MB)...\n";
 
     // ── 9. Build BIN sectors in memory, apply offset, write to disk ────
-    std::wstring binPath = workDir + L"\\_writetracks_temp.bin";
-    std::wstring cuePath = workDir + L"\\_writetracks_temp.cue";
-
     if (!WriteSourcesToBin(binPath, sources)) {
         Console::Error("Failed writing temp BIN file.\n");
         DeleteFileW(binPath.c_str());
@@ -839,7 +845,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 
 
-    if (!WriteTempCue(cuePath, L"_writetracks_temp.bin", sources, disc, audioTrackIdx)) {
+    if (!WriteTempCue(cuePath, std::filesystem::path(binPath).filename().wstring(), sources, disc, audioTrackIdx)) {
         Console::Error("Failed writing temp CUE file.\n");
         DeleteFileW(binPath.c_str());
         DeleteFileW(cuePath.c_str());
@@ -847,6 +853,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         return;
     }
 
+    if (!copier.ValidatePreparedImage(binPath, cuePath)) return;
     Console::Success("Temp image ready.\n");
 
     // The decoded WAV temp files for FLAC inputs are no longer needed once

@@ -50,8 +50,8 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Write audio CDs** from `.bin` / `.cue` / `.sub` file sets
 - **Write tracks with source-disc pregaps** — burn a new disc from individual ripped `.wav` / `.flac` files while preserving the track-to-track gap durations of the disc currently in the drive
 - **Write from a CUE sheet + audio files** — burn a CD from a CUE sheet and the `.wav`/`.flac` files it references, with no source disc involved. Accepts both one-file-per-track sheets (all three EAC gap styles) and single-image sheets split by `INDEX` offsets; `PREGAP` commands generate real silence, and CD-Text, ISRCs and the catalogue number carry through
-- **Automatic write mode negotiation** — tries Raw DAO with subchannel, falls back to SAO
-- **Subchannel writing** — writes packed or raw P-W subchannel data from `.sub` files when the drive supports it
+- **Audio CD writing** — the native writer uses session-at-once (SAO) with drive-generated subchannel.
+- **Subchannel files** — OptiScan checks the size of a supplied `.sub` file. The recorder generates the new disc’s subchannel, so a burn can differ from the captured P–W data.
 - **CD-Text writing** — builds and sends CD-Text packs (Title, Performer) from CUE sheet metadata
 - **CD-RW detection and blanking** — detects rewritable media, supports quick and full blank with progress tracking
 - **Optical Power Calibration (OPC)** — optional laser power calibration before writing
@@ -730,24 +730,11 @@ OptiScan can write audio CDs from `.bin` / `.cue` / `.sub` file sets produced by
 
 ### Write Mode Negotiation
 
-Not all drives support the same write modes. OptiScan probes the drive by testing both MODE SELECT and SEND CUE SHEET together, since some drives accept the mode page but reject the CUE sheet. The negotiation tries modes in priority order:
-
-| Priority | Mode | Block size | Description |
-|---|---|---|---|
-| 1 | Raw + packed P-W | 2448 bytes | Exact 1:1 copy including subchannel data (best fidelity) |
-| 2 | Raw + raw P-W | 2448 bytes | Raw subchannel format (deinterleaving handled by host) |
-| 3 | DAO + packed P-W | 2448 bytes | Disc-At-Once with packed subchannel |
-| 4 | DAO + raw P-W | 2448 bytes | Disc-At-Once with raw subchannel |
-| 5 | Raw (no subchannel) | 2352 bytes | Raw write mode without subchannel data |
-| 6 | Plain SAO | 2352 bytes | Audio only — drive generates subchannel automatically (last resort) |
-
-If the drive silently downgrades the requested write parameters (accepts MODE SELECT but stores different values), OptiScan detects this via readback verification and rejects the mode.
+The native image writer sets up SAO with drive-generated subchannel and sends the track layout to the drive. The write path can also use IMAPI on supported drives.
 
 ### Subchannel Writing
 
-When a `.sub` file is provided alongside the `.bin` and `.cue`, OptiScan validates it against the expected sector count and writes subchannel data interleaved with the audio. Raw P-W subchannel data is automatically deinterleaved to packed format when required by the negotiated write mode.
-
-If the drive does not support any subchannel write mode, OptiScan falls back to plain SAO and writes audio only, with a warning that subchannel data will be omitted.
+A supplied SUB file is checked for sufficient bytes for the image. The writer sends audio sectors from the BIN. The recorder generates the subchannel on the new disc, so CD+G graphics and other captured R–W content may be absent.
 
 ### CD-Text Embedding
 
@@ -789,7 +776,7 @@ The full write sequence is:
 6. **Write mode negotiation** — probe drive capabilities and select best supported mode
 7. **SCSI CUE sheet** — build and send the disc layout (SEND CUE SHEET, 0x5D) with Track 1 pregap at MSF 00:00:00
 8. **CD-Text** — build and send packs if CUE metadata is present
-9. **Audio sector writing** — write 150 sectors of pregap silence followed by BIN file data via WRITE(10), with subchannel data appended when available
+9. **Audio sector writing** — write 150 sectors of pregap silence followed by BIN file data via WRITE(10), with drive-generated subchannel in native SAO mode
 10. **Finalization** — SYNCHRONIZE CACHE (0x35), CLOSE SESSION (0x5B), and lead-out polling until the drive is ready
 
 ### Post-Write Verification

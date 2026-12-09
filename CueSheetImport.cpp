@@ -104,12 +104,25 @@ bool ParseMsf(const std::wstring& text, uint32_t& frames, std::string& err) {
     std::wistringstream iss(text);
     iss >> mm >> c1 >> ss >> c2 >> ff;
     if (!iss || c1 != L':' || c2 != L':') { err = "malformed MM:SS:FF time"; return false; }
+    iss >> std::ws;
+    if (!iss.eof()) { err = "unexpected text after MM:SS:FF"; return false; }
     if (mm < 0 || ss < 0 || ff < 0) { err = "negative MM:SS:FF time"; return false; }
     if (ss > 59) { err = "seconds field exceeds 59"; return false; }
     if (ff > 74) { err = "frames field exceeds 74"; return false; }
     if (mm > 99) { err = "minutes field exceeds 99"; return false; }
     frames = static_cast<uint32_t>(mm) * 4500u + static_cast<uint32_t>(ss) * 75u
            + static_cast<uint32_t>(ff);
+    return true;
+}
+
+bool ReadNumber(const std::wstring& token, int& value) {
+    if (token.empty()) return false;
+    value = 0;
+    for (wchar_t c : token) {
+        if (c < L'0' || c > L'9') return false;
+        value = value * 10 + (c - L'0');
+        if (value > 99) return false;
+    }
     return true;
 }
 
@@ -145,28 +158,36 @@ void FramesToMsf(uint64_t frames, std::ostream& out) {
 // when the sheet carries no BOM and is not valid UTF-8.
 bool ReadCueText(const std::wstring& path, std::wstring& text,
                  CueSourceEncoding& encoding, std::string& err) {
-    std::ifstream in(path, std::ios::binary);
+    // A configurable application limit, checked before conversion or allocation.
+    constexpr std::streamoff maxCueBytes = 16 * 1024 * 1024;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) { err = "cannot open the CUE sheet"; return false; }
-    std::string bytes((std::istreambuf_iterator<char>(in)),
-                       std::istreambuf_iterator<char>());
-    if (bytes.empty()) { err = "the CUE sheet is empty"; return false; }
+    const std::streamoff size = in.tellg();
+    if (size <= 0 || size > maxCueBytes) {
+        err = "empty, unreadable, or oversized CUE sheet (16 MiB limit)"; return false;
+    }
+    std::string bytes(static_cast<size_t>(size), '\0');
+    in.seekg(0);
+    if (!in.read(bytes.data(), size) || in.peek() != std::char_traits<char>::eof() || in.bad()) {
+        err = "CUE sheet could not be read consistently"; return false;
+    }
 
     auto byteAt = [&](size_t i) { return static_cast<unsigned char>(bytes[i]); };
 
-    if (bytes.size() >= 2 && byteAt(0) == 0xFF && byteAt(1) == 0xFE) {
-        encoding = CueSourceEncoding::Utf16Le;
-        const size_t chars = (bytes.size() - 2) / 2;
-        text.resize(chars);
-        for (size_t i = 0; i < chars; i++)
-            text[i] = static_cast<wchar_t>(byteAt(2 + i * 2) | (byteAt(3 + i * 2) << 8));
-        return true;
-    }
-    if (bytes.size() >= 2 && byteAt(0) == 0xFE && byteAt(1) == 0xFF) {
-        encoding = CueSourceEncoding::Utf16Be;
-        const size_t chars = (bytes.size() - 2) / 2;
-        text.resize(chars);
-        for (size_t i = 0; i < chars; i++)
-            text[i] = static_cast<wchar_t>((byteAt(2 + i * 2) << 8) | byteAt(3 + i * 2));
+    const bool little = bytes.size() >= 2 && byteAt(0) == 0xFF && byteAt(1) == 0xFE;
+    const bool big = bytes.size() >= 2 && byteAt(0) == 0xFE && byteAt(1) == 0xFF;
+    if (little || big) {
+        if (bytes.size() % 2 != 0) { err = "truncated UTF-16 code unit"; return false; }
+        encoding = little ? CueSourceEncoding::Utf16Le : CueSourceEncoding::Utf16Be;
+        text.resize((bytes.size() - 2) / 2);
+        for (size_t i = 0; i < text.size(); ++i) {
+            const auto a = byteAt(2 + 2*i), b = byteAt(3 + 2*i);
+            text[i] = static_cast<wchar_t>(little ? a | (b << 8) : (a << 8) | b);
+        }
+        if (!text.empty() && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr)) {
+            err = "invalid UTF-16 text"; return false;
+        }
         return true;
     }
 
@@ -324,7 +345,10 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
     std::wstring text;
     if (!ReadCueText(cuePath, text, out.encoding, err)) return false;
 
-    std::wistringstream stream(text);
+    if (text.find(L'\0') != std::wstring::npos) {
+        err = "embedded NUL in the CUE sheet"; return false;
+    }
+    std::wistringstream stream(std::move(text));
     std::wstring rawLine;
     size_t lineNo = 0;
     size_t currentFile = kCueNoFile;
@@ -374,8 +398,7 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             std::wstring remainder;
             const std::wstring numberText = TakeArgument(rest, remainder);
             int number = 0;
-            try { number = std::stoi(numberText); }
-            catch (...) { return fail("TRACK has a non-numeric track number"); }
+            if (!ReadNumber(numberText, number)) return fail("invalid TRACK number");
             if (number < 1 || number > 99)
                 return fail("track number is outside 1..99");
 
@@ -417,18 +440,19 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             std::wstring remainder;
             const std::wstring numberText = TakeArgument(rest, remainder);
             int indexNumber = 0;
-            try { indexNumber = std::stoi(numberText); }
-            catch (...) { return fail("INDEX has a non-numeric index number"); }
+            if (!ReadNumber(numberText, indexNumber)) return fail("invalid INDEX number");
 
             uint32_t frames = 0;
             std::string msfErr;
             if (!ParseMsf(remainder, frames, msfErr)) return fail("INDEX " + msfErr);
 
             if (indexNumber == 0) {
+                if (track().hasIndex00()) return fail("duplicate INDEX 00");
                 track().index00File = currentFile;
                 track().index00Frames = frames;
             }
             else if (indexNumber == 1) {
+                if (track().index01File != kCueNoFile) return fail("duplicate INDEX 01");
                 track().index01File = currentFile;
                 track().index01Frames = frames;
             }
@@ -483,6 +507,8 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
         }
         if (StartsWithKeyword(line, L"FLAGS", rest)) {
             if (!inTrack) continue;
+            Console::Warning("The writer cannot reproduce CUE FLAGS on track ");
+            std::cout << track().number << ": " << WideToUtf8(rest) << "\n";
             std::wstring flags = rest;
             std::transform(flags.begin(), flags.end(), flags.begin(), ::towupper);
             std::wistringstream fs(flags);
@@ -778,6 +804,9 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         p.isrc = t.isrc;
 
         const uint64_t index01 = absOf(t.index01File, t.index01Frames);
+        if (index01 >= totalSectors || index01 > UINT32_MAX) {
+            err = "track INDEX 01 is outside the image"; return false;
+        }
         p.binIndex01 = static_cast<uint32_t>(index01);
 
         // A gap exists when the CUE supplies gap audio (INDEX 00), when it asks
