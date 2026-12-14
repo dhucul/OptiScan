@@ -7,6 +7,7 @@
 #include "DiscRotReadConsistency.h"
 #include "PregapHistory.h"
 #include "PregapCrc.h"
+#include "PregapBudget.h"
 #include <iostream>
 #include <fstream>
 #include <filesystem>
@@ -155,7 +156,7 @@ struct PauseVotes {
 	bool Program() const { return low >= 2 && !high; }
 };
 
-std::optional<std::string> DecodeQMetadata(const PregapCrc::Packet& q);
+using PregapCrc::DecodeQMetadata;
 
 // Only explain a gap in the normal reader at the exact missing frame. These
 // packets never vote on position or enter the recovery history.
@@ -196,7 +197,7 @@ struct PregapReader {
 	const DiscInfo& disc;
 	const TrackInfo& track;
 	const DWORD start, floor;
-	const std::chrono::steady_clock::time_point deadline;
+	PregapBudget budget;
 	ScsiDrive::PregapReadStats stats;
 	BoundaryMetadata metadata;
 	int commands = 0, valid = 0;
@@ -204,15 +205,19 @@ struct PregapReader {
 	const char* reason = "Q transition not established";
 
 	PregapReader(ScsiDrive& d, const DiscInfo& info, const TrackInfo& t, DWORD low)
-		: drive(d), disc(info), track(t), start(t.startLBA), floor(low),
-		  deadline(std::chrono::steady_clock::now() + std::chrono::seconds(15)) {}
+		: drive(d), disc(info), track(t), start(t.startLBA), floor(low) {}
 
 	bool Stop() {
 		if (g_interrupt.IsInterrupted() || exhausted) return true;
-		if (std::chrono::steady_clock::now() < deadline) return false;
-		reason = "15 s time limit";
+		if (!budget.Expired()) return false;
+		reason = budget.Extended() ? "30 s time limit" : "15 s time limit";
 		exhausted = true;
 		return true;
+	}
+
+	void ReportBudget(std::ostream& details) const {
+		if (budget.Extended())
+			details << "    Boundary located. Recovery limit extended from 15 to 30 s for confirmation.\n";
 	}
 
 	bool Reserve(int count = 1) {
@@ -370,7 +375,10 @@ struct PregapProbe : PregapReader {
 				else if (seen[i] != expected) agrees = false;
 			}
 			if (!agrees) ++conflicts;
-			else if (complete) ++matches;
+			else if (complete) {
+				++matches;
+				if (!conflicts) budget.ObserveBoundary();
+			}
 			if (conflicts > 1) break;
 			if (matches >= (conflicts ? 3 : 2)) return true;
 		}
@@ -831,32 +839,6 @@ DWORD MissingAddress(const PregapProbe& probe, const Labels& labels) {
 	return probe.start;
 }
 
-// Only position Q carries two MSF clocks. ADR 2/3 borrow those bytes
-// for a catalog number or ISRC, with just an absolute frame in byte 9.
-std::optional<std::string> DecodeQMetadata(const PregapCrc::Packet& q) {
-	if (q[9] >= 0x75 || (q[9] & 15) > 9) return {};
-	const bool isrc = (q[0] & 15) == 3;
-	std::string code;
-	if (isrc) {
-		if ((q[4] & 3) || (q[8] & 15)) return {};
-		const unsigned packed = (unsigned(q[1]) << 24) | (unsigned(q[2]) << 16) |
-			(unsigned(q[3]) << 8) | q[4];
-		for (int shift = 26; shift >= 2; shift -= 6) {
-			const unsigned c = (packed >> shift) & 63;
-			if (c >= 0x11 && c <= 0x2a) code += static_cast<char>('A' + c - 0x11);
-			else if (c <= 9 && code.size() >= 2) code += static_cast<char>('0' + c);
-			else return {};
-		}
-	} else if ((q[0] & 15) != 2 || (q[7] & 15) || q[8]) return {};
-	const int offset = isrc ? 5 : 1;
-	for (int i = 0; i < (isrc ? 7 : 13); ++i) {
-		const int digit = (q[offset + i / 2] >> (i % 2 ? 0 : 4)) & 15;
-		if (digit > 9) return {};
-		code += static_cast<char>('0' + digit);
-	}
-	return code;
-}
-
 void TraceBoundaryPacket(std::ostream& out, const ScsiDrive::PregapReadStats::Trace& trace,
 	DWORD first, DWORD count, Form mode) {
 	std::ostringstream line;
@@ -1164,7 +1146,12 @@ std::optional<QBoundary> FocusBoundary(PregapProbe& probe, std::ostream& details
 		details << "      Direct boundary " << q.edge << " to " << q.index01 << ".\n";
 		if (!matches) firstReverse = reverse;
 		if (agreed && *agreed != q) split = true;
-		else { agreed = q; ++matches; modes |= 1u << static_cast<unsigned>(mode); }
+		else {
+			agreed = q;
+			++matches;
+			modes |= 1u << static_cast<unsigned>(mode);
+			if (!split) probe.budget.ObserveBoundary();
+		}
 	}
 	if (probe.Stop() || split) {
 		if (split) {
@@ -1252,7 +1239,11 @@ std::optional<QBoundary> CompareReadModes(PregapProbe& probe, std::ostream& deta
 		details << "      Edge LBA " << result->edge << ", Q INDEX 01 " << result->index01
 			<< (sweep.inferred ? " (local timing consensus)" : " (direct track/index transition)") << ".\n";
 		if (agreed && *agreed != *result) disagreement = true;
-		else { agreed = result; ++matches; }
+		else {
+			agreed = result;
+			++matches;
+			if (!disagreement) probe.budget.ObserveBoundary();
+		}
 		forward = !forward;
 	}
 	if (disagreement) {
@@ -1307,6 +1298,7 @@ std::optional<QBoundary> ReconstructPregap(PregapProbe& probe, std::ostream& det
 			return {};
 		}
 		agreed = result;
+		probe.budget.ObserveBoundary();
 		if (++matches >= required) break;
 		forward = !forward;
 	}
@@ -1365,6 +1357,7 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	std::optional<QBoundary> rebuilt;
 	if (!edge && !probe.contraryLBA && !probe.Stop() && probe.conflicts < 2)
 		rebuilt = ReconstructPregap(probe, details);
+	probe.ReportBudget(details);
 	if (g_interrupt.IsInterrupted()) return {};
 
 	if (!original) {
@@ -1657,6 +1650,8 @@ struct FirstTrackScan : PregapReader {
 				Positions pass;
 				if (!Sweep(mode, speed, pass)) return Result::Inconclusive;
 				const auto result = Evaluate(pass, start);
+				if (!conflict && (result == Result::Direct || result == Result::Timing))
+					budget.ObserveBoundary();
 				const unsigned bit = 1u << static_cast<unsigned>(mode);
 				if (result == Result::Direct) direct |= bit;
 				if (result == Result::Timing) timed |= bit;
@@ -2067,6 +2062,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			if (!verified && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
 				FirstTrackScan scan(m_drive, disc, details);
 				const auto result = scan.Run();
+				scan.ReportBudget(details);
 				m_drive.SetSpeed(4);
 				const auto& stats = scan.stats;
 				details << "    Track 1 recovery: " << scan.commands << " commands, " << scan.valid

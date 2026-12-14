@@ -60,6 +60,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="PregapScanTests.cpp" />
+    <ClCompile Include="..\BurnFidelity.cpp" />
     <ClCompile Include="..\ScsiDrive.Pregap.cpp" />
     <ClCompile Include="..\OpticalDrive_TOC.cpp" />
   </ItemGroup>

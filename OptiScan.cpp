@@ -1082,7 +1082,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         SetMenuButtonsEnabled(true);
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
             completed.outcome == 2 ? L"Operation cancelled." :
-            completed.outcome == 3 ? L"Disc recorded with readback differences." :
+            completed.outcome == 3 ? L"Disc recorded with verification differences." :
             completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :
             L"Operation failed or incomplete. See the output.");
         return 0;

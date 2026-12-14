@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "GuiInput.h"
+#include "BlankDiscPrompt.h"
 #include "FontLoader.h"
 #include "Theme.h"
 #include "ButtonFeedback.h"
@@ -540,6 +541,14 @@ namespace GuiInput {
         if (r == IDNO) return 0;
         g_interrupt.SetInterrupted(true);
         return -1;
+    }
+
+    bool PromptForBlankDisc(wchar_t writer, wchar_t source) {
+        const auto message = BlankDiscPrompt::Message(writer, source);
+        return BlankDiscPrompt::Accepted(RunOnOwnerThread([&]() {
+            return MessageBoxW(ModalOwnerWindow(), message.c_str(), L"Insert blank disc",
+                BlankDiscPrompt::Buttons);
+        }));
     }
 
     bool PromptYesNo(const char* title, const char* message) {

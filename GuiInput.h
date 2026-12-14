@@ -43,6 +43,9 @@ namespace GuiInput {
     // Yes/no/cancel prompt. Returns 1 = yes, 0 = no, -1 = cancel.
     int PromptYesNoCancel(const char* title, const char* message);
 
+    // Continue only on OK. source == writer means the disc must be swapped.
+    bool PromptForBlankDisc(wchar_t writer, wchar_t source = 0);
+
     // Yes/no prompt. Returns true on Yes.
     bool PromptYesNo(const char* title, const char* message);
 

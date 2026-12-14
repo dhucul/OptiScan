@@ -2,6 +2,8 @@
 #include "OpticalDrive.h"
 #include "PregapHistory.h"
 #include "PregapCrc.h"
+#include "PregapBudget.h"
+#include "BurnFidelity.h"
 #include "FileUtils.h"
 #include "InterruptHandler.h"
 #include <algorithm>
@@ -112,6 +114,7 @@ unsigned readableModes;
 DWORD focusMissing;
 std::array<bool,4> alignmentSeen{};
 std::vector<DWORD> starts, gaps;
+const BurnFidelity::Image* playbackImage = nullptr;
 std::map<DWORD, int> votedAt;
 int singles, voted, hiddenCalls, readsAfterCancel, checks, failures, speed;
 
@@ -160,6 +163,14 @@ void Reset(std::vector<DWORD> positions, std::vector<DWORD> pregaps, Fault injec
 bool Position(DWORD lba, int& track, int& index, bool fine) {
     if (g_interrupt.IsInterrupted()) ++readsAfterCancel;
     if (fine) { ++voted; ++votedAt[lba]; } else ++singles;
+    if (playbackImage) {
+        if (lba >= playbackImage->sectors) return false;
+        const auto q = BurnFidelity::Extract(playbackImage->Subcode(BurnFidelity::Program + lba));
+        if (!BurnFidelity::Valid(q) || (q[0] & 15) != 1) return false;
+        track = BcdToBin(q[1]);
+        index = BcdToBin(q[2]);
+        return true;
+    }
     const DWORD window = starts[1] > 450 ? starts[1] - 450 : 0;
     if (fault == Fault::NoQ || (fault == Fault::LaterQMissing && lba > starts.front())) return false;
     // A one-frame lead hides the real transition at 33 from a label-only reader.
@@ -353,6 +364,20 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         bytes != stride * count || !transferred || timeout > 5 || (!audio && cdb[1] != 0) ||
         first + count > starts.back() + 3000 || (!raw && cdb[10] != 2))
         throw std::runtime_error("Invalid recovery command");
+    if (playbackImage) {
+        if (first + count > playbackImage->sectors) return false;
+        for (DWORD i = 0; i < count; ++i) {
+            const auto pw = playbackImage->Subcode(BurnFidelity::Program + first + i);
+            auto* dest = static_cast<BYTE*>(output) + stride*i + (audio ? AUDIO_SECTOR_SIZE : 0);
+            if (raw) std::copy(pw.begin(),pw.end(),dest);
+            else {
+                const auto q = BurnFidelity::Extract(pw);
+                std::copy(q.begin(),q.end(),dest);
+            }
+        }
+        *transferred = bytes;
+        return true;
+    }
     // Count the quick anchor separately from per-track recovery budgets.
     // Feed the production decoder the packed Q words for the voted labels.
     if (!blocks && !anchorReads && raw && speed == 4 && starts[0] <= 75 &&
@@ -657,7 +682,8 @@ bool ScsiDrive::SendSCSI(void* command, BYTE, void* output, DWORD size, bool, DW
         auto* entry = data + 4 + i * 8;
         entry[1] = fault == Fault::DataOnly ? 0x14 : 0x10;
         entry[2] = i == starts.size() ? 0xAA : static_cast<BYTE>(i + 1);
-        const DWORD lba = i == starts.size() ? starts.back() + 3000 : starts[i];
+        const DWORD lba = i == starts.size() ?
+            (playbackImage ? playbackImage->sectors : starts.back() + 3000) : starts[i];
         entry[4] = static_cast<BYTE>(lba >> 24); entry[5] = static_cast<BYTE>(lba >> 16);
         entry[6] = static_cast<BYTE>(lba >> 8); entry[7] = static_cast<BYTE>(lba);
     }
@@ -1148,6 +1174,20 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
 }
 
 int main(int argc, char**) {
+    {
+        using std::chrono::seconds;
+        const std::chrono::steady_clock::time_point start{};
+        PregapBudget blind(start), corroborating(start);
+        Expect("inconclusive scans retain the original track timeout",
+            !blind.Expired(start+seconds(14)) && blind.Expired(start+seconds(15)) && !blind.Extended());
+        corroborating.ObserveBoundary();
+        Expect("a candidate earns time for independent reads only when needed",
+            !corroborating.Expired(start+seconds(14)) && !corroborating.Extended() &&
+            !corroborating.Expired(start+seconds(15)) && corroborating.Extended());
+        corroborating.ObserveBoundary();
+        Expect("further boundary passes cannot restart the 30 second budget",
+            !corroborating.Expired(start+seconds(29)) && corroborating.Expired(start+seconds(30)));
+    }
     ScanLogFixture logs;
     std::ostringstream display;
     auto* previousOutput = std::cout.rdbuf(display.rdbuf());
@@ -1412,6 +1452,40 @@ int main(int argc, char**) {
     // Use the reported TOC with synthetic shifts, labels and durations.
     // The original log contained no individual frames to replay.
     const std::vector<DWORD> reported{32,14937,29797,52305,63312,75240,87245,102692,117460,130967,146267,163202};
+    // Replay the writer's actual program stream through the production scanner.
+    wchar_t file[32768]{};
+    const DWORD pathLength = GetEnvironmentVariableW(L"OPTISCAN_TEST_PREGAP_SUB",file,32768);
+    if (pathLength && pathLength < 32768) {
+        const std::vector<DWORD> cueGaps{32,10,0,25,0,40,73,45,3,0,95,5};
+        Reset(reported,cueGaps);
+        BurnFidelity::Image image;
+        image.sectors=176830;
+        for (size_t i=0; i<reported.size(); ++i)
+            image.tracks.emplace_back(int(i+1),reported[i],reported[i]-cueGaps[i]);
+        Expect("playback stream available for the original disc", image.Load(file,[]{return false;}));
+        if (image.ready) {
+            playbackImage = &image;
+            display.str("");
+            disc = {};
+            const bool scanned = drive.ReadTOC(disc);
+            playbackImage = nullptr;
+            std::ofstream("playback-rescan.txt") << display.str();
+            const DWORD capturedGaps[]{32,10,2,25,3,40,72,45,3,3,95,5};
+            bool aligned = scanned && disc.tracks.size()==reported.size();
+            for (size_t i=0; aligned && i<reported.size(); ++i) {
+                const auto& t=disc.tracks[i];
+                aligned = t.startLBA==reported[i] && t.index01LBA==reported[i] &&
+                    t.pregapLBA==reported[i]-capturedGaps[i] && (!t.qIndexes ||
+                    (t.qIndexes->index00LBA==t.pregapLBA && t.qIndexes->index01LBA==t.index01LBA));
+            }
+            Expect("playback stream rescans with all 12 CUE starts and recovered durations, no recovery warnings",
+                aligned && display.str().find("[unknown]")==std::string::npos &&
+                display.str().find("[unverified]")==std::string::npos &&
+                display.str().find("[WARN]")==std::string::npos &&
+                display.str().find("Track  1: 0:32 ( 32 frames) [verified]")!=std::string::npos &&
+                display.str().find("Track  3: 0:02 (  2 frames) [verified]")!=std::string::npos);
+        }
+    }
     const std::vector<DWORD> simulated{32,10,8,24,19,40,73,45,3,11,95,5};
     Reset(reported, simulated, Fault::FiveFailures);
     recovery = Recovery::ReportedStarts;

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <set>
 
 namespace BurnFidelity {
 Q Extract(const PW& raw) {
@@ -73,7 +74,7 @@ static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at) {
 }
 
 bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped) {
-    ready = false;
+    ready = partial = playbackPlanned = false;
     reason = "missing or mis-sized SUB";
     if (file.empty() || !sectors || sectors > 443100) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
@@ -85,8 +86,16 @@ bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped)
 }
 
 bool Image::Analyze(const std::function<bool()>& stopped) {
-    partial = false;
-    if (ValidateRaw(stopped)) return true;
+    partial = playbackPlanned = false;
+    for (auto& t : tracks) {
+        t.playbackEdge.reset();
+        t.unconfirmedClock = false;
+    }
+    if (ValidateRaw(stopped)) {
+        if (mode == BurnMode::Playback) PlanPlayback();
+        ready = mode == BurnMode::Archival || Normalize(stopped);
+        return ready;
+    }
     // A broken packet cannot authorize raw recording. It also cannot erase
     // independent observations on the rest of an otherwise associated capture.
     if (!stopped() && sub.size() == sectors && sectors && sectors <= 443100 &&
@@ -214,6 +223,7 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
             current = number;
             index = -1;
             t.control = q[0] >> 4;
+            t.firstPosition = i;
             t.edge = i;
             t.exactEdge = i == 0 || (previous != MAXDWORD && previous + 1 == i);
         }
@@ -226,6 +236,7 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
             if (std::abs(int(t.index01) - int(t.toc)) > 150 || t.index01 < t.edge ||
                 (previous != MAXDWORD && t.index01 <= previous)) return false;
         }
+        t.lastPosition = i;
         index = idx;
         previous = i;
     }
@@ -235,7 +246,205 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
     repaired = unsigned(fixes.size());
     tracks.swap(layout);
     reason.clear();
-    ready = true;
+    return true;
+}
+
+// Validate timing in the captured stream before synthesizing any clocks.
+// A normal countdown ends at one or zero, consistently throughout the gap.
+// Catalog and ISRC packets don't carry a relative clock.
+static bool PlaybackClocksAgree(const std::vector<PW>& sub, const Track& t) {
+    std::optional<int> convention;
+    bool consistent = true, allZero = true, directLast = false;
+    unsigned countdowns = 0;
+    for (DWORD at = t.edge; at < t.index01; ++at) {
+        const auto q = Extract(sub[at]);
+        if ((q[0] & 15) != 1) continue;
+        const int relative = Frames(q.data() + 3);
+        const int delta = int(t.index01 - at) - relative;
+        if (q[2] != 0 || q[1] != BinToBcd(BYTE(t.number))) return false;
+        if ((delta != 0 && delta != 1) || (convention && *convention != delta))
+            consistent = false;
+        convention = delta;
+        allZero &= relative == 0;
+        directLast = at + 1 == t.index01;
+        ++countdowns;
+    }
+    if (t.edge != t.index01 && !countdowns) return false;
+
+    // A displaced short gap can have a frozen zero countdown. As in the
+    // scanner, require both transitions and three direct elapsed clocks.
+    const bool frozen = !consistent && allZero && countdowns >= 2 &&
+        t.edge >= t.toc && directLast;
+    if (!consistent && !frozen) return false;
+    unsigned elapsed = 0;
+    for (DWORD at = t.index01; at <= t.lastPosition && at <= t.index01 + 3; ++at) {
+        const auto q = Extract(sub[at]);
+        if ((q[0] & 15) != 1) {
+            if (frozen && at < t.index01 + 3) return false;
+            continue;
+        }
+        if (q[1] != BinToBcd(BYTE(t.number)) || !q[2] ||
+            Frames(q.data() + 3) != int(at - t.index01)) return false;
+        ++elapsed;
+    }
+    return elapsed >= (frozen ? 3u : 2u);
+}
+
+// Establish the playback layout independently of raw metadata placement.
+// A raw-only failure must leave the validated SAO boundaries available.
+void Image::PlanPlayback() {
+    for (size_t i = 1; i < tracks.size(); ++i) {
+        auto& t = tracks[i];
+        if (!t.exactEdge || !t.knownStart) continue;
+        const DWORD duration = t.index01 - t.edge;
+        if (duration >= t.toc - tracks[i-1].toc) continue;
+        if (!PlaybackClocksAgree(sub, t)) {
+            t.unconfirmedClock = true;
+            continue;
+        }
+        t.playbackEdge = t.toc - duration;
+    }
+    playbackPlanned = true;
+}
+
+Track Image::Expected(const Track& source) const {
+    if (mode == BurnMode::Archival) return source;
+    Track target = source;
+    target.index01 = target.toc;
+    if (playbackPlanned && source.playbackEdge) target.cueEdge = *source.playbackEdge;
+    target.edge = target.cueEdge;
+    target.exactEdge = target.knownStart = true;
+    return target;
+}
+
+// Only called on a complete, validated capture. Keep the measured tracks for
+// discrepancy reports. Never change the BIN, CUE, SUB or the R-W bits at any LBA.
+bool Image::Normalize(const std::function<bool()>& stopped) {
+    auto layout = tracks;
+    for (auto& t : layout) t = Expected(t);
+    auto output = sub;
+    struct Metadata {
+        DWORD at;
+        size_t owner;
+        Q q;
+        std::string boundaryIsrc; // populated only when both tracks are possible
+    };
+    std::vector<Metadata> move;
+    // Only codes bracketed by positions from one track can vouch for
+    // metadata at a transition. Resolve ambiguous records after both sides.
+    std::vector<std::set<std::string>> trackCodes(tracks.size());
+    const auto end = [&](size_t i) { return i + 1 < layout.size() ? layout[i+1].cueEdge : sectors; };
+    size_t current = 0, captured = 0;
+    BYTE programIndex = 1;
+    for (DWORD at = 0; at < sectors; ++at) {
+        if (!(at % 1024) && stopped()) return false;
+        if (at == end(current)) {
+            ++current;
+            programIndex = 1;
+        }
+        if (captured + 1 < tracks.size() && at >= tracks[captured+1].firstPosition) ++captured;
+        const auto& t = layout[current];
+        const bool pause = at < t.toc;
+        auto& raw = output[at];
+        for (auto& symbol : raw) symbol = BYTE((symbol & 0x7f) | (pause ? 0x80 : 0));
+
+        const auto original = Extract(sub[at]);
+        const bool position = (original[0] & 15) == 1;
+        const auto id = position ? std::nullopt : PregapCrc::DecodeQMetadata(original);
+        if (id) {
+            // Leave space for direct INDEX 00/01 reads, countdown and elapsed
+            // clocks. ISRC belongs to the captured track even if its edge moves.
+            // A disc-wide catalog packet can follow the next start. Reserve
+            // the last quarter-second before INDEX 01 for position clocks,
+            // including the previous program when the gap is very short.
+            constexpr DWORD approach = (75 + 3) / 4;
+            const bool catalog = (original[0] & 15) == 2;
+            const bool between = !catalog && captured + 1 < tracks.size() &&
+                at > tracks[captured].lastPosition;
+            if (!catalog && !between && at > tracks[captured].firstPosition &&
+                at < tracks[captured].lastPosition)
+                trackCodes[captured].insert(*id);
+            size_t owner = catalog ? current : captured;
+            if (catalog && current+1 < tracks.size() && tracks[current+1].toc - at <= approach)
+                owner = current+1;
+            const bool nearStart = catalog && at < t.toc && t.toc - at <= approach;
+            if (!between && owner == current && !nearStart && at >= t.cueEdge + 3 && at + 3 < end(current) &&
+                (at + 3 < t.toc || at >= t.toc + 4)) continue;
+            move.push_back({at, owner, original, between ? *id : std::string{}});
+        }
+        Q q{};
+        const bool sameTrack = position && original[1] == BinToBcd(BYTE(t.number));
+        q[0] = sameTrack ? original[0] : BYTE((t.control << 4) | 1);
+        q[1] = BinToBcd(BYTE(t.number));
+        // Replacing metadata or extending the end of a track must not
+        // regress an already running INDEX 02 (or later) to INDEX 01.
+        if (sameTrack && at > t.toc && original[2] > programIndex) programIndex = original[2];
+        q[2] = pause ? 0 : programIndex;
+        Time(q.data() + 3, pause ? t.toc - at : at - t.toc);
+        Time(q.data() + 7, at + 150);
+        SubchannelFillCRC(q.data());
+        if (q != original) Overlay(raw, q);
+    }
+    for (auto& item : move) {
+        if (stopped()) return false;
+        if (!item.boundaryIsrc.empty()) {
+            const auto left = item.owner, right = left + 1;
+            const auto& code = item.boundaryIsrc;
+            const bool onLeft = trackCodes[left].contains(code);
+            const bool onRight = trackCodes[right].contains(code);
+            if (onLeft != onRight) {
+                item.owner = onLeft ? left : right;
+            } else {
+                // A continuous elapsed clock can place the start under a
+                // metadata packet. Otherwise require the CUE edge to fall
+                // inside the hole, with no conflicting track identifier.
+                const auto& next = tracks[right];
+                if (item.at >= next.index01) item.owner = right;
+                else if (next.cueEdge > tracks[left].lastPosition && next.cueEdge <= next.firstPosition)
+                    item.owner = item.at < next.cueEdge ? left : right;
+                else {
+                    reason = "ambiguous ISRC track at LBA " + std::to_string(item.at);
+                    return false;
+                }
+            }
+            const auto& ids = trackCodes[item.owner];
+            if (!ids.empty() && (ids.size() != 1 || !ids.contains(code))) {
+                reason = "conflicting ISRC at LBA " + std::to_string(item.at);
+                return false;
+            }
+        }
+        // Any stable program index can carry metadata. Leave three intact
+        // positions on each side of every packet and track/index transition.
+        const DWORD first = tracks[item.owner].toc + 4, limit = end(item.owner);
+        auto place = [&](DWORD at) {
+            if (at < first || at + 3 >= limit) return false;
+            const auto q = Extract(output[at]);
+            if ((q[0] & 15) != 1 || !q[2] || q[1] != BinToBcd(BYTE(tracks[item.owner].number)))
+                return false;
+            for (DWORD i = at - 3; i <= at + 3; ++i) {
+                const auto neighbor = Extract(output[i]);
+                if (neighbor[0] != q[0] || neighbor[1] != q[1] || neighbor[2] != q[2]) return false;
+            }
+            item.q[9] = BinToBcd(BYTE(at % 75));
+            SubchannelFillCRC(item.q.data());
+            Overlay(output[at], item.q);
+            return true;
+        };
+        const DWORD origin = std::min(std::max(item.at, first), limit);
+        bool placed = false;
+        for (DWORD d = 0; d <= 150; ++d) {
+            if (place(origin + d) || (d && d <= origin && place(origin - d))) {
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            reason = "no safe position for SUB metadata";
+            return false;
+        }
+    }
+    if (stopped()) return false;
+    sub.swap(output);
     return true;
 }
 
@@ -273,7 +482,7 @@ PW Image::Subcode(DWORD sector) const {
         raw.fill(0x80);
         q[0] = BYTE(1 | (tracks.front().control << 4));
         q[1] = 1;
-        Time(q.data() + 3, Program - sector + tracks.front().index01);
+        Time(q.data() + 3, Program - sector + Expected(tracks.front()).index01);
         Time(q.data() + 7, sector - LeadIn);
     } else {
         const DWORD elapsed = sector - Program - sectors;
@@ -335,6 +544,82 @@ Outcome Compare(const Track& t, const Lookup& read) {
     return {index, index};
 }
 
+// Check clocks against the CUE independently of the captured Q reference.
+// A faithful archival burn can match that reference and still disagree here.
+Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
+    if (t.toc >= end || t.cueEdge > t.toc) return Match::Unknown;
+    bool missing = false;
+    int clocks = 0;
+    for (DWORD at = t.toc; at < end && at - t.toc <= 2; ++at) {
+        const auto p = read(at);
+        if (!p || p->sameMetadata) {
+            if (at == t.toc) missing = true;
+            continue;
+        }
+        if (p->track != t.number || p->index < 1 || (at == t.toc && p->index != 1) ||
+            p->relative != int(at - t.toc)) return Match::Different;
+        ++clocks;
+    }
+    if (t.cueEdge < t.toc) {
+        // Some drives count the final gap frame as zero. Require the same
+        // convention at both ends, so a frozen countdown cannot pass.
+        std::optional<int> convention;
+        for (DWORD at : {t.cueEdge, t.toc - 1}) {
+            const auto p = read(at);
+            if (!p || p->sameMetadata) { missing = true; continue; }
+            const int delta = int(t.toc - at) - p->relative;
+            if (p->track != t.number || p->index != 0 || (delta != 0 && delta != 1) ||
+                (convention && *convention != delta)) return Match::Different;
+            convention = delta;
+        }
+    }
+    return missing || clocks < 2 ? Match::Unknown : Match::Same;
+}
+
+// Compare the actual clocks at both the CUE and captured boundaries. A
+// TOC/Q discrepancy is compatible with an archive only at the same addresses
+// and with the same track, index and relative time as the validated SUB.
+Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read) {
+    if (image.mode != BurnMode::Archival || !image.ready || image.sub.size() != image.sectors ||
+        !t.knownStart || t.index01 >= image.sectors || t.toc >= image.sectors)
+        return Match::Unknown;
+
+    std::set<DWORD> positions;
+    for (DWORD edge : {t.cueEdge, t.edge}) {
+        if (edge) positions.insert(edge - 1);
+        positions.insert(edge);
+    }
+    for (DWORD start : {t.toc, t.index01}) {
+        if (start) positions.insert(start - 1);
+        for (DWORD step = 0; step <= 2 && start + step < image.sectors; ++step)
+            positions.insert(start + step);
+    }
+    // Compare() uses these countdown samples when a catalog or ISRC
+    // packet replaces the final position. Check them against the SUB too.
+    if (t.index01 >= 3 && t.index01 - 3 >= t.edge &&
+        (Extract(image.sub[t.index01 - 1])[0] & 15) != 1) {
+        positions.insert(t.index01 - 3);
+        positions.insert(t.index01 - 2);
+    }
+    bool missing = false;
+    for (DWORD at : positions) {
+        if (at >= image.sectors) return Match::Unknown;
+        const auto expected = Extract(image.sub[at]);
+        const auto actual = read(at);
+        if (!actual) { missing = true; continue; }
+        if ((expected[0] & 15) != 1) {
+            // BoundaryReader sets this only for an exact, CRC-checked raw
+            // metadata match at this LBA. It is never a position vote.
+            if (!actual->sameMetadata) return Match::Different;
+            continue;
+        }
+        if (actual->sameMetadata || actual->track != BcdToBin(expected[1]) ||
+            actual->index != BcdToBin(expected[2]) || actual->relative != Frames(expected.data() + 3))
+            return Match::Different;
+    }
+    return missing ? Match::Unknown : Match::Same;
+}
+
 // IMAPI may seek or split a request anywhere, including inside the 96 subcode bytes.
 bool Render(const Image& image, ULONGLONG offset, BYTE* dest, DWORD bytes, const Read& audio) {
     if (!image.ready || offset > image.Bytes() || bytes > image.Bytes() - offset) return false;
@@ -379,31 +664,45 @@ static std::optional<int> Alignment(DWORD sectors, const Read& source, const Rea
     return 0;
 }
 
-Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc) {
+Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc, const ObserveAudio& observe) {
     if (!sectors || sectors > 449849) return {};
     const auto shift = Alignment(sectors, source, disc);
-    if (!shift) return {};
+    // The BIN comparison needs a common alignment. AccurateRip needs only
+    // the actual disc, in order, even when probes disagree or the BIN fails.
+    bool comparing = shift.has_value();
+    if (!comparing && !observe) return {};
     constexpr int width = AUDIO_SECTOR_SIZE;
     constexpr DWORD batch = 24;
     std::vector<BYTE> actual(batch * width), expected((batch + 1) * width);
     const int bytes = int(sectors) * width;
-    const int offset = *shift * 4;
+    Audio result{Match::Unknown, shift.value_or(0)};
+    const int offset = result.shift * 4;
     for (DWORD pos = 0; pos < sectors; pos += batch) {
         const DWORD count = std::min(batch, sectors - pos);
-        if (!disc(pos, count, actual.data())) return {};
+        if (!disc(pos, count, actual.data())) return result;
+        if (observe) observe(pos, count, actual.data());
+        if (!comparing) continue;
         const int base = int(pos) * width;
         const int from = std::max(0, base - offset);
         const int to = std::min(bytes, base + int(count) * width - offset);
         if (from >= to) continue;
         const int first = from / width;
-        if (!source(first, (to + width - 1) / width - first, expected.data())) return {};
+        if (!source(first, (to + width - 1) / width - first, expected.data())) {
+            if (!observe) return result;
+            comparing = false;
+            continue;
+        }
         const auto* a = actual.data() + (from + offset - base);
         const auto* b = expected.data() + from % width;
         if (memcmp(a, b, to - from)) {
             auto difference = std::mismatch(a, a + (to - from), b);
-            return {Match::Different, *shift, DWORD((from + (difference.first - a)) / width)};
+            result.match = Match::Different;
+            result.firstDifference = DWORD((from + (difference.first - a)) / width);
+            if (!observe) return result;
+            comparing = false;
         }
     }
-    return {Match::Same, *shift};
+    if (comparing) result.match = Match::Same;
+    return result;
 }
 } // namespace BurnFidelity

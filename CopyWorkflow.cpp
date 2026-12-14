@@ -14,6 +14,7 @@
 #include "WriteFeatureGuard.h"
 #include <windows.h>
 #include <iostream>
+#include <algorithm>
 
 namespace {
 // Best-effort: on Pioneer drives, enable PureRead + Quiet speed mode +
@@ -721,6 +722,21 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
         validatedSectors, title, performer, mcn)) return;
     std::wcout << L"Source image: " << binFile << L"\n";
 
+    BurnMode mode = BurnMode::Playback;
+    if (!subFile.empty() && std::all_of(validatedTracks.begin(), validatedTracks.end(),
+            [](const auto& t) { return t.isAudio; })) {
+        bool ok = false;
+        const int choice = GetMenuChoice("Audio CD write mode",
+            "1. Playback compatibility (recommended)\n"
+            "    Keep validated pregap lengths at the CUE track starts.\n\n"
+            "2. Archival preservation\n"
+            "    Keep captured timing, including any TOC/Q differences.\n\n"
+            "Both prefer raw P-W. SAO can also use the playback pregaps.",
+            1, 2, 1, &ok);
+        if (!ok) return;
+        if (choice == 2) mode = BurnMode::Archival;
+    }
+
 	// ── Burner drive selection ──────────────────────────────────────
 	// The drive opened at startup is the audio-source drive — likely not the
 	// burner. Let the user pick which CD/DVD drive to write with, defaulting
@@ -762,11 +778,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		// Make sure media is loaded before going further — picking the burner
 		// often means the user still needs to swap in a blank.
 		if (!copier.GetDriveRef().TestUnitReady()) {
-			char prompt[160];
-			std::snprintf(prompt, sizeof(prompt),
-				"Insert a blank CD-R or CD-RW into drive %c: and click OK.",
-				static_cast<char>(audioDrive));
-			if (!GuiInput::PromptYesNo("Insert disc", prompt)) {
+			if (!GuiInput::PromptForBlankDisc(audioDrive)) {
 				Console::Info("Write cancelled.\n");
 				return;
 			}
@@ -944,5 +956,5 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	ReportRecording(copier.WriteDisc(binFile, cueFile, subFile, speed, useCal,
-		wasBlanked, false, plxTestWrite), outStatus);
+		wasBlanked, mode, plxTestWrite), outStatus);
 }

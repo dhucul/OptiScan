@@ -61,7 +61,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Write tracks with source-disc pregaps** — burn a new disc from individual ripped `.wav` / `.flac` files while preserving the track-to-track gap durations of the disc currently in the drive
 - **Write from a CUE sheet + audio files** — burn a CD from a CUE sheet and the `.wav`/`.flac` files it references, with no source disc involved. Accepts both one-file-per-track sheets (all three EAC gap styles) and single-image sheets split by `INDEX` offsets; `PREGAP` commands generate real silence, and CD-Text, ISRCs and the catalogue number carry through
 - **Audio CD writing** automatically selects [raw P–W or SAO](#write-mode-negotiation) for the selected recorder and blank disc.
-- **Subchannel files** preserve captured program timing and R–W content on supported writers. OptiScan reports which pregaps would change when the drive has to regenerate subcode.
+- **[Playback compatibility and archival preservation](#subchannel-writing)** let you keep validated pregap lengths at the single CUE’s track starts or preserve the captured Q positions on a raw-capable recorder.
 - **CD-Text writing** — builds and sends CD-Text packs (Title, Performer) from CUE sheet metadata
 - **CD-RW detection and blanking** — detects rewritable media, supports quick and full blank with progress tracking
 - **Optical Power Calibration (OPC)** — optional laser power calibration before writing
@@ -645,7 +645,7 @@ If the normal scan and 2x recovery still leave a gap unknown, OptiScan automatic
 
 When the start frame is missing, OptiScan checks elapsed track time against the pregap countdown. Nearby Q timestamps also let it align P-channel pauses and target extra reads. Two independent sweeps must agree on the track start and the exact transition from the preceding track. A pause or a countdown alone cannot establish where a pregap begins.
 
-If reconstruction remains inconclusive and usable positions and scan time remain, OptiScan tries raw P-W, Q-only and audio+Q separately. At least two modes must independently locate the same boundaries in this pass. A conflicting third boundary or an earlier contrary Q vote blocks recovery. All recovery passes share the existing 15-second and 384-command budgets per track.
+If reconstruction remains inconclusive and usable positions and scan time remain, OptiScan tries raw P-W, Q-only and audio+Q separately. At least two modes must independently locate the same boundaries in this pass. A conflicting third boundary or an earlier contrary Q vote blocks recovery. Advanced recovery starts with 15 seconds per track. Once a pass locates a candidate boundary, independent checks can use up to 30 seconds total. The limit stays at 384 commands across all passes. The pregap log records any extension. A timeout never counts as agreement.
 
 Each mode checks relative timing within 16 frames on either side of the observed start transition. At least 80% of the valid timestamps on each side must agree, with at most two outliers per side. Inferring a missing start also requires three matching elapsed timestamps. When clocks are unreliable, OptiScan can use directly adjacent track and index readings with three consecutive program frames at the start. It still requires a directly observed transition into any positive pregap.
 
@@ -850,7 +850,7 @@ OptiScan can write audio CDs from `.bin` / `.cue` / `.sub` file sets produced by
 
 ### Write Mode Negotiation
 
-Keep `AudioCD.bin`, `AudioCD.cue` and `AudioCD.sub` together and choose **Write disc**. Select the single CUE and your burner. There is no need to know the writer model's capabilities in advance.
+Keep `AudioCD.bin`, `AudioCD.cue` and `AudioCD.sub` together and choose **Write disc**. Select the single CUE, choose a [write mode](#subchannel-writing) when the companion SUB is present, then select your burner. If OptiScan asks for a blank disc, check the drive letter before clicking **OK**. Choose **Cancel** to stop if you picked the wrong drive. There is no need to know the writer model's capabilities in advance.
 
 OptiScan only associates a SUB that the CUE names in its `REM Subchannel in` header. If the BIN has a matching `.manifest.json`, the manifest must include subchannel capture and the filenames, sizes and SHA-256 hashes of the BIN, CUE and SUB must match. Older images without a manifest still need the explicit CUE declaration and must pass the subchannel checks. A leftover SUB with the same base name cannot authorize raw recording on its own.
 
@@ -860,11 +860,24 @@ If raw mode is unavailable before recording starts, OptiScan checks the medium a
 
 ### Subchannel Writing
 
-The raw writer builds the lead-in TOC from the CUE. It pairs each 2,352-byte BIN sector with its own 96 bytes of captured program subcode. This preserves independent Q timing when a track's Q start differs from its TOC start. It generates the negative-LBA pause and lead-out separately. No second CUE is needed.
+For audio images with a companion SUB, **Write disc** offers two choices before you select the recorder.
+
+| Mode | When to use it | Program timing |
+|---|---|---|
+| **1. Playback compatibility** (default) | A copy for everyday listening and seeking across players | P marks the validated pauses. Q counts down for the recovered duration and starts its elapsed clock at the CUE track start. |
+| **2. Archival preservation** | A copy that retains the captured disc's timing quirks | Raw P–W keeps the captured program subcode, including differences between Q and the TOC, after validated CRC repairs. |
+
+Both raw modes build the lead-in TOC from the same CUE, keep every 2,352-byte BIN sector in place and generate the negative-LBA pause and lead-out separately. Playback mode places an exact, validated countdown immediately before the CUE’s `INDEX 01`. For example, a two-frame countdown at LBAs 29800 and 29801 originally led to Q start 29802. If the TOC starts that track at 29797, playback writes the countdown at 29795 and 29796. Archival raw writing keeps the original positions. The BIN, SUB and single CUE stay unchanged.
+
+Track 1 retains the pause from sector zero to its TOC start. For later tracks, OptiScan checks the captured countdown and elapsed clocks before moving a pause. A countdown may end at zero or one if it does so consistently. Some short gaps at or after the TOC start have a frozen zero countdown. OptiScan requires direct boundaries and three consecutive elapsed clocks to accept those gaps.
+
+If the clocks disagree, OptiScan warns once, keeps the CUE gap for that track and records the reason in the burn log. A matching readback cannot confirm the disputed source timing. An ambiguous boundary or a gap overlapping the previous start also uses the CUE timing. An incomplete SUB leaves the original CUE layout in place.
+
+Playback mode keeps R–W at the original sectors. When a catalog or ISRC packet covers a boundary, OptiScan looks for a stable run of positions on the same program index, including `INDEX 02` and higher. It leaves at least three intact positions on each side of a relocated packet and updates its frame number and CRC. To assign an ISRC between tracks, it checks the surrounding positions and codes observed inside both tracks. Conflicting evidence or a lack of safe positions disables raw playback writing. It reserves position readings on the approach to each track start so frequent catalog packets leave room for a direct reading. The changes apply only to the in-memory write stream.
 
 OptiScan checks the SUB size, sector clocks, track order and CRCs. A damaged Q packet needs a unique single-bit correction and support from two intact nearby packets. The repair changes only Q in memory. The source files remain untouched. Unresolved damage or an incompatible capture disables raw recording. When a packet is damaged in an associated capture, OptiScan checks the track boundaries independently for SAO warnings and readback. A question mark identifies a gap that could not be established. A failed file association excludes that SUB from both recording and verification.
 
-SAO regenerates subcode from the CUE. The pre-burn summary shows the source and expected SAO gap lengths in frames, plus any shift in the Q start. For example, `T3 2->0 (Q start -5)` means the two-frame countdown will disappear and Q will start the track five frames earlier. Captured R–W data such as CD+G may also be lost.
+Playback mode prepares the pregap layout before placing raw metadata. If the drive lacks raw P–W support or an ISRC or catalog packet prevents raw recording, the SAO recorder still receives the validated pregaps. Drive firmware generates the subcode, so readback checks what the drive actually wrote. Archival SAO uses the original CUE and warns about timing changes. For example, `T3 2->0 (Q start -5)` means a two-frame countdown is omitted and the Q start moves five frames earlier. SAO cannot verify archival P–W preservation and may lose captured R–W data such as CD+G.
 
 ### CD-Text Embedding
 
@@ -894,7 +907,7 @@ If the standard blank fails (e.g., corrupted TOC prevents the drive from process
 
 ### Write Workflow
 
-1. Validate the CUE and BIN, and check for a companion SUB.
+1. Validate the CUE and BIN, check for a companion SUB and choose playback or archival timing when offered.
 2. Check the selected drive, disc state and capacity. Confirm any required CD-RW erasure.
 3. Set the requested speed and perform optional power calibration.
 4. Select raw P–W or SAO and report expected timing differences. If the native SAO layout is rejected, the separate non-exact Windows fallback still requires confirmation.
@@ -902,9 +915,15 @@ If the standard blank fails (e.g., corrupted TOC prevents the drive from process
 
 ### Post-Write Verification
 
-Leave the disc in the recorder. OptiScan checks the track numbers, TOC starts and lead-out against the CUE and BIN. It checks pregap boundaries and Q starts against the validated SUB or, without one, the CUE. The summary lists changed and inconclusive tracks separately. This check does not compare every R–W symbol.
+Leave the disc in the recorder. OptiScan checks track numbers, TOC starts and lead-out against the CUE and BIN. It compares pregaps and Q starts with the selected layout. A separate **TOC/Q timing** check samples countdown and elapsed clocks around each TOC start. The summary lists differences and inconclusive readings separately.
 
-Audio readback compares the recorded PCM with the BIN until the end or the first difference. Two independent audio windows can establish a constant offset of up to 3,000 stereo samples. For a nonzero offset the result covers only the overlapping samples and reports the shift. Read errors, an inconclusive boundary or an uncovered edge prevent a fully verified result. The final result distinguishes a verified recording, a recording with differences, an inconclusive readback and a failed write. A detected difference takes precedence over missing evidence elsewhere. A partial reference or a nonzero sample offset cannot yield a fully verified result. Readback never triggers a second burn. The separate AccurateRip check remains available.
+Playback verification requires the TOC/Q timing checks to pass. In archival mode, **Source Q timing** compares track numbers, indexes and relative clocks against the validated SUB at both the CUE and captured boundaries. Original offsets can pass with a TOC/Q warning. A new timing difference fails verification. A missing sample makes the result inconclusive unless another check finds a definite difference. Seeking may vary between players on such a copy. Readback on the recorder cannot guarantee playback on every device or verify every R–W symbol.
+
+Audio readback compares the recorded PCM with the BIN. Two independent audio windows must agree before OptiScan compensates for a constant offset of up to 3,000 stereo samples. **Audio verified with offset** means every overlapping sample matched. The summary identifies the unchecked source samples at the beginning or end. An exact match covers the entire BIN. Incomplete reads, missing boundary evidence or an incomplete reference still prevent verification. A confirmed difference takes priority.
+
+When the recorded audio TOC matches, OptiScan automatically looks up **AccurateRip** and checks available references using the same disc read. It uses the existing pressing and offset search first. A retry at the measured offset requires the full checksum range to be present. If the alignment probes disagree or the BIN becomes unreadable, OptiScan continues collecting disc audio for AccurateRip. The local comparison remains incomplete. A missing disc sector prevents the database check. An unavailable service or missing reference leaves the local result intact. A confirmed AccurateRip mismatch is reported even when a pregap is unknown. The burn log records the local result separately. Readback never triggers another burn.
+
+The console shows a short summary and the path to a timestamped report in **BurnLogs**, alongside **PregapLogs** in the working directory. Each report includes the recording mode, track boundaries, readback results, offset and any available AccurateRip IDs and checksums. The separate AccurateRip menu check remains available.
 
 ### Write Tracks Using Source-Disc Pregaps
 

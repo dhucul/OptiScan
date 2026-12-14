@@ -158,6 +158,7 @@
     <ClInclude Include="DiscRotReadConsistency.h" />
     <ClInclude Include="PregapHistory.h" />
     <ClInclude Include="PregapCrc.h" />
+    <ClInclude Include="PregapBudget.h" />
     <ClInclude Include="ScsiDrive.h" />
     <ClInclude Include="ScsiTypes.h" />
     <ClInclude Include="SecureRipTypes.h" />
@@ -167,6 +168,8 @@
     <ClInclude Include="BurnSource.h" />
     <ClInclude Include="Recording.h" />
     <ClInclude Include="BurnFidelity.h" />
+    <ClInclude Include="BurnVerification.h" />
+    <ClInclude Include="BlankDiscPrompt.h" />
     <ClInclude Include="WriteDiscInternal.h" />
     <ClInclude Include="WriteFromCueWorkflow.h" />
     <ClInclude Include="WriteTracksWorkflow.h" />
@@ -216,6 +219,7 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp" />
     <ClCompile Include="BurnSource.cpp" />
     <ClCompile Include="BurnFidelity.cpp" />
+    <ClCompile Include="BurnVerification.cpp" />
     <ClCompile Include="OpticalDrive_WriteVerify.cpp" />
     <ClCompile Include="OptiScan.cpp" />
     <ClCompile Include="OptiScanUi.cpp" />

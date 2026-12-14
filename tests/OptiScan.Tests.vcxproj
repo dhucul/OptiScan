@@ -66,6 +66,7 @@
     <ClCompile Include="AuditRegressionTests.cpp" />
     <ClCompile Include="..\BurnSource.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
+    <ClCompile Include="..\BurnVerification.cpp" />
     <ClCompile Include="BurnFidelityTests.cpp" />
     <ClCompile Include="WriteRetryTests.cpp" />
     <ClCompile Include="ScanQualityTests.cpp" />

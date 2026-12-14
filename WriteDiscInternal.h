@@ -9,7 +9,22 @@
 namespace WriteDiscInternal {
     BurnFidelity::Result TryRawPW(ScsiDrive& drive, const std::wstring& bin,
         const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate);
-    Recording VerifyBurn(ScsiDrive& drive, const std::wstring& bin, const BurnFidelity::Image& image);
+    enum class WriteMethod { RawPW, SAO, ImapiFallback };
+    Recording VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
+        const BurnFidelity::Image& image, WriteMethod method);
+
+    // Feed SEND CUE SHEET and the SAO write-batch boundaries the very same
+    // pauses used by the normalized raw P-W stream. Preserve the input CUE.
+    inline void ApplyPlaybackPregaps(const BurnFidelity::Image& image,
+        std::vector<OpticalDrive::TrackWriteInfo>& tracks) {
+        if (!image.playbackPlanned || image.mode != BurnMode::Playback || tracks.size() != image.tracks.size()) return;
+        for (size_t i = 1; i < tracks.size(); ++i) {
+            const DWORD edge = image.Expected(image.tracks[i]).edge;
+            tracks[i].pregapLBA = edge;
+            tracks[i].hasPregap = edge < tracks[i].startLBA;
+            tracks[i-1].endLBA = edge - 1;
+        }
+    }
     std::vector<BYTE> CDTextForRaw(const std::vector<BYTE>& packs);
 
 	// Drive readiness and cache

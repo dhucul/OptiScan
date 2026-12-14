@@ -16,7 +16,12 @@ constexpr DWORD Stride = AUDIO_SECTOR_SIZE + SUBCHANNEL_SIZE;
 struct Track {
     int number;
     DWORD toc, cueEdge; // absolute LBAs from the single CUE
+    std::optional<DWORD> playbackEdge; // validated duration at the TOC start
+    bool unconfirmedClock = false;
     DWORD index01, edge; // expected program Q, independent of the TOC
+    // Directly observed position packets can start later than an inferred
+    // boundary when an ISRC or catalog record occupies the transition.
+    DWORD firstPosition = 0, lastPosition = 0;
     BYTE control = 0;
     bool exactEdge = true;
     bool knownStart = true;
@@ -25,21 +30,27 @@ struct Track {
 };
 
 struct Image {
+    BurnMode mode = BurnMode::Playback;
     DWORD sectors = 0;
     std::vector<Track> tracks;
     std::vector<PW> sub;
     std::vector<BYTE> cdText;
     unsigned repaired = 0;
-    bool ready = false;
+    bool ready = false; // raw stream is safe to submit
+    bool playbackPlanned = false; // also usable when raw metadata placement fails
     bool partial = false; // independently checked boundaries only, never authorizes raw
     std::string reason;
     bool Load(const std::wstring& file, const std::function<bool()>& stopped);
     bool Analyze(const std::function<bool()>& stopped);
-    bool ValidateRaw(const std::function<bool()>& stopped);
-    void RecoverReferences(const std::function<bool()>& stopped);
+    Track Expected(const Track& source) const;
     std::string Changes() const;
     PW Subcode(DWORD sector) const;
     ULONGLONG Bytes() const { return ULONGLONG(Program + sectors + LeadOut) * Stride; }
+private:
+    bool ValidateRaw(const std::function<bool()>& stopped);
+    void PlanPlayback();
+    bool Normalize(const std::function<bool()>& stopped);
+    void RecoverReferences(const std::function<bool()>& stopped);
 };
 
 Q Extract(const PW& raw);
@@ -68,6 +79,8 @@ struct Point {
 using Lookup = std::function<std::optional<Point>(DWORD)>;
 struct Outcome { Match gap, index; };
 Outcome Compare(const Track& track, const Lookup& read);
+Match CheckTiming(const Track& track, DWORD end, const Lookup& read);
+Match CheckCapturedTiming(const Image& image, const Track& track, const Lookup& read);
 bool SameTOC(const Image& image, const BYTE* data, size_t length);
 
 // Audio is compared in stereo sample frames. A constant drive offset is
@@ -77,14 +90,34 @@ struct Audio {
     int shift = 0;
     DWORD firstDifference = MAXDWORD;
 };
-inline Recording Verdict(Match toc, Match gaps, Match indexes, const Audio& audio, bool completeSource) {
+inline Recording Verdict(Match toc, Match gaps, Match indexes, const Audio& audio,
+    bool completeSource, Match timing = Match::Same) {
     if (toc == Match::Different || gaps == Match::Different || indexes == Match::Different ||
-        audio.match == Match::Different) return Recording::Differences;
+        timing == Match::Different || audio.match == Match::Different) return Recording::Differences;
     if (toc != Match::Same || gaps != Match::Same || indexes != Match::Same ||
-        audio.match != Match::Same || audio.shift || !completeSource) return Recording::Inconclusive;
-    return Recording::Verified;
+        timing != Match::Same || audio.match != Match::Same || !completeSource)
+        return Recording::Inconclusive;
+    return audio.shift ? Recording::VerifiedWithOffset : Recording::Verified;
+}
+// The timing reference is the planned layout for playback and the validated SUB for
+// archival. Regenerated SAO cannot prove preservation of captured subcode.
+inline Recording ReadbackResult(const Image& image, bool rawWritten, Match toc, Match gaps,
+    Match indexes, Match referenceTiming, const Audio& audio) {
+    const bool archival = image.mode == BurnMode::Archival;
+    bool complete = image.reason.empty();
+    if (archival) complete = complete && rawWritten && image.ready;
+    else if (image.playbackPlanned) {
+        complete = true;
+        for (const auto& track : image.tracks)
+            if (track.unconfirmedClock) complete = false;
+    }
+    return Verdict(toc, gaps, indexes, audio, complete, referenceTiming);
 }
 using Read = std::function<bool(DWORD, DWORD, BYTE*)>;
 bool Render(const Image& image, ULONGLONG offset, BYTE* destination, DWORD bytes, const Read& audio);
-Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc);
+// Sequential disc reads only (first LBA, sector count, PCM), never probes
+// or the reference BIN. Used by the optional independent AccurateRip check.
+using ObserveAudio = std::function<void(DWORD, DWORD, const BYTE*)>;
+Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
+    const ObserveAudio& observe = {});
 }

@@ -3,6 +3,8 @@
 #include "ConsoleColors.h"
 #include "Progress.h"
 #include "WriteDiscInternal.h"
+#include "BurnVerification.h"
+#include "FileUtils.h"
 #include "WorkflowChecks.h"
 #include "InterruptHandler.h"
 #include <iostream>
@@ -117,6 +119,16 @@ class BoundaryReader {
     std::map<DWORD, std::optional<Point>> cache;
 public:
     BoundaryReader(ScsiDrive& d, const Image& im) : drive(d), image(im) {}
+    void Log(std::ostream& output) const {
+        output << "\nSampled Q positions (LBA, track, index, relative frames)\n";
+        for (const auto& [at, point] : cache) {
+            output << at << ' ';
+            if (!point) output << "no usable Q";
+            else if (point->sameMetadata) output << "matching metadata";
+            else output << point->track << ' ' << point->index << ' ' << point->relative;
+            output << '\n';
+        }
+    }
     std::optional<Point> operator()(DWORD at) {
         if (auto found = cache.find(at); found != cache.end()) return found->second;
         using Mode = ScsiDrive::PregapRead;
@@ -150,7 +162,7 @@ struct Findings {
         if (!changed.empty()) return Match::Different;
         return unknown.empty() ? Match::Same : Match::Unknown;
     }
-    void Print() const {
+    void Print(const char* difference = " changed ") const {
         if (Status() == Match::Same) std::cout << " match";
         auto list = [](const char* label, const std::vector<int>& tracks) {
             if (tracks.empty()) return;
@@ -158,71 +170,152 @@ struct Findings {
             for (size_t i = 0; i < tracks.size(); ++i)
                 std::cout << (i ? "," : "") << tracks[i];
         };
-        list(" changed ", changed);
+        list(difference, changed);
         list(" unknown ", unknown);
     }
 };
 } // namespace
 
-Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bin, const BurnFidelity::Image& image) {
+Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
+    const BurnFidelity::Image& image, WriteMethod method) {
+    const bool rawWritten = method == WriteMethod::RawPW;
     using namespace BurnFidelity;
-    if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return Recording::Inconclusive;
+    const bool archival = image.mode == BurnMode::Archival;
+    std::ostringstream log;
+    const auto filename = std::filesystem::path(bin).u8string();
+    log << "Drive " << char(drive.GetDriveLetter()) << ": | "
+        << (archival ? "Archival preservation" : "Playback compatibility") << " | "
+        << (rawWritten ? "Raw P-W" : method == WriteMethod::ImapiFallback ? "IMAPI fallback" : "SAO")
+        << "\nBIN " << reinterpret_cast<const char*>(filename.c_str())
+        << "\nExpected lead-out LBA " << image.sectors << " | SUB "
+        << (image.ready ? "validated" : image.playbackPlanned ? "playback timing only" :
+            image.partial ? "partial" : "CUE reference only")
+        << " | Q repairs " << image.repaired << '\n';
+    if (!image.reason.empty()) log << "SUB warning: " << image.reason << '\n';
+    if (archival && !rawWritten) log << "Captured P-W preservation cannot be confirmed.\n";
+    auto finish = [&](Recording result) {
+        log << "\nResult: " << Describe(result) << '\n';
+        const auto path = SaveBurnLog(GetWorkingDirectory(), log.str());
+        if (path.empty()) Console::Warning("Could not save burn verification log.\n");
+        else std::wcout << L"Burn log: " << path.native() << std::endl;
+        return result;
+    };
+    auto incomplete = [&] {
+        log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
+        return finish(Recording::Inconclusive);
+    };
+    if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return incomplete();
     const Match toc = CheckLayout(drive, image);
-    Findings gaps, indexes;
+    auto label = [](Match match) {
+        return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
+    };
+    log << "Recorded TOC " << label(toc) << "\nTrack boundaries in LBAs (pregaps in frames)\n";
+    Findings gaps, indexes, timing, capturedTiming;
     BoundaryReader reader(drive, image);
-    for (const auto& track : image.tracks) {
-        if (g_interrupt.IsInterrupted()) return Recording::Inconclusive;
-        const auto outcome = Compare(track, std::ref(reader));
+    for (size_t i = 0; i < image.tracks.size(); ++i) {
+        if (g_interrupt.IsInterrupted()) return incomplete();
+        const auto& track = image.tracks[i];
+        const auto target = image.Expected(track);
+        const auto end = i + 1 < image.tracks.size()
+            ? image.Expected(image.tracks[i+1]).cueEdge : image.sectors;
+        const auto outcome = Compare(target, std::ref(reader));
+        const auto clocks = toc == Match::Same
+            ? CheckTiming(target, end, std::ref(reader)) : Match::Unknown;
+        timing.Add(track.number, clocks);
         gaps.Add(track.number, outcome.gap);
         indexes.Add(track.number, outcome.index);
+        log << "Track " << track.number << " TOC=" << track.toc << " CUE gap=" << track.toc - track.cueEdge;
+        if ((image.ready || image.playbackPlanned || image.partial) && track.knownStart) {
+            log << " captured 01=" << track.index01;
+            if (track.exactEdge) log << " captured gap=" << track.index01 - track.edge;
+            else log << " captured gap=unknown";
+        }
+        if (track.unconfirmedClock) log << " [Q clocks unconfirmed, using CUE gap]";
+        if (target.knownStart) {
+            log << " expected 01=" << target.index01;
+            if (target.exactEdge) log << " expected gap=" << target.index01 - target.edge
+                << " boundary=" << target.edge;
+        }
+        log << " | Pregap " << label(outcome.gap) << " | Q start " << label(outcome.index)
+            << " | TOC/Q timing " << label(clocks);
+        if (archival) {
+            const auto verified = CheckCapturedTiming(image, track, std::ref(reader));
+            capturedTiming.Add(track.number, verified);
+            log << " | Source Q timing " << label(verified);
+        }
+        log << '\n';
     }
 
+    if (g_interrupt.IsInterrupted()) return incomplete();
+    reader.Log(log);
+    BurnAccurateRip ar(log);
+    const auto observe = ar.Prepare(image, toc);
+    if (g_interrupt.IsInterrupted()) return incomplete();
     std::ifstream source(bin, std::ios::binary);
     ProgressIndicator progress(35);
     progress.SetLabel("Audio readback");
     progress.Start();
     const auto audio = CompareAudio(image.sectors,
         [&](DWORD first, DWORD count, BYTE* dest) {
-            if (!source || g_interrupt.IsInterrupted()) return false;
+            if (g_interrupt.IsInterrupted()) return false;
             source.seekg(std::streamoff(first) * AUDIO_SECTOR_SIZE);
-            return bool(source.read(reinterpret_cast<char*>(dest), std::streamsize(count) * AUDIO_SECTOR_SIZE));
+            if (source.read(reinterpret_cast<char*>(dest), std::streamsize(count) * AUDIO_SECTOR_SIZE))
+                return true;
+            log << "BIN read failed at LBA " << first << " (" << count << " sectors).\n";
+            return false;
         },
         [&](DWORD first, DWORD count, BYTE* dest) {
             if (g_interrupt.IsInterrupted()) return false;
             if (!drive.ReadSectorsAudioOnly(first, count, dest)) {
-                for (DWORD i = 0; i < count; ++i)
-                    if (g_interrupt.IsInterrupted() ||
-                        !drive.ReadSectorAudioOnly(first + i, dest + i * AUDIO_SECTOR_SIZE)) return false;
+                for (DWORD i = 0; i < count; ++i) {
+                    if (g_interrupt.IsInterrupted()) return false;
+                    if (!drive.ReadSectorAudioOnly(first + i, dest + i * AUDIO_SECTOR_SIZE)) {
+                        log << "Disc read failed at LBA " << first + i << ".\n";
+                        return false;
+                    }
+                }
             }
             if (count == 24 || first + count == image.sectors)
                 progress.Update(first + count, image.sectors);
             return true;
-        });
+        }, observe);
     progress.Finish(audio.match == Match::Same);
-    if (g_interrupt.IsInterrupted()) return Recording::Inconclusive;
-    auto label = [](Match match) {
-        return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
-    };
+    log << Describe(audio) << '\n';
+    if (audio.match == Match::Same) log << "Stereo samples compared: "
+        << image.sectors * (AUDIO_SECTOR_SIZE / 4) - std::abs(audio.shift) << '\n';
+    if (g_interrupt.IsInterrupted()) return incomplete();
+    const auto reference = ar.Finish(audio);
+    log << "AccurateRip " << Describe(reference) << '\n';
     std::cout << "Readback | TOC " << label(toc) << " | Pregaps";
     gaps.Print();
     std::cout << " | Q starts";
     indexes.Print();
-    std::cout << " | Audio " << label(audio.match);
-    if (audio.firstDifference != MAXDWORD) std::cout << " at source LBA " << audio.firstDifference;
-    if (audio.shift) std::cout << " (overlap only, offset " << audio.shift << " samples)";
+    if (archival) {
+        std::cout << " | Source Q timing";
+        capturedTiming.Print();
+    }
+    std::cout << " | TOC/Q timing";
+    timing.Print(" mismatch ");
     if (image.partial) std::cout << " | Partial SUB evidence";
-    else if (!image.ready) std::cout << " | CUE reference only";
-    std::cout << '\n';
-    return Verdict(toc, gaps.Status(), indexes.Status(), audio, image.reason.empty());
+    else if (!image.ready && !image.playbackPlanned) std::cout << " | CUE reference only";
+    std::cout << '\n' << Describe(audio) << " | AccurateRip " << Describe(reference) << '\n';
+    if (archival && timing.Status() == Match::Different)
+        Console::Warning("TOC and Q timing differ. Track seeking may vary between players.\n");
+    const auto local = ReadbackResult(image, rawWritten, toc, gaps.Status(), indexes.Status(),
+        archival ? capturedTiming.Status() : timing.Status(), audio);
+    const auto overall = WithDatabase(local, reference);
+    if (overall != local) log << "Local readback: " << Describe(local) << '\n';
+    return finish(overall);
 }
 
 void ReportRecording(Recording result, int* outcome) {
     if (outcome) *outcome = RecordingOutcome(result);
+    const std::string message = std::string(BurnFidelity::Describe(result)) + "\n";
     switch (result) {
-    case Recording::Verified: Console::Success("Disc recorded and verified.\n"); break;
-    case Recording::Differences: Console::Warning("Disc recorded with readback differences.\n"); break;
-    case Recording::Inconclusive: Console::Warning("Disc recorded. Verification inconclusive.\n"); break;
-    case Recording::Simulated: Console::Success("Simulation completed. No data burned.\n"); break;
-    case Recording::Failed: Console::Error("Disc recording failed.\n"); break;
+    case Recording::Verified:
+    case Recording::VerifiedWithOffset:
+    case Recording::Simulated: Console::Success(message.c_str()); break;
+    case Recording::Failed: Console::Error(message.c_str()); break;
+    default: Console::Warning(message.c_str()); break;
     }
 }

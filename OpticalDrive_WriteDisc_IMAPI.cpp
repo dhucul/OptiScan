@@ -455,7 +455,9 @@ static BurnFidelity::Result WriteRawImage(wchar_t letter, const std::wstring& bi
         if (SUCCEEDED(writer.As(&container)) &&
             SUCCEEDED(container->FindConnectionPoint(__uuidof(DDiscFormat2RawCDEvents), &connection)))
             connection->Advise(sink, &cookie);
-        Console::Info("Writing raw P-W (DAO-96, original TOC and program subcode)");
+        Console::Info(image->mode == BurnMode::Playback
+            ? "Writing raw P-W (DAO-96, playback compatibility)"
+            : "Writing raw P-W (DAO-96, archival preservation)");
         if (image->repaired) std::cout << " | Q repairs: " << image->repaired;
         std::cout << '\n';
         hr = g_interrupt.IsInterrupted() || WorkflowChecks::SimulationRequested()

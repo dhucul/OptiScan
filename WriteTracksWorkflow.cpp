@@ -872,7 +872,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         char info[200];
         std::snprintf(info, sizeof(info),
             "Drive %c: will eject. Remove the SOURCE disc and load a BLANK "
-            "CD-R or CD-RW into the same drive, then click Yes.\n",
+            "CD-R or CD-RW into the same drive, then click OK.\n",
             static_cast<char>(audioDrive));
         Console::Info(info);
         const bool sourceEjected = copier.Eject();
@@ -880,12 +880,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             *outDriveOrMediaChanged = true;
         }
 
-        char prompt[200];
-        std::snprintf(prompt, sizeof(prompt),
-            "Tray ejected. Remove the source disc and insert a blank CD-R/CD-RW into "
-            "drive %c:, then click Yes to continue (No = cancel).",
-            static_cast<char>(audioDrive));
-        if (!GuiInput::PromptYesNo("Insert blank disc", prompt)) {
+        if (!GuiInput::PromptForBlankDisc(audioDrive, audioDrive)) {
             Console::Info("Cancelled.\n");
             removeTemps();
             return;
@@ -935,13 +930,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         PrintDriveIdentity(audioDrive, "Using burner drive");
 
         if (!copier.GetDriveRef().TestUnitReady()) {
-            char prompt[200];
-            std::snprintf(prompt, sizeof(prompt),
-                "Insert a blank CD-R or CD-RW into drive %c: (the burner) and click OK. "
-                "Leave the source disc in drive %c: alone.",
-                static_cast<char>(burnerDrive),
-                static_cast<char>(sourceDrive));
-            if (!GuiInput::PromptYesNo("Insert disc", prompt)) {
+            if (!GuiInput::PromptForBlankDisc(burnerDrive, sourceDrive)) {
                 Console::Info("Cancelled.\n");
                 removeTemps();
                 return;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 
 namespace PregapCrc {
@@ -13,6 +14,32 @@ inline bool Matches(const Packet& q) {
 	const auto stored = static_cast<uint16_t>((q[10] << 8) | q[11]);
 	const auto crc = SubchannelCRC16(q.data(), 10);
 	return stored == crc || stored == (crc ^ 0xffff);
+}
+
+// Only position Q carries two MSF clocks. ADR 2/3 borrow those bytes
+// for a catalog number or ISRC, with just an absolute frame in byte 9.
+inline std::optional<std::string> DecodeQMetadata(const PregapCrc::Packet& q) {
+	if (q[9] >= 0x75 || (q[9] & 15) > 9) return {};
+	const bool isrc = (q[0] & 15) == 3;
+	std::string code;
+	if (isrc) {
+		if ((q[4] & 3) || (q[8] & 15)) return {};
+		const unsigned packed = (unsigned(q[1]) << 24) | (unsigned(q[2]) << 16) |
+			(unsigned(q[3]) << 8) | q[4];
+		for (int shift = 26; shift >= 2; shift -= 6) {
+			const unsigned c = (packed >> shift) & 63;
+			if (c >= 0x11 && c <= 0x2a) code += static_cast<char>('A' + c - 0x11);
+			else if (c <= 9 && code.size() >= 2) code += static_cast<char>('0' + c);
+			else return {};
+		}
+	} else if ((q[0] & 15) != 2 || (q[7] & 15) || q[8]) return {};
+	const int offset = isrc ? 5 : 1;
+	for (int i = 0; i < (isrc ? 7 : 13); ++i) {
+		const int digit = (q[offset + i / 2] >> (i % 2 ? 0 : 4)) & 15;
+		if (digit > 9) return {};
+		code += static_cast<char>('0' + digit);
+	}
+	return code;
 }
 
 struct Repair {

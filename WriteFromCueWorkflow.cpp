@@ -420,11 +420,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		}
 
 		if (!copier.GetDriveRef().TestUnitReady()) {
-			char prompt[160];
-			std::snprintf(prompt, sizeof(prompt),
-				"Insert a blank CD-R or CD-RW into drive %c: and click OK.",
-				static_cast<char>(audioDrive));
-			if (!GuiInput::PromptYesNo("Insert disc", prompt)) {
+			if (!GuiInput::PromptForBlankDisc(audioDrive)) {
 				Console::Info("Write cancelled.\n");
 				return;
 			}
@@ -584,5 +580,5 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	// ── 9. Burn ─────────────────────────────────────────────────────────
-	ReportRecording(copier.WriteDisc(binPath, cueOutPath, L"", speed, useCal, wasBlanked, false, plxTestWrite), outStatus);
+	ReportRecording(copier.WriteDisc(binPath, cueOutPath, L"", speed, useCal, wasBlanked, BurnMode::Playback, plxTestWrite), outStatus);
 }

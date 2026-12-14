@@ -234,7 +234,7 @@ public:
 	Recording WriteDisc(const std::wstring& binFile,
 		const std::wstring& cueFile, const std::wstring& subFile,
 		int speed, bool usePowerCalibration, bool discAlreadyBlanked = false,
-		bool /*attemptSubchannel_deprecated*/ = false, bool simulate = false);
+		BurnMode mode = BurnMode::Playback, bool simulate = false);
 
 	// quiet=true suppresses the console readout (media type / status) for callers
 	// that only need the isFull/isRewritable results and re-report the disc state
@@ -263,7 +263,7 @@ public:
 		DWORD endLBA;
 		DWORD pregapLBA;
 		bool isAudio;
-		bool hasPregap;        // true only when INDEX 00 was explicitly in the CUE file
+		bool hasPregap;        // INDEX 00 from the CUE or validated playback timing
 		int dataMode;          // 0=audio, 1=MODE1/2352, 2=MODE2/2352
 		std::string isrcCode;
 		std::string title;     // CD-Text: track title from CUE TITLE command
