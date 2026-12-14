@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../AccurateRip.h"
+#include "../ImageSource.h"
 #include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
@@ -811,20 +812,16 @@ int main() {
 			image.rawSectors.emplace_back(AUDIO_SECTOR_SIZE, static_cast<BYTE>(sector));
 		const auto base = (temp / L"dual.disc").wstring();
 		const auto companion = temp / L"dual.disc_subchannel.cue";
-		Check(reader.SaveToFile(image, base), "One transaction saves the image and both index layouts");
+		Check(reader.SaveToFile(image, base) && !std::filesystem::exists(companion),
+			"A confirmed Q difference produces only the TOC CUE");
 		const auto primaryText = readText(base + L".cue");
-		const auto qText = readText(companion);
 		Check(primaryText.find("TRACK 02 AUDIO\n    INDEX 01 00:00:10") != std::string::npos &&
-			primaryText.find("INDEX 00") == std::string::npos &&
-			qText.find("TRACK 02 AUDIO\n    INDEX 00 00:00:10\n    INDEX 01 00:00:13") != std::string::npos &&
-			qText.find("PREGAP ") == std::string::npos,
-			"Primary CUE keeps TOC, companion references existing three frames without padding");
-		for (const auto* sheet : {&primaryText, &qText}) {
-			Check(sheet->find("FILE \"dual.disc.bin\" BINARY") != std::string::npos &&
-				sheet->find("TITLE \"Q index test\"") != std::string::npos &&
-				sheet->find("TRACK 03 AUDIO\n    INDEX 01 00:00:20") != std::string::npos,
-				"Both CUEs use the same audio, metadata and following track offset");
-		}
+			primaryText.find("INDEX 00") == std::string::npos && primaryText.find("PREGAP ") == std::string::npos,
+			"A Q gap at the TOC start cannot move INDEX 01 or insert silence");
+		Check(primaryText.find("FILE \"dual.disc.bin\" BINARY") != std::string::npos &&
+			primaryText.find("TITLE \"Q index test\"") != std::string::npos &&
+			primaryText.find("TRACK 03 AUDIO\n    INDEX 01 00:00:20") != std::string::npos,
+			"The image reference, metadata and following offset are preserved");
 		{
 			std::ifstream bin(temp / L"dual.disc.bin", std::ios::binary);
 			bool unchanged = true;
@@ -836,43 +833,40 @@ int main() {
 			Check(unchanged && bin.peek() == EOF, "Q markers neither duplicate nor drop any audio sectors");
 		}
 		const auto artifacts = CollectPreservationArtifacts(base, image);
-		Check(artifacts.size() == 3 &&
-			std::find(artifacts.begin(), artifacts.end(), companion.wstring()) != artifacts.end(),
-			"Preservation includes the Q companion even when no raw SUB is requested");
-		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
-			readText(temp / L"wave_subchannel.cue").find("INDEX 01 00:00:13") != std::string::npos &&
-			readText(temp / L"wave.cue").find("INDEX 01 00:00:10") != std::string::npos,
-			"Standalone WAVE sheets use the same dual layout");
+		Check(artifacts == std::vector<std::wstring>{base + L".bin", base + L".cue"},
+			"Preservation expects only the BIN and one CUE when SUB is off");
+		const auto wave = temp / L"wave.cue";
+		const auto waveCompanion = temp / L"wave_subchannel.cue";
+		Check(reader.GenerateCueSheet(image, L"disc.wav", wave.wstring()) &&
+			!std::filesystem::exists(waveCompanion) &&
+			readText(wave).find("INDEX 01 00:00:10") != std::string::npos,
+			"Standalone WAVE output uses one TOC sheet");
 		image.tracks[1].session = 2;
 		image.selectedSession = 1;
-		Check(!image.HasSubchannelCue(), "Unselected session cannot request a companion");
+		Check(reader.GenerateCueSheet(image, L"disc.wav", wave.wstring()) &&
+			readText(wave).find("TRACK 02") == std::string::npos && !std::filesystem::exists(waveCompanion),
+			"Excluded sessions do not contribute Q markers");
 		image.selectedSession = 0;
 		image.tracks[1].session = 1;
-		for (auto layout : {PregapMode::Skip, PregapMode::Separate}) {
-			image.pregapMode = layout;
-			Check(!image.HasSubchannelCue() && CollectPreservationArtifacts(base, image).size() == 2,
-				"Noncontinuous layouts exclude stale Q sheets");
+		for (const auto& indexes : {QTrackIndexes{10,20}, QTrackIndexes{9,15}, QTrackIndexes{13,13},
+			QTrackIndexes{15,13}, QTrackIndexes{13,15}}) {
+			image.tracks[1].qIndexes = indexes;
+			Check(reader.SaveToFile(image, base) && readText(base + L".cue") == primaryText &&
+				!std::filesystem::exists(companion) &&
+				std::filesystem::file_size(base + L".bin") == 30 * AUDIO_SECTOR_SIZE,
+				"Invalid or displaced Q indexes cannot alter the CUE or image length");
 		}
-		image.pregapMode = PregapMode::Include;
-		image.tracks[1].qIndexes = QTrackIndexes{10,20};
-		Check(!image.HasSubchannelCue(), "Reject Q markers outside the emitted track");
-		for (const auto& invalid : {QTrackIndexes{9,15}, QTrackIndexes{13,13}, QTrackIndexes{15,13}}) {
-			image.tracks[1].qIndexes = invalid;
-			Check(!image.HasSubchannelCue(), "Reject out-of-order or out-of-bounds late Q markers");
-		}
-		image.tracks[1].qIndexes = QTrackIndexes{13,15};
-		Check(reader.SaveToFile(image, base) && readText(base + L".cue") == primaryText,
-			"Late Q indexes keep the primary CUE byte-for-byte identical");
-		const auto lateText = readText(companion);
-		Check(lateText.find("TRACK 02 AUDIO\n    INDEX 00 00:00:13\n    INDEX 01 00:00:15") != std::string::npos &&
-			lateText.find("TRACK 03 AUDIO\n    INDEX 01 00:00:20") != std::string::npos &&
-			lateText.find("PREGAP ") == std::string::npos &&
-			std::filesystem::file_size(base + L".bin") == 30 * AUDIO_SECTOR_SIZE,
-			"Both late indexes use their absolute offsets without adding silence or shifting track 3");
-		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
-			readText(temp / L"wave_subchannel.cue").find("INDEX 00 00:00:13\n    INDEX 01 00:00:15") != std::string::npos,
-			"Standalone WAVE companion also handles two late markers");
-		image.tracks[1].qIndexes.reset();
+
+		// Simulate a pre-fix image. Cleanup must commit with the replacement image.
+		const std::string lateText = "REM Subchannel indexes. Disc IDs refer to the original TOC.\n"
+			"FILE \"dual.disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+		std::ofstream(companion) << lateText;
+		std::wstring resolved;
+		std::string error;
+		bool legacy = false;
+		Check(ResolveCueImage(companion.wstring(), resolved, error, &legacy) && legacy &&
+			ResolveCueImage(base + L".cue", resolved, error, &legacy) && !legacy,
+			"Image selection flags a legacy subchannel header and clears the warning for the TOC sheet");
 		image.rawSectors[0][0] = 42;
 		image.cdText.albumTitle = "Replacement";
 		HANDLE lock = CreateFileW(companion.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -890,44 +884,94 @@ int main() {
 			readText(base + L".cue").find("Replacement") != std::string::npos &&
 			CollectPreservationArtifacts(base, image).size() == 2,
 			"Reusing the same basename retires the previously generated companion");
-		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
-			!std::filesystem::exists(temp / L"wave_subchannel.cue"),
+		std::ofstream(waveCompanion) << lateText;
+		Check(reader.GenerateCueSheet(image, L"disc.wav", wave.wstring()) &&
+			!std::filesystem::exists(waveCompanion),
 			"Standalone WAVE overwrite retires its previous companion");
-		image.tracks[1].qIndexes = QTrackIndexes{13,15};
 		for (auto layout : {PregapMode::Skip, PregapMode::Separate}) {
-			image.pregapMode = PregapMode::Include;
-			Check(reader.SaveToFile(image, base) && std::filesystem::exists(companion),
-				"Continuous image regenerates the companion");
 			image.pregapMode = layout;
-			Check(reader.SaveToFile(image, base) && !std::filesystem::exists(companion),
+			std::ofstream(companion) << lateText;
+			Check(reader.SaveToFile(image, base) && !std::filesystem::exists(companion) &&
+				CollectPreservationArtifacts(base, image).size() == 2,
 				"Noncontinuous overwrite retires the old continuous-image companion");
 		}
 		image.pregapMode = PregapMode::Include;
-		image.tracks[1].qIndexes.reset();
-		std::ofstream(companion) << "REM My own indexes\n";
-		Check(reader.SaveToFile(image, base) && readText(companion) == "REM My own indexes\n",
-			"Overwriting a single-sheet image leaves a user-authored companion alone");
-
-		const auto previousPrimary = readText(base + L".cue");
-		const auto wave = temp / L"wave.cue";
-		const auto waveCompanion = temp / L"wave_subchannel.cue";
-		const auto previousWave = readText(wave);
+		std::ofstream(companion) << "REM My own indexes\nFILE \"dual.disc.bin\" BINARY\n";
+		const auto custom = readText(companion);
 		std::ofstream(waveCompanion) << "REM Custom WAVE indexes\n";
-		image.tracks[1].qIndexes = QTrackIndexes{13,15};
 		image.rawSectors[0][0] = 99;
-		image.cdText.albumTitle = "Blocked replacement";
-		Check(!reader.SaveToFile(image, base) && readText(companion) == "REM My own indexes\n" &&
-			readText(base + L".cue") == previousPrimary &&
-			std::ifstream(base + L".bin", std::ios::binary).get() == 42,
-			"A custom companion prevents replacement of the entire BIN and CUE set");
-		Check(!reader.GenerateCueSheet(image, L"other.wav", wave.wstring()) &&
-			readText(waveCompanion) == "REM Custom WAVE indexes\n" && readText(wave) == previousWave,
-			"A custom WAVE companion protects both existing sheets");
-		image.tracks[1].qIndexes.reset();
-		Check(reader.SaveToFile(image, (temp / L"single").wstring()) &&
-			!std::filesystem::exists(temp / L"single_subchannel.cue") &&
+		Check(reader.SaveToFile(image, base) && readText(companion) == custom &&
+			std::ifstream(base + L".bin", std::ios::binary).get() == 99 &&
 			CollectPreservationArtifacts(base, image).size() == 2,
-			"No alternate sheet or stale manifest entry without a confirmed difference");
+			"Custom CUE survives an overwrite without being claimed by the manifest");
+		Check(ResolveCueImage(companion.wstring(), resolved, error, &legacy) && !legacy,
+			"A filename suffix alone does not trigger the legacy warning");
+		Check(reader.GenerateCueSheet(image, L"other.wav", wave.wstring()) &&
+			readText(waveCompanion) == "REM Custom WAVE indexes\n" &&
+			readText(wave).find("other.wav") != std::string::npos,
+			"Custom WAVE companion survives a single-sheet update");
+
+		image.includeSubchannel = true;
+		for (auto& sector : image.rawSectors) sector.resize(RAW_SECTOR_SIZE, 0x55);
+		const auto raw = (temp / L"raw").wstring();
+		Check(reader.SaveToFile(image, raw) && !std::filesystem::exists(raw + L"_subchannel.cue") &&
+			std::filesystem::file_size(raw + L".sub") == 30 * SUBCHANNEL_SIZE &&
+			CollectPreservationArtifacts(raw, image) == std::vector<std::wstring>{
+				raw + L".bin", raw + L".cue", raw + L".sub"},
+			"Raw SUB capture preserves one CUE and three manifest artifacts");
+
+		// The reported 12-track layout. Exercise the shared CUE writer and the
+		// burn parser without allocating an entire 416 MB audio image.
+		DiscInfo album;
+		album.leadOutLBA = 176830;
+		const std::array<DWORD, 12> starts = {32,14937,29797,52305,63312,75240,
+			87245,102692,117460,130967,146267,163202};
+		const std::array<DWORD, 12> gaps = {32,10,0,25,0,40,73,45,3,0,95,5};
+		for (size_t i = 0; i < starts.size(); ++i) {
+			TrackInfo track;
+			track.trackNumber = static_cast<int>(i + 1);
+			track.startLBA = track.index01LBA = starts[i];
+			track.pregapLBA = starts[i] - gaps[i];
+			track.endLBA = (i+1 < starts.size() ? starts[i+1] - gaps[i+1] : album.leadOutLBA) - 1;
+			album.tracks.push_back(track);
+		}
+		album.tracks[2].qIndexes = QTrackIndexes{29800,29802};
+		album.tracks[4].qIndexes = QTrackIndexes{63312,63315};
+		album.tracks[6].qIndexes = QTrackIndexes{87172,87244};
+		album.tracks[9].qIndexes = QTrackIndexes{130967,130970};
+		const auto albumCue = temp / L"album.cue";
+		std::vector<OpticalDrive::TrackWriteInfo> parsed;
+		const bool parsedOK = reader.GenerateCueSheet(album, L"album.wav", albumCue.wstring()) &&
+			!std::filesystem::exists(temp / L"album_subchannel.cue") &&
+			reader.ParseCueSheet(albumCue.wstring(), parsed) && parsed.size() == starts.size();
+		Check(parsedOK, "Reported disc generates a single parseable CUE");
+		if (parsedOK) {
+			DiscInfo burned;
+			burned.leadOutLBA = album.leadOutLBA;
+			for (size_t i = 0; i < parsed.size(); ++i) {
+				const auto& track = parsed[i];
+				Check(track.trackNumber == static_cast<int>(i+1) && track.startLBA == starts[i] &&
+					track.hasPregap == (gaps[i] != 0) &&
+					(!track.hasPregap || track.pregapLBA == starts[i] - gaps[i]),
+					"Burn parser preserves TOC track start and compatible INDEX 00");
+				TrackInfo copy;
+				copy.trackNumber = track.trackNumber;
+				copy.startLBA = track.startLBA;
+				burned.tracks.push_back(copy);
+			}
+			Check(AccurateRip::CalculateDiscID1(burned) == 0x0011b45e &&
+				AccurateRip::CalculateDiscID2(burned) == 0x00a43601 &&
+				AccurateRip::CalculateCDDBID(burned) == 0xae09350c,
+				"Parsed burn layout reproduces the original AccurateRip and CDDB IDs");
+			for (size_t i = 0; i < album.tracks.size(); ++i) {
+				if (album.tracks[i].qIndexes)
+					burned.tracks[i].startLBA = album.tracks[i].qIndexes->index01LBA;
+			}
+			Check(AccurateRip::CalculateDiscID1(burned) == 0x0011b468 &&
+				AccurateRip::CalculateDiscID2(burned) == 0x00a43636 &&
+				AccurateRip::CalculateCDDBID(burned) == 0xae09350c,
+				"Legacy shifted Q starts reproduce the failed lookup despite unchanged CDDB ID");
+		}
 	}
 	std::filesystem::path abc = temp / L"abc.bin";
 	{
@@ -1075,6 +1119,29 @@ int main() {
 		manifestText.find("\"status\": \"VERIFIED WITH CAUTION\"") != std::string::npos &&
 		manifestText.find("\"affected_tracks\": [1, 2]") != std::string::npos,
 		"Manifest records workflow, artifact hashes, and verification evidence");
+	Check(manifestText.find("\"subchannel_warnings\": null") != std::string::npos,
+		"Manifest distinguishes an absent prescan from a clean scan");
+	auto warningManifest = [&](const wchar_t* name) {
+		const auto path = temp / name;
+		if (!WritePreservationManifest(disc, manifest, path.wstring())) return std::string{};
+		std::ifstream input(path);
+		return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+	};
+	disc.subchannelWarnings.emplace();
+	const auto clean = warningManifest(L"clean.json");
+	Check(clean.find(R"("subchannel_warnings": {"advanced_recovery_tracks": [], "crc_repair_tracks": [], "toc_q_mismatch_tracks": [], "conflicting_pregap_tracks": []})") != std::string::npos,
+		"Clean audio prescan writes empty warning lists");
+	disc.subchannelWarnings = SubchannelWarnings{{3,5,9,10,12}, {4}, {1,3,5,7,10}, {2,9}};
+	manifest.verificationStatus = "VERIFIED";
+	manifest.verificationMethod = "AccurateRip";
+	manifest.verificationAffectedTracks.clear();
+	manifest.verificationNote.clear();
+	const auto warned = warningManifest(L"warned.json");
+	Check(warned.find(R"("subchannel_warnings": {"advanced_recovery_tracks": [3, 5, 9, 10, 12], "crc_repair_tracks": [4], "toc_q_mismatch_tracks": [1, 3, 5, 7, 10], "conflicting_pregap_tracks": [2, 9]})") != std::string::npos &&
+		warned.find(R"("verification": {"status": "VERIFIED", "method": "AccurateRip")") != std::string::npos &&
+		warned.find(R"("affected_tracks": [])") != std::string::npos &&
+		warned.find(hashes.sha256) != std::string::npos,
+		"Subchannel warnings coexist with a verified audio result and artifact hashes");
 	PreservationManifestContext missingManifest;
 	missingManifest.workflow = "Missing artifact test";
 	missingManifest.artifacts.push_back((temp / L"missing.bin").wstring());

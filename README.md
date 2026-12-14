@@ -6,11 +6,16 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.44 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.45 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.44-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.45-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
 
-**New in 3.44** — [Automatic pregap recovery](#pre-gap-scanning) uses subchannel timestamps to check short, zero and unreadable gaps, including [Track 1](#track-1-verification). Run **Rescan disc** to [save a diagnostic log](#getting-a-pregap-log-without-copying-the-disc) without copying the disc.
+**New in 3.45**
+
+- [Automatic subchannel warnings](#automatic-subchannel-warnings) flag unusual readings even when pregap recovery succeeds. OptiScan shows one summary, saves it in the pregap log and records the affected tracks in the preservation manifest. AccurateRip still verifies the audio separately.
+- [One CUE sheet per image](#cue-sheets-and-accuraterip) keeps the original TOC track starts when the subchannel timing disagrees. Use `AudioCD.cue` to burn a full audio CD copy.
+
+Run **Rescan disc** to check [pregaps](#pre-gap-scanning), including [Track 1](#track-1-verification), and [save a diagnostic log](#getting-a-pregap-log-without-copying-the-disc) without copying the disc.
 
 > [!IMPORTANT]
 > **Drive compatibility is not universal.** OptiScan relies on low-level SCSI/MMC and vendor-specific optical-drive commands, so support depends on the exact drive model, firmware, chipset, USB bridge, and media type. A drive may work for normal ripping but still fail features such as pregap detection, subchannel reading/writing, CD-Text writing, C2/C1 reporting, or hardware quality scans.
@@ -703,17 +708,38 @@ For conflicting and unknown results, the preceding track retains the audio up to
 
 The console shows one row per track. The summary counts recovered, reconstructed, Q-confirmed, CRC-recovered, unverified, conflicting and unknown gaps separately. Audio read errors appear on the affected rows.
 
-### Choosing a CUE sheet
+### Automatic subchannel warnings
 
-With **Include pre-gaps in image**, the primary `.cue` keeps the TOC starts. When a confirmed Q start differs, OptiScan automatically writes a second `_subchannel.cue` beside it. Choose this companion to use the observed Q markers. Both reference the same continuous audio and leave subsequent track positions intact. The companion works with raw subchannel saving on or off. Skipped or separately saved pregaps use only the primary sheet.
+After a pregap scan, OptiScan shows one warning if any of the following occurred, even when recovery succeeded.
 
-For example, if the TOC starts at sector 29797 and the confirmed Q markers are at 29800 and 29802, the companion places both markers at their observed positions. The console shows a two-frame gap. No audio is added or removed.
+- **Advanced recovery** lists tracks where the normal scan could not establish a pregap or confirm a zero gap and OptiScan started recovery between adjacent audio tracks.
+- **CRC repair** lists tracks where recovery used a corrected Q packet, including Track 1.
+- **TOC/Q mismatch** lists tracks where Q establishes a different start from the table of contents. Track 1 can show `[TOC only]` and still trigger this warning when a consistent, direct transition contradicts the TOC. The CUE keeps the TOC start.
+- **Conflicting pregaps** lists tracks where repeated Q readings contradict the initial measurement or complete recovery passes disagree and no replacement is confirmed. A single outlier resolved by agreeing passes stays quiet.
 
-Saving to the same name without a new companion retires the old OptiScan-generated sheet in the same transaction as the image. A locked companion can prevent the replacement, preserving the previous files. OptiScan leaves custom sheets without its companion header in place. If a new companion would overwrite one, the save stops and preserves the existing files. Choose a different output name to keep both sets.
+Routine short-gap verification stays quiet. When a catalog number (MCN) or recording code (ISRC) replaces a Q position, OptiScan checks the encoding, frame number and CRC on repeated reads at the missing frame. If the metadata explains the interruption on its own, the log records it without a disc quality warning. A gap can still be `[unknown]` because metadata supplies no track position.
+
+A track can appear in several groups. The console shows a count for groups with more than eight tracks. The pregap log includes the same warning below the individual scan results.
+
+The preservation manifest records every affected track number under `subchannel_warnings` in `advanced_recovery_tracks`, `crc_repair_tracks`, `toc_q_mismatch_tracks` and `conflicting_pregap_tracks`. A clean scan produces four empty lists. A missing or skipped audio scan produces `null`.
+
+A warning can coexist with a verified AccurateRip result. It describes the subchannel readings and leaves the audio verification result unchanged. If disc condition is a concern, run a disc quality scan or compare the results on another drive.
+
+### CUE sheets and AccurateRip
+
+OptiScan writes **one CUE sheet per image**. For a full audio CD copy, choose **Include pre-gaps in image**. To burn the copy, use **Write disc** and select `AudioCD.cue` alongside `AudioCD.bin`. The CUE keeps the original table of contents (TOC) track starts at `INDEX 01` and marks recovered pregaps with `INDEX 00` when they begin before the track start.
+
+Subchannel Q can disagree with the TOC. For example, a scan may find a two-frame gap at sectors 29800 and 29801 even though the TOC starts the track at 29797. The scan log keeps both Q addresses. The CUE keeps `INDEX 01` at 29797 and omits the incompatible `INDEX 00`. All of the audio stays in the image. Optional raw subchannel capture still writes a separate `.sub` file.
+
+**Older images with two sheets**
+
+Choose `AudioCD.cue` to preserve the original track starts. The older `AudioCD_subchannel.cue` can change the AccurateRip disc IDs even when the CDDB ID stays the same. The IDs in `REM` comments are for reference only. If the database lookup fails, no audio checksums have been compared. A verified BIN can be burned again using the original CUE without another rip.
+
+When replacing an image, OptiScan removes an older generated `_subchannel.cue` with the same base name as part of the save. Custom sheets without the OptiScan header stay in place. If the old generated sheet is locked, the previous files are preserved.
 
 ### Getting a pregap log without copying the disc
 
-Run **Rescan disc**. As soon as the audio pregap scan finishes, OptiScan saves a timestamped `Pregap_*.log` and prints its path below the summary. Each scan gets its own file in `PregapLogs` beside `OptiScan.exe` when that folder is writable. Installed copies normally use `Documents\OptiScan\PregapLogs`. The displayed path reflects the actual location. Cancelled and skipped pregap scans produce no log. If saving fails, the scan results remain available.
+Run **Rescan disc**. As soon as the audio pregap scan finishes, OptiScan saves a timestamped `Pregap_*.log` and prints its path below the summary. Each scan gets its own file in `PregapLogs` beside `OptiScan.exe` when that folder is writable. Installed copies normally use `Documents\OptiScan\PregapLogs`. If OneDrive manages your Documents folder, look under `OneDrive\Documents\OptiScan\PregapLogs`. The displayed path reflects the actual location. Cancelled and skipped pregap scans produce no log. If saving fails, the scan results remain available.
 
 The report includes the TOC addresses, normal scan measurements, track results, Q read counts, agreeing passes, measured displacement, targeted retries and P-channel evidence. An unsuccessful scan also reports the sector address (LBA), reason for stopping and counts of failed transfers, invalid records and CRC errors. Reconstruction logs each direction, requested speed and either the boundary addresses or the reason a sweep failed. Standard and secure rip logs still include their pregap section.
 
@@ -979,7 +1005,7 @@ A pregap is the audio between `INDEX 00` and `INDEX 01`. It can contain silence,
 2. **Verify short gaps.** A gap of one or two frames needs both adjacent boundaries. For adjacent audio tracks, OptiScan checks zero and short gaps up to 75 frames and retries missing or uncertain boundaries. [Track 1 has a separate check](#track-1-verification) that preserves the audio before its TOC start.
 3. **Recover missing positions.** OptiScan compares timestamps across read formats and speeds, checks the countdown and elapsed clocks, and tries [focused reads](#focused-verification-of-missing-q-frames) and [CRC recovery](#single-bit-q-recovery) when needed. If verification remains inconclusive, it keeps a measured gap as `[unverified]` unless repeated evidence contradicts it.
 
-See [pregap scan results](#pregap-scan-results) for the status labels and [choosing a CUE sheet](#choosing-a-cue-sheet) for the difference between the TOC and confirmed Q markers. To inspect a boundary without starting a copy, run **Rescan disc** and open the [pregap log](#getting-a-pregap-log-without-copying-the-disc) shown below the summary.
+See [pregap scan results](#pregap-scan-results) for the status labels and [CUE sheets and AccurateRip](#cue-sheets-and-accuraterip) for the difference between the TOC and confirmed Q markers. To inspect a boundary without starting a copy, run **Rescan disc** and open the [pregap log](#getting-a-pregap-log-without-copying-the-disc) shown below the summary.
 
 ---
 
@@ -1161,12 +1187,13 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and four test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and five test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
 .\x64\Release\OptiScan.Isrc.Tests.exe
 .\x64\Release\OptiScan.LiteOn.Tests.exe
+.\x64\Release\OptiScan.PregapScan.Tests.exe
 .\x64\Release\OptiScan.QCheck.Tests.exe
 ```
 

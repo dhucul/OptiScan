@@ -12,6 +12,7 @@
 #include <optional>
 #include <string_view>
 #include "ArtifactTransaction.h"
+#include "ImageSource.h"
 // ... other includes as needed
 
 namespace {
@@ -32,7 +33,7 @@ void WriteCueTime(std::ostream& cue, const char* marker, DWORD offset) {
 		<< std::setw(2) << (offset / 75) % 60 << ":" << std::setw(2) << offset % 75 << "\n";
 }
 
-void WriteCueTracks(std::ostream& cue, const DiscInfo& disc, bool alternate, bool binary) {
+void WriteCueTracks(std::ostream& cue, const DiscInfo& disc, bool binary) {
 	DWORD off = 0;
 	for (size_t i = 0; i < disc.tracks.size(); i++) {
 		const auto& t = disc.tracks[i];
@@ -66,16 +67,9 @@ void WriteCueTracks(std::ostream& cue, const DiscInfo& disc, bool alternate, boo
 			gap = t.startLBA - t.pregapLBA;
 
 		if (disc.pregapMode == PregapMode::Include) {
-			// Both Q markers can lie after the TOC start. Offset each from
-			// the image extent, and advance only by the actual sector count.
-			if (alternate && t.HasAlternateQIndexes()) {
-				WriteCueTime(cue, "INDEX 00", off + (t.qIndexes->index00LBA - t.pregapLBA));
-				WriteCueTime(cue, "INDEX 01", off + (t.qIndexes->index01LBA - t.pregapLBA));
-			}
-			else {
-				if (gap) WriteCueTime(cue, "INDEX 00", off);
-				WriteCueTime(cue, "INDEX 01", off + gap);
-			}
+			// Only the TOC defines the burn layout. Displaced Q times stay in the scan log.
+			if (gap) WriteCueTime(cue, "INDEX 00", off);
+			WriteCueTime(cue, "INDEX 01", off + gap);
 			off += gap;
 		}
 		else {
@@ -87,8 +81,6 @@ void WriteCueTracks(std::ostream& cue, const DiscInfo& disc, bool alternate, boo
 	}
 }
 
-constexpr char SubchannelBanner[] = "REM Subchannel indexes. Disc IDs refer to the original TOC.";
-
 enum class CompanionState { Missing, Generated, Other, Unreadable };
 
 CompanionState InspectCompanion(const std::filesystem::path& path) {
@@ -98,39 +90,29 @@ CompanionState InspectCompanion(const std::filesystem::path& path) {
 	if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return CompanionState::Other;
 	std::ifstream in(path);
 	if (!in) return CompanionState::Unreadable;
-	char line[sizeof(SubchannelBanner) + 1]{};
+	char line[sizeof(LegacySubchannelCueBanner) + 1]{};
 	in.getline(line, sizeof(line));
 	if (in.bad()) return CompanionState::Unreadable;
-	return in && std::string_view(line) == SubchannelBanner ? CompanionState::Generated : CompanionState::Other;
+	return in && std::string_view(line) == LegacySubchannelCueBanner ? CompanionState::Generated : CompanionState::Other;
 }
 
 bool IsGeneratedCompanion(const std::filesystem::path& path) {
 	return InspectCompanion(path) == CompanionState::Generated;
 }
 
-bool StageCueSheets(ArtifactTransaction& transaction, const DiscInfo& disc,
+bool StageCueSheet(ArtifactTransaction& transaction, const DiscInfo& disc,
 	const std::filesystem::path& primary, const std::string& header, bool binary) {
-	auto stage = [&](const std::filesystem::path& target, bool alternate) {
-		std::ofstream cue(transaction.Stage(target, alternate ? IsGeneratedCompanion : nullptr));
-		if (!cue) return false;
-		if (alternate) cue << SubchannelBanner << "\n";
-		cue << header;
-		WriteCueTracks(cue, disc, alternate, binary);
-		cue.close();
-		return cue.good();
-	};
-	if (!stage(primary, false)) return false;
+	std::ofstream cue(transaction.Stage(primary));
+	if (!cue) return false;
+	cue << header;
+	WriteCueTracks(cue, disc, binary);
+	cue.close();
+	if (!cue.good()) return false;
+
+	// On overwrite, retire only a legacy OptiScan sheet in the same transaction.
 	const auto companion = primary.parent_path() / (primary.stem().wstring() + L"_subchannel.cue");
 	const auto state = InspectCompanion(companion);
 	if (state == CompanionState::Unreadable) return false;
-	if (disc.HasSubchannelCue()) {
-		if (state == CompanionState::Other) {
-			std::wcerr << L"Cannot overwrite " << companion.wstring() << L". Choose another output name.\n";
-			return false;
-		}
-		return stage(companion, true);
-	}
-	// Retire only our own generated companion, together with the image.
 	return state != CompanionState::Generated || transaction.StageRemoval(companion, IsGeneratedCompanion);
 }
 }
@@ -146,9 +128,7 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 	uint32_t originalDiscID2 = AccurateRip::CalculateDiscID2(disc);
 	uint32_t originalCDDB = AccurateRip::CalculateCDDBID(disc);
 
-	std::cout << "\n=== IMPORTANT: Original Disc AccurateRip IDs ===\n";
-	std::cout << "These IDs are from the ORIGINAL disc TOC.\n";
-	std::cout << "Burned copies will have DIFFERENT IDs but identical audio.\n";
+	std::cout << "\n=== Original disc AccurateRip IDs ===\n";
 	std::cout << "  Disc ID 1: " << std::hex << std::setfill('0')
 		<< std::setw(8) << originalDiscID1 << std::dec << std::setfill(' ') << "\n";
 	std::cout << "  Disc ID 2: " << std::hex << std::setfill('0')
@@ -277,7 +257,7 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 
 	cue << "FILE \"" << fn << ".bin\" BINARY\n";
 
-	if (!StageCueSheets(transaction, disc, base + L".cue", cue.str(), true)) return false;
+	if (!StageCueSheet(transaction, disc, base + L".cue", cue.str(), true)) return false;
 	img.close();
 	if (!img.good()) return false;
 	if (sub.is_open()) { sub.close(); if (!sub.good()) return false; }
@@ -286,7 +266,6 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 	std::wcout << L"  " << base << L".bin\n";
 	if (disc.includeSubchannel) std::wcout << L"  " << base << L".sub\n";
 	std::wcout << L"  " << base << L".cue\n";
-	if (disc.HasSubchannelCue()) std::wcout << L"  " << base << L"_subchannel.cue\n";
 
 	for (const auto& pf : pregapFiles) {
 		std::wcout << L"  " << pf << L"\n";
@@ -574,7 +553,7 @@ bool OpticalDrive::GenerateCueSheet(const DiscInfo& disc, const std::wstring& au
 
 	cue << "FILE \"" << fn << "\" WAVE\n";
 
-	return StageCueSheets(transaction, disc, cueOutputPath, cue.str(), false) && transaction.Commit();
+	return StageCueSheet(transaction, disc, cueOutputPath, cue.str(), false) && transaction.Commit();
 }
 
 bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::wstring& filename,

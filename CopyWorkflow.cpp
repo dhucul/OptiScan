@@ -702,9 +702,14 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
     if (cueFile.empty()) return;
     std::wstring binFile, subFile;
     std::string sourceError;
-    if (!ResolveCueImage(cueFile, binFile, sourceError)) {
+    bool legacySubchannel = false;
+    if (!ResolveCueImage(cueFile, binFile, sourceError, &legacySubchannel)) {
         Console::Error(sourceError.c_str());
         return;
+    }
+    if (legacySubchannel) {
+        Console::Warning("This older subchannel CUE changes track starts and AccurateRip IDs. "
+            "Use the original .cue for a TOC-preserving copy.\n");
     }
     auto companion = std::filesystem::path(binFile).replace_extension(L".sub");
     std::error_code companionError;

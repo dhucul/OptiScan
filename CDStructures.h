@@ -57,16 +57,6 @@ struct TrackInfo {
 	std::string isrc;                // International Standard Recording Code (per-track)
 	bool hasPreemphasis = false;     // CD pre-emphasis flag (bit 0 of TOC control byte)
 	std::optional<QTrackIndexes> qIndexes;
-
-	bool HasAlternateQIndexes() const {
-		// A later Q gap lives wholly inside the TOC track. Otherwise it
-		// must start at the first sector included in this track's image.
-		return isAudio && qIndexes && pregapLBA <= startLBA &&
-			(qIndexes->index00LBA == pregapLBA ||
-				(pregapLBA == startLBA && qIndexes->index00LBA > startLBA)) &&
-			qIndexes->index01LBA > qIndexes->index00LBA &&
-			qIndexes->index01LBA <= endLBA && qIndexes->index01LBA != startLBA;
-	}
 };
 
 // ── CD-TEXT metadata ────────────────────────────────────────────────────────
@@ -85,6 +75,15 @@ enum class PregapMode {
 	Include = 0,        // Merge pre-gap audio into the track file (default)
 	Skip = 1,           // Discard pre-gaps – rip starts at INDEX 01
 	Separate = 2        // Write each pre-gap as its own file
+};
+
+// Track numbers from one completed pregap scan. A track can be in more
+// than one list, independently of the audio verification result.
+struct SubchannelWarnings {
+	std::vector<int> advancedRecovery;
+	std::vector<int> crcRepair;
+	std::vector<int> tocQMismatch;
+	std::vector<int> conflictingPregaps;
 };
 
 // ── Master disc state ───────────────────────────────────────────────────────
@@ -123,16 +122,8 @@ struct DiscInfo {
 	std::vector<RawTocEntry> rawTocEntries;             // Original LBAs before clamping/recovery
 	DWORD rawLeadOutLBA = 0;                            // Original lead-out LBA before clamping
 	std::string pregapDiagnostics; // Detailed Q/P scan evidence for rip log headers
+	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
-
-	bool HasSubchannelCue() const {
-		if (pregapMode != PregapMode::Include) return false;
-		for (const auto& track : tracks) {
-			if ((!selectedSession || track.session == selectedSession) && track.HasAlternateQIndexes())
-				return true;
-		}
-		return false;
-	}
 };
 
 // ── TrackInfo ───────────────────────────────────────────────────────────

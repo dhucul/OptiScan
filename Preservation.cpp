@@ -568,8 +568,6 @@ std::vector<std::wstring> CollectPreservationArtifacts(
 
 	AddExpectedArtifact(result, basePath + L".bin");
 	AddExpectedArtifact(result, basePath + L".cue");
-	if (disc.HasSubchannelCue())
-		AddExpectedArtifact(result, basePath + L"_subchannel.cue");
 	if (disc.includeSubchannel)
 		AddExpectedArtifact(result, basePath + L".sub");
 
@@ -648,6 +646,29 @@ bool WritePreservationManifest(const DiscInfo& disc,
 	}
 	out << "  ],\n";
 
+	auto writeTrackNumbers = [&](const std::vector<int>& numbers) {
+		out << '[';
+		for (size_t i = 0; i < numbers.size(); ++i) {
+			if (i) out << ", ";
+			out << numbers[i];
+		}
+		out << ']';
+	};
+	// Keep scan warnings separate from AccurateRip and extraction results.
+	if (disc.subchannelWarnings) {
+		const auto& warnings = *disc.subchannelWarnings;
+		out << "  \"subchannel_warnings\": {\"advanced_recovery_tracks\": ";
+		writeTrackNumbers(warnings.advancedRecovery);
+		out << ", \"crc_repair_tracks\": ";
+		writeTrackNumbers(warnings.crcRepair);
+		out << ", \"toc_q_mismatch_tracks\": ";
+		writeTrackNumbers(warnings.tocQMismatch);
+		out << ", \"conflicting_pregap_tracks\": ";
+		writeTrackNumbers(warnings.conflictingPregaps);
+		out << "},\n";
+	}
+	else out << "  \"subchannel_warnings\": null,\n";
+
 	if (context.dataValidation) {
 		const auto& data = *context.dataValidation;
 		out << "  \"data_validation\": {\"sectors\": " << data.sectors
@@ -674,12 +695,9 @@ bool WritePreservationManifest(const DiscInfo& disc,
 			<< JsonEscape(context.verificationStatus)
 			<< "\", \"method\": \"" << JsonEscape(context.verificationMethod)
 			<< "\", \"note\": \"" << JsonEscape(context.verificationNote)
-			<< "\", \"affected_tracks\": [";
-		for (size_t i = 0; i < context.verificationAffectedTracks.size(); ++i) {
-			if (i) out << ", ";
-			out << context.verificationAffectedTracks[i];
-		}
-		out << "]},\n";
+			<< "\", \"affected_tracks\": ";
+		writeTrackNumbers(context.verificationAffectedTracks);
+		out << "},\n";
 	}
 	else out << "  \"verification\": null,\n";
 

@@ -6,9 +6,14 @@
 #include <sstream>
 #include <string>
 
+inline constexpr char LegacySubchannelCueBanner[] =
+    "REM Subchannel indexes. Disc IDs refer to the original TOC.";
+
 // Resolve the single BINARY FILE named by a UTF-8 image CUE. Never select
 // independent first-of-extension files from a directory.
-inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::string& error) {
+inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::string& error,
+    bool* legacySubchannel = nullptr) {
+    if (legacySubchannel) *legacySubchannel = false;
     image.clear();
     std::ifstream input(std::filesystem::path(cue), std::ios::binary);
     if (!input) { error = "Cannot open CUE sheet."; return false; }
@@ -16,6 +21,10 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
     unsigned files = 0;
     while (std::getline(input, line)) {
         if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        if (legacySubchannel && !files) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == LegacySubchannelCueBanner) *legacySubchannel = true;
+        }
         std::istringstream row(line);
         std::string command, name, kind;
         row >> command;

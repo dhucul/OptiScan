@@ -20,6 +20,7 @@
 #include <optional>
 #include <cstring>
 #include <chrono>
+#include <utility>
 
 // ============================================================================
 // TOC Reading
@@ -105,14 +106,20 @@ static bool PregapShouldStop(const std::chrono::steady_clock::time_point& start)
 // both adjacent boundaries instead, using the existing voted Q reader.
 static bool ConfirmShortPregap(ScsiDrive& drive, DWORD firstIndex0, int count,
 	DWORD index01, int track, int previousTrack,
-	const std::chrono::steady_clock::time_point& clock) {
+	const std::chrono::steady_clock::time_point& clock, DWORD& missingPosition) {
 	if (count < 1 || count > 2 || firstIndex0 == 0 || firstIndex0 >= index01
 		|| index01 - firstIndex0 != static_cast<DWORD>(count) || PregapShouldStop(clock)) return false;
 	int qt = 0, qi = -1;
-	if (!drive.ReadSectorQ(firstIndex0 - 1, qt, qi) || qt != previousTrack || qi < 1
-		|| PregapShouldStop(clock)) return false;
-	return drive.ReadSectorQ(index01, qt, qi) && qt == track && qi == 1
-		&& !PregapShouldStop(clock);
+	if (!drive.ReadSectorQ(firstIndex0 - 1, qt, qi)) {
+		missingPosition = firstIndex0 - 1;
+		return false;
+	}
+	if (qt != previousTrack || qi < 1 || PregapShouldStop(clock)) return false;
+	if (!drive.ReadSectorQ(index01, qt, qi)) {
+		missingPosition = index01;
+		return false;
+	}
+	return qt == track && qi == 1 && !PregapShouldStop(clock);
 }
 
 namespace {
@@ -148,6 +155,40 @@ struct PauseVotes {
 	bool Program() const { return low >= 2 && !high; }
 };
 
+std::optional<std::string> DecodeQMetadata(const PregapCrc::Packet& q);
+
+// Only explain a gap in the normal reader at the exact missing frame. These
+// packets never vote on position or enter the recovery history.
+struct BoundaryMetadata {
+	DWORD target = MAXDWORD;
+	std::optional<PregapCrc::Packet> packet;
+	unsigned matches = 0;
+	bool inconsistent = false;
+
+	void Observe(const ScsiDrive::PregapReadStats::Trace& trace, Form form) {
+		if (target == MAXDWORD || trace.requested != target || !trace.present || inconsistent) return;
+		const auto& q = trace.bytes;
+		if ((q[0] & 0x40) || !DecodeQMetadata(q) || BcdToBin(q[9]) != target % 75 ||
+			(packet && !std::equal(q.begin(), q.begin() + 10, packet->begin()))) {
+			inconsistent = true;
+			return;
+		}
+		// Formatted Q may omit its checksum. It cannot corroborate the packet.
+		if (form != Form::RawPW && !trace.stored) return;
+		if (!PregapCrc::Matches(q)) {
+			inconsistent = true;
+			return;
+		}
+		packet = q;
+		++matches;
+	}
+
+	bool Explains(const ScsiDrive::PregapReadStats& stats) const {
+		return matches >= 2 && !inconsistent && !stats.failed && !stats.shortReads &&
+			!stats.badCrc && !stats.invalid && !stats.stale;
+	}
+};
+
 // All passes share one track-local budget. Offsets are read-command corrections,
 // never adjustments to the TOC, the image, or the audio sample offset.
 struct PregapReader {
@@ -157,6 +198,7 @@ struct PregapReader {
 	const DWORD start, floor;
 	const std::chrono::steady_clock::time_point deadline;
 	ScsiDrive::PregapReadStats stats;
+	BoundaryMetadata metadata;
 	int commands = 0, valid = 0;
 	bool exhausted = false;
 	const char* reason = "Q transition not established";
@@ -186,7 +228,12 @@ struct PregapReader {
 
 	bool Transfer(DWORD from, DWORD count, Form form, std::vector<Record>& data) {
 		if (!Reserve()) return false;
+		// Reuse existing reads. An explicit focused trace takes precedence.
+		const DWORD requested = stats.trace.requested;
+		if (requested == MAXDWORD) stats.trace.requested = metadata.target;
 		data = drive.ReadPregapQBlock(from, count, form, stats);
+		metadata.Observe(stats.trace, form);
+		stats.trace.requested = requested;
 		if (Stop()) return false;
 		valid += static_cast<int>(data.size());
 		return true;
@@ -208,6 +255,7 @@ struct PregapProbe : PregapReader {
 	int passes = 0, matches = 0, conflicts = 0;
 	int targeted = 0, guided = 0, pauseSamples = 0;
 	bool focused = false;
+	bool splitBoundaries = false;
 	bool crcRecovered = false;
 	DWORD problem;
 
@@ -727,7 +775,7 @@ struct PregapSweep {
 		reason = "no exact INDEX 00 boundary compatible with TOC";
 		if (!gap && index01 != probe.start) return {};
 		if (gap && edge >= probe.start) {
-			// Both markers belong only to the companion CUE. Require direct
+			// Both markers are diagnostic only. Require direct
 			// transitions and a running elapsed clock in each independent mode.
 			if (!direct) { reason = "Gap at or after TOC needs direct, independent Q reads"; return {}; }
 			reason = "Missing previous program between TOC and INDEX 00";
@@ -1119,7 +1167,10 @@ std::optional<QBoundary> FocusBoundary(PregapProbe& probe, std::ostream& details
 		else { agreed = q; ++matches; modes |= 1u << static_cast<unsigned>(mode); }
 	}
 	if (probe.Stop() || split) {
-		if (split) details << "    Focused reads disagree.\n";
+		if (split) {
+			probe.splitBoundaries = true;
+			details << "    Focused reads disagree.\n";
+		}
 		return {};
 	}
 	if (!agreed || !matches) {
@@ -1205,6 +1256,7 @@ std::optional<QBoundary> CompareReadModes(PregapProbe& probe, std::ostream& deta
 		forward = !forward;
 	}
 	if (disagreement) {
+		probe.splitBoundaries = true;
 		details << "    Rejected: independent boundaries disagree.\n";
 		return {};
 	}
@@ -1250,6 +1302,7 @@ std::optional<QBoundary> ReconstructPregap(PregapProbe& probe, std::ostream& det
 		details << "edge LBA " << result->edge << ", Q INDEX 01 " << result->index01
 			<< (sweep.inferred ? " (relative time)" : " (direct)") << ".\n";
 		if (agreed && *agreed != *result) {
+			probe.splitBoundaries = true;
 			details << "    Different speed requests produced different boundaries.\n";
 			return {};
 		}
@@ -1287,7 +1340,8 @@ struct PregapResult {
 };
 
 PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackInfo& prev,
-	const TrackInfo& track, std::optional<DWORD> original, std::ostream& details) {
+	const TrackInfo& track, std::optional<DWORD> original, std::ostream& details,
+	SubchannelWarnings& warnings, DWORD missingPosition) {
 	if (g_interrupt.IsInterrupted()) return {};
 	if (track.startLBA <= prev.startLBA || track.endLBA < track.startLBA ||
 		prev.session != track.session || !prev.isAudio || prev.endLBA != track.startLBA - 1) {
@@ -1298,6 +1352,7 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 		<< (original ? ": verifying short or zero pregap" : ": starting advanced pregap recovery")
 		<< " (requesting 2x)...\n";
 	PregapProbe probe(drive, disc, prev, track, original);
+	if (!original) probe.metadata.target = missingPosition;
 	drive.SetSpeed(2);
 	struct RestoreSpeed {
 		ScsiDrive& drive;
@@ -1307,13 +1362,27 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	if (edge && !probe.Confirm(*edge)) edge.reset();
 	if (g_interrupt.IsInterrupted()) return {};
 	probe.Report(details, edge);
-	if (edge) return {QBoundary{*edge, track.startLBA}};
-	if (!probe.contraryLBA && !probe.Stop() && probe.conflicts < 2) {
-		if (const auto rebuilt = ReconstructPregap(probe, details))
-			return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
+	std::optional<QBoundary> rebuilt;
+	if (!edge && !probe.contraryLBA && !probe.Stop() && probe.conflicts < 2)
+		rebuilt = ReconstructPregap(probe, details);
+	if (g_interrupt.IsInterrupted()) return {};
+
+	if (!original) {
+		// Metadata can explain a missing position, never a conflicting observation.
+		if (probe.metadata.Explains(probe.stats) && !probe.exhausted && !probe.conflicts &&
+			!probe.splitBoundaries && !probe.crcRecovered && (!rebuilt || rebuilt->index01 == track.startLBA)) {
+			details << "    Validated " << (((*probe.metadata.packet)[0] & 15) == 2 ? "MCN" : "ISRC")
+				<< " at LBA " << missingPosition << " explains the missing position.\n";
+		} else warnings.advancedRecovery.push_back(track.trackNumber);
 	}
-	// A failed reconstruction can still have disproved the original edge.
-	const bool conflicting = original && (probe.contraryLBA || probe.conflicts >= 2);
+	if (edge) return {QBoundary{*edge, track.startLBA}};
+	if (rebuilt) return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
+	// A split between complete boundary measurements deserves a warning,
+	// but only repeated contrary evidence can discard a normal estimate.
+	const bool contradicted = probe.contraryLBA || probe.conflicts >= 2;
+	if (contradicted || probe.splitBoundaries)
+		warnings.conflictingPregaps.push_back(track.trackNumber);
+	const bool conflicting = original && contradicted;
 	if (conflicting) {
 		details << "    Rejected normal estimate of " << track.startLBA - *original << " frames";
 		if (probe.contraryLBA) details << " due to repeated contrary Q at LBA " << *probe.contraryLBA;
@@ -1325,7 +1394,7 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 // The first audio track has no preceding program clock. Verify the TOC
 // transition in place, without moving INDEX 01 or discarding any leading audio.
 struct FirstTrackScan : PregapReader {
-	enum class Result { Inconclusive, Direct, Timing, Repaired };
+	enum class Result { Inconclusive, Direct, Timing, Repaired, TocMismatch };
 	using Positions = std::map<DWORD, Record>;
 	std::ostream& log;
 	const DWORD last;
@@ -1616,10 +1685,12 @@ struct FirstTrackScan : PregapReader {
 		}
 		if (Stop()) return Result::Inconclusive;
 		if (contradictory) {
-			if (key && reliableAlternative) {
+			if (reliableAlternative) {
 				const auto [actual, modes] = *alternatives.begin();
-				log << "    Direct Track 1 observation at LBA " << actual << " contradicts the TOC.\n"
-					<< PregapHistory::Observation(*key, 0, actual, modes, drive.GetDriveLetter()) << '\n';
+				log << "    Direct Track 1 observation at LBA " << actual << " contradicts the TOC.\n";
+				// Fingerprints are needed only to save a vote for another scan.
+				if (key) log << PregapHistory::Observation(*key, 0, actual, modes, drive.GetDriveLetter()) << '\n';
+				return Result::TocMismatch;
 			}
 			log << "    Conflicting Track 1 Q positions or clocks. Retaining TOC.\n";
 			return Result::Inconclusive;
@@ -1695,6 +1766,28 @@ static void PrintPregapRow(std::ostream& details, int track, std::optional<DWORD
 	details << row.str();
 }
 
+static std::string SubchannelWarningText(const SubchannelWarnings& warnings) {
+	std::ostringstream text;
+	auto group = [&](const char* label, const std::vector<int>& tracks) {
+		if (tracks.empty()) return;
+		text << " | " << label << ": ";
+		if (tracks.size() > 8) {
+			text << tracks.size() << " tracks";
+			return;
+		}
+		for (size_t i = 0; i < tracks.size(); ++i) {
+			if (i) text << ',';
+			text << tracks[i];
+		}
+	};
+	group("Advanced recovery", warnings.advancedRecovery);
+	group("CRC repair", warnings.crcRepair);
+	group("TOC/Q mismatch", warnings.tocQMismatch);
+	group("Conflicting pregaps", warnings.conflictingPregaps);
+	if (text.str().empty()) return {};
+	return "Subchannel anomalies" + text.str() + "\n       Consider a disc quality scan.\n";
+}
+
 // A prescan runs before a copy has a destination or any sector read log.
 // Keep each completed scan so results from different runs can be compared.
 static std::filesystem::path SavePregapLog(const DiscInfo& disc, wchar_t driveLetter,
@@ -1744,6 +1837,7 @@ static std::filesystem::path SavePregapLog(const DiscInfo& disc, wchar_t driveLe
 
 bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	disc.pregapDiagnostics.clear();
+	disc.subchannelWarnings.reset();
 	if (!ReadFullTOC(disc) || g_interrupt.IsInterrupted()) return false;
 
 	if (skipPregapScan) {
@@ -1764,7 +1858,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	std::ostringstream details;
 	int recoveredCount = 0, unknownCount = 0, audioWarnings = 0;
 	int unverifiedCount = 0, conflictingCount = 0, reconstructedCount = 0, qConfirmedCount = 0;
-	int crcRecoveredCount = 0;
+	SubchannelWarnings warnings;
 	const char* firstStatus = "TOC";
 	m_drive.SetSpeed(4);
 
@@ -1982,7 +2076,14 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				switch (result) {
 				case FirstTrackScan::Result::Direct: firstStatus = "Q-confirmed"; ++qConfirmedCount; break;
 				case FirstTrackScan::Result::Timing: firstStatus = "reconstructed"; ++reconstructedCount; break;
-				case FirstTrackScan::Result::Repaired: firstStatus = "CRC-recovered"; ++crcRecoveredCount; break;
+				case FirstTrackScan::Result::TocMismatch:
+					warnings.tocQMismatch.push_back(t.trackNumber);
+					details << "    Retaining TOC start at LBA " << t.startLBA << ".\n";
+					break;
+				case FirstTrackScan::Result::Repaired:
+					firstStatus = "CRC-recovered";
+					warnings.crcRepair.push_back(t.trackNumber);
+					break;
 				default:
 					details << "    Retaining TOC start at LBA " << t.startLBA << " ("
 						<< (scan.exhausted ? scan.reason : "insufficient independent evidence") << ").\n";
@@ -2022,6 +2123,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		DWORD firstIndex0 = trackStart;
 		bool foundAny = false;
 		bool shortGapConfirmed = false;
+		DWORD missingPosition = MAXDWORD;
 		bool previousAtLastFrame = false;
 		bool fineBoundaryConfirmed = false;
 		int consecutiveIndex0 = 0;
@@ -2084,6 +2186,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 
 			// Reset failure tally — see Track 1 note above.
 			previousAtLastFrame = false;
+			missingPosition = MAXDWORD;
 			fineBoundaryConfirmed = false;
 			bool previousProgram = false;
 			totalFails = 0;
@@ -2093,6 +2196,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				int qTrack = 0, qIndex = -1;
 				bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
 				if (!readOk) {
+					if (lba == trackStart - 1) missingPosition = lba;
 					previousProgram = false;
 					if (consecutiveIndex0 < 3) { foundAny = false; consecutiveIndex0 = 0; }
 					totalFails++;
@@ -2124,7 +2228,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				}
 			}
 			shortGapConfirmed = !trackSkipped && ConfirmShortPregap(m_drive, firstIndex0,
-				consecutiveIndex0, trackStart, targetTrack, disc.tracks[i - 1].trackNumber, trackClock);
+				consecutiveIndex0, trackStart, targetTrack, disc.tracks[i - 1].trackNumber, trackClock, missingPosition);
 			if (trackSkipped || (foundAny && consecutiveIndex0 >= 3) || shortGapConfirmed || !coarseFound) break;
 			// A rejected coarse hit must not hide a later real pregap.
 			coarseFound = false;
@@ -2178,7 +2282,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			else details << " could not establish a boundary or a zero gap";
 			details << ".\n";
 			const auto result = RecoverPregap(m_drive, disc, prior, disc.tracks[i],
-				verify ? std::optional<DWORD>(original) : std::nullopt, details);
+				verify ? std::optional<DWORD>(original) : std::nullopt, details, warnings,
+				trackSkipped ? MAXDWORD : missingPosition);
 			if (g_interrupt.IsInterrupted()) break;
 			if (result.boundary) {
 				const auto& q = *result.boundary;
@@ -2189,9 +2294,11 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				reconstructed = result.reconstructed;
 				crcRecovered = result.crcRecovered;
 				qConfirmed = reconstructed && (verify || (q.edge >= trackStart && q.index01 > q.edge));
-				if (q.index01 != trackStart)
+				if (q.index01 != trackStart) {
+					warnings.tocQMismatch.push_back(targetTrack);
 					details << "    Q INDEX 00 LBA " << q.edge << ", Q INDEX 01 LBA " << q.index01
 						<< " (" << q.index01 - q.edge << " frames). TOC start remains " << trackStart << ".\n";
+				}
 				if (verify && original != pregapStart)
 					details << "    Corrected initial estimate from " << trackStart - original
 						<< " to " << trackStart - pregapStart << " frames.\n";
@@ -2230,7 +2337,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		const auto& indexes = disc.tracks[i].qIndexes;
 		const DWORD frames = (qConfirmed || crcRecovered) ?
 			indexes->index01LBA - indexes->index00LBA : trackStart - pregapStart;
-		if (crcRecovered) ++crcRecoveredCount;
+		if (crcRecovered) warnings.crcRepair.push_back(targetTrack);
 		else if (qConfirmed) ++qConfirmedCount;
 		else if (reconstructed) ++reconstructedCount;
 		else if (needsRecovery && frames) ++recoveredCount;
@@ -2254,13 +2361,19 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		if (recoveredCount) summary << " | " << recoveredCount << " recovered";
 		if (reconstructedCount) summary << " | " << reconstructedCount << " reconstructed";
 		if (qConfirmedCount) summary << " | " << qConfirmedCount << " Q-confirmed";
-		if (crcRecoveredCount) summary << " | " << crcRecoveredCount << " CRC-recovered";
+		if (!warnings.crcRepair.empty()) summary << " | " << warnings.crcRepair.size() << " CRC-recovered";
 		if (unverifiedCount) summary << " | " << unverifiedCount << " unverified";
 		if (conflictingCount) summary << " | " << conflictingCount << " conflicting";
 		if (unknownCount) summary << " | " << unknownCount << " unknown";
 		if ((unknownCount || conflictingCount) && !audioWarnings) summary << " (sampled audio OK)";
 		std::cout << '\n' << summary.str() << std::endl;
 		if (!disc.pregapDiagnostics.empty() && (!disc.tocRepaired || disc.tocLBAsRecovered)) {
+			disc.subchannelWarnings = std::move(warnings);
+			const auto notice = SubchannelWarningText(*disc.subchannelWarnings);
+			if (!notice.empty()) {
+				Console::Warning(notice.c_str());
+				disc.pregapDiagnostics += "[WARN] " + notice;
+			}
 			const auto path = SavePregapLog(disc, m_drive.GetDriveLetter(), summary.str());
 			if (path.empty()) std::cout << "Warning: Could not save the pregap log.\n";
 			else std::wcout << L"Pregap log: " << path.native() << std::endl;
