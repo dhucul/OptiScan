@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "GuiWorker.h"
+#include "Recording.h"
 #include "InterruptHandler.h"
 
 #include <atomic>
@@ -46,7 +47,7 @@ namespace GuiWorker {
                     g_outcome = 1;
                     std::cerr << "\nOperation failed with an unexpected exception.\n";
                 }
-                const int outcome = InterruptHandler::Instance().IsInterrupted() ? 2 : g_outcome;
+                const int outcome = CompletionOutcome(g_outcome, InterruptHandler::Instance().IsInterrupted());
                 g_done.store(true);
                 g_running.store(false);
                 // Completion callbacks post only; the generation travels with the

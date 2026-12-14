@@ -6,6 +6,7 @@
 #include "OptiScanUi.h"
 #include "OptiScanWorkflowHost.h"
 #include "BatchPrescan.h"
+#include "Recording.h"
 
 #include "AccessibleAnnounce.h"
 #include "Drive.h"
@@ -840,7 +841,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                                                g_audioDrive, g_hasTOC,
                                                                batchOpId);
                                         AppendBatchBoundary(i + 1, choices.size(), choice,
-                                            (g_interrupt.IsInterrupted() || stepStatus == 2) ? L"CANCELLED"
+                                            CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2 ? L"CANCELLED"
                                                 : (stepStatus == 0 ? L"COMPLETED" : stepStatus == 3 ? L"RECORDED WITH DIFFERENCES" :
                                                    stepStatus == 4 ? L"RECORDED, VERIFICATION INCONCLUSIVE" : L"FAILED"));
                                         batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
@@ -852,13 +853,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         stepsRun = i + 1;
                                         if (stepStatus != 0) {
                                             stopStatus = stepStatus;
-                                            batchEnd = (g_interrupt.IsInterrupted() || stepStatus == 2)
+                                            batchEnd = CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2
                                                 ? BatchEnd::Cancelled
                                                 : BatchEnd::StepFailed;
                                             break;
                                         }
                                     }
-                                    if (g_interrupt.IsInterrupted()) batchEnd = BatchEnd::Cancelled;
+                                    if (g_interrupt.IsInterrupted() && !HasRecordedDisc(stopStatus)) batchEnd = BatchEnd::Cancelled;
                                     GuiWorker::SetOutcome(batchEnd == BatchEnd::Completed ? 0 :
                                         (batchEnd == BatchEnd::Cancelled ? 2 : stopStatus));
                                     Console::Info("\n");

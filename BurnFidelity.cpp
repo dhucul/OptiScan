@@ -385,6 +385,9 @@ bool Image::Normalize(const std::function<bool()>& stopped) {
         SubchannelFillCRC(q.data());
         if (q != original) Overlay(raw, q);
     }
+    // Only interior codes can identify an owner. Check all assignments for
+    // conflicts before moving anything, without changing that evidence.
+    auto assignedCodes = trackCodes;
     for (auto& item : move) {
         if (stopped()) return false;
         if (!item.boundaryIsrc.empty()) {
@@ -407,12 +410,16 @@ bool Image::Normalize(const std::function<bool()>& stopped) {
                     return false;
                 }
             }
-            const auto& ids = trackCodes[item.owner];
+            auto& ids = assignedCodes[item.owner];
             if (!ids.empty() && (ids.size() != 1 || !ids.contains(code))) {
                 reason = "conflicting ISRC at LBA " + std::to_string(item.at);
                 return false;
             }
+            ids.insert(code);
         }
+    }
+    for (auto& item : move) {
+        if (stopped()) return false;
         // Any stable program index can carry metadata. Leave three intact
         // positions on each side of every packet and track/index transition.
         const DWORD first = tracks[item.owner].toc + 4, limit = end(item.owner);
@@ -498,7 +505,7 @@ PW Image::Subcode(DWORD sector) const {
     return raw;
 }
 
-bool SameTOC(const Image& image, const BYTE* data, size_t length) {
+bool SameTOC(const Image& image, const BYTE* data, size_t length, bool rawWritten) {
     const size_t need = 4 + 8 * (image.tracks.size() + 1);
     if (image.tracks.empty() || length < need || size_t(data[0] * 256 + data[1] + 2) != need ||
         data[2] != image.tracks.front().number || data[3] != image.tracks.back().number) return false;
@@ -506,13 +513,17 @@ bool SameTOC(const Image& image, const BYTE* data, size_t length) {
         const auto* desc = data + 4 + 8 * i;
         const bool last = i == image.tracks.size();
         const DWORD start = (DWORD(desc[4]) << 24) | (DWORD(desc[5]) << 16) | (DWORD(desc[6]) << 8) | desc[7];
+        // Only a submitted raw image supplies a known lead-in control nibble.
+        if (!last && rawWritten && image.ready && (desc[1] & 15) != image.tracks[i].control)
+            return false;
         if (desc[2] != (last ? 0xaa : image.tracks[i].number) ||
             (!last && (desc[1] & 4)) || start != (last ? image.sectors : image.tracks[i].toc)) return false;
     }
     return true;
 }
 
-Outcome Compare(const Track& t, const Lookup& read) {
+Outcome Compare(const Track& t, const Lookup& read, int previousTrack) {
+    if (previousTrack < 0) previousTrack = t.number - 1;
     if (!t.knownStart) return {Match::Unknown, Match::Unknown};
     const auto one = read(t.index01);
     const auto last = t.index01 ? read(t.index01 - 1) : std::nullopt;
@@ -532,10 +543,13 @@ Outcome Compare(const Track& t, const Lookup& read) {
             const auto a = read(t.index01 - 3), b = read(t.index01 - 2);
             endConfirmed = a && b && a->IsPosition() && b->IsPosition() &&
                 a->track == t.number && b->track == t.number &&
-                !a->index && !b->index && a->relative == 3 && b->relative == 2;
+                !a->index && !b->index && (a->relative == 3 || a->relative == 2) &&
+                b->relative == a->relative - 1 && zero && zero->IsPosition() &&
+                zero->relative == int(t.index01 - t.edge) - (3 - a->relative);
         }
     }
-    if ((before && before->IsPosition() && before->track == t.number) ||
+    if ((before && before->IsPosition() && (before->track == t.number ||
+            (previousTrack > 0 && (before->track != previousTrack || before->index < 1)))) ||
         (zero && zero->IsPosition() && (zero->track != t.number || zero->index != int(t.edge == t.index01))) ||
         (last && last->IsPosition() && t.edge < t.index01 && (last->track != t.number || last->index != 0)))
         return {Match::Different, index};
@@ -625,7 +639,8 @@ Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read
             if (actual->evidence != QEvidence::MatchingMetadata) return Match::Different;
             continue;
         }
-        if (!actual->IsPosition() || actual->track != BcdToBin(expected[1]) ||
+        if (!actual->IsPosition() || actual->control != (expected[0] >> 4) ||
+            actual->track != BcdToBin(expected[1]) ||
             actual->index != BcdToBin(expected[2]) || actual->relative != Frames(expected.data() + 3))
             return Match::Different;
     }
@@ -655,31 +670,48 @@ bool Render(const Image& image, ULONGLONG offset, BYTE* dest, DWORD bytes, const
 
 // Find a unique alignment on two separate audio windows. Silence, periodic
 // signals and disagreeing windows must never select an arbitrary offset.
-static std::optional<int> Alignment(DWORD sectors, const Read& source, const Read& disc) {
+static std::optional<int> Alignment(DWORD sectors, const Read& source, const Read& disc,
+    bool& uncertain) {
     if (sectors < 20) return 0;
     constexpr int width = AUDIO_SECTOR_SIZE;
     std::vector<BYTE> observed(13 * width), expected(width);
     std::optional<int> found;
-    for (DWORD attempt = 1; attempt <= 6; ++attempt) {
-        const DWORD at = 6 + (sectors - 13) * attempt / 7;
+    bool ambiguous = false;
+    // Sparse programs can put every evenly spaced probe in silence. Try a
+    // bounded set near both ends too. Never count the same sector twice.
+    std::vector<DWORD> probes;
+    for (DWORD attempt = 1; attempt <= 6; ++attempt)
+        probes.push_back(6 + (sectors - 13) * attempt / 7);
+    for (DWORD distance : {6ul, 22ul, 46ul, 81ul}) {
+        if (distance + 6 >= sectors) break;
+        probes.push_back(distance);
+        probes.push_back(sectors - 1 - distance);
+    }
+    std::set<DWORD> sampled;
+    for (const DWORD at : probes) {
+        if (!sampled.insert(at).second) continue;
         if (!source(at, 1, expected.data()) || !disc(at - 6, 13, observed.data())) return {};
         std::optional<int> shift;
         for (int n = -3000; n <= 3000; ++n) {
             if (memcmp(expected.data(), observed.data() + 6 * width + 4 * n, width)) continue;
-            if (shift) { shift.reset(); break; }
+            if (shift) { ambiguous = true; shift.reset(); break; }
             shift = n;
         }
         if (!shift) continue;
         if (found) return *found == *shift ? found : std::nullopt;
         found = shift;
     }
+    // Still compare every byte at zero. A mismatch alone cannot establish
+    // corruption when the offset is ambiguous or has only one vote.
+    uncertain = ambiguous || found.has_value();
     return 0;
 }
 
 Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
     const ObserveAudio& observe, const RetryAudio& retry) {
     if (!sectors || sectors > 449849) return {};
-    const auto shift = Alignment(sectors, source, disc);
+    bool uncertain = false;
+    const auto shift = Alignment(sectors, source, disc, uncertain);
     // The BIN comparison needs a common alignment. AccurateRip needs only
     // the actual disc, in order, even when probes disagree or the BIN fails.
     bool comparing = shift.has_value();
@@ -718,8 +750,13 @@ Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
                     // Keep the first difference, but still recover later transient
                     // reads before handing the sequential disc PCM to AccurateRip.
                     if (result.match != Match::Different && (!confirmed || memcmp(a, b, to - from))) {
-                        result.match = Match::Different;
-                        result.firstDifference = confirmed ? difference() : initial;
+                        if (uncertain) {
+                            result.alignmentUncertain = true;
+                            comparing = false;
+                        } else {
+                            result.match = Match::Different;
+                            result.firstDifference = confirmed ? difference() : initial;
+                        }
                     }
                     if (result.match == Match::Different && !retriesLeft) comparing = false;
                 }

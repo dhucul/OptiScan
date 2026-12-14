@@ -18,4 +18,13 @@ constexpr int RecordingOutcome(Recording result) {
     }
 }
 
+// A cancelled verification cannot undo recording. Ordinary jobs still cancel.
+constexpr bool HasRecordedDisc(int outcome) {
+    return outcome == RecordingOutcome(Recording::Differences) ||
+           outcome == RecordingOutcome(Recording::Inconclusive);
+}
+constexpr int CompletionOutcome(int outcome, bool interrupted) {
+    return interrupted && !HasRecordedDisc(outcome) ? 2 : outcome;
+}
+
 void ReportRecording(Recording result, int* outcome);

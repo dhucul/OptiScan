@@ -25,6 +25,25 @@ namespace WriteDiscInternal {
             tracks[i-1].endLBA = edge - 1;
         }
     }
+    // IMAPI takes one contiguous stream per track. Include the first prefix
+    // in track 1 and append each internal INDEX 00 to the preceding program.
+    // Never bridge a hole left by filtering a data track.
+    inline std::vector<OpticalDrive::TrackWriteInfo> ImapiAudioRanges(
+        const std::vector<OpticalDrive::TrackWriteInfo>& cue, DWORD sectors) {
+        auto streams = cue;
+        if (!sectors || cue.empty() || cue.back().endLBA != sectors - 1) return {};
+        for (size_t i = 0; i < cue.size(); ++i) {
+            const auto& t = cue[i];
+            if (!t.isAudio || t.startLBA > t.endLBA || t.endLBA >= sectors) return {};
+            const DWORD edge = t.hasPregap ? t.pregapLBA : t.startLBA;
+            if (edge > t.startLBA || (i && cue[i-1].endLBA + 1 != edge)) return {};
+            if (i) streams[i-1].endLBA = t.startLBA - 1;
+            else streams[i].startLBA = 0;
+            streams[i].hasPregap = false;
+            streams[i].pregapLBA = streams[i].startLBA;
+        }
+        return streams;
+    }
     std::vector<BYTE> CDTextForRaw(const std::vector<BYTE>& packs);
 
 	// Drive readiness and cache

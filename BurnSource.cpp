@@ -27,7 +27,10 @@ bool Declared(const fs::path& cue, const fs::path& expected, bool& declared) {
     while (std::getline(in, line)) {
         if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.starts_with("FILE ")) break;
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        line.erase(0, first);
+        if (line.starts_with("FILE ") || line.starts_with("FILE\t")) break;
         if (!line.starts_with(prefix)) continue;
         if (declared) return false;
         declared = true;
@@ -90,6 +93,18 @@ bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& pa
 }
 }
 
+bool BurnSource::DeclaresSub(const std::wstring& cue, const std::wstring& sub) {
+    if (sub.empty()) return false;
+    bool declared = false;
+    try {
+        return Declared(cue, sub, declared) && declared;
+    } catch (const winrt::hresult_error&) {
+        return false;
+    } catch (const fs::filesystem_error&) {
+        return false;
+    }
+}
+
 BurnSource::~BurnSource() {
     for (auto handle : files) if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 }
@@ -111,8 +126,8 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
         if (!lock(0, cue)) return reject("cannot check the CUE");
         bool declared = false;
         if (!Declared(cue, expected, declared)) return reject("invalid SUB declaration");
-        if (!declared && sub.empty()) return State::CueOnly;
-        if (!declared) return reject("CUE does not reference this SUB");
+        // An unreferenced file beside a new CUE is not part of this recording.
+        if (!declared) return State::CueOnly;
         std::error_code ec;
         if (sub.empty() || !lock(1, sub) || !fs::equivalent(sub, expected, ec) || ec)
             return reject("declared SUB missing or mismatched");

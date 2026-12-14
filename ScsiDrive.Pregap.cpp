@@ -79,7 +79,7 @@ std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(
 		if (bcd(q[3]) && bcd(q[4]) && bcd(q[5]) && q[4] < 0x60 && q[5] < 0x75)
 			relative = BcdToBin(q[3]) * 4500 + BcdToBin(q[4]) * 75 + BcdToBin(q[5]);
 		positions.push_back({lba, BcdToBin(q[1]), BcdToBin(q[2]),
-			static_cast<int>(requested) - static_cast<int>(lba), relative, checked});
+			static_cast<int>(requested) - static_cast<int>(lba), relative, checked, static_cast<BYTE>(q[0] >> 4)});
 	}
 	return positions;
 }

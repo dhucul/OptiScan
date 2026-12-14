@@ -241,6 +241,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		return true;
 	};
 
+	DWORD programCapacity = 0;
 	auto verifyCapacity = [&]() -> bool {
 		if (!WriteDiscInternal::WaitForDriveReady(m_drive, 15)) {
 			Console::Error("Drive did not become ready for capacity validation\n");
@@ -278,6 +279,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		// Free Blocks is the writable program-area capacity beginning at LBA 0.
 		// The pregap occupies negative LBAs and the recorder reserves/generates
 		// the lead-out, so neither is charged against this program-area count.
+		programCapacity = freeBlocks;
 		if (totalSectors > freeBlocks) {
 			Console::Error("Image too large for disc (need ");
 			std::cout << totalSectors << " program sectors, disc has "
@@ -519,10 +521,20 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
     }
 	if (!layoutAccepted) {
 		Console::Warning("Drive rejected every raw-SCSI disc layout\n");
+        const auto streams = WriteDiscInternal::ImapiAudioRanges(cueTracks, totalSectors);
+        if (streams.empty()) {
+            Console::Error("Cannot safely divide the audio image into contiguous IMAPI tracks.\n");
+            return Recording::Failed;
+        }
+        if (totalSectors + 150ull * (streams.size() - 1) > programCapacity) {
+            Console::Error("Insufficient capacity for all audio and the Windows inter-track pauses.\n");
+            return Recording::Failed;
+        }
 		std::string fallbackWarning =
 			"The drive rejected exact raw-SCSI writing.\n\n"
-			"The Windows IMAPI fallback is NOT a 1:1 copy: it normalizes "
-			"inter-track pregaps and may fall back to Track-At-Once.";
+			"Windows IMAPI keeps the first prefix in track 1 and appends each "
+            "pregap to the preceding track. It can add two seconds of silence between "
+            "tracks, change track starts and use Track-At-Once.";
 		const bool hasMetadata =
 			WriteDiscInternal::HasCDTextContent(discTitle, discPerformer, tracks) ||
 			!discMCN.empty() ||
@@ -539,7 +551,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 			return Recording::Failed;
 		}
 		Console::Warning("User accepted a non-exact IMAPI2 fallback write\n");
-		return WriteDiscIMAPI(binFile, cueTracks, totalSectors, speed) ? completed(WriteMethod::ImapiFallback) : Recording::Failed;
+		return WriteDiscIMAPI(binFile, streams, totalSectors, speed) ? completed(WriteMethod::ImapiFallback) : Recording::Failed;
 	}
 
 	// ── Write CD-Text into the lead-in (host method), the first phase of the

@@ -101,7 +101,7 @@ bool OpticalDrive::VerifyWrittenDisc(const std::vector<TrackWriteInfo>& tracks) 
 namespace {
 using namespace BurnFidelity;
 
-Match CheckLayout(ScsiDrive& drive, const Image& image) {
+Match CheckLayout(ScsiDrive& drive, const Image& image, bool rawWritten) {
     // Formatted TOC, binary LBA addresses. Do not repair or rescan this TOC.
     BYTE toc[804]{};
     BYTE cdb[10] = {0x43, 0, 0, 0, 0, 0, 0, BYTE(sizeof(toc) >> 8), BYTE(sizeof(toc)), 0};
@@ -109,7 +109,7 @@ Match CheckLayout(ScsiDrive& drive, const Image& image) {
     if (!drive.SendSCSIWithSense(cdb, sizeof(cdb), toc, sizeof(toc),
         nullptr, nullptr, nullptr, true, 10, &actual) || actual < 4 ||
         actual < DWORD(toc[0] * 256 + toc[1] + 2)) return Match::Unknown;
-    return SameTOC(image, toc, actual) ? Match::Same : Match::Different;
+    return SameTOC(image, toc, actual, rawWritten) ? Match::Same : Match::Different;
 }
 
 class BoundaryReader {
@@ -140,7 +140,8 @@ public:
             else if (point->evidence == QEvidence::MatchingMetadata) output << "matching metadata";
             else {
                 if (point->evidence == QEvidence::UnconfirmedPosition) output << "unconfirmed vote ";
-                output << point->track << ' ' << point->index << ' ' << point->relative;
+                output << point->track << ' ' << point->index << ' ' << point->relative
+                    << " control=" << unsigned(point->control);
             }
             output << '\n';
         }
@@ -206,18 +207,25 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     };
     ReadbackRetries retries(log);
     BoundaryReader reader(drive, image, retries);
+    if (!drive.IsOpen()) {
+        Console::Warning("Disc recorded. Could not reopen the recorder for verification.\n");
+        log << "Recorder reopen failed after recording. Readback unavailable.\n";
+        return finish(Recording::Inconclusive);
+    }
+    Match toc = Match::Unknown;
+    Match audioStatus = Match::Unknown;
+    std::vector<TrackReadback> checks;
     auto incomplete = [&] {
         reader.Log(log);
         log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
-        return finish(Recording::Inconclusive);
+        return finish(IncompleteReadback(image.mode, toc, checks, audioStatus));
     };
     if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return incomplete();
-    Match toc = CheckLayout(drive, image);
+    toc = CheckLayout(drive, image, rawWritten);
     auto label = [](Match match) {
         return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
     };
     log << "Recorded TOC " << label(toc) << "\nTrack boundaries in LBAs (pregaps in frames)\n";
-    std::vector<TrackReadback> checks;
     auto checkBoundaries = [&](bool recheck) {
         for (size_t i = 0; i < image.tracks.size(); ++i) {
             if (g_interrupt.IsInterrupted()) return false;
@@ -312,6 +320,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
                 progress.Update(first + count, image.sectors);
             return true;
         }, observe, confirm);
+    audioStatus = audio.match;
     progress.Finish(audio.match == Match::Same, -1,
         audio.match == Match::Unknown ? "Audio readback incomplete" :
         audio.match == Match::Different ? "Audio readback found differences" : "Audio readback complete");
@@ -322,7 +331,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     // The sequential audio pass moves the head away from the first set of
     // Q requests. Only revisit missing samples, with the same disc layout.
     if (toc == Match::Same && retries.CanRecheck()) {
-        toc = CheckLayout(drive, image);
+        toc = CheckLayout(drive, image, rawWritten);
         log << "Post-audio Q recheck | TOC " << label(toc) << '\n';
         if (g_interrupt.IsInterrupted()) return incomplete();
         if (toc == Match::Same) {
@@ -374,6 +383,10 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         archival ? capturedTiming.Status() : timing.Status(), audio);
     const auto overall = WithDatabase(local, reference);
     if (overall != local) log << "Local readback: " << Describe(local) << '\n';
+    if (g_interrupt.IsInterrupted() && overall != Recording::Differences) {
+        log << "Verification cancelled after audio readback.\n";
+        return finish(Recording::Inconclusive);
+    }
     return finish(overall);
 }
 

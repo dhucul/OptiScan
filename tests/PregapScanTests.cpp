@@ -995,7 +995,7 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         return display.str().find(std::string("Track  1: 0:32 ( 32 frames) [") + label + "]") != std::string::npos;
     };
     Expect("verified first gap needs one exact anchor and no advanced recovery",
-        run(FirstCase::Off) && anchorReads == 1 && !blocks && status("verified"));
+        run(FirstCase::Off) && anchorReads == 1 && blocks == 1 && status("verified"));
     Expect("matching labels displaced by one frame cannot verify the wrong Track 1 start",
         run(FirstCase::FastShift) && anchorReads == 1 && blocks && status("TOC only") &&
         disc.pregapDiagnostics.find("anchor mismatch at Q LBA 32 displacement=-1") != std::string::npos &&
@@ -1004,7 +1004,7 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         Expect("bad anchor CRC or clock routes to independent verification " + std::to_string(int(faultCase)),
             run(faultCase) && anchorReads == 1 && blocks && status("Q-confirmed"));
     Expect("the zero-gap fast path validates only LBA zero",
-        run(FirstCase::Off,0) && anchorReads == 1 && !blocks &&
+        run(FirstCase::Off,0) && anchorReads == 1 && blocks == 1 &&
         display.str().find("Track  1: 0:00 (  0 frames) [verified]") != std::string::npos);
     Expect("first track recovers after the basic check fails at LBA 31",
         run(FirstCase::Clean) && status("Q-confirmed") && blocks <= 80 &&
@@ -1074,7 +1074,7 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
     for (DWORD first : {0u,1u,2u,75u})
         Expect("bounded verification at Track 1 origin " + std::to_string(first),
             run(FirstCase::Clean,first) && display.str().find("[Q-confirmed]") != std::string::npos);
-    Expect("long first gaps stay outside the short-gap recovery path", run(FirstCase::Clean,76) && !blocks);
+    Expect("long first gaps stay outside the short-gap recovery path", run(FirstCase::Clean,76) && blocks == 2);
     Expect("silent audio disables Track 1 scan history", run(FirstCase::RawOnly) && status("TOC only") &&
         disc.pregapDiagnostics.find(PregapHistory::Prefix) == std::string::npos);
     Expect("one direct mode saves one Track 1 observation", run(FirstCase::RawOnly,32,50) && status("TOC only") &&
@@ -1224,8 +1224,8 @@ int main(int argc, char**) {
     // A normal scan must retain the coarse/fine read budget. In particular,
     // do not replace the scanner with voted reads of every gap sector.
     Expect("only two extra voted reads for the first TOC anchor", singles == 413 && voted == 1044);
-    Expect("only the zero gap needs extra verification on the long-gap fixture",
-        blocks == 4 && slowdowns == 1 && edgeReads == 2);
+    Expect("19 long anchors cost one block each, only the zero gap needs recovery",
+        blocks == 19 + 4 && slowdowns == 1 && edgeReads == 2);
 
     for (DWORD gap : {0u,1u,2u,3u,150u,151u,435u,449u,450u,451u,465u,600u,900u,1500u,2999u}) GapCase(gap);
     GapCase(150, Fault::FalseCoarse);
@@ -1626,7 +1626,25 @@ int main(int argc, char**) {
     }
     Expect("routine short-gap verification does not produce warnings",
         display.str().find("[WARN]") == std::string::npos);
-    Expect("long normal gap stays on fast path", verify(76,76,Recovery::Good) && !slowdowns && !blocks);
+    Expect("long normal gap needs only one anchor block", verify(76,76,Recovery::Good) &&
+        !slowdowns && blocks == 1 && disc.subchannelWarnings &&
+        disc.subchannelWarnings->tocQMismatch.empty());
+    for (int offset : {-10,10}) {
+        Reset({0,3000},{0,DWORD(150+offset)});
+        initialGap=150;
+        startOffset=offset;
+        recovery=Recovery::Good;
+        disc={};
+        Expect("long-gap anchor flags earlier and later Q without moving the TOC",
+            drive.ReadTOC(disc) && disc.subchannelWarnings &&
+            disc.subchannelWarnings->tocQMismatch==std::vector<int>{2} &&
+            disc.tracks[1].startLBA==3000 && disc.tracks[1].pregapLBA==2850 &&
+            disc.tracks[0].endLBA==2849 && blocks==1 && !slowdowns);
+    }
+    Expect("unavailable long anchor is logged without inventing a discrepancy",
+        verify(150,150,Recovery::BadCRC) && disc.subchannelWarnings &&
+        disc.subchannelWarnings->tocQMismatch.empty() &&
+        disc.pregapDiagnostics.find("unchecked")!=std::string::npos);
     for (auto [actual, initial] : {std::pair{10u,7u}, {24u,25u}, {5u,0u}, {0u,3u}}) {
         Expect("correct normal result " + std::to_string(initial) + " to " + std::to_string(actual),
             verify(actual,initial,Recovery::Good) && disc.tracks[1].pregapLBA == 3000 - actual &&

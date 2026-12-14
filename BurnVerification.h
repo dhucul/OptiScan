@@ -26,6 +26,8 @@ struct TrackReadback {
     // Previously observed differences remain definitive after a partial reread.
     void Update(const TrackReadback& next);
 };
+Recording IncompleteReadback(BurnMode mode, Match toc, const std::vector<TrackReadback>& checks,
+    Match audio);
 TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read);
 
 // Retry reads have different request boundaries. They never become additional

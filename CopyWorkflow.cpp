@@ -10,6 +10,7 @@
 #include "PioneerVendor.h"
 #include "Preservation.h"
 #include "ImageSource.h"
+#include "BurnSource.h"
 #include "WorkflowChecks.h"
 #include "WriteFeatureGuard.h"
 #include <windows.h>
@@ -714,7 +715,8 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
     }
     auto companion = std::filesystem::path(binFile).replace_extension(L".sub");
     std::error_code companionError;
-    if (std::filesystem::is_regular_file(companion, companionError)) subFile = companion.wstring();
+    if (std::filesystem::is_regular_file(companion, companionError) &&
+        BurnSource::DeclaresSub(cueFile, companion.wstring())) subFile = companion.wstring();
     std::vector<OpticalDrive::TrackWriteInfo> validatedTracks;
     DWORD validatedSectors = 0;
     std::string title, performer, mcn;

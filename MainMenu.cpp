@@ -1,4 +1,5 @@
 #include "MainMenu.h"
+#include "Recording.h"
 #include "AccurateRip.h"
 #include "CopyWorkflow.h"
 #include "Drive.h"
@@ -1282,5 +1283,5 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		dispatchStatus = 1;
 	}
 
-	return g_interrupt.IsInterrupted() ? 2 : dispatchStatus;
+	return CompletionOutcome(dispatchStatus, g_interrupt.IsInterrupted());
 }

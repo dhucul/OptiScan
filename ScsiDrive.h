@@ -167,6 +167,7 @@ public:
 		int track, index, displacement;
 		int relativeFrames = -1; // Invalid relative time does not invalidate the absolute position.
 		bool crcChecked = false;
+		BYTE control = 0;
 	};
 	struct PregapReadStats {
 		unsigned failed = 0, shortReads = 0, badCrc = 0, nonPosition = 0, invalid = 0, stale = 0;

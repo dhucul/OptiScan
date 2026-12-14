@@ -7,6 +7,7 @@
 #include "../NumericInput.h"
 #include "../OpticalDrive.h"
 #include "../GuiWorker.h"
+#include "../Recording.h"
 #include "../InterruptHandler.h"
 #include <atomic>
 #include <fstream>
@@ -251,6 +252,27 @@ int RunAuditRegressionTests() {
         std::wstring image; std::string error;
         Check(ResolveCueImage((temp / L"album.cue").wstring(), image, error) &&
             std::filesystem::equivalent(image, temp / L"album.bin"), "CUE FILE reference selects its own image in an ambiguous folder");
+        const auto nested = temp / L"Disc" / L"Audio.bin";
+        std::filesystem::create_directory(nested.parent_path());
+        Put(nested, "intended");
+        Put(temp / L"nested.cue", "FILE \"Disc\\Audio.bin\" BINARY\n");
+        const auto resolves = [&](const auto& target) {
+            return ResolveCueImage((temp / L"nested.cue").wstring(), image, error) &&
+                std::filesystem::equivalent(image, target);
+        };
+        Check(resolves(nested), "Quoted CUE preserves a Windows path separator");
+        Put(temp / L"DiscAudio.bin", "wrong");
+        Check(resolves(nested), "Adjacent file with a flattened name cannot replace the intended BIN");
+        const auto unicode = temp / L"Disc" / L"Audio \u03a9.bin";
+        Put(unicode, "unicode");
+        for (auto path : {unicode, unicode.lexically_relative(temp)}) {
+            const auto u8 = path.u8string();
+            std::string name(u8.begin(),u8.end());
+            Put(temp / L"nested.cue", "FILE \"" + name + "\" BINARY\n");
+            Check(resolves(unicode), "Absolute and relative UTF-8 image names support spaces");
+        }
+        Put(temp / L"nested.cue", "FILE \"Disc/Audio.bin\" BINARY\n");
+        Check(resolves(nested), "Forward slash CUE path still resolves");
         Put(temp / L"bad.cue", "FILE \"album.bin\" BINARY\nFILE \"unrelated.bin\" BINARY\n");
         Check(!ResolveCueImage((temp / L"bad.cue").wstring(), image, error), "Image writer rejects multi-file CUE input");
         Put(temp / L"bad.cue", "FILE \"absent.bin\" BINARY\n");
@@ -343,6 +365,15 @@ int RunAuditRegressionTests() {
         GuiWorker::RequestCancel();
         Check(GuiWorker::WaitAndJoin(5000) && outcome == 2 && notified > previous,
             "Cancellation overrides a normal return and preserves generation ordering");
+        for (auto recorded : {Recording::Differences, Recording::Inconclusive}) {
+            const int expected = RecordingOutcome(recorded);
+            Check(GuiWorker::RunAsync([expected] {
+                GuiWorker::RequestCancel();
+                GuiWorker::SetOutcome(CompletionOutcome(expected, true));
+            }, [&](uint64_t, int status) { outcome = status; }) &&
+                GuiWorker::WaitAndJoin(5000) && outcome == expected && HasRecordedDisc(outcome),
+                "Interrupt during readback preserves recorded status through worker completion");
+        }
         g_interrupt.SetInterrupted(false);
     }
     std::filesystem::remove_all(temp);

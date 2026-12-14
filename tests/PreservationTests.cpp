@@ -2,6 +2,7 @@
 #include "../AccurateRip.h"
 #include "../ImageSource.h"
 #include "../BurnSource.h"
+#include "../BurnFidelity.h"
 #include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
@@ -943,7 +944,8 @@ int main() {
 			};
 			Check(checkSource() == Association::Associated && reason.empty(),
 				"Legacy explicit SUB declaration works when no manifest exists");
-			Check(BurnSource{}.Check(bin, cue, L"", reason) == Association::Rejected,
+			Check(BurnSource::DeclaresSub(cue, sub) &&
+                BurnSource{}.Check(bin, cue, L"", reason) == Association::Rejected,
 				"Missing declared SUB cannot be reported as a clean CUE-only image");
 			PreservationManifestContext capture;
 			capture.workflow = "Full-disc copy";
@@ -980,7 +982,17 @@ int main() {
 			Check(checkSource() == Association::Rejected, "CUE must name the actual SUB");
 			for (auto& sector : image.rawSectors) sector.resize(AUDIO_SECTOR_SIZE);
 			Check(reader.SaveToFile(image,raw) && std::filesystem::exists(sub) &&
-				checkSource() == Association::Rejected, "Reusing a BIN name without subcode ignores an old SUB");
+				checkSource() == Association::CueOnly, "Reusing a BIN name without subcode ignores an old SUB");
+            {
+                using namespace BurnFidelity;
+                Image reference;
+                const auto matched = Match::Same;
+                Check(!BurnSource::DeclaresSub(cue, sub) &&
+                    BurnSource{}.Check(bin, cue, sub, reference.reason) == Association::CueOnly &&
+                    ReadbackResult(reference, false, matched, matched, matched, matched,
+                        Audio{matched}) == Recording::Verified,
+                    "Stale SUB neither offers archival mode nor downgrades complete playback readback");
+            }
 			Check(BurnSource{}.Check(bin, cue, L"", reason) == Association::CueOnly && reason.empty(),
 				"A regular CUE-only image still uses SAO");
 			image.includeSubchannel = true;

@@ -57,6 +57,12 @@ Q Extract(const PW& raw);
 void Overlay(PW& raw, const Q& q);
 bool Valid(const Q& q);
 enum class Result { Unavailable, Written, Failed };
+// A disconnected recorder prevents verification or fallback, but it cannot
+// change a completed WriteMedia + ReleaseMedia into a failed submission.
+constexpr Result AfterRecorderReopen(Result submitted, bool reopened, bool interrupted) {
+    if (submitted == Result::Written) return submitted;
+    return reopened && !interrupted ? submitted : Result::Failed;
+}
 struct Capability {
     bool recorder = false, media = false, raw96 = false, confirmed = false;
     bool CanPrepare(bool simulation, bool imageReady) const {
@@ -79,16 +85,17 @@ enum class QEvidence { Position, UnconfirmedPosition, MatchingMetadata, Metadata
 struct Point {
     int track, index, relative;
     QEvidence evidence = QEvidence::Position;
+    BYTE control = 0;
     static Point Marker(QEvidence kind) { return {0, 0, -1, kind}; }
     bool IsPosition() const { return evidence == QEvidence::Position; }
     bool operator==(const Point&) const = default;
 };
 using Lookup = std::function<std::optional<Point>(DWORD)>;
 struct Outcome { Match gap, index; };
-Outcome Compare(const Track& track, const Lookup& read);
+Outcome Compare(const Track& track, const Lookup& read, int previousTrack = -1);
 Match CheckTiming(const Track& track, DWORD end, const Lookup& read);
 Match CheckCapturedTiming(const Image& image, const Track& track, const Lookup& read);
-bool SameTOC(const Image& image, const BYTE* data, size_t length);
+bool SameTOC(const Image& image, const BYTE* data, size_t length, bool rawWritten = true);
 
 // Audio is compared in stereo sample frames. A constant drive offset is
 // reported, and the unobservable edge is never counted as a byte match.
@@ -96,6 +103,7 @@ struct Audio {
     Match match = Match::Unknown;
     int shift = 0;
     DWORD firstDifference = MAXDWORD;
+    bool alignmentUncertain = false;
 };
 inline Recording Verdict(Match toc, Match gaps, Match indexes, const Audio& audio,
     bool completeSource, Match timing = Match::Same) {

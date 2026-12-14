@@ -2,7 +2,6 @@
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <sstream>
 #include <string>
 
@@ -29,7 +28,14 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
         std::string command, name, kind;
         row >> command;
         if (command != "FILE") continue;
-        if (++files != 1 || !(row >> std::quoted(name) >> kind) || kind != "BINARY" || name.empty()) {
+        // CUE filenames use literal Windows separators, including inside quotes.
+        row >> std::ws;
+        if (row.peek() == '"') {
+            row.get();
+            std::getline(row, name, '"');
+        } else row >> name;
+        if (++files != 1 || !(row >> kind) || kind != "BINARY" ||
+            name.empty() || name.find('\0') != std::string::npos) {
             error = "Select a single-image BINARY CUE; use Write from CUE for audio-file layouts.";
             return false;
         }

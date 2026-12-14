@@ -85,12 +85,23 @@ bool AlignForDirectCheck(DiscInfo& disc, int shift) {
 }
 }
 
+Recording IncompleteReadback(BurnMode mode, Match toc, const std::vector<TrackReadback>& checks,
+    Match audio) {
+    if (toc == Match::Different || audio == Match::Different) return Recording::Differences;
+    for (const auto& check : checks) {
+        const auto timing = mode == BurnMode::Archival ? check.captured : check.timing;
+        if (check.gap == Match::Different || check.index == Match::Different || timing == Match::Different)
+            return Recording::Differences;
+    }
+    return Recording::Inconclusive;
+}
+
 TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read) {
     const auto& track = image.tracks[i];
     const auto target = image.Expected(track);
     const auto end = i + 1 < image.tracks.size()
         ? image.Expected(image.tracks[i+1]).cueEdge : image.sectors;
-    const auto outcome = Compare(target, read);
+    const auto outcome = Compare(target, read, i ? image.tracks[i-1].number : 0);
     const auto timing = toc == Match::Same ? CheckTiming(target, end, read) : Match::Unknown;
     const auto captured = image.mode == BurnMode::Archival
         ? CheckCapturedTiming(image, track, read) : Match::Unknown;
@@ -174,7 +185,7 @@ std::optional<Point> ReadbackRetries::Probe(const Image& image, DWORD at, const 
             }
             for (const auto& p : positions) {
                 if (p.lba != at || !p.crcChecked || p.relativeFrames < 0) continue;
-                const Point position{p.track, p.index, p.relativeFrames};
+                const Point position{p.track, p.index, p.relativeFrames, QEvidence::Position, p.control};
                 if (found && *found != position) return conflict;
                 found = position;
             }
@@ -381,7 +392,8 @@ std::string Describe(const Audio& audio) {
     if (audio.match == Match::Different) {
         text << "Audio different";
         if (audio.firstDifference != MAXDWORD) text << " at source LBA " << audio.firstDifference;
-    } else if (audio.match == Match::Unknown) text << "Audio incomplete";
+    } else if (audio.alignmentUncertain) text << "Audio inconclusive (alignment uncertain)";
+    else if (audio.match == Match::Unknown) text << "Audio incomplete";
     else text << (audio.shift ? "Audio verified with offset" : "Audio match");
     if (audio.shift) {
         text << " (" << std::showpos << audio.shift << std::noshowpos

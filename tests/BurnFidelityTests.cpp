@@ -94,7 +94,8 @@ std::optional<Point> ReadPosition(const Image& image, DWORD at) {
     if (!Valid(q)) return {};
     if ((q[0] & 15) != 1) return Point::Marker(QEvidence::MatchingMetadata);
     return Point{BcdToBin(q[1]), BcdToBin(q[2]),
-        BcdToBin(q[3])*4500+BcdToBin(q[4])*75+BcdToBin(q[5])};
+        BcdToBin(q[3])*4500+BcdToBin(q[4])*75+BcdToBin(q[5]),
+        QEvidence::Position, BYTE(q[0]>>4)};
 }
 
 bool PlaybackMatches(const Image& played, const Image& archive) {
@@ -199,6 +200,86 @@ int RunBurnFidelityTests() {
         BlankDiscPrompt::Message(L'D',L'D').find(L"Remove the source disc") != std::wstring::npos &&
         BlankDiscPrompt::Message(L'D').find(L"source disc") == std::wstring::npos,
         "blank-disc instructions distinguish selected burner, source drive and disc swap");
+
+    for (DWORD edge : {1000ul,1010ul}) {
+        Image plan;
+        plan.sectors=2200;
+        plan.tracks={{1,0,0},{3,1010,edge}};
+        auto check=[&](std::optional<Point> prior) {
+            return CheckTrackQ(plan,1,same,[&](DWORD at)->std::optional<Point> {
+                if (at==edge-1) return prior;
+                return Point{3,int(at>=1010),std::abs(int(at)-1010)};
+            }).gap;
+        };
+        test(check(Point{1,2,999})==same && check(Point{2,1,999})==diff &&
+            check(Point{1,0,2})==diff && check(Point{3,1,1})==diff && check({})==unknown,
+            "Playback requires a program position on the actual previous track across each boundary");
+    }
+    {
+        auto archive=BoundaryImage();
+        archive.mode=BurnMode::Archival;
+        for (DWORD at=1000;at<archive.sectors;++at) {
+            auto q=Extract(archive.sub[at]);
+            q[0]|=0x10;
+            SubchannelFillCRC(q.data());
+            Overlay(archive.sub[at],q);
+        }
+        BYTE toc[28]={0,26,1,2,0,0x10,1,0,0,0,0,0,0,0x10,2,0,0,0,3,242,0,0x10,0xaa,0,0,0,8,152};
+        test(archive.Analyze(running) && !SameTOC(archive,toc,sizeof(toc)) &&
+            SameTOC(archive,toc,sizeof(toc),false), "Missing planned raw PRE flag changes TOC verdict");
+        toc[13]|=1;
+        auto read=[&](DWORD at){return ReadPosition(archive,at);};
+        test(SameTOC(archive,toc,sizeof(toc)) && CheckTrackQ(archive,1,same,read).captured==same,
+            "Unchanged archival pre-emphasis verifies in the TOC and program area");
+        std::ostringstream details;
+        ReadbackRetries reader(details);
+        auto qAt=[&](DWORD at,BYTE control) {
+            return reader.Position(archive,at,[&](DWORD,DWORD,ReadbackRetries::Mode,
+                ScsiDrive::PregapReadStats&,bool) {
+                return std::vector<ScsiDrive::QPosition>{{at,2,1,0,1,true,control}};
+            });
+        };
+        test(qAt(1011,1)==read(1011) && CheckTrackQ(archive,1,same,[&](DWORD at) {
+            return at==1011 ? qAt(at,0) : read(at);
+        }).captured==diff,"A changed raw position control bit survives the retry reader");
+    }
+    {
+        int submits=0;
+        const auto submission=Submit(true,false,[&]{++submits;return true;});
+        test(AfterRecorderReopen(submission,false,false)==Result::Written &&
+            AfterRecorderReopen(submission,true,true)==Result::Written && submits==1 &&
+            AfterRecorderReopen(Result::Unavailable,false,false)==Result::Failed &&
+            AfterRecorderReopen(Result::Failed,true,false)==Result::Failed,
+            "Completed raw recording survives a failed reopen or late cancellation without fallback");
+        const TrackReadback changed{same,same,diff,same};
+        test(IncompleteReadback(BurnMode::Playback,same,{},unknown)==Recording::Inconclusive &&
+            IncompleteReadback(BurnMode::Playback,diff,{},unknown)==Recording::Differences &&
+            IncompleteReadback(BurnMode::Playback,same,{changed},unknown)==Recording::Differences &&
+            IncompleteReadback(BurnMode::Archival,same,{changed},unknown)==Recording::Inconclusive &&
+            IncompleteReadback(BurnMode::Archival,same,{{same,same,same,diff}},unknown)==Recording::Differences &&
+            IncompleteReadback(BurnMode::Playback,same,{},diff)==Recording::Differences,
+            "Interrupted readback retains known differences against the selected reference");
+    }
+    {
+        std::vector<OpticalDrive::TrackWriteInfo> cue(3);
+        for (auto& track : cue) track.isAudio=true;
+        cue[0].startLBA=32; cue[0].endLBA=999;
+        cue[1].hasPregap=true; cue[1].pregapLBA=1000;
+        cue[1].startLBA=1150; cue[1].endLBA=1999;
+        cue[2].startLBA=2000; cue[2].endLBA=2999;
+        auto ranges=WriteDiscInternal::ImapiAudioRanges(cue,3000);
+        std::vector<DWORD> consumed;
+        for (const auto& range : ranges)
+            for (DWORD at=range.startLBA;at<=range.endLBA;++at) consumed.push_back(at);
+        bool contiguous=consumed.size()==3000;
+        for (size_t i=0;i<consumed.size();++i) contiguous &= consumed[i]==i;
+        test(contiguous && ranges.size()==3 && ranges[0].endLBA==1149 && ranges[1].startLBA==1150 &&
+            !ranges[1].hasPregap && cue.front().startLBA==32 && cue.front().endLBA==999,
+            "Shared DAO and TAO input includes the hidden prefix and all pregap sectors exactly once");
+        cue[0].endLBA=900;
+        test(WriteDiscInternal::ImapiAudioRanges(cue,3000).empty(),
+            "Fallback refuses a discontinuity from a filtered data track");
+    }
 
     auto played = Example();
     test(played.mode == BurnMode::Playback && played.Analyze(running) &&
@@ -369,6 +450,36 @@ int RunBurnFidelityTests() {
 
     const char* codeA="USABC2600001";
     const char* codeB="USABC2600002";
+    for (bool useIsrc : {false,true}) {
+        auto countdown=finalCatalog;
+        for (DWORD at=1000;at<1009;++at) SetRelative(countdown,at,BYTE(1009-at));
+        if (useIsrc) PutIsrc(countdown,1009,codeA);
+        auto read=[&](DWORD at){return ReadPosition(countdown,at);};
+        test(countdown.Analyze(running) && CheckTrackQ(countdown,1,same,read).gap==same &&
+            CheckTrackQ(countdown,1,same,read).captured==same &&
+            Compare(countdown.tracks[1],[&](DWORD at){return at==1007 ? std::nullopt : read(at);}).gap==unknown,
+            "A matching final metadata slot supports a consistent zero-ending countdown");
+        SetRelative(countdown,1008,2);
+        test(CheckTrackQ(countdown,1,same,read).gap==unknown,
+            "Mixed countdown conventions cannot bridge a final metadata slot");
+    }
+    for (bool conflict : {false,true}) {
+        auto adjacent=BoundaryImage();
+        PutIsrc(adjacent,998,codeA);
+        PutIsrc(adjacent,999,conflict ? codeB : codeA);
+        auto captured=adjacent.sub;
+        const bool ready=adjacent.Analyze(running);
+        test(adjacent.playbackPlanned && (conflict ?
+            !ready && adjacent.sub==captured && adjacent.reason.find("conflicting ISRC")!=std::string::npos :
+            ready && Isrcs(adjacent,0,1000)==std::vector<std::string>{codeA,codeA}),
+            "Adjacent boundary identifiers assigned to one owner must agree even without interior codes");
+    }
+    auto straddling=BoundaryImage();
+    PutIsrc(straddling,999,codeA);
+    PutIsrc(straddling,1000,codeA);
+    test(straddling.Analyze(running) && Isrcs(straddling,0,1000)==std::vector<std::string>{codeA} &&
+        Isrcs(straddling,1000,2200)==std::vector<std::string>{codeA},
+        "A boundary assignment cannot vouch for a second identifier across the CUE edge");
     auto boundary=BoundaryImage();
     for (DWORD at : {500ul,900ul}) PutIsrc(boundary,at,codeA);
     for (DWORD at : {1000ul,1110ul,1210ul}) PutIsrc(boundary,at,codeB);
@@ -972,6 +1083,25 @@ int RunBurnFidelityTests() {
             return true;
         };
     };
+    {
+        std::vector<BYTE> sparse(700*AUDIO_SECTOR_SIZE);
+        std::copy_n(source.begin(),60*AUDIO_SECTOR_SIZE,sparse.begin());
+        std::vector<BYTE> shiftedSparse(sparse.size());
+        std::copy(sparse.begin(),sparse.end()-4*667,shiftedSparse.begin()+4*667);
+        const auto aligned=CompareAudio(700,from(sparse),from(shiftedSparse));
+        test(aligned.match==same && aligned.shift==667,
+            "Informative leading audio recovers a constant offset when all six primary probes are silent");
+        std::fill(sparse.begin(),sparse.end(),BYTE{0});
+        test(CompareAudio(700,from(sparse),from(sparse)).match==same,
+            "Exactly matching silence still verifies without choosing an offset");
+        auto periodic=sparse;
+        for (size_t i=0;i<periodic.size();i+=8) periodic[i]=1;
+        auto displaced=periodic;
+        std::rotate(displaced.begin(),displaced.begin()+4,displaced.end());
+        const auto ambiguousAudio=CompareAudio(700,from(periodic),from(displaced));
+        test(ambiguousAudio.match==unknown && Describe(ambiguousAudio).find("alignment")!=std::string::npos,
+            "Ambiguous periodic clocks do not turn an unknown displacement into a difference");
+    }
     for (int delta : {0,667,-612}) {
         disc=source;
         std::rotate(disc.begin(), delta<0?disc.begin()-4*delta:disc.end()-4*delta, disc.end());
