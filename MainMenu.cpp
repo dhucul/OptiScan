@@ -296,9 +296,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			// ── 3. Write disc ───────────────────────────────────────────
 		case 3:
 		{
-			bool completed = false;
-			RunWriteDiscWorkflow(copier, workDir, audioDrive, &completed);
-			if (!completed) dispatchStatus = 1;
+			RunWriteDiscWorkflow(copier, workDir, audioDrive, &dispatchStatus);
 			// The workflow may switch drives or replace/erase the mounted medium.
 			// Never leave a source TOC associated with the resulting burner handle.
 			disc = DiscInfo{};
@@ -309,11 +307,9 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			// ── 4. Write tracks to disc using current disc's pregaps ────
 		case 4:
 		{
-			bool completed = false;
 			bool driveOrMediaChanged = false;
-			RunWriteTracksWorkflow(copier, disc, workDir, audioDrive, &completed,
+			RunWriteTracksWorkflow(copier, disc, workDir, audioDrive, &dispatchStatus,
 				&driveOrMediaChanged);
-			if (!completed) dispatchStatus = 1;
 			if (driveOrMediaChanged) {
 				disc = DiscInfo{};
 				hasTOC = false;
@@ -328,9 +324,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			// ahead of them in the menu.
 		case 33:
 		{
-			bool completed = false;
-			RunWriteFromCueWorkflow(copier, workDir, audioDrive, &completed);
-			if (!completed) dispatchStatus = 1;
+			RunWriteFromCueWorkflow(copier, workDir, audioDrive, &dispatchStatus);
 			// The workflow may switch drives or replace/erase the mounted
 			// medium. Never leave a source TOC associated with the resulting
 			// burner handle.

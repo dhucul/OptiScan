@@ -787,6 +787,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // — including after a cancel or an abort, which read as success.
                                     enum class BatchEnd { Completed, Cancelled, DiscGone, StepFailed };
                                     BatchEnd batchEnd = BatchEnd::Completed;
+                                    int stopStatus = 1;
                                     size_t stepsRun = 0;
                                     BatchPrescan batchPrescan;
 
@@ -840,7 +841,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                                                batchOpId);
                                         AppendBatchBoundary(i + 1, choices.size(), choice,
                                             (g_interrupt.IsInterrupted() || stepStatus == 2) ? L"CANCELLED"
-                                                : (stepStatus == 0 ? L"COMPLETED" : L"FAILED"));
+                                                : (stepStatus == 0 ? L"COMPLETED" : stepStatus == 3 ? L"RECORDED WITH DIFFERENCES" :
+                                                   stepStatus == 4 ? L"RECORDED, VERIFICATION INCONCLUSIVE" : L"FAILED"));
                                         batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
                                             stepStatus == 0 && !g_interrupt.IsInterrupted());
                                         if (batchOpId == 25) {
@@ -849,6 +851,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         }
                                         stepsRun = i + 1;
                                         if (stepStatus != 0) {
+                                            stopStatus = stepStatus;
                                             batchEnd = (g_interrupt.IsInterrupted() || stepStatus == 2)
                                                 ? BatchEnd::Cancelled
                                                 : BatchEnd::StepFailed;
@@ -857,7 +860,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     }
                                     if (g_interrupt.IsInterrupted()) batchEnd = BatchEnd::Cancelled;
                                     GuiWorker::SetOutcome(batchEnd == BatchEnd::Completed ? 0 :
-                                        (batchEnd == BatchEnd::Cancelled ? 2 : 1));
+                                        (batchEnd == BatchEnd::Cancelled ? 2 : stopStatus));
                                     Console::Info("\n");
                                     if (batchEnd == BatchEnd::Completed) {
                                         Console::Success("Batch complete.\n");
@@ -867,6 +870,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                             " steps ran; the rest were skipped.\n";
                                         if (batchEnd == BatchEnd::Cancelled)
                                             Console::Warning(("Batch cancelled — " + msg).c_str());
+                                        else if (stopStatus == 3 || stopStatus == 4)
+                                            Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
                                         else if (batchEnd == BatchEnd::StepFailed)
                                             Console::Error(("Batch stopped after a failed step — " + msg).c_str());
                                         else
@@ -1076,7 +1081,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         SetMenuButtonsEnabled(true);
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
-            (completed.outcome == 2 ? L"Operation cancelled." : L"Operation failed or incomplete. See the output."));
+            completed.outcome == 2 ? L"Operation cancelled." :
+            completed.outcome == 3 ? L"Disc recorded with readback differences." :
+            completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :
+            L"Operation failed or incomplete. See the output.");
         return 0;
     }
     case WM_TIMER:

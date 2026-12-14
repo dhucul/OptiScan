@@ -18,5 +18,5 @@
 // after a cancellation or failure.
 void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& workDir, wchar_t& audioDrive,
-	bool* outCompleted = nullptr,
+	int* outStatus = nullptr,
 	bool* outDriveOrMediaChanged = nullptr);

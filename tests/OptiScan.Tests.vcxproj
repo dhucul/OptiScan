@@ -64,6 +64,9 @@
     <ClCompile Include="PreservationTests.cpp" />
     <ClCompile Include="CueSheetImportTests.cpp" />
     <ClCompile Include="AuditRegressionTests.cpp" />
+    <ClCompile Include="..\BurnSource.cpp" />
+    <ClCompile Include="..\BurnFidelity.cpp" />
+    <ClCompile Include="BurnFidelityTests.cpp" />
     <ClCompile Include="WriteRetryTests.cpp" />
     <ClCompile Include="ScanQualityTests.cpp" />
     <ClCompile Include="DiscRotTests.cpp" />

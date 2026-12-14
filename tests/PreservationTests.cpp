@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "../AccurateRip.h"
 #include "../ImageSource.h"
+#include "../BurnSource.h"
 #include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
@@ -19,6 +20,7 @@
 // Defined in CueSheetImportTests.cpp; returns its own failure count.
 int RunCueSheetImportTests();
 int RunAuditRegressionTests();
+int RunBurnFidelityTests();
 int RunWriteRetryTests();
 int RunScanQualityTests();
 int RunDiscRotTests();
@@ -920,6 +922,71 @@ int main() {
 				raw + L".bin", raw + L".cue", raw + L".sub"},
 			"Raw SUB capture preserves one CUE and three manifest artifacts");
 
+
+		// An output name can be reused for a new capture. Only the matching
+		// CUE and preservation hashes may authorize the optional subcode.
+		{
+			using Association = BurnSource::State;
+			std::string reason;
+			const auto bin = raw + L".bin", cue = raw + L".cue", sub = raw + L".sub";
+			const auto manifest = raw + L".manifest.json";
+			auto checkSource = [&] {
+				BurnSource source;
+				return source.Check(bin, cue, sub, reason);
+			};
+			auto mutate = [](const std::wstring& file) {
+				std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
+				char value{};
+				io.read(&value, 1);
+				io.seekp(0);
+				io.put(char(value ^ 1));
+			};
+			Check(checkSource() == Association::Associated && reason.empty(),
+				"Legacy explicit SUB declaration works when no manifest exists");
+			Check(BurnSource{}.Check(bin, cue, L"", reason) == Association::Rejected,
+				"Missing declared SUB cannot be reported as a clean CUE-only image");
+			PreservationManifestContext capture;
+			capture.workflow = "Full-disc copy";
+			capture.artifacts = CollectPreservationArtifacts(raw, image);
+			Check(WritePreservationManifest(image, capture, manifest) &&
+				checkSource() == Association::Associated, "Matching manifest binds SUB, CUE and BIN");
+			{
+				BurnSource source;
+				const auto association = source.Check(bin, cue, sub, reason);
+				std::fstream edit(sub, std::ios::in | std::ios::out | std::ios::binary);
+				Check(association == Association::Associated && !edit, "Checked SUB stays locked during recording");
+			}
+			for (const auto& file : {bin, cue, sub}) {
+				// Keep filenames, lengths and SUB declarations unchanged.
+				mutate(file);
+				Check(checkSource() == Association::Rejected, "Changed image artifact fails SHA-256 association");
+				mutate(file);
+			}
+			capture.artifacts.pop_back();
+			Check(WritePreservationManifest(image, capture, manifest) &&
+				checkSource() == Association::Rejected, "SUB absent from artifact list prevents raw recording");
+			capture.artifacts.push_back(sub);
+			capture.artifacts.push_back(sub);
+			Check(WritePreservationManifest(image, capture, manifest) &&
+				checkSource() == Association::Rejected, "Duplicate SUB artifact rejected");
+			capture.artifacts.pop_back();
+			image.includeSubchannel = false;
+			Check(WritePreservationManifest(image, capture, manifest) &&
+				checkSource() == Association::Rejected, "Manifest explicitly disables subcode even with matching files");
+			std::ofstream(manifest) << "{";
+			Check(checkSource() == Association::Rejected, "Malformed manifest cannot authorize raw");
+			std::filesystem::remove(manifest);
+			std::ofstream(cue) << "REM Subchannel in unrelated.sub\nFILE \"raw.bin\" BINARY\n";
+			Check(checkSource() == Association::Rejected, "CUE must name the actual SUB");
+			for (auto& sector : image.rawSectors) sector.resize(AUDIO_SECTOR_SIZE);
+			Check(reader.SaveToFile(image,raw) && std::filesystem::exists(sub) &&
+				checkSource() == Association::Rejected, "Reusing a BIN name without subcode ignores an old SUB");
+			Check(BurnSource{}.Check(bin, cue, L"", reason) == Association::CueOnly && reason.empty(),
+				"A regular CUE-only image still uses SAO");
+			image.includeSubchannel = true;
+			for (auto& sector : image.rawSectors) sector.resize(RAW_SECTOR_SIZE, 0x55);
+		}
+
 		// The reported 12-track layout. Exercise the shared CUE writer and the
 		// burn parser without allocating an entire 416 MB audio image.
 		DiscInfo album;
@@ -1151,6 +1218,7 @@ int main() {
 
 	failures += RunCueSheetImportTests();
     failures += RunAuditRegressionTests();
+    failures += RunBurnFidelityTests();
     failures += RunWriteRetryTests();
     failures += RunScanQualityTests();
     failures += RunDiscRotTests();

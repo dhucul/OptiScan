@@ -695,8 +695,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 }
 
 void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
-	wchar_t& audioDrive, bool* outCompleted) {
-	if (outCompleted) *outCompleted = false;
+	wchar_t& audioDrive, int* outStatus) {
+	if (outStatus) *outStatus = 1;
     const std::wstring cueFile = GuiInput::PromptForFile(
         L"Choose the image CUE sheet to write", L"CUE sheets", L"*.cue", workDir);
     if (cueFile.empty()) return;
@@ -720,7 +720,6 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
     if (!copier.LoadWriteSource(binFile, cueFile, subFile, validatedTracks,
         validatedSectors, title, performer, mcn)) return;
     std::wcout << L"Source image: " << binFile << L"\n";
-    Console::Info("SAO preserves the cue layout; the drive generates subchannel.\n");
 
 	// ── Burner drive selection ──────────────────────────────────────
 	// The drive opened at startup is the audio-source drive — likely not the
@@ -880,7 +879,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 			if (!eraseOk) { Console::Info("Cancelled\n"); return; }
 			int speed = copier.SelectWriteSpeed();
 			const bool erased = copier.BlankRewritableDisk(speed, eraseType == 1);
-			if (outCompleted) *outCompleted = erased;
+			if (outStatus) *outStatus = erased ? 0 : 1;
 			return;
 		}
 
@@ -944,18 +943,6 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		}
 	}
 
-	// Perform the write. WriteDisc selects compatible SAO for plain audio and
-	// drive-generated subchannel while retaining the existing CD-Text delivery.
-	bool writeOk = copier.WriteDisc(binFile, cueFile, subFile, speed, useCal,
-		wasBlanked, false, plxTestWrite);
-
-	if (writeOk) {
-		if (outCompleted) *outCompleted = true;
-		Console::Success((plxTestWrite || WorkflowChecks::SimulationRequested())
-			? "Test write completed successfully (no data burned)\n"
-			: "Disc write completed successfully\n");
-	}
-	else {
-		Console::Error("Disc write failed\n");
-	}
+	ReportRecording(copier.WriteDisc(binFile, cueFile, subFile, speed, useCal,
+		wasBlanked, false, plxTestWrite), outStatus);
 }

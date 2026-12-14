@@ -224,9 +224,9 @@ void PrintTrackTable(const std::vector<TrackPlacement>& placements,
 // RunWriteFromCueWorkflow
 // ============================================================================
 void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
-	wchar_t& audioDrive, bool* outCompleted) {
+	wchar_t& audioDrive, int* outStatus) {
 
-	if (outCompleted) *outCompleted = false;
+	if (outStatus) *outStatus = 1;
     ArtifactTransaction scratch(std::filesystem::path(workDir) / L"burn");
     const auto binPath = scratch.ScratchFile(L"image.bin").wstring();
     const auto cueOutPath = scratch.ScratchFile(L"image.cue").wstring();
@@ -584,17 +584,5 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	// ── 9. Burn ─────────────────────────────────────────────────────────
-	const bool writeOk =
-		copier.WriteDisc(binPath, cueOutPath, L"", speed, useCal, wasBlanked, false, plxTestWrite);
-
-
-	if (writeOk) {
-		if (outCompleted) *outCompleted = true;
-		Console::Success((plxTestWrite || WorkflowChecks::SimulationRequested())
-			? "Test write completed successfully (no data burned)\n"
-			: "Disc write completed successfully\n");
-	}
-	else {
-		Console::Error("Disc write failed\n");
-	}
+	ReportRecording(copier.WriteDisc(binPath, cueOutPath, L"", speed, useCal, wasBlanked, false, plxTestWrite), outStatus);
 }

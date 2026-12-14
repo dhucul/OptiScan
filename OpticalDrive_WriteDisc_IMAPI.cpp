@@ -228,14 +228,19 @@ static bool FindRecorderForDrive(wchar_t driveLetter,
 // ============================================================================
 class FileRangeStream final : public IStream {
 public:
-	FileRangeStream(std::wstring path, ULONGLONG offset, ULONGLONG length)
-		: m_path(std::move(path)), m_offset(offset), m_length(length) {}
+	FileRangeStream(std::wstring path, ULONGLONG offset, ULONGLONG length,
+        std::shared_ptr<const BurnFidelity::Image> raw = {})
+        : m_path(std::move(path)), m_offset(offset), m_length(length), m_raw(std::move(raw)) {}
 	~FileRangeStream() { if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file); }
 
 	HRESULT Open() {
 		m_file = CreateFileW(m_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
 			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-		return m_file == INVALID_HANDLE_VALUE ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
+		if (m_file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+        LARGE_INTEGER size{};
+        if (m_raw && (!GetFileSizeEx(m_file, &size) ||
+            size.QuadPart != LONGLONG(m_raw->sectors) * AUDIO_SECTOR_SIZE)) return STG_E_READFAULT;
+        return S_OK;
 	}
 
 	STDMETHODIMP QueryInterface(REFIID iid, void** value) override {
@@ -259,10 +264,34 @@ public:
 		if (read) *read = 0;
         if (g_interrupt.IsInterrupted()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		if (!data && bytes != 0) return STG_E_INVALIDPOINTER;
-		if (m_position >= m_length || bytes == 0) return S_OK;
+		if (bytes == 0) return S_OK;
+        if (m_position >= m_length) return m_raw ? S_FALSE : S_OK;
 		const DWORD request = static_cast<DWORD>((std::min)(
 			static_cast<ULONGLONG>(bytes), m_length - m_position));
-		LARGE_INTEGER absolute{};
+		if (m_raw) {
+            const auto audio = [this](DWORD sector, DWORD, BYTE* out) {
+                if (sector < m_first || sector - m_first >= m_count) {
+                    LARGE_INTEGER start{};
+                    start.QuadPart = LONGLONG(sector) * AUDIO_SECTOR_SIZE;
+                    const auto count = (std::min)(DWORD(64), m_raw->sectors - sector);
+                    const DWORD bytesToRead = count * AUDIO_SECTOR_SIZE;
+                    DWORD actual = 0;
+                    if (!SetFilePointerEx(m_file, start, nullptr, FILE_BEGIN) ||
+                        !ReadFile(m_file, m_cache.data(), bytesToRead, &actual, nullptr) ||
+                        actual != bytesToRead) return false;
+                    m_first = sector;
+                    m_count = count;
+                }
+                memcpy(out, m_cache.data() + (sector - m_first) * AUDIO_SECTOR_SIZE, AUDIO_SECTOR_SIZE);
+                return true;
+            };
+            if (!BurnFidelity::Render(*m_raw, m_position, static_cast<BYTE*>(data), request, audio))
+                return STG_E_READFAULT;
+            m_position += request;
+            if (read) *read = request;
+            return request == bytes ? S_OK : S_FALSE;
+        }
+        LARGE_INTEGER absolute{};
 		absolute.QuadPart = static_cast<LONGLONG>(m_offset + m_position);
 		if (!SetFilePointerEx(m_file, absolute, nullptr, FILE_BEGIN))
 			return HRESULT_FROM_WIN32(GetLastError());
@@ -279,7 +308,8 @@ public:
 		if (origin == STREAM_SEEK_CUR) base = static_cast<LONGLONG>(m_position);
 		else if (origin == STREAM_SEEK_END) base = static_cast<LONGLONG>(m_length);
 		else if (origin != STREAM_SEEK_SET) return STG_E_INVALIDFUNCTION;
-		const LONGLONG next = base + move.QuadPart;
+		if (move.QuadPart > (std::numeric_limits<LONGLONG>::max)() - base) return STG_E_INVALIDFUNCTION;
+        const LONGLONG next = base + move.QuadPart;
 		if (next < 0 || static_cast<ULONGLONG>(next) > m_length)
 			return STG_E_INVALIDFUNCTION;
 		m_position = static_cast<ULONGLONG>(next);
@@ -325,7 +355,7 @@ public:
 	STDMETHODIMP Clone(IStream** stream) override {
 		if (!stream) return E_POINTER;
 		*stream = nullptr;
-		auto* clone = new (std::nothrow) FileRangeStream(m_path, m_offset, m_length);
+		auto* clone = new (std::nothrow) FileRangeStream(m_path, m_offset, m_length, m_raw);
 		if (!clone) return E_OUTOFMEMORY;
 		HRESULT hr = clone->Open();
 		if (SUCCEEDED(hr)) {
@@ -343,7 +373,128 @@ private:
 	ULONGLONG m_offset = 0;
 	ULONGLONG m_length = 0;
 	ULONGLONG m_position = 0;
+    std::shared_ptr<const BurnFidelity::Image> m_raw;
+    DWORD m_first = 0, m_count = 0;
+    std::vector<BYTE> m_cache = std::vector<BYTE>(m_raw ? 64 * AUDIO_SECTOR_SIZE : 0);
 };
+
+// A raw image needs the recorder's explicit RAW sector type, not just a
+// successful MODE SELECT or the ability to read subchannel data.
+static bool OffersRaw96(IDiscFormat2RawCD* writer) {
+    SAFEARRAY* types = nullptr;
+    if (FAILED(writer->get_SupportedSectorTypes(&types)) || !types) return false;
+    LONG lo = 0, hi = -1;
+    VARTYPE type = VT_EMPTY;
+    bool found = false;
+    if (SafeArrayGetDim(types) == 1 && SUCCEEDED(SafeArrayGetVartype(types, &type)) &&
+        SUCCEEDED(SafeArrayGetLBound(types, 1, &lo)) && SUCCEEDED(SafeArrayGetUBound(types, 1, &hi))) {
+        for (LONG i = lo; i <= hi && !found; ++i) {
+            if (type == VT_VARIANT) {
+                VARIANT v{};
+                if (SUCCEEDED(SafeArrayGetElement(types, &i, &v)))
+                    found = (v.vt == VT_UI4 || v.vt == VT_I4) && v.ulVal == IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW;
+                VariantClear(&v);
+            } else if (type == VT_UI4 || type == VT_I4) {
+                ULONG v = 0;
+                found = SUCCEEDED(SafeArrayGetElement(types, &i, &v)) && v == IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW;
+            }
+        }
+    }
+    SafeArrayDestroy(types);
+    return found;
+}
+
+static BurnFidelity::Result WriteRawImage(wchar_t letter, const std::wstring& bin,
+    const std::shared_ptr<BurnFidelity::Image>& image, int speed) {
+    using namespace BurnFidelity;
+    ComPtr<IDiscRecorder2> recorder;
+    ComPtr<IDiscFormat2RawCD> writer;
+    if (!FindRecorderForDrive(letter, recorder) ||
+        FAILED(CoCreateInstance(__uuidof(MsftDiscFormat2RawCD), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&writer))))
+        return Result::Unavailable;
+    VARIANT_BOOL supported = VARIANT_FALSE;
+    Capability caps;
+    caps.recorder = SUCCEEDED(writer->IsRecorderSupported(recorder.Get(), &supported)) && supported == VARIANT_TRUE;
+    if (!caps.recorder || FAILED(writer->put_Recorder(recorder.Get()))) return Result::Unavailable;
+    supported = VARIANT_FALSE;
+    caps.media = SUCCEEDED(writer->IsCurrentMediaSupported(recorder.Get(), &supported)) && supported == VARIANT_TRUE;
+    caps.raw96 = OffersRaw96(writer.Get());
+    if (!caps.media || !caps.raw96) return Result::Unavailable;
+    BSTR client = SysAllocString(L"OptiScan");
+    if (!client) return Result::Failed;
+    HRESULT hr = writer->put_ClientName(client);
+    SysFreeString(client);
+    if (FAILED(hr)) return Result::Unavailable;
+
+    ComPtr<IStream> stream;
+    auto* file = new (std::nothrow) FileRangeStream(bin, 0, image->Bytes(), image);
+    if (!file) return Result::Failed;
+    stream.Attach(file);
+    if (FAILED(file->Open())) {
+        Console::Error("The BIN is missing or changed size. Write cancelled.\n");
+        return Result::Failed;
+    }
+    if (WorkflowChecks::SimulationRequested() || g_interrupt.IsInterrupted()) return Result::Failed;
+    if (FAILED(writer->PrepareMedia())) return Result::Unavailable;
+    ImapiMediaSession<IDiscFormat2RawCD> media(writer.Get());
+    LONG limit = 0;
+    IMAPI_FORMAT2_RAW_CD_DATA_SECTOR_TYPE actual{};
+    caps.confirmed = SUCCEEDED(writer->put_RequestedSectorType(IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW)) &&
+        SUCCEEDED(writer->get_RequestedSectorType(&actual)) && actual == IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW &&
+        SUCCEEDED(writer->get_LastPossibleStartOfLeadout(&limit)) && limit >= LONG(image->sectors);
+    const bool prepared = caps.CanPrepare(WorkflowChecks::SimulationRequested(), image->ready);
+    auto result = Submit(prepared, g_interrupt.IsInterrupted(), [&] {
+        if (speed > 0 && FAILED(writer->SetWriteSpeed(speed * 75, VARIANT_FALSE)))
+            Console::Warning("Raw writer could not set the requested speed.\n");
+        ImapiCancelMonitor cancel(writer.Get(), true);
+        if (!cancel.Ready() || g_interrupt.IsInterrupted() || WorkflowChecks::SimulationRequested()) return false;
+        ComPtr<IConnectionPointContainer> container;
+        ComPtr<IConnectionPoint> connection;
+        DWORD cookie = 0;
+        auto* sink = new RawCDProgressSink();
+        if (SUCCEEDED(writer.As(&container)) &&
+            SUCCEEDED(container->FindConnectionPoint(__uuidof(DDiscFormat2RawCDEvents), &connection)))
+            connection->Advise(sink, &cookie);
+        Console::Info("Writing raw P-W (DAO-96, original TOC and program subcode)");
+        if (image->repaired) std::cout << " | Q repairs: " << image->repaired;
+        std::cout << '\n';
+        hr = g_interrupt.IsInterrupted() || WorkflowChecks::SimulationRequested()
+            ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : writer->WriteMedia(stream.Get());
+        if (connection && cookie) connection->Unadvise(cookie);
+        sink->Release();
+        std::cout << '\n';
+        if (FAILED(hr)) {
+            Console::Error("Raw write failed (HRESULT 0x");
+            std::cout << std::hex << hr << std::dec << "). No retry on this disc.\n";
+        }
+        return SUCCEEDED(hr) && !g_interrupt.IsInterrupted();
+    });
+    if (FAILED(media.Release())) {
+        Console::Error("Could not release the raw recording session.\n");
+        return Result::Failed;
+    }
+    return result;
+}
+
+BurnFidelity::Result WriteDiscInternal::TryRawPW(ScsiDrive& drive, const std::wstring& bin,
+    const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate) {
+    using namespace BurnFidelity;
+    const auto letter = drive.GetDriveLetter();
+    if (!letter || simulate || WorkflowChecks::SimulationRequested() || !image->ready)
+        return Result::Unavailable;
+    if (g_interrupt.IsInterrupted()) return Result::Failed;
+    const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return Result::Unavailable;
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+    drive.Close();
+    const auto status = WriteRawImage(letter, bin, image, speed);
+    // All recorder references and the exclusive IMAPI session have gone out of scope.
+    if (!drive.Open(letter)) {
+        Console::Error("Cannot reopen selected recorder after raw mode check.\n");
+        return Result::Failed;
+    }
+    return g_interrupt.IsInterrupted() ? Result::Failed : status;
+}
 
 static HRESULT CreateStreamFromFileRange(const std::wstring& filePath,
 	long long offset, DWORD length, IStream** ppStream) {

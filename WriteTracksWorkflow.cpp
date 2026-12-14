@@ -404,9 +404,9 @@ void CleanupSources(std::vector<TrackSource>& sources) {
 }  // namespace
 
 void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
-	const std::wstring& workDir, wchar_t& audioDrive, bool* outCompleted,
+	const std::wstring& workDir, wchar_t& audioDrive, int* outStatus,
 	bool* outDriveOrMediaChanged) {
-	if (outCompleted) *outCompleted = false;
+	if (outStatus) *outStatus = 1;
 	if (outDriveOrMediaChanged) *outDriveOrMediaChanged = false;
 
     Console::Info("\n(Enter 0 at any prompt to go back to menu)\n");
@@ -1037,15 +1037,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
     bool useCal = (calibChoice == 1);
 
     // ── 12. Burn ───────────────────────────────────────────────────────
-	bool ok = copier.WriteDisc(binPath, cuePath, L"", speed, useCal, wasBlanked);
-	if (ok) {
-		if (outCompleted) *outCompleted = true;
-        Console::Success("Disc write completed successfully.\n");
-        Console::Info("Pregap durations from the source disc were preserved (silence).\n");
-    }
-    else {
-        Console::Error("Disc write failed.\n");
-    }
+	ReportRecording(copier.WriteDisc(binPath, cuePath, L"", speed, useCal, wasBlanked), outStatus);
 
     removeTemps();
 }

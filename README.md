@@ -60,8 +60,8 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Write audio CDs** from `.bin` / `.cue` / `.sub` file sets
 - **Write tracks with source-disc pregaps** — burn a new disc from individual ripped `.wav` / `.flac` files while preserving the track-to-track gap durations of the disc currently in the drive
 - **Write from a CUE sheet + audio files** — burn a CD from a CUE sheet and the `.wav`/`.flac` files it references, with no source disc involved. Accepts both one-file-per-track sheets (all three EAC gap styles) and single-image sheets split by `INDEX` offsets; `PREGAP` commands generate real silence, and CD-Text, ISRCs and the catalogue number carry through
-- **Audio CD writing** — the native writer uses session-at-once (SAO) with drive-generated subchannel.
-- **Subchannel files** — OptiScan checks the size of a supplied `.sub` file. The recorder generates the new disc’s subchannel, so a burn can differ from the captured P–W data.
+- **Audio CD writing** automatically selects [raw P–W or SAO](#write-mode-negotiation) for the selected recorder and blank disc.
+- **Subchannel files** preserve captured program timing and R–W content on supported writers. OptiScan reports which pregaps would change when the drive has to regenerate subcode.
 - **CD-Text writing** — builds and sends CD-Text packs (Title, Performer) from CUE sheet metadata
 - **CD-RW detection and blanking** — detects rewritable media, supports quick and full blank with progress tracking
 - **Optical Power Calibration (OPC)** — optional laser power calibration before writing
@@ -850,11 +850,21 @@ OptiScan can write audio CDs from `.bin` / `.cue` / `.sub` file sets produced by
 
 ### Write Mode Negotiation
 
-The native image writer sets up SAO with drive-generated subchannel and sends the track layout to the drive. The write path can also use IMAPI on supported drives.
+Keep `AudioCD.bin`, `AudioCD.cue` and `AudioCD.sub` together and choose **Write disc**. Select the single CUE and your burner. There is no need to know the writer model's capabilities in advance.
+
+OptiScan only associates a SUB that the CUE names in its `REM Subchannel in` header. If the BIN has a matching `.manifest.json`, the manifest must include subchannel capture and the filenames, sizes and SHA-256 hashes of the BIN, CUE and SUB must match. Older images without a manifest still need the explicit CUE declaration and must pass the subchannel checks. A leftover SUB with the same base name cannot authorize raw recording on its own.
+
+For a complete audio image, OptiScan checks the selected recorder, the loaded medium and the [sector types Windows reports](https://learn.microsoft.com/en-us/windows/win32/api/imapi2/nf-imapi2-idiscformat2rawcd-get_supportedsectortypes). It uses [raw DAO-96](https://learn.microsoft.com/en-us/windows/win32/api/imapi2/nf-imapi2-idiscformat2rawcd-writemedia) only when the recorder advertises raw P–W and the prepared session confirms the requested sector type and capacity. A raw read capability or an accepted write parameter alone cannot establish that.
+
+If raw mode is unavailable before recording starts, OptiScan checks the medium again and uses the existing session-at-once (SAO) path. A failed raw write stops the operation. OptiScan never retries a partially recorded disc in another mode. Test writes stay on the simulation path and skip readback.
 
 ### Subchannel Writing
 
-A supplied SUB file is checked for sufficient bytes for the image. The writer sends audio sectors from the BIN. The recorder generates the subchannel on the new disc, so CD+G graphics and other captured R–W content may be absent.
+The raw writer builds the lead-in TOC from the CUE. It pairs each 2,352-byte BIN sector with its own 96 bytes of captured program subcode. This preserves independent Q timing when a track's Q start differs from its TOC start. It generates the negative-LBA pause and lead-out separately. No second CUE is needed.
+
+OptiScan checks the SUB size, sector clocks, track order and CRCs. A damaged Q packet needs a unique single-bit correction and support from two intact nearby packets. The repair changes only Q in memory. The source files remain untouched. Unresolved damage or an incompatible capture disables raw recording. When a packet is damaged in an associated capture, OptiScan checks the track boundaries independently for SAO warnings and readback. A question mark identifies a gap that could not be established. A failed file association excludes that SUB from both recording and verification.
+
+SAO regenerates subcode from the CUE. The pre-burn summary shows the source and expected SAO gap lengths in frames, plus any shift in the Q start. For example, `T3 2->0 (Q start -5)` means the two-frame countdown will disappear and Q will start the track five frames earlier. Captured R–W data such as CD+G may also be lost.
 
 ### CD-Text Embedding
 
@@ -862,9 +872,7 @@ If the CUE file contains `TITLE` and/or `PERFORMER` commands (at disc and/or tra
 
 1. Builds CD-Text packs (pack types 0x80 Title, 0x81 Performer, 0x8F Size Information)
 2. Computes CRC-16 (CRC-CCITT, inverted per Red Book) for each 18-byte pack
-3. Sends the packs to the drive via WRITE BUFFER (buffer ID 0x08)
-
-The drive embeds the CD-Text in the lead-in R-W subchannel during SAO/DAO writing. If the drive rejects the CD-Text data, the audio is still written normally.
+3. Inserts the packs into the generated raw lead-in or uses the existing SAO delivery methods when available.
 
 ### CD-RW Detection and Blanking
 
@@ -886,22 +894,17 @@ If the standard blank fails (e.g., corrupted TOC prevents the drive from process
 
 ### Write Workflow
 
-The full write sequence is:
-
-1. **Media check** — verify disc is empty and writable; blank CD-RW if needed
-2. **File validation** — verify `.bin`, `.cue`, and optional `.sub` files exist and are consistent
-3. **Capacity check** — verify the image (including pregap and lead-out overhead) fits on the disc
-4. **CUE sheet parsing** — extract track layout, pregap data, ISRC codes, MCN, and CD-Text metadata
-5. **Power calibration** — optional OPC (SEND OPC INFORMATION, 0x54)
-6. **Write mode negotiation** — probe drive capabilities and select best supported mode
-7. **SCSI CUE sheet** — build and send the disc layout (SEND CUE SHEET, 0x5D) with Track 1 pregap at MSF 00:00:00
-8. **CD-Text** — build and send packs if CUE metadata is present
-9. **Audio sector writing** — write 150 sectors of pregap silence followed by BIN file data via WRITE(10), with drive-generated subchannel in native SAO mode
-10. **Finalization** — SYNCHRONIZE CACHE (0x35), CLOSE SESSION (0x5B), and lead-out polling until the drive is ready
+1. Validate the CUE and BIN, and check for a companion SUB.
+2. Check the selected drive, disc state and capacity. Confirm any required CD-RW erasure.
+3. Set the requested speed and perform optional power calibration.
+4. Select raw P–W or SAO and report expected timing differences. If the native SAO layout is rejected, the separate non-exact Windows fallback still requires confirmation.
+5. Record and finalize the disc, then read it back.
 
 ### Post-Write Verification
 
-After finalization, OptiScan can verify the written disc by reading back the first and last sector of each track to confirm readability.
+Leave the disc in the recorder. OptiScan checks the track numbers, TOC starts and lead-out against the CUE and BIN. It checks pregap boundaries and Q starts against the validated SUB or, without one, the CUE. The summary lists changed and inconclusive tracks separately. This check does not compare every R–W symbol.
+
+Audio readback compares the recorded PCM with the BIN until the end or the first difference. Two independent audio windows can establish a constant offset of up to 3,000 stereo samples. For a nonzero offset the result covers only the overlapping samples and reports the shift. Read errors, an inconclusive boundary or an uncovered edge prevent a fully verified result. The final result distinguishes a verified recording, a recording with differences, an inconclusive readback and a failed write. A detected difference takes precedence over missing evidence elsewhere. A partial reference or a nonzero sample offset cannot yield a fully verified result. Readback never triggers a second burn. The separate AccurateRip check remains available.
 
 ### Write Tracks Using Source-Disc Pregaps
 

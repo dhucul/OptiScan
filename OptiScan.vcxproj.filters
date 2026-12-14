@@ -93,6 +93,9 @@
     <ClInclude Include="targetver.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="TrackRipWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="UpdateChecker.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BurnSource.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Recording.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BurnFidelity.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="WriteDiscInternal.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="WriteTracksWorkflow.h"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>
@@ -138,6 +141,8 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Helpers.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc_IMAPI.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="BurnSource.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="BurnFidelity.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteVerify.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OptiScan.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OptiScanUi.cpp"><Filter>Source Files</Filter></ClCompile>

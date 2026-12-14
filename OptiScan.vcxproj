@@ -164,6 +164,9 @@
     <ClInclude Include="targetver.h" />
     <ClInclude Include="TrackRipWorkflow.h" />
     <ClInclude Include="UpdateChecker.h" />
+    <ClInclude Include="BurnSource.h" />
+    <ClInclude Include="Recording.h" />
+    <ClInclude Include="BurnFidelity.h" />
     <ClInclude Include="WriteDiscInternal.h" />
     <ClInclude Include="WriteFromCueWorkflow.h" />
     <ClInclude Include="WriteTracksWorkflow.h" />
@@ -211,6 +214,8 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Helpers.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc_IMAPI.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp" />
+    <ClCompile Include="BurnSource.cpp" />
+    <ClCompile Include="BurnFidelity.cpp" />
     <ClCompile Include="OpticalDrive_WriteVerify.cpp" />
     <ClCompile Include="OptiScan.cpp" />
     <ClCompile Include="OptiScanUi.cpp" />

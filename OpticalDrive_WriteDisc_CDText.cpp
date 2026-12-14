@@ -76,6 +76,10 @@ namespace {
 }
 
 // ============================================================================
+std::vector<BYTE> WriteDiscInternal::CDTextForRaw(const std::vector<BYTE>& packs) {
+    return BuildCDTextLeadInSubchannels(packs);
+}
+
 // Helper: Calculate CRC-16 for CD-Text packs (CRC-CCITT, poly 0x1021)
 // ============================================================================
 static uint16_t CDTextCRC(const BYTE* data, int len) {

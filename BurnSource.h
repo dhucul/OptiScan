@@ -1,0 +1,18 @@
+#pragma once
+#include <windows.h>
+#include <array>
+#include <string>
+
+// Keep checked inputs open for reading until the recording and readback finish.
+// This prevents a replacement between hashing and starting the IMAPI stream.
+class BurnSource {
+    std::array<HANDLE, 4> files{};
+public:
+    BurnSource() = default;
+    BurnSource(const BurnSource&) = delete;
+    BurnSource& operator=(const BurnSource&) = delete;
+    ~BurnSource();
+    enum class State { CueOnly, Associated, Rejected };
+    State Check(const std::wstring& bin, const std::wstring& cue, const std::wstring& sub,
+        std::string& reason);
+};

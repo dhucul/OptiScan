@@ -19,4 +19,4 @@
 // for a hand-supplied image. `audioDrive` is updated in place when the user
 // picks a different burner.
 void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
-	wchar_t& audioDrive, bool* outCompleted = nullptr);
+	wchar_t& audioDrive, int* outStatus = nullptr);

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "DiscTypes.h"
+#include "Recording.h"
 #include "ScsiDrive.h"
 #include "Progress.h"
 #include "ConsoleColors.h"
@@ -228,13 +229,9 @@ public:
 	void PrintChipsetInfo(const ChipsetInfo& info);
 
 	// ── Disk Writing Operations ─────────────────────────────────────
-	// Subchannel is always drive-generated via the SAO path, which is reliable
-	// and reproduces pregaps exactly. Raw P-W subchannel writing from a .sub file
-	// was removed: many drives "accept" a raw/DAO-96 subchannel mode at the MODE
-	// SELECT level but cannot actually write it, producing a garbage burn. The
-	// trailing bool is retained (ignored) for source compatibility with older
-	// callers and is scheduled for removal.
-	bool WriteDisc(const std::wstring& binFile,
+    // For captured audio images, negotiate raw P-W on the selected recorder.
+    // Use SAO when unavailable. Simulation never enters a real IMAPI session.
+	Recording WriteDisc(const std::wstring& binFile,
 		const std::wstring& cueFile, const std::wstring& subFile,
 		int speed, bool usePowerCalibration, bool discAlreadyBlanked = false,
 		bool /*attemptSubchannel_deprecated*/ = false, bool simulate = false);
