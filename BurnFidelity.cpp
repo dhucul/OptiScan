@@ -516,31 +516,31 @@ Outcome Compare(const Track& t, const Lookup& read) {
     if (!t.knownStart) return {Match::Unknown, Match::Unknown};
     const auto one = read(t.index01);
     const auto last = t.index01 ? read(t.index01 - 1) : std::nullopt;
-    if (one && one->sameMetadata) return {Match::Unknown, Match::Unknown};
-    auto index = !one ? Match::Unknown :
+    // A disputed or missing INDEX 01 cannot invalidate an earlier confirmed
+    // start. Check the surrounding positions before deciding what is unknown.
+    auto index = !one || !one->IsPosition() ? Match::Unknown :
         (one->track == t.number && one->index == 1 && one->relative == 0 ? Match::Same : Match::Different);
-    if (last && last->track == t.number && last->index >= 1) index = Match::Different;
+    if (last && last->IsPosition() && last->track == t.number && last->index >= 1) index = Match::Different;
     if (!t.exactEdge) return {Match::Unknown, index};
     const auto zero = t.edge < t.index01 ? read(t.edge) : one;
     const auto before = t.edge ? read(t.edge - 1) : std::nullopt;
-    if ((before && before->sameMetadata) || (zero && zero->sameMetadata))
-        return {Match::Unknown, index};
-    bool endConfirmed = last.has_value();
-    if (last && last->sameMetadata) {
+    bool endConfirmed = last && last->IsPosition();
+    if (last && last->evidence == QEvidence::MatchingMetadata) {
         // A matching catalog/ISRC frame can replace the last countdown position.
         // Check the two preceding clocks and the elapsed clock across the gap.
-        endConfirmed = false;
         if (t.index01 >= t.edge + 3 && index == Match::Same) {
             const auto a = read(t.index01 - 3), b = read(t.index01 - 2);
-            endConfirmed = a && b && a->track == t.number && b->track == t.number &&
+            endConfirmed = a && b && a->IsPosition() && b->IsPosition() &&
+                a->track == t.number && b->track == t.number &&
                 !a->index && !b->index && a->relative == 3 && b->relative == 2;
         }
     }
-    if ((before && before->track == t.number) ||
-        (zero && (zero->track != t.number || zero->index != int(t.edge == t.index01))) ||
-        (last && !last->sameMetadata && t.edge < t.index01 && (last->track != t.number || last->index != 0)))
+    if ((before && before->IsPosition() && before->track == t.number) ||
+        (zero && zero->IsPosition() && (zero->track != t.number || zero->index != int(t.edge == t.index01))) ||
+        (last && last->IsPosition() && t.edge < t.index01 && (last->track != t.number || last->index != 0)))
         return {Match::Different, index};
-    if (!zero || (t.edge && !before) || (t.index01 && !endConfirmed)) return {Match::Unknown, index};
+    if (!zero || !zero->IsPosition() || (t.edge && (!before || !before->IsPosition())) ||
+        (t.index01 && !endConfirmed)) return {Match::Unknown, index};
     return {index, index};
 }
 
@@ -552,12 +552,19 @@ Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
     int clocks = 0;
     for (DWORD at = t.toc; at < end && at - t.toc <= 2; ++at) {
         const auto p = read(at);
-        if (!p || p->sameMetadata) {
+        if (!p || p->evidence == QEvidence::MatchingMetadata) {
             if (at == t.toc) missing = true;
             continue;
         }
-        if (p->track != t.number || p->index < 1 || (at == t.toc && p->index != 1) ||
-            p->relative != int(at - t.toc)) return Match::Different;
+        const bool matches = p->track == t.number && p->index >= 1 &&
+            (at != t.toc || p->index == 1) && p->relative == int(at - t.toc);
+        if (!p->IsPosition()) {
+            // Never count a lone retry as a clock. A contrary vote also
+            // prevents the other two clocks from verifying this boundary.
+            if (at == t.toc || p->evidence != QEvidence::UnconfirmedPosition || !matches) missing = true;
+            continue;
+        }
+        if (!matches) return Match::Different;
         ++clocks;
     }
     if (t.cueEdge < t.toc) {
@@ -566,7 +573,7 @@ Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
         std::optional<int> convention;
         for (DWORD at : {t.cueEdge, t.toc - 1}) {
             const auto p = read(at);
-            if (!p || p->sameMetadata) { missing = true; continue; }
+            if (!p || !p->IsPosition()) { missing = true; continue; }
             const int delta = int(t.toc - at) - p->relative;
             if (p->track != t.number || p->index != 0 || (delta != 0 && delta != 1) ||
                 (convention && *convention != delta)) return Match::Different;
@@ -606,14 +613,19 @@ Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read
         if (at >= image.sectors) return Match::Unknown;
         const auto expected = Extract(image.sub[at]);
         const auto actual = read(at);
-        if (!actual) { missing = true; continue; }
+        if (!actual || actual->evidence == QEvidence::Conflict ||
+            actual->evidence == QEvidence::UnconfirmedPosition) {
+            missing = true;
+            continue;
+        }
+        if (actual->evidence == QEvidence::MetadataMismatch) return Match::Different;
         if ((expected[0] & 15) != 1) {
             // BoundaryReader sets this only for an exact, CRC-checked raw
             // metadata match at this LBA. It is never a position vote.
-            if (!actual->sameMetadata) return Match::Different;
+            if (actual->evidence != QEvidence::MatchingMetadata) return Match::Different;
             continue;
         }
-        if (actual->sameMetadata || actual->track != BcdToBin(expected[1]) ||
+        if (!actual->IsPosition() || actual->track != BcdToBin(expected[1]) ||
             actual->index != BcdToBin(expected[2]) || actual->relative != Frames(expected.data() + 3))
             return Match::Different;
     }
@@ -664,7 +676,8 @@ static std::optional<int> Alignment(DWORD sectors, const Read& source, const Rea
     return 0;
 }
 
-Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc, const ObserveAudio& observe) {
+Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
+    const ObserveAudio& observe, const RetryAudio& retry) {
     if (!sectors || sectors > 449849) return {};
     const auto shift = Alignment(sectors, source, disc);
     // The BIN comparison needs a common alignment. AccurateRip needs only
@@ -676,33 +689,47 @@ Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc, const Ob
     std::vector<BYTE> actual(batch * width), expected((batch + 1) * width);
     const int bytes = int(sectors) * width;
     Audio result{Match::Unknown, shift.value_or(0)};
+    unsigned retriesLeft = retry ? MaxAudioRetryBlocks : 0;
     const int offset = result.shift * 4;
     for (DWORD pos = 0; pos < sectors; pos += batch) {
         const DWORD count = std::min(batch, sectors - pos);
         if (!disc(pos, count, actual.data())) return result;
-        if (observe) observe(pos, count, actual.data());
-        if (!comparing) continue;
         const int base = int(pos) * width;
         const int from = std::max(0, base - offset);
         const int to = std::min(bytes, base + int(count) * width - offset);
-        if (from >= to) continue;
-        const int first = from / width;
-        if (!source(first, (to + width - 1) / width - first, expected.data())) {
-            if (!observe) return result;
-            comparing = false;
-            continue;
+        if (comparing && from < to) {
+            const int first = from / width;
+            if (!source(first, (to + width - 1) / width - first, expected.data())) {
+                comparing = false;
+            } else {
+                const auto* a = actual.data() + (from + offset - base);
+                const auto* b = expected.data() + from % width;
+                auto difference = [&] {
+                    const auto mismatch = std::mismatch(a, a + (to - from), b);
+                    return DWORD((from + (mismatch.first - a)) / width);
+                };
+                if (memcmp(a, b, to - from)) {
+                    const DWORD initial = difference();
+                    bool confirmed = false;
+                    if (retriesLeft) {
+                        --retriesLeft;
+                        confirmed = retry(pos, count, initial, actual.data());
+                    }
+                    // Keep the first difference, but still recover later transient
+                    // reads before handing the sequential disc PCM to AccurateRip.
+                    if (result.match != Match::Different && (!confirmed || memcmp(a, b, to - from))) {
+                        result.match = Match::Different;
+                        result.firstDifference = confirmed ? difference() : initial;
+                    }
+                    if (result.match == Match::Different && !retriesLeft) comparing = false;
+                }
+            }
         }
-        const auto* a = actual.data() + (from + offset - base);
-        const auto* b = expected.data() + from % width;
-        if (memcmp(a, b, to - from)) {
-            auto difference = std::mismatch(a, a + (to - from), b);
-            result.match = Match::Different;
-            result.firstDifference = DWORD((from + (difference.first - a)) / width);
-            if (!observe) return result;
-            comparing = false;
-        }
+        // Publish each recorded block exactly once, after any confirmation.
+        if (observe) observe(pos, count, actual.data());
+        else if (!comparing) return result;
     }
-    if (comparing) result.match = Match::Same;
+    if (comparing && result.match != Match::Different) result.match = Match::Same;
     return result;
 }
 } // namespace BurnFidelity

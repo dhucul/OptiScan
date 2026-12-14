@@ -72,9 +72,16 @@ Result Submit(bool prepared, bool cancelled, Write write) {
 }
 
 enum class Match { Same, Different, Unknown };
+// An empty lookup means no usable observation. Preserve contrary evidence
+// even at addresses where a missing position would otherwise be tolerable.
+// One CRC-checked retry is evidence, but cannot establish a position alone.
+enum class QEvidence { Position, UnconfirmedPosition, MatchingMetadata, MetadataMismatch, Conflict };
 struct Point {
     int track, index, relative;
-    bool sameMetadata = false; // exact raw match to the source, never a timing vote
+    QEvidence evidence = QEvidence::Position;
+    static Point Marker(QEvidence kind) { return {0, 0, -1, kind}; }
+    bool IsPosition() const { return evidence == QEvidence::Position; }
+    bool operator==(const Point&) const = default;
 };
 using Lookup = std::function<std::optional<Point>(DWORD)>;
 struct Outcome { Match gap, index; };
@@ -118,6 +125,9 @@ bool Render(const Image& image, ULONGLONG offset, BYTE* destination, DWORD bytes
 // Sequential disc reads only (first LBA, sector count, PCM), never probes
 // or the reference BIN. Used by the optional independent AccurateRip check.
 using ObserveAudio = std::function<void(DWORD, DWORD, const BYTE*)>;
+constexpr unsigned MaxAudioRetryBlocks = 8;
+// On success, replace the block only with corroborated disc PCM.
+using RetryAudio = std::function<bool(DWORD, DWORD, DWORD, BYTE*)>;
 Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
-    const ObserveAudio& observe = {});
+    const ObserveAudio& observe = {}, const RetryAudio& retry = {});
 }

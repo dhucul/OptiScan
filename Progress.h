@@ -81,7 +81,7 @@ public:
         PrintProgress(output);
     }
 
-    void Finish(bool success, int finalTotal = -1) {
+    void Finish(bool success, int finalTotal = -1, const char* summary = nullptr) {
         if (finalTotal > 0) m_total = finalTotal;
         if (success) Update(m_total, m_total);  // Only show 100% on success
 
@@ -89,7 +89,7 @@ public:
             std::chrono::steady_clock::now() - m_startTime).count();
 
         std::lock_guard<std::mutex> lock(m_outputMutex);
-        std::cout << "\n  " << (success ? "Done" : "Failed");
+        std::cout << "\n  " << (summary ? summary : (success ? "Done" : "Failed"));
         if (totalSeconds > 0) {
             std::cout << " in " << FormatTime(static_cast<int>(totalSeconds));
         }

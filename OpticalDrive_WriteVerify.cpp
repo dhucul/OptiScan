@@ -10,7 +10,6 @@
 #include <iostream>
 #include <algorithm>
 #include <fstream>
-#include <map>
 #include <windows.h>
 
 // ============================================================================
@@ -116,39 +115,44 @@ Match CheckLayout(ScsiDrive& drive, const Image& image) {
 class BoundaryReader {
     ScsiDrive& drive;
     const Image& image;
-    std::map<DWORD, std::optional<Point>> cache;
+    ReadbackRetries& retries;
+    ReadbackRetries::Samples cache;
+
+    auto Query(std::optional<ScopedDriveSpeed>& slow, int speed) {
+        return [this, &slow, speed](DWORD first, DWORD count, ScsiDrive::PregapRead mode,
+            ScsiDrive::PregapReadStats& stats, bool retry) {
+            if (g_interrupt.IsInterrupted()) return std::vector<ScsiDrive::QPosition>{};
+            if (retry && !slow) slow.emplace(drive, speed);
+            return drive.ReadPregapQBlock(first, count, mode, stats);
+        };
+    }
 public:
-    BoundaryReader(ScsiDrive& d, const Image& im) : drive(d), image(im) {}
+    BoundaryReader(ScsiDrive& d, const Image& im, ReadbackRetries& recovery)
+        : drive(d), image(im), retries(recovery) {}
     void Log(std::ostream& output) const {
+        if (cache.empty()) return;
         output << "\nSampled Q positions (LBA, track, index, relative frames)\n";
         for (const auto& [at, point] : cache) {
             output << at << ' ';
             if (!point) output << "no usable Q";
-            else if (point->sameMetadata) output << "matching metadata";
-            else output << point->track << ' ' << point->index << ' ' << point->relative;
+            else if (point->evidence == QEvidence::Conflict) output << "conflicting Q";
+            else if (point->evidence == QEvidence::MetadataMismatch) output << "different metadata";
+            else if (point->evidence == QEvidence::MatchingMetadata) output << "matching metadata";
+            else {
+                if (point->evidence == QEvidence::UnconfirmedPosition) output << "unconfirmed vote ";
+                output << point->track << ' ' << point->index << ' ' << point->relative;
+            }
             output << '\n';
         }
     }
     std::optional<Point> operator()(DWORD at) {
         if (auto found = cache.find(at); found != cache.end()) return found->second;
-        using Mode = ScsiDrive::PregapRead;
-        const DWORD first = at > 4 ? at - 4 : 0;
-        const DWORD count = std::min(DWORD(9), image.sectors - first);
-        for (auto mode : {Mode::RawPW, Mode::QOnly, Mode::AudioQ}) {
-            if (g_interrupt.IsInterrupted()) return {};
-            ScsiDrive::PregapReadStats stats;
-            stats.trace.requested = at;
-            for (const auto& p : drive.ReadPregapQBlock(first, count, mode, stats)) {
-                if (p.lba == at && p.crcChecked && p.relativeFrames >= 0)
-                    return cache[at] = Point{p.track, p.index, p.relativeFrames};
-            }
-            const auto& q = stats.trace.bytes;
-            if (mode == Mode::RawPW && (image.ready || image.partial) && stats.trace.present &&
-                ((q[0] & 15) == 2 || (q[0] & 15) == 3) && Valid(q) &&
-                q[9] == BinToBcd(BYTE(at % 75)) && q == Extract(image.sub[at]))
-                return cache[at] = Point{0, 0, -1, true};
-        }
-        return cache[at] = std::nullopt;
+        std::optional<ScopedDriveSpeed> slow;
+        return cache[at] = retries.Position(image, at, Query(slow, 2));
+    }
+    bool RecheckMissing() {
+        std::optional<ScopedDriveSpeed> slow;
+        return retries.RecheckMissing(image, cache, Query(slow, 4));
     }
 };
 
@@ -200,54 +204,54 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         else std::wcout << L"Burn log: " << path.native() << std::endl;
         return result;
     };
+    ReadbackRetries retries(log);
+    BoundaryReader reader(drive, image, retries);
     auto incomplete = [&] {
+        reader.Log(log);
         log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
         return finish(Recording::Inconclusive);
     };
     if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return incomplete();
-    const Match toc = CheckLayout(drive, image);
+    Match toc = CheckLayout(drive, image);
     auto label = [](Match match) {
         return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
     };
     log << "Recorded TOC " << label(toc) << "\nTrack boundaries in LBAs (pregaps in frames)\n";
-    Findings gaps, indexes, timing, capturedTiming;
-    BoundaryReader reader(drive, image);
-    for (size_t i = 0; i < image.tracks.size(); ++i) {
-        if (g_interrupt.IsInterrupted()) return incomplete();
-        const auto& track = image.tracks[i];
-        const auto target = image.Expected(track);
-        const auto end = i + 1 < image.tracks.size()
-            ? image.Expected(image.tracks[i+1]).cueEdge : image.sectors;
-        const auto outcome = Compare(target, std::ref(reader));
-        const auto clocks = toc == Match::Same
-            ? CheckTiming(target, end, std::ref(reader)) : Match::Unknown;
-        timing.Add(track.number, clocks);
-        gaps.Add(track.number, outcome.gap);
-        indexes.Add(track.number, outcome.index);
-        log << "Track " << track.number << " TOC=" << track.toc << " CUE gap=" << track.toc - track.cueEdge;
-        if ((image.ready || image.playbackPlanned || image.partial) && track.knownStart) {
-            log << " captured 01=" << track.index01;
-            if (track.exactEdge) log << " captured gap=" << track.index01 - track.edge;
-            else log << " captured gap=unknown";
+    std::vector<TrackReadback> checks;
+    auto checkBoundaries = [&](bool recheck) {
+        for (size_t i = 0; i < image.tracks.size(); ++i) {
+            if (g_interrupt.IsInterrupted()) return false;
+            const auto current = CheckTrackQ(image, i, toc, std::ref(reader));
+            if (recheck) {
+                const auto previous = checks[i];
+                checks[i].Update(current);
+                if (checks[i] == previous) continue;
+            } else {
+                checks.push_back(current);
+            }
+            const auto& track = image.tracks[i];
+            const auto target = image.Expected(track);
+            const auto& result = checks[i];
+            log << "Track " << track.number << " TOC=" << track.toc << " CUE gap=" << track.toc - track.cueEdge;
+            if ((image.ready || image.playbackPlanned || image.partial) && track.knownStart) {
+                log << " captured 01=" << track.index01;
+                if (track.exactEdge) log << " captured gap=" << track.index01 - track.edge;
+                else log << " captured gap=unknown";
+            }
+            if (track.unconfirmedClock) log << " [Q clocks unconfirmed, using CUE gap]";
+            if (target.knownStart) {
+                log << " expected 01=" << target.index01;
+                if (target.exactEdge) log << " expected gap=" << target.index01 - target.edge
+                    << " boundary=" << target.edge;
+            }
+            log << " | Pregap " << label(result.gap) << " | Q start " << label(result.index)
+                << " | TOC/Q timing " << label(result.timing);
+            if (archival) log << " | Source Q timing/metadata " << label(result.captured);
+            log << '\n';
         }
-        if (track.unconfirmedClock) log << " [Q clocks unconfirmed, using CUE gap]";
-        if (target.knownStart) {
-            log << " expected 01=" << target.index01;
-            if (target.exactEdge) log << " expected gap=" << target.index01 - target.edge
-                << " boundary=" << target.edge;
-        }
-        log << " | Pregap " << label(outcome.gap) << " | Q start " << label(outcome.index)
-            << " | TOC/Q timing " << label(clocks);
-        if (archival) {
-            const auto verified = CheckCapturedTiming(image, track, std::ref(reader));
-            capturedTiming.Add(track.number, verified);
-            log << " | Source Q timing " << label(verified);
-        }
-        log << '\n';
-    }
-
-    if (g_interrupt.IsInterrupted()) return incomplete();
-    reader.Log(log);
+        return !g_interrupt.IsInterrupted();
+    };
+    if (!checkBoundaries(false)) return incomplete();
     BurnAccurateRip ar(log);
     const auto observe = ar.Prepare(image, toc);
     if (g_interrupt.IsInterrupted()) return incomplete();
@@ -255,6 +259,43 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     ProgressIndicator progress(35);
     progress.SetLabel("Audio readback");
     progress.Start();
+    const auto readBlock = [&](DWORD first, DWORD count, BYTE* dest) {
+        if (g_interrupt.IsInterrupted()) return false;
+        if (drive.ReadSectorsAudioOnly(first, count, dest)) return true;
+        for (DWORD i = 0; i < count; ++i) {
+            if (g_interrupt.IsInterrupted()) return false;
+            if (!drive.ReadSectorAudioOnly(first + i, dest + i * AUDIO_SECTOR_SIZE)) {
+                log << "Disc read failed at LBA " << first + i << ".\n";
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto confirm = [&](DWORD first, DWORD count, DWORD different, BYTE* block) {
+        if (g_interrupt.IsInterrupted()) return false;
+        ScopedDriveSpeed restore(drive);
+        unsigned previous = 2;
+        return retries.Confirm(image.sectors, first, count, different, block,
+            [&](unsigned pass, DWORD at, DWORD length, BYTE* data) {
+                if (g_interrupt.IsInterrupted()) return false;
+                if (previous != pass) {
+                    previous = pass;
+                    const int speed = pass ? 2 : 4;
+                    drive.SetSpeed(speed);
+                    log << "  Requested " << speed << "x read speed.\n";
+                    // Read outside the suspect region before each retry.
+                    // A drive may cache reads even across a seek.
+                    const DWORD distance = pass ? 1500 : 750;
+                    if (image.sectors > distance * 2 && !g_interrupt.IsInterrupted()) {
+                        const DWORD farLba = first >= distance ? first - distance : first + distance;
+                        std::array<BYTE, AUDIO_SECTOR_SIZE> discard{};
+                        if (!drive.ReadSectorAudioOnly(farLba, discard.data()))
+                            log << "  Reposition read unavailable at LBA " << farLba << ".\n";
+                    }
+                }
+                return readBlock(at, length, data);
+            });
+    };
     const auto audio = CompareAudio(image.sectors,
         [&](DWORD first, DWORD count, BYTE* dest) {
             if (g_interrupt.IsInterrupted()) return false;
@@ -266,39 +307,67 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         },
         [&](DWORD first, DWORD count, BYTE* dest) {
             if (g_interrupt.IsInterrupted()) return false;
-            if (!drive.ReadSectorsAudioOnly(first, count, dest)) {
-                for (DWORD i = 0; i < count; ++i) {
-                    if (g_interrupt.IsInterrupted()) return false;
-                    if (!drive.ReadSectorAudioOnly(first + i, dest + i * AUDIO_SECTOR_SIZE)) {
-                        log << "Disc read failed at LBA " << first + i << ".\n";
-                        return false;
-                    }
-                }
-            }
+            if (!readBlock(first, count, dest)) return false;
             if (count == 24 || first + count == image.sectors)
                 progress.Update(first + count, image.sectors);
             return true;
-        }, observe);
-    progress.Finish(audio.match == Match::Same);
+        }, observe, confirm);
+    progress.Finish(audio.match == Match::Same, -1,
+        audio.match == Match::Unknown ? "Audio readback incomplete" :
+        audio.match == Match::Different ? "Audio readback found differences" : "Audio readback complete");
     log << Describe(audio) << '\n';
     if (audio.match == Match::Same) log << "Stereo samples compared: "
         << image.sectors * (AUDIO_SECTOR_SIZE / 4) - std::abs(audio.shift) << '\n';
     if (g_interrupt.IsInterrupted()) return incomplete();
+    // The sequential audio pass moves the head away from the first set of
+    // Q requests. Only revisit missing samples, with the same disc layout.
+    if (toc == Match::Same && retries.CanRecheck()) {
+        toc = CheckLayout(drive, image);
+        log << "Post-audio Q recheck | TOC " << label(toc) << '\n';
+        if (g_interrupt.IsInterrupted()) return incomplete();
+        if (toc == Match::Same) {
+            log << "Requesting 4x for missing Q frames.\n";
+            if (reader.RecheckMissing()) {
+                log << "Updated track boundaries after Q recheck\n";
+                if (!checkBoundaries(true)) return incomplete();
+            }
+        }
+    }
+    if (g_interrupt.IsInterrupted()) return incomplete();
+    reader.Log(log);
+    Findings gaps, indexes, timing, capturedTiming;
+    for (size_t i = 0; i < checks.size(); ++i) {
+        const auto number = image.tracks[i].number;
+        gaps.Add(number, checks[i].gap);
+        indexes.Add(number, checks[i].index);
+        timing.Add(number, checks[i].timing);
+        if (archival) capturedTiming.Add(number, checks[i].captured);
+    }
     const auto reference = ar.Finish(audio);
     log << "AccurateRip " << Describe(reference) << '\n';
-    std::cout << "Readback | TOC " << label(toc) << " | Pregaps";
-    gaps.Print();
-    std::cout << " | Q starts";
-    indexes.Print();
-    if (archival) {
-        std::cout << " | Source Q timing";
-        capturedTiming.Print();
+    std::cout << "Readback | TOC " << label(toc);
+    if (!archival && gaps.Status() == Match::Unknown && indexes.Status() == Match::Unknown &&
+        timing.Status() == Match::Unknown && gaps.unknown == indexes.unknown && gaps.unknown == timing.unknown) {
+        std::cout << " | Pregaps/Q starts/timing";
+        gaps.Print();
+    } else {
+        std::cout << " | Pregaps";
+        gaps.Print();
+        std::cout << " | Q starts";
+        indexes.Print();
+        if (archival) {
+            std::cout << " | Source Q timing/metadata";
+            capturedTiming.Print();
+        }
+        std::cout << " | TOC/Q timing";
+        timing.Print(" mismatch ");
     }
-    std::cout << " | TOC/Q timing";
-    timing.Print(" mismatch ");
+    if (retries.qRecovered) std::cout << " | Q positions recovered " << retries.qRecovered;
     if (image.partial) std::cout << " | Partial SUB evidence";
     else if (!image.ready && !image.playbackPlanned) std::cout << " | CUE reference only";
     std::cout << '\n' << Describe(audio) << " | AccurateRip " << Describe(reference) << '\n';
+    if (retries.audioBlocks && audio.match == Match::Same)
+        Console::Warning("Audio matched on reread. See the burn log for the initial differences.\n");
     if (archival && timing.Status() == Match::Different)
         Console::Warning("TOC and Q timing differ. Track seeking may vary between players.\n");
     const auto local = ReadbackResult(image, rawWritten, toc, gaps.Status(), indexes.Status(),

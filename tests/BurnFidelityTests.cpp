@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <iostream>
 #include <random>
+#include <tuple>
 
 namespace {
 using namespace BurnFidelity;
@@ -91,7 +92,7 @@ std::optional<Point> ReadPosition(const Image& image, DWORD at) {
     if (at >= image.sectors) return {};
     const auto q = Extract(image.Subcode(Program + at));
     if (!Valid(q)) return {};
-    if ((q[0] & 15) != 1) return Point{0,0,-1,true};
+    if ((q[0] & 15) != 1) return Point::Marker(QEvidence::MatchingMetadata);
     return Point{BcdToBin(q[1]), BcdToBin(q[2]),
         BcdToBin(q[3])*4500+BcdToBin(q[4])*75+BcdToBin(q[5])};
 }
@@ -531,7 +532,7 @@ int RunBurnFidelityTests() {
         test(Compare(im.tracks[1], [](DWORD)->std::optional<Point>{return {};}).gap==Match::Unknown,
             "absent readback evidence is inconclusive");
         const auto clocks=[](DWORD at)->std::optional<Point>{
-            if (at==31) return Point{0,0,-1,true};
+            if (at==31) return Point::Marker(QEvidence::MatchingMetadata);
             return Point{1, at<32?0:1, std::abs(int(at)-32)};
         };
         test(Compare(Track(1,32,0), clocks).gap==Match::Same &&
@@ -545,6 +546,421 @@ int RunBurnFidelityTests() {
         test(SameTOC(im,data,sizeof(data)) && !SameTOC(im,data,48),"validate complete TOC including lead-out");
         data[51]--;
         test(!SameTOC(im,data,sizeof(data)), "changed lead-out fails even when starts match");
+    }
+    {
+        using Modes=ReadbackRetries::Mode;
+        using Positions=std::vector<ScsiDrive::QPosition>;
+        auto qImage=BoundaryImage();
+        std::ostringstream qLog;
+        ReadbackRetries recovery(qLog);
+        unsigned qCalls=0;
+        const auto recovered=recovery.Position(qImage,1000,
+            [&](DWORD at,DWORD count,Modes,ScsiDrive::PregapReadStats&,bool retry)->Positions {
+                ++qCalls;
+                if (!retry || count<=9 || at>1000 || at+count<=1000) return {};
+                return {{999,1,1,0,999,true},{1000,2,0,3,10,true}};
+            });
+        test(qCalls==5 && recovery.qRecovered==1 && recovered && recovered->track==2 &&
+            recovered->index==0 && recovered->relative==10,
+            "missing Q recovers only after two wider commands agree at the exact LBA");
+        const auto invalid=recovery.Position(qImage,1000,
+            [](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool)->Positions {
+                return {{1000,2,0,0,10,false},{999,2,0,0,10,true}};
+            });
+        const auto split=recovery.Position(qImage,1000,
+            [](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats&,bool retry)->Positions {
+                if (!retry) return {};
+                return {{1000,2,0,0,count==24?10:9,true}};
+            });
+        const auto duplicate=recovery.Position(qImage,1000,
+            [](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats&,bool)->Positions {
+                if (count!=24) return {};
+                return {{1000,2,0,0,10,true},{1000,2,0,1,10,true}};
+            });
+        test(!invalid && split && split->evidence==QEvidence::Conflict && duplicate &&
+            duplicate->evidence==QEvidence::UnconfirmedPosition && recovery.qRecovered==1,
+            "Q retries reject missing CRCs, nearby positions, split clocks and duplicate votes");
+        const auto direct=recovery.Position(qImage,1000,
+            [](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool retry)->Positions {
+                return {{1000,1,1,0,retry?0:999,true}};
+            });
+        test(direct && direct->track==1 && direct->relative==999,
+            "a CRC-checked contrary position is never retried until the planned gap matches");
+        // Exercise the final verdict, including the two optional elapsed
+        // positions where missing Q and conflicting Q have different meanings.
+        const auto verdictAt=[&](const Image& image,DWORD at,const std::optional<Point>& sample,
+                                 bool otherDamage=false) {
+            const auto target=image.Expected(image.tracks.back());
+            const auto read=[&](DWORD pos) {
+                if (pos==at) return sample;
+                auto p=ReadPosition(image,pos);
+                if (otherDamage && pos==target.toc+2 && p) ++p->relative;
+                return p;
+            };
+            const auto outcome=Compare(target,read);
+            const auto timing=image.mode==BurnMode::Archival ? CheckCapturedTiming(image,target,read)
+                : CheckTiming(target,image.sectors,read);
+            return ReadbackResult(image,true,same,outcome.gap,outcome.index,timing,exact);
+        };
+        test(qImage.Analyze(running) && verdictAt(qImage,1011,{})==Recording::Verified &&
+            verdictAt(qImage,1012,{})==Recording::Verified,
+            "one missing supplementary clock still permits playback verification");
+        for (DWORD at : {1011ul,1012ul}) {
+            ReadbackRetries elapsed(qLog);
+            const auto disputed=elapsed.Position(qImage,at,
+                [&](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats&,bool retry)->Positions {
+                    if (!retry) return {};
+                    return {{at,2,1,0,count==21?9:int(at-1010),true}};
+                });
+            test(verdictAt(qImage,at,disputed)==Recording::Inconclusive && !elapsed.qRecovered &&
+                (at!=1011 || verdictAt(qImage,at,disputed,true)==Recording::Differences),
+                "split elapsed clocks prevent verification without masking a definite difference");
+        }
+        const auto mixed=recovery.Position(qImage,1011,
+            [](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool)->Positions {
+                return {{1011,2,1,0,1,true},{1011,2,1,1,9,true}};
+            });
+        test(verdictAt(qImage,1011,mixed)==Recording::Inconclusive &&
+            verdictAt(qImage,1009,mixed)==Recording::Inconclusive &&
+            qLog.str().find("conflicting Q")!=std::string::npos,
+            "contradictory positions in one transfer cannot confirm elapsed or countdown timing");
+
+        constexpr DWORD slot=1011;
+        const auto rawRead=[&](const Image& image,const Q& observed,unsigned changeOn,
+                               bool displacedPositions=false) {
+            unsigned rawCalls=0;
+            std::ostringstream log;
+            ReadbackRetries checks(log);
+            const auto point=checks.Position(image,slot,
+                [&](DWORD,DWORD,Modes mode,ScsiDrive::PregapReadStats& stats,bool retry)->Positions {
+                    if (mode!=Modes::RawPW) return {};
+                    ++rawCalls;
+                    if (!retry && changeOn>1) return {};
+                    stats.trace.present=true;
+                    stats.trace.bytes=rawCalls==changeOn ? observed : Extract(image.sub[slot]);
+                    if (displacedPositions) return {{slot,2,1,1,1,true},{slot,2,1,2,9,true}};
+                    return {};
+                });
+            return std::make_tuple(verdictAt(image,slot,point),rawCalls,log.str());
+        };
+        for (bool useIsrc : {false,true}) {
+            auto archive=BoundaryImage();
+            archive.mode=BurnMode::Archival;
+            Q captured{},changedId{};
+            if (useIsrc) {
+                EncodeISRC(captured.data(),codeA,BYTE(slot%75));
+                EncodeISRC(changedId.data(),codeB,BYTE(slot%75));
+            } else {
+                EncodeMCN(captured.data(),"0075677229726",BYTE(slot%75));
+                EncodeMCN(changedId.data(),"0075677229733",BYTE(slot%75));
+            }
+            Overlay(archive.sub[slot],captured);
+            test(archive.Analyze(running) && std::get<0>(rawRead(archive,captured,1))==Recording::Verified,
+                "exact archival metadata at an elapsed clock verifies against the validated SUB");
+            for (unsigned changeOn : {1u,3u}) {
+                const auto [status,commands,report]=rawRead(archive,changedId,changeOn);
+                test(status==Recording::Differences && commands==changeOn &&
+                    report.find("Q LBA 1011 metadata mismatch")!=std::string::npos &&
+                    report.find(useIsrc?"expected ISRC USABC2600001":"expected MCN 0075677229726")!=std::string::npos &&
+                    report.find(useIsrc?"observed ISRC USABC2600002":"observed MCN 0075677229733")!=std::string::npos,
+                    useIsrc ? "a valid changed ISRC survives later matching packets" :
+                        "a valid changed catalog number survives later matching packets");
+            }
+            test(std::get<0>(rawRead(archive,captured,1,true))==Recording::Inconclusive &&
+                std::get<0>(rawRead(archive,changedId,1,true))==Recording::Differences,
+                "displaced position conflicts cannot clear a raw archival metadata difference");
+            // A later raw packet is checked against the original capture,
+            // including the case where the first pass returned no metadata.
+            ReadbackRetries lateArchive(qLog);
+            ReadbackRetries::Samples archiveSamples;
+            archiveSamples[slot]=lateArchive.Position(archive,slot,
+                [](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool)->Positions { return {}; });
+            const auto lateMetadata=[&](DWORD,DWORD,Modes mode,ScsiDrive::PregapReadStats& stats,bool)->Positions {
+                if (mode==Modes::RawPW) {
+                    stats.trace.present=true;
+                    stats.trace.bytes=changedId;
+                }
+                return {};
+            };
+            test(lateArchive.RecheckMissing(archive,archiveSamples,lateMetadata) &&
+                verdictAt(archive,slot,archiveSamples.at(slot))==Recording::Differences &&
+                !lateArchive.qRecovered && !lateArchive.CanRecheck(),
+                useIsrc ? "changed ISRC on the post-audio pass cannot verify an archive" :
+                    "changed catalog number on the post-audio pass cannot verify an archive");
+            auto wrongFrame=changedId;
+            wrongFrame[9]=BinToBcd(BYTE((slot+1)%75));
+            SubchannelFillCRC(wrongFrame.data());
+            auto badCRC=changedId;
+            badCRC[11]^=1;
+            test(std::get<0>(rawRead(archive,wrongFrame,1))==Recording::Verified &&
+                std::get<0>(rawRead(archive,badCRC,1))==Recording::Verified &&
+                verdictAt(archive,slot,mixed)==Recording::Inconclusive,
+                "wrong-frame or bad-CRC metadata can recover while conflicting archival evidence cannot pass");
+            test(std::get<0>(rawRead(qImage,changedId,1))==Recording::Verified,
+                "regenerated metadata does not impose archival packet matching on playback");
+        }
+        // The first pass may leave a single vote. Keep it, and only update
+        // the verdict with matching commands for the same absolute address.
+        using Samples=ReadbackRetries::Samples;
+        {
+            ReadbackRetries settled(qLog);
+            Samples samples;
+            const auto observed=[&](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats& stats,bool)->Positions {
+                if (stats.trace.requested==1010) return {{1010,2,1,0,0,true}};
+                if (stats.trace.requested==1011) return {{1011,2,1,0,9,true}};
+                return {{1012,2,1,0,2,true},{1012,2,1,1,7,true}};
+            };
+            for (DWORD at : {1010ul,1011ul,1012ul}) samples[at]=settled.Position(qImage,at,observed);
+            const auto snapshot=samples;
+            unsigned lateCalls=0;
+            test(!settled.CanRecheck() && !settled.RecheckMissing(qImage,samples,
+                [&](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool)->Positions {
+                    ++lateCalls;
+                    return {};
+                }) && !lateCalls && samples==snapshot,
+                "clean, contrary and conflicting Q readings never trigger a post-audio retry");
+        }
+        // One CRC-valid clock may turn up only once, in either pass. A
+        // contradictory one must block verification even when two others agree.
+        for (bool late : {false,true}) {
+            for (DWORD at : {1011ul,1012ul}) {
+                ReadbackRetries tentative(qLog);
+                Samples samples;
+                bool afterAudio=false;
+                const auto query=[&](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats&,bool retry)->Positions {
+                    if (retry && afterAudio==late && count==(late?1ul:24ul))
+                        return {{at,2,1,0,9,true}};
+                    return {};
+                };
+                samples[at]=tentative.Position(qImage,at,query);
+                const auto lookup=[&](DWORD pos) {
+                    return pos==at ? samples.at(at) : ReadPosition(qImage,pos);
+                };
+                auto checks=CheckTrackQ(qImage,1,same,lookup);
+                const auto initialTiming=checks.timing;
+                afterAudio=true;
+                const bool updated=tentative.RecheckMissing(qImage,samples,query);
+                if (updated) checks.Update(CheckTrackQ(qImage,1,same,lookup));
+                test(updated==late && initialTiming==(late?same:unknown) &&
+                    samples[at] && samples[at]->evidence==QEvidence::UnconfirmedPosition &&
+                    samples[at]->relative==9 && !tentative.qRecovered && checks.timing==unknown &&
+                    ReadbackResult(qImage,true,same,checks.gap,checks.index,checks.timing,exact)==Recording::Inconclusive,
+                    late ? "one contrary elapsed clock after audio readback prevents a false pass" :
+                        "one contrary elapsed clock before audio readback survives an empty recheck");
+            }
+        }
+        {
+            const Point tentative{2,1,1,QEvidence::UnconfirmedPosition};
+            const auto readClock=[&](DWORD at)->std::optional<Point> {
+                if (at==1011) return tentative;
+                if (at==1012) return {};
+                return ReadPosition(qImage,at);
+            };
+            test(verdictAt(qImage,1011,tentative)==Recording::Verified &&
+                CheckTrackQ(qImage,1,same,readClock).timing==unknown &&
+                verdictAt(qImage,1011,Point{1,1,1,QEvidence::UnconfirmedPosition})==Recording::Inconclusive &&
+                verdictAt(qImage,1011,Point{2,0,1,QEvidence::UnconfirmedPosition})==Recording::Inconclusive,
+                "a matching single retry cannot supply a required clock and contrary track or index blocks verification");
+            auto archive=BoundaryImage();
+            archive.mode=BurnMode::Archival;
+            test(archive.Analyze(running) && verdictAt(archive,1011,tentative)==Recording::Inconclusive,
+                "one matching position cannot verify an archival sample");
+        }
+        {
+            // Last program frame and INDEX 01 are initially unreadable. On
+            // recheck the earlier start is definite but INDEX 01 is disputed.
+            Image zeroGap;
+            zeroGap.sectors=2200;
+            zeroGap.tracks={{1,0,0},{2,1010,1010}};
+            Samples samples;
+            ReadbackRetries early(qLog);
+            bool afterAudio=false;
+            const auto query=[&](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats& stats,bool)->Positions {
+                const DWORD at=stats.trace.requested;
+                if (at>=1009 && at<=1010 && !afterAudio) return {};
+                if (at==1009) return {{at,2,1,0,0,true}};
+                if (at==1010) return {{at,2,1,0,count==1?1:0,true}};
+                return {{at,2,1,0,int(at-1010),true}};
+            };
+            const auto lookup=[&](DWORD at) {
+                if (!samples.contains(at)) samples[at]=early.Position(zeroGap,at,query);
+                return samples.at(at);
+            };
+            auto checks=CheckTrackQ(zeroGap,1,same,lookup);
+            const bool pending=checks.gap==unknown && checks.index==unknown;
+            afterAudio=true;
+            if (early.RecheckMissing(zeroGap,samples,query)) checks.Update(CheckTrackQ(zeroGap,1,same,lookup));
+            test(pending && samples.at(1010) && samples.at(1010)->evidence==QEvidence::Conflict &&
+                checks.index==diff && checks.gap==diff && checks.timing==unknown &&
+                ReadbackResult(zeroGap,true,same,checks.gap,checks.index,checks.timing,exact)==Recording::Differences,
+                "disputed INDEX 01 cannot hide a confirmed start one frame early on a zero-gap track");
+            for (bool disputedEdge : {false,true}) {
+                const auto disputed=[&](DWORD at)->std::optional<Point> {
+                    if (at==(disputedEdge?1000ul:999ul)) return Point::Marker(QEvidence::Conflict);
+                    if (at==999) return Point{2,0,11};
+                    if (at==1000) return Point{1,1,1000};
+                    return ReadPosition(qImage,at);
+                };
+                test(Compare(qImage.Expected(qImage.tracks.back()),disputed).gap==diff,
+                    "a conflict on one side of the pregap edge cannot mask a definite difference on the other");
+            }
+        }
+        enum class Late { Clean, Prior, Split, BadAddress, Single, Different, Disputed };
+        for (auto scenario : {Late::Clean,Late::Prior,Late::Split,Late::BadAddress,
+                              Late::Single,Late::Different,Late::Disputed}) {
+            std::ostringstream report;
+            ReadbackRetries delayed(report);
+            Samples samples;
+            const auto initial=[&](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats& stats,
+                                   bool retry)->Positions {
+                if (retry && count==24 && (scenario==Late::Prior || scenario==Late::Split))
+                    return {{1010,2,1,0,scenario==Late::Split?1:0,true}};
+                stats.trace.result="CRC mismatch";
+                return {};
+            };
+            samples[1010]=delayed.Position(qImage,1010,initial);
+            samples[1009]=ReadPosition(qImage,1009);
+            const auto cached=[&](DWORD at) {
+                return samples.contains(at) ? samples.at(at) : ReadPosition(qImage,at);
+            };
+            auto checks=CheckTrackQ(qImage,1,same,cached);
+            const bool pending=delayed.CanRecheck() && checks.gap==unknown &&
+                checks.index==unknown && checks.timing==unknown;
+            std::vector<DWORD> windows;
+            bool focused=true;
+            const auto later=[&](DWORD first,DWORD count,Modes,ScsiDrive::PregapReadStats& stats,
+                                 bool retry)->Positions {
+                focused &= retry && stats.trace.requested==1010 && first<=1010 && first+count>1010;
+                windows.push_back(count);
+                if (scenario==Late::BadAddress)
+                    return {{1009,2,1,0,0,true},{1010,2,1,0,0,false}};
+                if (scenario==Late::Single) {
+                    if (count!=1) return {};
+                    return {{1010,2,1,0,0,true},{1010,2,1,1,0,true}};
+                }
+                const int elapsed=scenario==Late::Different || (scenario==Late::Disputed && count==5) ? 1 : 0;
+                return {{1010,2,1,0,elapsed,true}};
+            };
+            const bool updated=delayed.RecheckMissing(qImage,samples,later);
+            if (updated) checks.Update(CheckTrackQ(qImage,1,same,cached));
+            const auto status=ReadbackResult(qImage,true,same,checks.gap,checks.index,checks.timing,exact);
+            const auto attempts=windows.size();
+            const bool once=!delayed.CanRecheck() && !delayed.RecheckMissing(qImage,samples,later) &&
+                windows.size()==attempts;
+            const bool valid=pending && focused && once && samples[1009]==ReadPosition(qImage,1009) &&
+                report.str().find("requested slot CRC mismatch")!=std::string::npos;
+            switch (scenario) {
+            case Late::Clean:
+                test(valid && updated && status==Recording::Verified && delayed.qRecovered==1 &&
+                    windows==std::vector<DWORD>{1,5},
+                    "post-audio Q recovery updates all three checks using two short transfers");
+                break;
+            case Late::Prior:
+                test(valid && updated && status==Recording::Verified && attempts==1 && delayed.qRecovered==1,
+                    "one vote before and one after audio readback can jointly confirm an exact Q frame");
+                break;
+            case Late::Split:
+            case Late::Disputed:
+                test(valid && updated && status==Recording::Inconclusive && !delayed.qRecovered &&
+                    samples[1010] && samples[1010]->evidence==QEvidence::Conflict &&
+                    attempts==(scenario==Late::Split?1u:2u),
+                    scenario==Late::Split ? "an earlier contrary Q vote survives the audio pass" :
+                        "split post-audio Q votes remain inconclusive");
+                break;
+            case Late::BadAddress:
+            case Late::Single:
+                test(valid && (scenario==Late::Single ?
+                    updated && samples[1010] && samples[1010]->evidence==QEvidence::UnconfirmedPosition :
+                    !updated && !samples[1010]) && !delayed.qRecovered &&
+                    !windows.empty() && windows.back()==8 && status==Recording::Inconclusive,
+                    scenario==Late::Single ? "one post-audio command with duplicates cannot confirm INDEX 01" :
+                        "neighboring or unchecked Q cannot fill a missing start after audio readback");
+                break;
+            case Late::Different:
+                test(valid && updated && status==Recording::Differences && checks.index==diff &&
+                    checks.timing==diff, "two contrary post-audio commands report the actual timing difference");
+                break;
+            }
+        }
+        {
+            TrackReadback prior{diff,unknown,diff,diff};
+            prior.Update({same,same,same,same});
+            test(prior==TrackReadback{diff,same,diff,diff},
+                "rescoring a recovered boundary cannot erase other confirmed differences");
+            ReadbackRetries limited(qLog);
+            Samples samples;
+            unsigned commands=0;
+            bool bounded=true;
+            const auto absent=[&](DWORD first,DWORD count,Modes,ScsiDrive::PregapReadStats& stats,
+                                  bool retry)->Positions {
+                if (retry) ++commands;
+                bounded &= first<=stats.trace.requested && first+count>stats.trace.requested &&
+                    first+count<=qImage.sectors;
+                return {};
+            };
+            for (DWORD at : {0ul,1ul,2ul,3ul,qImage.sectors-1}) samples[at]=limited.Position(qImage,at,absent);
+            test(commands==45 && limited.CanRecheck() && !limited.RecheckMissing(qImage,samples,absent) &&
+                commands==48 && bounded && !limited.CanRecheck(),
+                "wide and post-audio Q reads share the 48-command disc limit");
+        }
+        // Lower-LBA optional clocks used to consume all remaining commands
+        // before the only unverified start could receive its second vote.
+        for (bool movedGap : {false,true}) {
+            Image layout;
+            const int programs=movedGap?7:5;
+            const DWORD start=DWORD(programs-1)*1000;
+            const DWORD critical=movedGap?start-6:start;
+            layout.sectors=start+1000;
+            for (int i=0; i<programs; ++i) layout.tracks.emplace_back(i+1,DWORD(i)*1000,DWORD(i)*1000);
+            if (movedGap) {
+                layout.playbackPlanned=true;
+                layout.tracks.back().playbackEdge=critical;
+            }
+            Samples samples;
+            ReadbackRetries scheduled(qLog);
+            bool afterAudio=false;
+            unsigned commands=0,criticalRetries=0;
+            DWORD firstLate=MAXDWORD;
+            const auto query=[&](DWORD,DWORD count,Modes,ScsiDrive::PregapReadStats& stats,bool retry)->Positions {
+                const DWORD at=stats.trace.requested;
+                if (retry) ++commands;
+                if (afterAudio && firstLate==MAXDWORD) firstLate=at;
+                if (at<critical && at%1000==1) return {};
+                if (at==critical) {
+                    if (afterAudio) ++criticalRetries;
+                    if (!afterAudio && (movedGap || count!=24)) return {};
+                }
+                if (at>=critical && at<start) return {{at,programs,0,0,int(start-at),true}};
+                return {{at,int(at/1000)+1,1,0,int(at%1000),true}};
+            };
+            const auto lookup=[&](DWORD at) {
+                if (!samples.contains(at)) samples[at]=scheduled.Position(layout,at,query);
+                return samples.at(at);
+            };
+            bool othersMatch=true;
+            for (size_t i=0; i+1<layout.tracks.size(); ++i) {
+                const auto check=CheckTrackQ(layout,i,same,lookup);
+                othersMatch &= check.gap==same && check.index==same && check.timing==same;
+            }
+            auto lastCheck=CheckTrackQ(layout,layout.tracks.size()-1,same,lookup);
+            const bool pending=lastCheck.gap==unknown && scheduled.CanRecheck();
+            afterAudio=true;
+            if (scheduled.RecheckMissing(layout,samples,query))
+                lastCheck.Update(CheckTrackQ(layout,layout.tracks.size()-1,same,lookup));
+            test(othersMatch && pending && firstLate==critical && criticalRetries==(movedGap?2u:1u) &&
+                commands<=48 && scheduled.qRecovered==1 && lastCheck.gap==same &&
+                lastCheck.index==same && lastCheck.timing==same,
+                movedGap ? "six missing optional clocks leave room to recover a TOC-aligned playback pregap" :
+                    "post-audio retries reach the fifth track start before four optional clocks");
+        }
+        unsigned extra=0;
+        ReadbackRetries budget(qLog);
+        for (DWORD at=0; at<12; ++at)
+            budget.Position(qImage,at,[&](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats&,bool retry) {
+                if (retry) ++extra;
+                return Positions{};
+            });
+        test(extra==48 && !budget.qRecovered,"unreadable Q has a bounded retry budget for the disc");
     }
     std::vector<BYTE> source(160*AUDIO_SECTOR_SIZE), disc;
     std::mt19937 rng(42);
@@ -600,6 +1016,63 @@ int RunBurnFidelityTests() {
         test(std::cout.rdbuf()==console && details.str().find("Offline reference")!=std::string::npos &&
             details.str().find("CRC V1")!=std::string::npos,
             "IDs and checksum details go to the log and the console sink is restored");
+        // A successful transport can still return bad PCM. Require two
+        // independent matching blocks before feeding the corrected read to AR.
+        for (int scenario=0; scenario<6; ++scenario) {
+            const int delta=scenario==0?667:scenario==1?-6:0;
+            disc=source;
+            std::rotate(disc.begin(),delta<0?disc.begin()-4*delta:disc.end()-4*delta,disc.end());
+            auto initial=disc;
+            initial[47*AUDIO_SECTOR_SIZE+22]^=1;
+            auto secondPass=disc;
+            if (scenario==2 || scenario==3) secondPass=initial;
+            std::ostringstream retryLog;
+            ReadbackRetries retries(retryLog);
+            BurnAccurateRip readback(retryLog);
+            const auto collect=readback.Prepare(sample,same,fetch);
+            const auto block=[&](DWORD at,DWORD count,DWORD different,BYTE* dest) {
+                return retries.Confirm(160,at,count,different,dest,
+                    [&](unsigned pass,DWORD start,DWORD length,BYTE* out) {
+                        if (scenario==4 && pass==1) return false;
+                        return from(pass ? secondPass : scenario==2 ? initial : disc)(start,length,out);
+                    });
+            };
+            const auto a=CompareAudio(160,from(source),from(scenario==5?disc:initial),collect,block);
+            const auto arResult=readback.Finish(a);
+            const bool shouldMatch=scenario<2 || scenario==5;
+            test(a.shift==delta && retries.audioBlocks==(scenario==5?0u:1u) &&
+                (shouldMatch ? (a.match==same && arResult==Database::Verified) :
+                    (a.match==diff && a.firstDifference==47 && arResult!=Database::Verified)),
+                scenario==0 ? "a positive offset survives a transient read and AccurateRip sees confirmed PCM" :
+                scenario==1 ? "a negative offset survives confirmation without offsetting the AR capture twice" :
+                scenario==2 ? "repeated damage remains a readback difference" :
+                scenario==3 ? "one good retry cannot hide disagreement" :
+                scenario==4 ? "a failed second retry cannot promote a mismatch" :
+                "clean audio avoids all extra reads");
+        }
+        {
+            ReadbackRetries edgeReads(details);
+            std::vector<BYTE> region(24*AUDIO_SECTOR_SIZE);
+            bool safe=true;
+            for (DWORD at : {0ul,144ul}) {
+                const DWORD count=std::min<DWORD>(24,160-at);
+                safe &= edgeReads.Confirm(160,at,count,at,region.data(),
+                    [&](unsigned,DWORD pos,DWORD length,BYTE* out) {
+                        return length<=27 && pos+length<=160 && from(source)(pos,length,out);
+                    });
+                safe &= !memcmp(region.data(),source.data()+at*AUDIO_SECTOR_SIZE,count*AUDIO_SECTOR_SIZE);
+            }
+            test(safe,"confirmation respects sector zero, transfer limits and the final partial block");
+            unsigned transfers=0;
+            const auto retryRead=[&](unsigned,DWORD pos,DWORD length,BYTE* out) {
+                ++transfers;
+                return from(source)(pos,length,out);
+            };
+            for (unsigned i=0; i<6; ++i) edgeReads.Confirm(160,24,24,24,region.data(),retryRead);
+            const unsigned beforeLimit=transfers;
+            test(edgeReads.audioBlocks==8 && !edgeReads.Confirm(160,24,24,24,region.data(),retryRead)
+                && transfers==beforeLimit,"reaching the retry budget stops further audio rereads");
+        }
         // Neither an inconsistent probe nor a broken source file should
         // prevent the independent database check of the recorded sectors.
         for (int scenario : {0,1,2}) {
@@ -659,6 +1132,55 @@ int RunBurnFidelityTests() {
                 WithDatabase(Recording::Differences,reference)==Recording::Differences &&
                 WithDatabase(Recording::Failed,reference)==Recording::Failed,
                 "a confirmed AccurateRip mismatch outranks an unknown pregap without claiming a local match");
+
+            // A persistent BIN difference outside the first-track CRC must
+            // survive while a later transient disc read is still recovered.
+            constexpr DWORD width=AUDIO_SECTOR_SIZE;
+            std::vector<std::vector<BYTE>> sectors;
+            for (auto it=recorded.begin(); it!=recorded.end(); it+=width)
+                sectors.emplace_back(it,it+width);
+            uint32_t crc1=0,crc2=0,probe=0,unused=0;
+            test(AccurateRip::CalculateCRCs(sectors,1,1,crc1,crc2) &&
+                AccurateRip::CalculateCRCs({sectors[450]},2,3,probe,unused),
+                "multi-block readback fixture has an independent pressing reference");
+            auto binCopy=recorded,initial=recorded;
+            binCopy[2*width+44]^=1;
+            initial[47*width+22]^=1;
+            for (bool useDatabase : {false,true}) {
+                ReadbackRetries retries(mismatchLog);
+                BurnAccurateRip check(mismatchLog);
+                ObserveAudio collect;
+                if (useDatabase) collect=check.Prepare(longer,same,[&](DiscInfo&,auto& records) {
+                    records={{{61,crc2,probe,true}}};
+                    return true;
+                });
+                const auto audio=CompareAudio(longer.sectors,from(binCopy),from(initial),collect,
+                    [&](DWORD at,DWORD count,DWORD different,BYTE* block) {
+                        return retries.Confirm(longer.sectors,at,count,different,block,
+                            [&](unsigned,DWORD pos,DWORD length,BYTE* out) {
+                                return from(recorded)(pos,length,out);
+                            });
+                    });
+                const auto db=useDatabase ? check.Finish(audio) : Database::Skipped;
+                test(retries.audioBlocks==2 && audio.match==diff && audio.firstDifference==2 &&
+                    (!useDatabase || db==Database::Verified) &&
+                    WithDatabase(Verdict(same,same,same,audio,true),db)==Recording::Differences,
+                    useDatabase ? "later transient audio recovers for AccurateRip without erasing the first BIN difference" :
+                        "a persistent difference keeps later recovery active without an AccurateRip reference");
+            }
+            auto manyErrors=recorded;
+            for (DWORD at=2; at<longer.sectors; at+=24) manyErrors[at*width]^=1;
+            unsigned attempts=0;
+            DWORD received=0;
+            bool inOrder=true;
+            const auto limited=CompareAudio(longer.sectors,from(recorded),from(manyErrors),
+                [&](DWORD at,DWORD count,const BYTE* data) {
+                    inOrder &= at==received && !memcmp(data,manyErrors.data()+at*width,count*width);
+                    received+=count;
+                },[&](DWORD,DWORD,DWORD,BYTE*) { ++attempts; return false; });
+            test(limited.match==diff && limited.firstDifference==2 && attempts==8 &&
+                inOrder && received==longer.sectors,
+                "eight retry attempts bound repeated errors while the observer still receives every disc sector");
         }
         BurnAccurateRip damage(details);
         const auto observe=damage.Prepare(sample,same,fetch);
@@ -744,7 +1266,7 @@ int RunBurnFidelityTests() {
                 if (at==29 && p) ++p->relative;
                 return p;
             };
-            test(read(31) && read(31)->sameMetadata &&
+            test(read(31) && read(31)->evidence==QEvidence::MatchingMetadata &&
                 CheckCapturedTiming(album,album.tracks.front(),changedFirstCountdown)==diff,
                 "12-track archive detects damage before the LBA 31 catalog packet");
             Image playback=album;
@@ -758,9 +1280,7 @@ int RunBurnFidelityTests() {
             const auto bin=std::filesystem::path(file).replace_extension(L".bin");
             std::ifstream sourceFile(bin,std::ios::binary), reference(bin,std::ios::binary);
             // Use the original disc's known AR v2 records, without network access.
-            std::ostringstream report;
-            BurnAccurateRip check(report);
-            const auto capture=check.Prepare(playback,same,[](DiscInfo& info, auto& records) {
+            const auto knownPressing=[](DiscInfo& info, auto& records) {
                 if (AccurateRip::CalculateDiscID1(info)!=0x0011b45e ||
                     AccurateRip::CalculateDiscID2(info)!=0x00a43601 ||
                     AccurateRip::CalculateCDDBID(info)!=0xae09350c) return false;
@@ -770,32 +1290,126 @@ int RunBurnFidelityTests() {
                     0x724741c7,0x4ee61fb2,0x397d90e4}) pressing.push_back({61,crc});
                 records.push_back(pressing);
                 return true;
-            });
-            DWORD cursor=0;
-            const auto readPcm=[&](DWORD at,DWORD count,BYTE* dest){
-                if (at!=cursor || count!=1) return false;
-                ++cursor;
-                return bool(sourceFile.read(reinterpret_cast<char*>(dest),AUDIO_SECTOR_SIZE));
             };
-            std::vector<BYTE> stream(24*Stride);
-            std::array<char,AUDIO_SECTOR_SIZE> expectedPcm{};
-            bool identical=playback.ready && sourceFile && reference;
-            for (DWORD i=0; identical && i<playback.sectors; i+=24) {
-                const DWORD count=std::min<DWORD>(24,playback.sectors-i);
-                identical=Render(playback,ULONGLONG(Program+i)*Stride,stream.data(),count*Stride,readPcm);
-                for (DWORD j=0; identical && j<count; ++j) {
-                    const auto* rendered=stream.data()+j*Stride;
-                    identical=reference.read(expectedPcm.data(),AUDIO_SECTOR_SIZE) &&
-                        !memcmp(expectedPcm.data(),rendered,AUDIO_SECTOR_SIZE);
-                    if (capture) capture(i+j,1,rendered);
+            {
+                std::ostringstream report;
+                BurnAccurateRip check(report);
+                const auto capture=check.Prepare(playback,same,knownPressing);
+                DWORD cursor=0;
+                const auto readPcm=[&](DWORD at,DWORD count,BYTE* dest){
+                    if (at!=cursor || count!=1) return false;
+                    ++cursor;
+                    return bool(sourceFile.read(reinterpret_cast<char*>(dest),AUDIO_SECTOR_SIZE));
+                };
+                std::vector<BYTE> stream(24*Stride);
+                std::array<char,AUDIO_SECTOR_SIZE> expectedPcm{};
+                bool identical=playback.ready && sourceFile && reference;
+                for (DWORD i=0; identical && i<playback.sectors; i+=24) {
+                    const DWORD count=std::min<DWORD>(24,playback.sectors-i);
+                    identical=Render(playback,ULONGLONG(Program+i)*Stride,stream.data(),count*Stride,readPcm);
+                    for (DWORD j=0; identical && j<count; ++j) {
+                        const auto* rendered=stream.data()+j*Stride;
+                        identical=reference.read(expectedPcm.data(),AUDIO_SECTOR_SIZE) &&
+                            !memcmp(expectedPcm.data(),rendered,AUDIO_SECTOR_SIZE);
+                        if (capture) capture(i+j,1,rendered);
+                    }
                 }
+                test(identical && cursor==playback.sectors && reference.peek()==std::char_traits<char>::eof(),
+                    "12-track playback stream matches every PCM byte in the source BIN");
+                const auto verified=check.Finish(exact);
+                test(capture && verified==Database::Verified,
+                    "12-track rendered PCM and original TOC verify against all known AccurateRip v2 records");
+                if (verified!=Database::Verified) std::cout << report.str();
             }
-            test(identical && cursor==playback.sectors && reference.peek()==std::char_traits<char>::eof(),
-                "12-track playback stream matches every PCM byte in the source BIN");
-            const auto verified=check.Finish(exact);
-            test(capture && verified==Database::Verified,
-                "12-track rendered PCM and original TOC verify against all known AccurateRip v2 records");
-            if (verified!=Database::Verified) std::cout << report.str();
+            // Replay the reported Plextor symptoms using the known 12-track
+            // image. Mask Q only in the initial window and flip a single byte
+            // at the last sector of the 6096..6119 command in memory.
+            {
+                std::ostringstream retryReport;
+                ReadbackRetries recovery(retryReport);
+                const auto missingQ=[&](DWORD at) {
+                    return recovery.Position(playback,at,
+                        [&](DWORD begin,DWORD count,ReadbackRetries::Mode,
+                            ScsiDrive::PregapReadStats&,bool retry)->std::vector<ScsiDrive::QPosition> {
+                            if (!retry && (at==102647 || at==102691 || at==163197)) return {};
+                            if (at<begin || at>=begin+count) return {};
+                            const auto p=ReadPosition(playback,at);
+                            if (!p || !p->IsPosition()) return {};
+                            return {{at,p->track,p->index,retry?3:0,p->relative,true}};
+                        });
+                };
+                bool restored=true;
+                for (size_t idx : {7u,11u}) {
+                    const auto target=playback.Expected(playback.tracks[idx]);
+                    const auto end=idx==11?playback.sectors:playback.Expected(playback.tracks[idx+1]).edge;
+                    const auto positions=Compare(target,missingQ);
+                    restored &= positions.gap==same && positions.index==same &&
+                        CheckTiming(target,end,missingQ)==same;
+                }
+                test(restored && recovery.qRecovered>=3,
+                    "12-track readback recovers missing Q at 102647, 102691 and 163197");
+                // Replay the later burn where INDEX 01 was still missing after
+                // every wide retry. Keep the two surrounding countdown clocks.
+                ReadbackRetries trackSeven(retryReport);
+                ReadbackRetries::Samples samples;
+                unsigned wideRetries=0;
+                const auto readSeven=[&](DWORD at) {
+                    if (!samples.contains(at))
+                        samples[at]=trackSeven.Position(playback,at,
+                            [&](DWORD,DWORD,ReadbackRetries::Mode,ScsiDrive::PregapReadStats&,bool retry)
+                                ->std::vector<ScsiDrive::QPosition> {
+                                if (retry) ++wideRetries;
+                                if (at==87245) return {};
+                                const auto p=ReadPosition(playback,at);
+                                if (!p || !p->IsPosition()) return {};
+                                return {{at,p->track,p->index,0,p->relative,true}};
+                            });
+                    return samples.at(at);
+                };
+                auto seven=CheckTrackQ(playback,6,same,readSeven);
+                test(seven.gap==unknown && seven.index==unknown && seven.timing==unknown &&
+                    wideRetries==9 && trackSeven.CanRecheck() && !samples.at(87245),
+                    "12-track playback keeps track 7 inconclusive after nine failed Q retries at LBA 87245");
+                BurnAccurateRip secondCheck(retryReport);
+                const auto receive=secondCheck.Prepare(playback,same,knownPressing);
+                std::ifstream fixturePcm(bin,std::ios::binary);
+                const auto pcmRead=[&](DWORD at,DWORD count,BYTE* dest) {
+                    fixturePcm.seekg(std::streamoff(at)*AUDIO_SECTOR_SIZE);
+                    return bool(fixturePcm.read(reinterpret_cast<char*>(dest),
+                        std::streamsize(count)*AUDIO_SECTOR_SIZE));
+                };
+                const auto simulated=[&](DWORD at,DWORD count,BYTE* dest) {
+                    if (!pcmRead(at,count,dest)) return false;
+                    if (at==6096 && count==24) dest[23*AUDIO_SECTOR_SIZE+1]^=4;
+                    return true;
+                };
+                const auto confirmed=CompareAudio(playback.sectors,pcmRead,simulated,receive,
+                    [&](DWORD at,DWORD count,DWORD different,BYTE* dest) {
+                        return recovery.Confirm(playback.sectors,at,count,different,dest,
+                            [&](unsigned,DWORD pos,DWORD length,BYTE* out){return pcmRead(pos,length,out);});
+                    });
+                unsigned focusedReads=0;
+                const auto recoveredSeven=trackSeven.RecheckMissing(playback,samples,
+                    [&](DWORD first,DWORD count,ReadbackRetries::Mode,ScsiDrive::PregapReadStats& stats,
+                        bool retry)->std::vector<ScsiDrive::QPosition> {
+                        ++focusedReads;
+                        if (!retry || stats.trace.requested!=87245 || first>87245 || first+count<=87245) return {};
+                        const auto p=ReadPosition(playback,87245);
+                        if (!p || !p->IsPosition()) return {};
+                        return {{87245,p->track,p->index,0,p->relative,true}};
+                    });
+                if (recoveredSeven) seven.Update(CheckTrackQ(playback,6,same,readSeven));
+                test(recoveredSeven && focusedReads==2 && wideRetries==9 && trackSeven.qRecovered==1 &&
+                    seven.gap==same && seven.index==same && seven.timing==same &&
+                    samples.at(87173) && samples.at(87173)->relative==72 &&
+                    ReadbackResult(playback,true,same,seven.gap,seven.index,seven.timing,confirmed)==Recording::Verified &&
+                    retryReport.str().find("Q LBA 87245 after audio readback")!=std::string::npos,
+                    "12-track post-audio Q recheck confirms the 72-frame pregap and INDEX 01 at 87245");
+                test(receive && confirmed.match==same && recovery.audioBlocks==1 &&
+                    secondCheck.Finish(confirmed)==Database::Verified &&
+                    retryReport.str().find("Initial audio difference at source LBA 6119")!=std::string::npos,
+                    "12-track transient error at LBA 6119 retains first evidence and verifies all original AR records");
+            }
             const DWORD gaps[]{32,10,2,25,3,40,72,45,3,3,95,5};
             const auto plannedSAO=cueLayout(playback);
             bool allPlayback=playback.ready;

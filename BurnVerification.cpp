@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
+#include <tuple>
 
 namespace BurnFidelity {
 namespace {
@@ -20,6 +21,33 @@ public:
         std::cout.fill(fill);
     }
 };
+
+enum class QPriority { Start, Boundary, Supporting, Elapsed };
+
+// Use the selected layout, including playback gaps moved away from CUE
+// positions and both sets of boundaries on an archival recording.
+QPriority PriorityAt(const Image& image, DWORD at) {
+    auto priority = QPriority::Supporting;
+    for (const auto& source : image.tracks) {
+        const auto t = image.Expected(source);
+        if (at == t.index01 || at == t.toc) return QPriority::Start;
+        if (at == t.edge || at == t.cueEdge || at + 1 == t.edge || at + 1 == t.cueEdge ||
+            at + 1 == t.toc || at + 1 == t.index01) {
+            priority = QPriority::Boundary;
+        } else if (priority != QPriority::Boundary && image.mode == BurnMode::Playback &&
+            at > t.toc && at - t.toc <= 2) {
+            priority = QPriority::Elapsed;
+        }
+    }
+    return priority;
+}
+
+std::string PacketLabel(const Q& q) {
+    const auto adr = q[0] & 15;
+    if (adr == 1) return "position";
+    return std::string(adr == 2 ? "MCN " : "ISRC ") +
+        PregapCrc::DecodeQMetadata(q).value_or("(undecodable)");
+}
 
 // Align an audio-only, contiguous cache in place, without a second disc-sized
 // allocation. Only direct checksums may use this view. Never let a Frame450
@@ -55,6 +83,197 @@ bool AlignForDirectCheck(DiscInfo& disc, int shift) {
         for (auto& ref : record) ref.hasFrame450Checksum = false;
     return true;
 }
+}
+
+TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read) {
+    const auto& track = image.tracks[i];
+    const auto target = image.Expected(track);
+    const auto end = i + 1 < image.tracks.size()
+        ? image.Expected(image.tracks[i+1]).cueEdge : image.sectors;
+    const auto outcome = Compare(target, read);
+    const auto timing = toc == Match::Same ? CheckTiming(target, end, read) : Match::Unknown;
+    const auto captured = image.mode == BurnMode::Archival
+        ? CheckCapturedTiming(image, track, read) : Match::Unknown;
+    return {outcome.gap, outcome.index, timing, captured};
+}
+
+void TrackReadback::Update(const TrackReadback& next) {
+    if (gap != Match::Different) gap = next.gap;
+    if (index != Match::Different) index = next.index;
+    if (timing != Match::Different) timing = next.timing;
+    if (captured != Match::Different) captured = next.captured;
+}
+
+std::optional<Point> ReadbackRetries::Position(const Image& image, DWORD at, const Query& query) {
+    unresolved.erase(at);
+    return Probe(image, at, query, false, {});
+}
+
+bool ReadbackRetries::RecheckMissing(const Image& image, Samples& samples, const Query& query) {
+    // A low LBA must not give an optional clock precedence over a missing
+    // start. Within each class prefer samples that need just one more vote.
+    std::vector<std::tuple<QPriority, bool, DWORD>> pending;
+    for (const auto& [at, prior] : unresolved)
+        pending.emplace_back(PriorityAt(image, at), !prior, at);
+    std::sort(pending.begin(), pending.end());
+
+    bool changed = false;
+    for (const auto& [priority, needsTwo, at] : pending) {
+        if (qCommands >= MaxQCommands) break;
+        auto it = samples.find(at);
+        if (it == samples.end() ||
+            (it->second && it->second->evidence != QEvidence::UnconfirmedPosition)) continue;
+        log << "Q LBA " << at << " after audio readback | "
+            << (needsTwo ? "no prior vote" : "one prior vote") << '\n';
+        const auto next = Probe(image, at, query, true, unresolved.at(at));
+        if (next != it->second) {
+            it->second = next;
+            changed = true;
+        }
+    }
+    unresolved.clear();
+    return changed;
+}
+
+std::optional<Point> ReadbackRetries::Probe(const Image& image, DWORD at, const Query& query,
+    bool afterAudio, std::optional<Point> vote) {
+    if (at >= image.sectors) return {};
+    const auto conflict = Point::Marker(QEvidence::Conflict);
+    using Windows = std::array<std::pair<DWORD, DWORD>, 3>;
+    constexpr Windows wide{{{8, 24}, {12, 21}, {6, 17}}};
+    constexpr Windows focused{{{0, 1}, {1, 5}, {7, 8}}};
+    constexpr std::array modes{Mode::RawPW, Mode::QOnly, Mode::AudioQ};
+    unsigned limit = MaxQCommands;
+    // A command counts at most once, even if the drive returns duplicate LBAs.
+    // Use the Q clock for the address, never the slot in the transfer.
+    auto window = [&](DWORD before, DWORD length, bool retry) -> std::optional<Point> {
+        const DWORD first = at > before ? at - before : 0;
+        const DWORD count = std::min(length, image.sectors - first);
+        for (auto mode : modes) {
+            if (retry && qCommands >= limit) break;
+            if (retry) ++qCommands;
+            ScsiDrive::PregapReadStats stats;
+            stats.trace.requested = at;
+            std::optional<Point> found;
+            const auto positions = query(first, count, mode, stats, retry);
+            const auto& q = stats.trace.bytes;
+            if (mode == Mode::RawPW && (image.ready || image.partial) &&
+                at < image.sub.size() && stats.trace.present &&
+                ((q[0] & 15) == 2 || (q[0] & 15) == 3) && Valid(q) &&
+                q[9] == BinToBcd(BYTE(at % 75))) {
+                const auto expected = Extract(image.sub[at]);
+                if (q == expected) {
+                    found = Point::Marker(QEvidence::MatchingMetadata);
+                } else if (image.mode == BurnMode::Archival && image.ready) {
+                    // Neither a displaced position in this command nor a later
+                    // matching packet can erase a difference in the raw slot.
+                    log << "Q LBA " << at << " metadata mismatch | expected " << PacketLabel(expected)
+                        << " | observed " << PacketLabel(q) << (retry ? " on retry\n" : "\n");
+                    return Point::Marker(QEvidence::MetadataMismatch);
+                }
+            }
+            for (const auto& p : positions) {
+                if (p.lba != at || !p.crcChecked || p.relativeFrames < 0) continue;
+                const Point position{p.track, p.index, p.relativeFrames};
+                if (found && *found != position) return conflict;
+                found = position;
+            }
+            if (found) return found;
+            if (retry) {
+                const char* form = mode == Mode::RawPW ? "raw" : mode == Mode::QOnly ? "Q-only" : "audio+Q";
+                log << "  Q LBA " << at << " | " << form << " " << first << "-" << first+count-1
+                    << " | no usable vote, requested slot " << stats.trace.result << '\n';
+            }
+        }
+        return {};
+    };
+
+    if (!afterAudio) {
+        const auto direct = window(4, 9, false);
+        if (direct) {
+            if (*direct == conflict) log << "Q LBA " << at << " conflicting Q in one command\n";
+            return direct;
+        }
+        // Preserve room for a later boundary to try all wide and focused
+        // reads. The post-audio pass can spend any unused reserve.
+        if (PriorityAt(image, at) == QPriority::Elapsed) {
+            constexpr unsigned reserve = unsigned((wide.size() + focused.size()) * modes.size());
+            static_assert(reserve < MaxQCommands);
+            limit -= reserve;
+        }
+    }
+    const unsigned initial = qCommands;
+    // Once the drive has read the audio, isolate the target and try it near
+    // the beginning and end of short transfers. All attempts share one cap.
+    for (auto [before, length] : (afterAudio ? focused : wide)) {
+        if (qCommands >= limit) break;
+        const auto next = window(before, length, true);
+        if (!next) continue;
+        if (next->evidence == QEvidence::MetadataMismatch) return next;
+        if (*next == conflict || (vote && *vote != *next)) {
+            log << "Q LBA " << at << " conflicting Q after " << qCommands-initial << " retry commands\n";
+            return conflict;
+        }
+        if (vote) {
+            ++qRecovered;
+            log << "Q LBA " << at << " no initial position | two checks agree after "
+                << qCommands-initial << " retry commands\n";
+            return vote;
+        }
+        vote = next;
+        log << "Q LBA " << at << " first vote ";
+        if (vote->IsPosition()) log << vote->track << ' ' << vote->index << ' ' << vote->relative;
+        else log << "matching metadata";
+        log << '\n';
+    }
+    if (!afterAudio) unresolved[at] = vote;
+    log << "Q LBA " << at << " no initial position | insufficient evidence after "
+        << qCommands-initial << " retry commands\n";
+    // The pending vote above remains comparable with a later raw observation.
+    // Expose a tentative position to the verifier even if the budget ran out.
+    if (vote && vote->IsPosition()) {
+        vote->evidence = QEvidence::UnconfirmedPosition;
+        return vote;
+    }
+    return {};
+}
+
+bool ReadbackRetries::Confirm(DWORD sectors, DWORD first, DWORD count, DWORD different,
+    BYTE* block, const Reread& reread) {
+    if (!count || count > 24 || first >= sectors || count > sectors-first || audioBlocks >= MaxAudioRetryBlocks)
+        return false;
+    ++audioBlocks;
+    log << "Initial audio difference at source LBA " << different << " | disc LBAs "
+        << first << "-" << first+count-1 << '\n';
+    // First reread in one transfer (up to 27 sectors), then split a wider
+    // window into smaller commands. Compare complete disc blocks, including
+    // any samples excluded from the offset-adjusted local comparison.
+    const size_t bytes = size_t(count) * AUDIO_SECTOR_SIZE;
+    std::vector<BYTE> buffer((count + 8) * AUDIO_SECTOR_SIZE), candidate(bytes);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const DWORD prefix = std::min(first, pass ? 4ul : 1ul);
+        const DWORD start = first - prefix;
+        const DWORD end = std::min(sectors, first + count + (pass ? 4ul : 2ul));
+        const DWORD limit = pass ? 16 : 27;
+        for (DWORD pos = start; pos < end; pos += limit) {
+            if (!reread(pass, pos, std::min(limit, end-pos),
+                buffer.data() + size_t(pos-start) * AUDIO_SECTOR_SIZE)) {
+                log << "  Reread " << pass+1 << " failed at disc LBA " << pos << '\n';
+                return false;
+            }
+        }
+        const BYTE* data = buffer.data() + size_t(prefix) * AUDIO_SECTOR_SIZE;
+        log << "  Reread " << pass+1 << " LBAs " << start << "-" << end-1
+            << (memcmp(data, block, bytes) ? " differs from initial read\n" : " repeats initial read\n");
+        if (!pass) memcpy(candidate.data(), data, bytes);
+        else if (memcmp(candidate.data(), data, bytes)) {
+            log << "  Rereads disagree. Keeping the initial difference.\n";
+            return false;
+        }
+    }
+    memcpy(block, candidate.data(), bytes);
+    log << "  Two rereads agree. Rechecking disc audio against the BIN.\n";
+    return true;
 }
 
 ObserveAudio BurnAccurateRip::Prepare(const Image& image, Match toc, Fetch lookup) {

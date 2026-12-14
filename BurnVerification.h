@@ -1,7 +1,9 @@
 #pragma once
 #include "AccurateRip.h"
+#include "ScsiDrive.h"
 #include "BurnFidelity.h"
 #include <filesystem>
+#include <map>
 #include <sstream>
 
 namespace BurnFidelity {
@@ -17,6 +19,41 @@ const char* Describe(Database result);
 const char* Describe(Recording result);
 std::string Describe(const Audio& audio);
 std::filesystem::path SaveBurnLog(const std::filesystem::path& root, const std::string& report);
+
+struct TrackReadback {
+    Match gap, index, timing, captured;
+    bool operator==(const TrackReadback&) const = default;
+    // Previously observed differences remain definitive after a partial reread.
+    void Update(const TrackReadback& next);
+};
+TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read);
+
+// Retry reads have different request boundaries. They never become additional
+// sectors in the AccurateRip stream or borrow PCM from the reference BIN.
+class ReadbackRetries {
+public:
+    using Mode = ScsiDrive::PregapRead;
+    using Query = std::function<std::vector<ScsiDrive::QPosition>(
+        DWORD, DWORD, Mode, ScsiDrive::PregapReadStats&, bool)>;
+    using Reread = std::function<bool(unsigned, DWORD, DWORD, BYTE*)>;
+
+    explicit ReadbackRetries(std::ostream& details) : log(details) {}
+    std::optional<Point> Position(const Image& image, DWORD at, const Query& query);
+    using Samples = std::map<DWORD, std::optional<Point>>;
+    bool CanRecheck() const { return !unresolved.empty() && qCommands < MaxQCommands; }
+    bool RecheckMissing(const Image& image, Samples& samples, const Query& query);
+    bool Confirm(DWORD sectors, DWORD first, DWORD count, DWORD different, BYTE* block,
+        const Reread& reread);
+    unsigned audioBlocks = 0, qRecovered = 0;
+private:
+    std::ostream& log;
+    static constexpr unsigned MaxQCommands = 48;
+    unsigned qCommands = 0;
+    // Keep a lone vote across the audio pass, even if it opposes the plan.
+    Samples unresolved;
+    std::optional<Point> Probe(const Image& image, DWORD at, const Query& query,
+        bool afterAudio, std::optional<Point> vote);
+};
 
 // Reuse the complete sequential disc read for AccurateRip only when a matching
 // TOC has references. The observer never receives the source file.
