@@ -8,9 +8,11 @@
 // Stage a complete artifact set beside its destination. Existing outputs are
 // moved to private backups only when all staged streams have closed successfully.
 class ArtifactTransaction {
+    using BackupCheck = bool (*)(const std::filesystem::path&);
     struct Entry {
         std::filesystem::path target, staged, backup;
         bool backedUp = false, installed = false;
+        BackupCheck checkBackup = nullptr;
     };
     std::filesystem::path directory;
     std::vector<Entry> entries;
@@ -39,12 +41,23 @@ public:
             std::filesystem::remove_all(directory, ec);
         }
     }
-    std::filesystem::path Stage(const std::filesystem::path& target) {
+    // For a protected destination, check the actual file moved into our
+    // backup directory. It may have changed since the caller inspected it.
+    std::filesystem::path Stage(const std::filesystem::path& target, BackupCheck check = nullptr) {
         if (directory.empty()) return {};
         const auto index = std::to_wstring(entries.size());
         Entry entry{target, directory / (L"new-" + index), directory / (L"old-" + index)};
+        entry.checkBackup = check;
         entries.push_back(entry);
         return entry.staged;
+    }
+    // A retired artifact stays in the backup set until the entire commit
+    // succeeds. Recheck the moved file before allowing it to be discarded.
+    bool StageRemoval(const std::filesystem::path& target, BackupCheck check) {
+        if (directory.empty() || !check) return false;
+        const auto index = std::to_wstring(entries.size());
+        entries.push_back({target, {}, directory / (L"old-" + index), false, false, check});
+        return true;
     }
     std::filesystem::path ScratchFile(const std::wstring& name) const {
         if (directory.empty() || name.empty() || name == L"." || name == L".." ||
@@ -55,7 +68,7 @@ public:
         if (directory.empty() || entries.empty()) return false;
         for (const auto& entry : entries) {
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(entry.staged, ec) || ec) return false;
+            if (!entry.staged.empty() && (!std::filesystem::is_regular_file(entry.staged, ec) || ec)) return false;
             const bool exists = std::filesystem::exists(entry.target, ec);
             if (ec || (exists && !std::filesystem::is_regular_file(entry.target, ec)) || ec)
                 return false;
@@ -66,6 +79,11 @@ public:
                 if (!MoveFileExW(entry.target.c_str(), entry.backup.c_str(), MOVEFILE_WRITE_THROUGH))
                     return Rollback();
                 entry.backedUp = true;
+                if (entry.checkBackup && !entry.checkBackup(entry.backup)) return Rollback();
+            }
+            if (entry.staged.empty()) { // StageRemoval requires an existing, checked backup.
+                if (!entry.backedUp) return Rollback();
+                continue;
             }
             if (!MoveFileExW(entry.staged.c_str(), entry.target.c_str(), MOVEFILE_WRITE_THROUGH))
                 return Rollback();
@@ -77,8 +95,9 @@ private:
     bool Rollback() {
         for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
             if (it->installed && !DeleteFileW(it->target.c_str())) retainRecovery = true;
+            // Never overwrite a file created by another writer during publication.
             if (it->backedUp && !MoveFileExW(it->backup.c_str(), it->target.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) retainRecovery = true;
+                    MOVEFILE_WRITE_THROUGH)) retainRecovery = true;
         }
         if (retainRecovery)
             std::wcerr << L"Output rollback was incomplete. Previous files retained in: "

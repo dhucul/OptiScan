@@ -156,6 +156,8 @@
     <ClInclude Include="QualityScanPreparation.h" />
     <ClInclude Include="DiscRotQuality.h" />
     <ClInclude Include="DiscRotReadConsistency.h" />
+    <ClInclude Include="PregapHistory.h" />
+    <ClInclude Include="PregapCrc.h" />
     <ClInclude Include="ScsiDrive.h" />
     <ClInclude Include="ScsiTypes.h" />
     <ClInclude Include="SecureRipTypes.h" />
@@ -251,6 +253,7 @@
     <ClCompile Include="ScsiDrive.PioneerScan.cpp" />
     <ClCompile Include="ScsiDrive.PlextorFeatures.cpp" />
     <ClCompile Include="ScsiDrive.QCheck.cpp" />
+    <ClCompile Include="ScsiDrive.Pregap.cpp" />
     <ClCompile Include="ScsiDrive.Read.cpp" />
     <ClCompile Include="ScsiDrive.Recommendations.cpp" />
     <ClCompile Include="TrackRipWorkflow.cpp" />

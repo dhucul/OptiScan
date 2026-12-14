@@ -85,6 +85,8 @@
     <ClInclude Include="HardwareSweep.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscRotQuality.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscRotReadConsistency.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="PregapHistory.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="PregapCrc.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiDrive.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SecureRipTypes.h"><Filter>Header Files</Filter></ClInclude>
@@ -180,6 +182,7 @@
     <ClCompile Include="ScsiDrive.PioneerScan.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.PlextorFeatures.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.QCheck.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="ScsiDrive.Pregap.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.Read.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.Recommendations.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="TrackRipWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>

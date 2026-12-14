@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../AccurateRip.h"
+#include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
 #include "../Preservation.h"
@@ -770,6 +771,164 @@ int main() {
 	std::filesystem::path temp = std::filesystem::temp_directory_path() /
 		(L"OptiScanPreservationTests-" + std::to_wstring(GetCurrentProcessId()));
 	std::filesystem::create_directories(temp);
+	{
+		OpticalDrive reader;
+		DiscInfo scanned;
+		scanned.pregapDiagnostics = "Track 2: verified\n    Q scan: 4 commands\n";
+		scanned.readLog.emplace_back(75, 2, 1.0);
+		const auto standard = temp / "standard.log";
+		const auto secure = temp / "secure.log";
+		auto readText = [](const std::filesystem::path& file) {
+			std::ifstream in(file);
+			std::ostringstream text;
+			text << in.rdbuf();
+			return text.str();
+		};
+		const std::string header = "# Track 2: verified\n#     Q scan: 4 commands\n";
+		Check(reader.SaveReadLog(scanned, standard.wstring()) &&
+			readText(standard).find(header) != std::string::npos &&
+			readText(standard).find("LBA,Track,ReadTimeMs\n75,2,1.00") != std::string::npos,
+			"Standard log keeps pregap details in comments and sector rows intact");
+		SecureRipResult result{};
+		result.log.phaseStats.emplace_back();
+		Check(reader.SaveSecureRipLog(result, secure.wstring(), scanned.pregapDiagnostics) &&
+			readText(secure).find(header) != std::string::npos,
+			"Secure log includes the same pregap details");
+
+		DiscInfo image;
+		image.includeSubchannel = false;
+		image.leadOutLBA = 30;
+		image.cdText.albumTitle = "Q index test";
+		for (int i = 0; i < 3; ++i) {
+			TrackInfo track;
+			track.trackNumber = i + 1;
+			track.startLBA = track.pregapLBA = track.index01LBA = static_cast<DWORD>(i * 10);
+			track.endLBA = track.startLBA + 9;
+			image.tracks.push_back(track);
+		}
+		image.tracks[1].qIndexes = QTrackIndexes{10,13};
+		for (DWORD sector = 0; sector < image.leadOutLBA; ++sector)
+			image.rawSectors.emplace_back(AUDIO_SECTOR_SIZE, static_cast<BYTE>(sector));
+		const auto base = (temp / L"dual.disc").wstring();
+		const auto companion = temp / L"dual.disc_subchannel.cue";
+		Check(reader.SaveToFile(image, base), "One transaction saves the image and both index layouts");
+		const auto primaryText = readText(base + L".cue");
+		const auto qText = readText(companion);
+		Check(primaryText.find("TRACK 02 AUDIO\n    INDEX 01 00:00:10") != std::string::npos &&
+			primaryText.find("INDEX 00") == std::string::npos &&
+			qText.find("TRACK 02 AUDIO\n    INDEX 00 00:00:10\n    INDEX 01 00:00:13") != std::string::npos &&
+			qText.find("PREGAP ") == std::string::npos,
+			"Primary CUE keeps TOC, companion references existing three frames without padding");
+		for (const auto* sheet : {&primaryText, &qText}) {
+			Check(sheet->find("FILE \"dual.disc.bin\" BINARY") != std::string::npos &&
+				sheet->find("TITLE \"Q index test\"") != std::string::npos &&
+				sheet->find("TRACK 03 AUDIO\n    INDEX 01 00:00:20") != std::string::npos,
+				"Both CUEs use the same audio, metadata and following track offset");
+		}
+		{
+			std::ifstream bin(temp / L"dual.disc.bin", std::ios::binary);
+			bool unchanged = true;
+			for (const auto& sector : image.rawSectors) {
+				std::vector<BYTE> bytes(sector.size());
+				bin.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				unchanged = unchanged && bin.good() && bytes == sector;
+			}
+			Check(unchanged && bin.peek() == EOF, "Q markers neither duplicate nor drop any audio sectors");
+		}
+		const auto artifacts = CollectPreservationArtifacts(base, image);
+		Check(artifacts.size() == 3 &&
+			std::find(artifacts.begin(), artifacts.end(), companion.wstring()) != artifacts.end(),
+			"Preservation includes the Q companion even when no raw SUB is requested");
+		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
+			readText(temp / L"wave_subchannel.cue").find("INDEX 01 00:00:13") != std::string::npos &&
+			readText(temp / L"wave.cue").find("INDEX 01 00:00:10") != std::string::npos,
+			"Standalone WAVE sheets use the same dual layout");
+		image.tracks[1].session = 2;
+		image.selectedSession = 1;
+		Check(!image.HasSubchannelCue(), "Unselected session cannot request a companion");
+		image.selectedSession = 0;
+		image.tracks[1].session = 1;
+		for (auto layout : {PregapMode::Skip, PregapMode::Separate}) {
+			image.pregapMode = layout;
+			Check(!image.HasSubchannelCue() && CollectPreservationArtifacts(base, image).size() == 2,
+				"Noncontinuous layouts exclude stale Q sheets");
+		}
+		image.pregapMode = PregapMode::Include;
+		image.tracks[1].qIndexes = QTrackIndexes{10,20};
+		Check(!image.HasSubchannelCue(), "Reject Q markers outside the emitted track");
+		for (const auto& invalid : {QTrackIndexes{9,15}, QTrackIndexes{13,13}, QTrackIndexes{15,13}}) {
+			image.tracks[1].qIndexes = invalid;
+			Check(!image.HasSubchannelCue(), "Reject out-of-order or out-of-bounds late Q markers");
+		}
+		image.tracks[1].qIndexes = QTrackIndexes{13,15};
+		Check(reader.SaveToFile(image, base) && readText(base + L".cue") == primaryText,
+			"Late Q indexes keep the primary CUE byte-for-byte identical");
+		const auto lateText = readText(companion);
+		Check(lateText.find("TRACK 02 AUDIO\n    INDEX 00 00:00:13\n    INDEX 01 00:00:15") != std::string::npos &&
+			lateText.find("TRACK 03 AUDIO\n    INDEX 01 00:00:20") != std::string::npos &&
+			lateText.find("PREGAP ") == std::string::npos &&
+			std::filesystem::file_size(base + L".bin") == 30 * AUDIO_SECTOR_SIZE,
+			"Both late indexes use their absolute offsets without adding silence or shifting track 3");
+		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
+			readText(temp / L"wave_subchannel.cue").find("INDEX 00 00:00:13\n    INDEX 01 00:00:15") != std::string::npos,
+			"Standalone WAVE companion also handles two late markers");
+		image.tracks[1].qIndexes.reset();
+		image.rawSectors[0][0] = 42;
+		image.cdText.albumTitle = "Replacement";
+		HANDLE lock = CreateFileW(companion.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+			OPEN_EXISTING, 0, nullptr);
+		Check(lock != INVALID_HANDLE_VALUE, "Lock the old companion against removal");
+		if (lock != INVALID_HANDLE_VALUE) {
+			const bool saved = reader.SaveToFile(image, base);
+			CloseHandle(lock);
+			Check(!saved && readText(companion) == lateText && readText(base + L".cue") == primaryText &&
+				std::ifstream(base + L".bin", std::ios::binary).get() == 0,
+				"Locked companion rolls back the entire BIN and CUE replacement");
+		}
+		Check(reader.SaveToFile(image, base) && !std::filesystem::exists(companion) &&
+			std::ifstream(base + L".bin", std::ios::binary).get() == 42 &&
+			readText(base + L".cue").find("Replacement") != std::string::npos &&
+			CollectPreservationArtifacts(base, image).size() == 2,
+			"Reusing the same basename retires the previously generated companion");
+		Check(reader.GenerateCueSheet(image, L"disc.wav", (temp / L"wave.cue").wstring()) &&
+			!std::filesystem::exists(temp / L"wave_subchannel.cue"),
+			"Standalone WAVE overwrite retires its previous companion");
+		image.tracks[1].qIndexes = QTrackIndexes{13,15};
+		for (auto layout : {PregapMode::Skip, PregapMode::Separate}) {
+			image.pregapMode = PregapMode::Include;
+			Check(reader.SaveToFile(image, base) && std::filesystem::exists(companion),
+				"Continuous image regenerates the companion");
+			image.pregapMode = layout;
+			Check(reader.SaveToFile(image, base) && !std::filesystem::exists(companion),
+				"Noncontinuous overwrite retires the old continuous-image companion");
+		}
+		image.pregapMode = PregapMode::Include;
+		image.tracks[1].qIndexes.reset();
+		std::ofstream(companion) << "REM My own indexes\n";
+		Check(reader.SaveToFile(image, base) && readText(companion) == "REM My own indexes\n",
+			"Overwriting a single-sheet image leaves a user-authored companion alone");
+
+		const auto previousPrimary = readText(base + L".cue");
+		const auto wave = temp / L"wave.cue";
+		const auto waveCompanion = temp / L"wave_subchannel.cue";
+		const auto previousWave = readText(wave);
+		std::ofstream(waveCompanion) << "REM Custom WAVE indexes\n";
+		image.tracks[1].qIndexes = QTrackIndexes{13,15};
+		image.rawSectors[0][0] = 99;
+		image.cdText.albumTitle = "Blocked replacement";
+		Check(!reader.SaveToFile(image, base) && readText(companion) == "REM My own indexes\n" &&
+			readText(base + L".cue") == previousPrimary &&
+			std::ifstream(base + L".bin", std::ios::binary).get() == 42,
+			"A custom companion prevents replacement of the entire BIN and CUE set");
+		Check(!reader.GenerateCueSheet(image, L"other.wav", wave.wstring()) &&
+			readText(waveCompanion) == "REM Custom WAVE indexes\n" && readText(wave) == previousWave,
+			"A custom WAVE companion protects both existing sheets");
+		image.tracks[1].qIndexes.reset();
+		Check(reader.SaveToFile(image, (temp / L"single").wstring()) &&
+			!std::filesystem::exists(temp / L"single_subchannel.cue") &&
+			CollectPreservationArtifacts(base, image).size() == 2,
+			"No alternate sheet or stale manifest entry without a confirmed difference");
+	}
 	std::filesystem::path abc = temp / L"abc.bin";
 	{
 		std::ofstream output(abc, std::ios::binary);

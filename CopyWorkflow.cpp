@@ -609,7 +609,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 	if (secureConfig.mode != SecureRipMode::Disabled && secureConfig.mode != SecureRipMode::Burst) {
 		std::wstring secureLogPath = path + L"_secure.log";
-		if (copier.SaveSecureRipLog(secureResult, secureLogPath)) {
+		if (copier.SaveSecureRipLog(secureResult, secureLogPath, disc.pregapDiagnostics)) {
 			Console::Success("Secure rip log saved to: ");
 			std::wcout << secureLogPath << L"\n";
 			artifacts.push_back(secureLogPath);

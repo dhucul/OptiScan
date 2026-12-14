@@ -568,6 +568,8 @@ std::vector<std::wstring> CollectPreservationArtifacts(
 
 	AddExpectedArtifact(result, basePath + L".bin");
 	AddExpectedArtifact(result, basePath + L".cue");
+	if (disc.HasSubchannelCue())
+		AddExpectedArtifact(result, basePath + L"_subchannel.cue");
 	if (disc.includeSubchannel)
 		AddExpectedArtifact(result, basePath + L".sub");
 

@@ -213,6 +213,18 @@ int RunAuditRegressionTests() {
         }
         Check(Get(bin) == "original-bin" && Get(cue) == "original-cue", "Failed multi-file publication rolls back already replaced files");
         {
+            const auto companion = temp / L"previous_subchannel.cue";
+            ArtifactTransaction transaction(base);
+            Put(transaction.Stage(bin), "new-bin");
+            Put(transaction.Stage(cue), "new-cue");
+            Put(transaction.Stage(companion, [](const std::filesystem::path& path) {
+                return Get(path) == "generated";
+            }), "generated");
+            Put(companion, "custom"); // Appeared after the initial ownership check.
+            Check(!transaction.Commit() && Get(companion) == "custom" && Get(bin) == "original-bin" &&
+                Get(cue) == "original-cue", "A late companion collision restores the previous artifact set");
+        }
+        {
             ArtifactTransaction transaction(base);
             Put(transaction.Stage(bin), "new-bin"); Put(transaction.Stage(cue), "new-cue");
             Check(transaction.Commit(), "Complete artifact set can be published");

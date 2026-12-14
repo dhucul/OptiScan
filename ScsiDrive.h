@@ -15,6 +15,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <array>
 
 class ScsiDrive {
 private:
@@ -158,6 +159,33 @@ public:
 	bool ReadSectorQAdaptive(DWORD lba, int& qTrack, int& qIndex,
 		DWORD pregapLBA, DWORD startLBA);
 	bool ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex);
+	// One READ CD command. Only position records with usable absolute times
+	// are returned. A drive can report a different LBA than the one requested.
+	enum class PregapRead { RawPW, QOnly, AudioQ };
+	struct QPosition {
+		DWORD lba;
+		int track, index, displacement;
+		int relativeFrames = -1; // Invalid relative time does not invalidate the absolute position.
+		bool crcChecked = false;
+	};
+	struct PregapReadStats {
+		unsigned failed = 0, shortReads = 0, badCrc = 0, nonPosition = 0, invalid = 0, stale = 0;
+		// P is independent of the Q CRC. Keep the last command's reliable
+		// levels in request coordinates until a timestamp offset is known.
+		struct PLevel { DWORD requested; bool pause; };
+		std::vector<PLevel> levels;
+		// Capture only the requested slot during a focused boundary read.
+		// The payload is diagnostic even when the position fails validation.
+		struct Trace {
+			DWORD requested = MAXDWORD;
+			std::array<BYTE, 12> bytes{};
+			uint16_t stored = 0, calculated = 0;
+			bool present = false;
+			const char* result = "not returned";
+		} trace;
+	};
+	std::vector<QPosition> ReadPregapQBlock(DWORD first, DWORD count, PregapRead form,
+		PregapReadStats& stats);
 	// Reads the Q-subchannel CONTROL nibble (bit0=pre-emphasis, bit1=copy
 	// permitted, bit2=data track, bit3=4-channel) from an ADR=1 position frame.
 	// This is the authoritative *in-track* copy of the flags; the TOC's lead-in

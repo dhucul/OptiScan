@@ -7,6 +7,7 @@
 #include "MediaIdentity.h"
 #include <windows.h>
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include <string>
 #include <tuple>
@@ -35,6 +36,13 @@ struct AccurateRipTrackReference {
 
 using AccurateRipPressing = std::vector<AccurateRipTrackReference>;
 
+// Confirmed absolute Q addresses, independent of TOC-based image extents.
+// Equal addresses mean a confirmed zero gap (no INDEX 00 marker).
+struct QTrackIndexes {
+	DWORD index00LBA;
+	DWORD index01LBA;
+};
+
 // ── Track descriptor ────────────────────────────────────────────────────────
 // Describes a single track from the disc's Table of Contents (TOC).
 struct TrackInfo {
@@ -48,6 +56,17 @@ struct TrackInfo {
 	int session = 1;                 // Session number (multi-session discs)
 	std::string isrc;                // International Standard Recording Code (per-track)
 	bool hasPreemphasis = false;     // CD pre-emphasis flag (bit 0 of TOC control byte)
+	std::optional<QTrackIndexes> qIndexes;
+
+	bool HasAlternateQIndexes() const {
+		// A later Q gap lives wholly inside the TOC track. Otherwise it
+		// must start at the first sector included in this track's image.
+		return isAudio && qIndexes && pregapLBA <= startLBA &&
+			(qIndexes->index00LBA == pregapLBA ||
+				(pregapLBA == startLBA && qIndexes->index00LBA > startLBA)) &&
+			qIndexes->index01LBA > qIndexes->index00LBA &&
+			qIndexes->index01LBA <= endLBA && qIndexes->index01LBA != startLBA;
+	}
 };
 
 // ── CD-TEXT metadata ────────────────────────────────────────────────────────
@@ -103,7 +122,17 @@ struct DiscInfo {
 	bool tocLBAsRecovered = false;                      // Clamped LBAs were recovered from Full TOC data
 	std::vector<RawTocEntry> rawTocEntries;             // Original LBAs before clamping/recovery
 	DWORD rawLeadOutLBA = 0;                            // Original lead-out LBA before clamping
+	std::string pregapDiagnostics; // Detailed Q/P scan evidence for rip log headers
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
+
+	bool HasSubchannelCue() const {
+		if (pregapMode != PregapMode::Include) return false;
+		for (const auto& track : tracks) {
+			if ((!selectedSession || track.session == selectedSession) && track.HasAlternateQIndexes())
+				return true;
+		}
+		return false;
+	}
 };
 
 // ── TrackInfo ───────────────────────────────────────────────────────────

@@ -6,8 +6,11 @@
 #include "MenuHelpers.h"
 #include <iostream>
 #include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <filesystem>
+#include <optional>
+#include <string_view>
 #include "ArtifactTransaction.h"
 // ... other includes as needed
 
@@ -22,6 +25,113 @@ bool WideToUtf8(const std::wstring& input, std::string& output) {
 	return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
 		input.data(), static_cast<int>(input.size()), output.data(), length,
 		nullptr, nullptr) == length;
+}
+
+void WriteCueTime(std::ostream& cue, const char* marker, DWORD offset) {
+	cue << "    " << marker << " " << std::setfill('0') << std::setw(2) << offset / 75 / 60 << ":"
+		<< std::setw(2) << (offset / 75) % 60 << ":" << std::setw(2) << offset % 75 << "\n";
+}
+
+void WriteCueTracks(std::ostream& cue, const DiscInfo& disc, bool alternate, bool binary) {
+	DWORD off = 0;
+	for (size_t i = 0; i < disc.tracks.size(); i++) {
+		const auto& t = disc.tracks[i];
+		if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
+
+		cue << "  TRACK " << std::setfill('0') << std::setw(2) << t.trackNumber;
+		cue << (t.isAudio ? " AUDIO\n" :
+			(binary && t.mode == 2 ? " MODE2/2352\n" : " MODE1/2352\n"));
+
+		if (t.trackNumber > 0 &&
+			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackTitles.size() &&
+			!disc.cdText.trackTitles[t.trackNumber - 1].empty()) {
+			cue << "    TITLE \"" << disc.cdText.trackTitles[t.trackNumber - 1] << "\"\n";
+		}
+		if (t.trackNumber > 0 &&
+			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackArtists.size() &&
+			!disc.cdText.trackArtists[t.trackNumber - 1].empty()) {
+			cue << "    PERFORMER \"" << disc.cdText.trackArtists[t.trackNumber - 1] << "\"\n";
+		}
+
+		if (!t.isrc.empty()) {
+			cue << "    ISRC " << t.isrc << "\n";
+		}
+
+		if (t.hasPreemphasis) {
+			cue << "    FLAGS PRE\n";
+		}
+
+		DWORD gap = 0;
+		if (t.startLBA > t.pregapLBA)
+			gap = t.startLBA - t.pregapLBA;
+
+		if (disc.pregapMode == PregapMode::Include) {
+			// Both Q markers can lie after the TOC start. Offset each from
+			// the image extent, and advance only by the actual sector count.
+			if (alternate && t.HasAlternateQIndexes()) {
+				WriteCueTime(cue, "INDEX 00", off + (t.qIndexes->index00LBA - t.pregapLBA));
+				WriteCueTime(cue, "INDEX 01", off + (t.qIndexes->index01LBA - t.pregapLBA));
+			}
+			else {
+				if (gap) WriteCueTime(cue, "INDEX 00", off);
+				WriteCueTime(cue, "INDEX 01", off + gap);
+			}
+			off += gap;
+		}
+		else {
+			if (gap > 0 && i > 0) WriteCueTime(cue, "PREGAP", gap);
+			WriteCueTime(cue, "INDEX 01", off);
+		}
+		if (t.endLBA >= t.startLBA)
+			off += t.endLBA - t.startLBA + 1;
+	}
+}
+
+constexpr char SubchannelBanner[] = "REM Subchannel indexes. Disc IDs refer to the original TOC.";
+
+enum class CompanionState { Missing, Generated, Other, Unreadable };
+
+CompanionState InspectCompanion(const std::filesystem::path& path) {
+	const DWORD attributes = GetFileAttributesW(path.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES)
+		return GetLastError() == ERROR_FILE_NOT_FOUND ? CompanionState::Missing : CompanionState::Unreadable;
+	if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return CompanionState::Other;
+	std::ifstream in(path);
+	if (!in) return CompanionState::Unreadable;
+	char line[sizeof(SubchannelBanner) + 1]{};
+	in.getline(line, sizeof(line));
+	if (in.bad()) return CompanionState::Unreadable;
+	return in && std::string_view(line) == SubchannelBanner ? CompanionState::Generated : CompanionState::Other;
+}
+
+bool IsGeneratedCompanion(const std::filesystem::path& path) {
+	return InspectCompanion(path) == CompanionState::Generated;
+}
+
+bool StageCueSheets(ArtifactTransaction& transaction, const DiscInfo& disc,
+	const std::filesystem::path& primary, const std::string& header, bool binary) {
+	auto stage = [&](const std::filesystem::path& target, bool alternate) {
+		std::ofstream cue(transaction.Stage(target, alternate ? IsGeneratedCompanion : nullptr));
+		if (!cue) return false;
+		if (alternate) cue << SubchannelBanner << "\n";
+		cue << header;
+		WriteCueTracks(cue, disc, alternate, binary);
+		cue.close();
+		return cue.good();
+	};
+	if (!stage(primary, false)) return false;
+	const auto companion = primary.parent_path() / (primary.stem().wstring() + L"_subchannel.cue");
+	const auto state = InspectCompanion(companion);
+	if (state == CompanionState::Unreadable) return false;
+	if (disc.HasSubchannelCue()) {
+		if (state == CompanionState::Other) {
+			std::wcerr << L"Cannot overwrite " << companion.wstring() << L". Choose another output name.\n";
+			return false;
+		}
+		return stage(companion, true);
+	}
+	// Retire only our own generated companion, together with the image.
+	return state != CompanionState::Generated || transaction.StageRemoval(companion, IsGeneratedCompanion);
 }
 }
 
@@ -140,8 +250,7 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 	size_t p = fn.find_last_of("/\\");
 	if (p != std::string::npos) fn = fn.substr(p + 1);
 
-	std::ofstream cue(transaction.Stage(base + L".cue"));
-	if (!cue) return false;
+	std::ostringstream cue;
 
 	if (!disc.cdText.albumArtist.empty()) {
 		cue << "PERFORMER \"" << disc.cdText.albumArtist << "\"\n";
@@ -168,73 +277,16 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 
 	cue << "FILE \"" << fn << ".bin\" BINARY\n";
 
-	DWORD off = 0;
-	for (size_t i = 0; i < disc.tracks.size(); i++) {
-		const auto& t = disc.tracks[i];
-		if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
-
-		cue << "  TRACK " << std::setfill('0') << std::setw(2) << t.trackNumber;
-		cue << (t.isAudio ? " AUDIO\n" :
-			(t.mode == 2 ? " MODE2/2352\n" : " MODE1/2352\n"));
-
-		if (t.trackNumber > 0 &&
-			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackTitles.size() &&
-			!disc.cdText.trackTitles[t.trackNumber - 1].empty()) {
-			cue << "    TITLE \"" << disc.cdText.trackTitles[t.trackNumber - 1] << "\"\n";
-		}
-		if (t.trackNumber > 0 &&
-			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackArtists.size() &&
-			!disc.cdText.trackArtists[t.trackNumber - 1].empty()) {
-			cue << "    PERFORMER \"" << disc.cdText.trackArtists[t.trackNumber - 1] << "\"\n";
-		}
-
-		if (!t.isrc.empty()) {
-			cue << "    ISRC " << t.isrc << "\n";
-		}
-
-		if (t.hasPreemphasis) {
-			cue << "    FLAGS PRE\n";
-		}
-
-		DWORD gap = 0;
-		if (t.startLBA > t.pregapLBA)
-			gap = t.startLBA - t.pregapLBA;
-
-		if (disc.pregapMode == PregapMode::Include) {
-			if (gap > 0) {
-				cue << "    INDEX 00 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-					<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-				off += gap;
-			}
-			cue << "    INDEX 01 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-				<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-			if (t.endLBA >= t.startLBA)
-				off += t.endLBA - t.startLBA + 1;
-		}
-		else {
-			if (gap > 0 && i > 0) {
-				cue << "    PREGAP " << std::setfill('0') << std::setw(2) << gap / 75 / 60 << ":"
-					<< std::setw(2) << (gap / 75) % 60 << ":" << std::setw(2) << gap % 75 << "\n";
-			}
-			cue << "    INDEX 01 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-				<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-			if (t.endLBA >= t.startLBA)
-				off += t.endLBA - t.startLBA + 1;
-		}
-	}
-
-	cue.flush();
-	if (!cue.good()) return false;
-
-    img.close();
-    if (!img.good()) return false;
-    if (sub.is_open()) { sub.close(); if (!sub.good()) return false; }
-    cue.close();
-    if (!cue.good() || !transaction.Commit()) return false;
+	if (!StageCueSheets(transaction, disc, base + L".cue", cue.str(), true)) return false;
+	img.close();
+	if (!img.good()) return false;
+	if (sub.is_open()) { sub.close(); if (!sub.good()) return false; }
+	if (!transaction.Commit()) return false;
 	std::cout << "\n=== Files Created ===\n";
 	std::wcout << L"  " << base << L".bin\n";
 	if (disc.includeSubchannel) std::wcout << L"  " << base << L".sub\n";
 	std::wcout << L"  " << base << L".cue\n";
+	if (disc.HasSubchannelCue()) std::wcout << L"  " << base << L"_subchannel.cue\n";
 
 	for (const auto& pf : pregapFiles) {
 		std::wcout << L"  " << pf << L"\n";
@@ -465,6 +517,15 @@ bool OpticalDrive::SaveBlerLog(const BlerResult& result, const std::wstring& fil
 	return log.good();
 }
 
+// Keep diagnostics in comment lines so the sector data remains valid CSV.
+static void WritePregapDetails(std::ostream& out, const std::string& details) {
+	if (details.empty()) return;
+	out << "# === Pregap scan ===\n";
+	std::istringstream lines(details);
+	for (std::string line; std::getline(lines, line); ) out << "# " << line << '\n';
+	out << "#\n";
+}
+
 bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filename) {
 	if (disc.readLog.empty()) {
 		return false;
@@ -476,6 +537,7 @@ bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filenam
 	}
 
 	log << "# Sector Read Log\n";
+	WritePregapDetails(log, disc.pregapDiagnostics);
 	log << "# Format: LBA,Track,ReadTime(ms)\n";
 	log << "LBA,Track,ReadTimeMs\n";
 
@@ -491,8 +553,8 @@ bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filenam
 
 bool OpticalDrive::GenerateCueSheet(const DiscInfo& disc, const std::wstring& audioFilePath,
 	const std::wstring& cueOutputPath) {
-	std::ofstream cue(std::filesystem::path(cueOutputPath), std::ios::out | std::ios::trunc);
-	if (!cue) return false;
+	ArtifactTransaction transaction{std::filesystem::path(cueOutputPath)};
+	std::ostringstream cue;
 
 	std::string fn;
 	if (!WideToUtf8(audioFilePath, fn)) return false;
@@ -512,63 +574,11 @@ bool OpticalDrive::GenerateCueSheet(const DiscInfo& disc, const std::wstring& au
 
 	cue << "FILE \"" << fn << "\" WAVE\n";
 
-	DWORD off = 0;
-	for (size_t i = 0; i < disc.tracks.size(); i++) {
-		const auto& t = disc.tracks[i];
-		cue << "  TRACK " << std::setfill('0') << std::setw(2) << t.trackNumber;
-		cue << (t.isAudio ? " AUDIO\n" : " MODE1/2352\n");
-
-		if (t.trackNumber > 0 &&
-			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackTitles.size() &&
-			!disc.cdText.trackTitles[t.trackNumber - 1].empty()) {
-			cue << "    TITLE \"" << disc.cdText.trackTitles[t.trackNumber - 1] << "\"\n";
-		}
-		if (t.trackNumber > 0 &&
-			static_cast<size_t>(t.trackNumber) <= disc.cdText.trackArtists.size() &&
-			!disc.cdText.trackArtists[t.trackNumber - 1].empty()) {
-			cue << "    PERFORMER \"" << disc.cdText.trackArtists[t.trackNumber - 1] << "\"\n";
-		}
-
-		if (!t.isrc.empty()) {
-			cue << "    ISRC " << t.isrc << "\n";
-		}
-
-		if (t.hasPreemphasis) {
-			cue << "    FLAGS PRE\n";
-		}
-
-		DWORD gap = 0;
-		if (t.startLBA > t.pregapLBA)
-			gap = t.startLBA - t.pregapLBA;
-
-		if (disc.pregapMode == PregapMode::Include) {
-			if (gap > 0) {
-				cue << "    INDEX 00 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-					<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-				off += gap;
-			}
-			cue << "    INDEX 01 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-				<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-			if (t.endLBA >= t.startLBA)
-				off += t.endLBA - t.startLBA + 1;
-		}
-		else {
-			if (gap > 0 && i > 0) {
-				cue << "    PREGAP " << std::setfill('0') << std::setw(2) << gap / 75 / 60 << ":"
-					<< std::setw(2) << (gap / 75) % 60 << ":" << std::setw(2) << gap % 75 << "\n";
-			}
-			cue << "    INDEX 01 " << std::setfill('0') << std::setw(2) << off / 75 / 60 << ":"
-				<< std::setw(2) << (off / 75) % 60 << ":" << std::setw(2) << off % 75 << "\n";
-			if (t.endLBA >= t.startLBA)
-				off += t.endLBA - t.startLBA + 1;
-		}
-	}
-
-	cue.close();
-	return cue.good();
+	return StageCueSheets(transaction, disc, cueOutputPath, cue.str(), false) && transaction.Commit();
 }
 
-bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::wstring& filename) {
+bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::wstring& filename,
+	const std::string& pregapDiagnostics) {
 	const auto& log = result.log;
 	if (log.entries.empty() && log.phaseStats.empty()) {
 		return false;
@@ -609,6 +619,7 @@ bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::ws
 	}
 	out << "#\n";
 
+	WritePregapDetails(out, pregapDiagnostics);
 	// Per-phase breakdown
 	out << "# === Phase Breakdown ===\n";
 	for (const auto& ps : log.phaseStats) {

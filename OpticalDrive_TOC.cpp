@@ -1,12 +1,23 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "AccurateRip.h"
+#include "FileUtils.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
+#include "DiscRotReadConsistency.h"
+#include "PregapHistory.h"
+#include "PregapCrc.h"
 #include <iostream>
 #include <fstream>
+#include <filesystem>
+#include <cstdio>
+#include <sstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
+#include <set>
+#include <array>
+#include <optional>
 #include <cstring>
 #include <chrono>
 
@@ -53,16 +64,9 @@
 //   • Net result: identical accuracy for >99% of discs, ~30% fewer SCSI
 //     commands overall (~2/3 fewer in the coarse phase).
 //
-// Abandoned-scan diagnosis:
-//   The scan counts a failed Q-subchannel read as a "read failure" and, after
-//   too many, gives up and assumes the track has no pregap.  But a Q read can
-//   fail (CRC/raw-subchannel decode) on a drive — notably MediaTek/Lite-On —
-//   while the CIRC-protected audio in the same region reads perfectly.  Rather
-//   than reporting a misleading "read errors/timeout", an abandoned scan now
-//   samples the audio across the search window (ReportPregapScanSkipped) and
-//   reports whether the failure was subchannel-only (drive limitation, disc
-//   fine) or accompanied by audio read errors (likely disc damage).  The
-//   fallback — assume no pregap — is unchanged; only the diagnosis improves.
+// If the normal scan fails, work backwards from the trusted TOC start at
+// reduced speed. Only repeated, timestamped Q records can establish a new
+// boundary. Audio readability is diagnostic only.
 // ============================================================================
 
 // ── Sign-bug correction for TOC LBAs ────────────────────────────────────
@@ -111,16 +115,1547 @@ static bool ConfirmShortPregap(ScsiDrive& drive, DWORD firstIndex0, int count,
 		&& !PregapShouldStop(clock);
 }
 
-// ── Audio-readability probe for abandoned pregap scans ──────────────────────
-// Pregap detection reads the Q subchannel, which carries only a 16-bit CRC and
-// no error correction.  MediaTek/Lite-On drives in particular routinely fail
-// those reads while the CIRC-protected audio in the very same region reads
-// perfectly.  When a scan is abandoned on "read errors", sampling the audio
-// main channel across the search window tells us which it actually was:
-//   audio OK   → the drive couldn't decode the subchannel (benign — the disc
-//                is fine and "no pregap" is the correct fallback);
-//   audio fails→ the media itself is unreadable here (a genuine defect).
-// Returns the fraction (0.0–1.0) of sampled sectors whose audio read OK.
+namespace {
+enum class Position { Unknown, Previous, Gap, Start, Other };
+
+struct PositionVotes {
+	std::array<int, 5> counts{};
+	int total = 0;
+	void Add(Position p) { ++counts[static_cast<size_t>(p)]; ++total; }
+	Position Result() const {
+		// Require two clean observations. After disagreement require three
+		// matching observations and tolerate only one outlier. Alternating
+		// reports must not win simply because we stopped on an odd round.
+		for (size_t i = 1; i < counts.size(); ++i) {
+			if ((counts[i] >= 2 && counts[i] == total) ||
+				(counts[i] >= 3 && counts[i] == total - 1)) return static_cast<Position>(i);
+		}
+		return Position::Unknown;
+	}
+};
+
+constexpr DWORD SHORT_GAP = 75;
+constexpr DWORD TAIL = 15;
+constexpr DWORD TOC_TOLERANCE = 75;
+constexpr DWORD PREGAP_WINDOW = 450;
+using Form = ScsiDrive::PregapRead;
+using Record = ScsiDrive::QPosition;
+constexpr Form forms[] = {Form::RawPW, Form::QOnly, Form::AudioQ, Form::RawPW, Form::QOnly, Form::AudioQ};
+
+struct PauseVotes {
+	int high = 0, low = 0;
+	bool Pause() const { return high >= 2 && !low; }
+	bool Program() const { return low >= 2 && !high; }
+};
+
+// All passes share one track-local budget. Offsets are read-command corrections,
+// never adjustments to the TOC, the image, or the audio sample offset.
+struct PregapReader {
+	ScsiDrive& drive;
+	const DiscInfo& disc;
+	const TrackInfo& track;
+	const DWORD start, floor;
+	const std::chrono::steady_clock::time_point deadline;
+	ScsiDrive::PregapReadStats stats;
+	int commands = 0, valid = 0;
+	bool exhausted = false;
+	const char* reason = "Q transition not established";
+
+	PregapReader(ScsiDrive& d, const DiscInfo& info, const TrackInfo& t, DWORD low)
+		: drive(d), disc(info), track(t), start(t.startLBA), floor(low),
+		  deadline(std::chrono::steady_clock::now() + std::chrono::seconds(15)) {}
+
+	bool Stop() {
+		if (g_interrupt.IsInterrupted() || exhausted) return true;
+		if (std::chrono::steady_clock::now() < deadline) return false;
+		reason = "15 s time limit";
+		exhausted = true;
+		return true;
+	}
+
+	bool Reserve(int count = 1) {
+		if (Stop()) return false;
+		if (commands > 384 - count) {
+			reason = "384 command limit";
+			exhausted = true;
+			return false;
+		}
+		commands += count;
+		return true;
+	}
+
+	bool Transfer(DWORD from, DWORD count, Form form, std::vector<Record>& data) {
+		if (!Reserve()) return false;
+		data = drive.ReadPregapQBlock(from, count, form, stats);
+		if (Stop()) return false;
+		valid += static_cast<int>(data.size());
+		return true;
+	}
+};
+
+struct PregapProbe : PregapReader {
+	const TrackInfo& prev;
+	const std::optional<DWORD> original;
+	std::map<DWORD, int> contraryReads;
+	std::optional<DWORD> contraryLBA;
+	std::array<std::optional<int>, 3> calibration{};
+	std::array<int, 3> singleCorrection{};
+	std::optional<Form> singleForm;
+	std::map<DWORD, PauseVotes> pause;
+	// Retain voted positions from the first recovery attempt. A later
+	// sweep must not silently override them when the first attempt stalls.
+	std::map<DWORD, Position> observed;
+	int passes = 0, matches = 0, conflicts = 0;
+	int targeted = 0, guided = 0, pauseSamples = 0;
+	bool focused = false;
+	bool crcRecovered = false;
+	DWORD problem;
+
+	PregapProbe(ScsiDrive& d, const DiscInfo& info, const TrackInfo& p, const TrackInfo& t, std::optional<DWORD> measured)
+		: PregapReader(d, info, t, p.startLBA), prev(p), original(measured), problem(start) {}
+
+	Position Classify(const Record& q) const {
+		if (q.track == prev.trackNumber && q.index >= 1) return Position::Previous;
+		if (q.track == track.trackNumber && q.index == 0) return Position::Gap;
+		if (q.track == track.trackNumber && q.index == 1) return Position::Start;
+		return Position::Other;
+	}
+
+	bool Read(DWORD from, DWORD count, Form form, std::vector<Record>& data) {
+		if (!Transfer(from, count, form, data)) return false;
+		// Find can stop at a missing INDEX 01 before visiting the rest of this block.
+		for (const auto& q : data) CheckOriginal(q);
+		const size_t mode = static_cast<size_t>(form);
+		// Anchor each mode independently at the known INDEX 01. Require
+		// another distinct, equally displaced timestamp on the same read.
+		if (count > 1 && from <= start && start - from < count) {
+			for (const auto& q : data) {
+				if (q.lba != start || Classify(q) != Position::Start) continue;
+				if (std::any_of(data.begin(), data.end(), [&](const Record& other) {
+					return other.lba != start && other.displacement == q.displacement &&
+						(other.lba > start ? Classify(other) == Position::Start :
+							(Classify(other) == Position::Gap || Classify(other) == Position::Previous));
+				})) {
+					calibration[mode] = q.displacement;
+					singleCorrection[mode] = q.displacement;
+				}
+			}
+		}
+		for (const auto& level : stats.levels)
+			if (level.pause) ++pauseSamples;
+		if (form == Form::RawPW && calibration[mode]) {
+			// Only project P onto disc addresses for consistently aligned
+			// raw reads. P may survive when the corresponding Q CRC fails.
+			const int shift = *calibration[mode];
+			if (std::all_of(data.begin(), data.end(), [shift](const Record& q) { return q.displacement == shift; })) {
+				for (const auto& p : stats.levels) {
+					const int64_t lba = static_cast<int64_t>(p.requested) - shift;
+					if (lba < floor || lba > start) continue;
+					auto& votes = pause[static_cast<DWORD>(lba)];
+					if (p.pause) ++votes.high; else ++votes.low;
+				}
+			}
+		}
+		return true;
+	}
+
+	bool Single(DWORD target, Form form, std::vector<Record>& data) {
+		int& correction = singleCorrection[static_cast<size_t>(form)];
+		for (int i = 0; i < 2; ++i) {
+			int64_t from = static_cast<int64_t>(target) + correction;
+			if (from < floor || from > track.endLBA) { data.clear(); return true; }
+			if (!Read(static_cast<DWORD>(from), 1, form, data)) return false;
+			if (data.empty()) return true;
+			correction = data.front().displacement;
+			if (data.front().lba == target) return true;
+			data.clear();
+		}
+		return true;
+	}
+
+	bool PauseEdge(DWORD edge) const {
+		if (edge <= floor || edge >= start) return false;
+		auto before = pause.find(edge - 1), at = pause.find(edge);
+		return before != pause.end() && at != pause.end() && before->second.Program() && at->second.Pause();
+	}
+
+	// Re-read the entire candidate transition independently. A pass votes
+	// only if it observes both sides, never from pooled partial reads.
+	bool Confirm(DWORD edge) {
+		problem = edge;
+		const DWORD left = edge - std::min<DWORD>(2, edge - floor);
+		const bool useSingles = singleForm.has_value();
+		for (Form form : forms) {
+			std::array<Position, 3> seen{};
+			auto observe = [&](const Record& q) {
+				if (q.lba < left || q.lba > edge) return;
+				auto& slot = seen[q.lba - left];
+				auto p = Classify(q);
+				slot = slot == Position::Unknown || slot == p ? p : Position::Other;
+			};
+			std::vector<Record> data;
+			if (useSingles) {
+				for (DWORD i = 0; i <= edge - left; ++i) {
+					const DWORD lba = passes % 2 ? edge - i : left + i;
+					if (!Single(lba, *singleForm, data)) return false;
+					if (!data.empty()) observe(data.front());
+				}
+			} else {
+				// Reproduce a targeted read when the drive cannot deliver
+				// larger transfers. Vary the read span on successive passes.
+				const bool narrow = (guided || targeted) && passes % 2 == 0;
+				const int shift = calibration[static_cast<size_t>(form)].value_or(0);
+				const auto from = static_cast<int64_t>(left) + shift;
+				const auto to = static_cast<int64_t>(edge) + shift;
+				const bool aligned = narrow && from >= floor && to <= track.endLBA;
+				const DWORD first = aligned ? static_cast<DWORD>(from) : left - std::min<DWORD>(4, left - floor);
+				const DWORD last = aligned ? static_cast<DWORD>(to) : edge + std::min<DWORD>(4, track.endLBA - edge);
+				if (!Read(first, last - first + 1, form, data)) return false;
+				for (const auto& q : data) observe(q);
+			}
+			++passes;
+			bool complete = true, agrees = true;
+			for (DWORD i = 0; i <= edge - left; ++i) {
+				const auto expected = left + i < edge ? Position::Previous :
+					(edge == start ? Position::Start : Position::Gap);
+				if (seen[i] == Position::Unknown) complete = false;
+				else if (seen[i] != expected) agrees = false;
+			}
+			if (!agrees) ++conflicts;
+			else if (complete) ++matches;
+			if (conflicts > 1) break;
+			if (matches >= (conflicts ? 3 : 2)) return true;
+		}
+		reason = conflicts ? "conflicting boundary passes" : "incomplete boundary passes";
+		return false;
+	}
+
+	void Report(std::ostream& details, std::optional<DWORD> edge) const {
+		details << "    Q scan: " << commands << " commands, " << valid << " valid positions";
+		if (passes) details << ", " << matches << "/" << passes << " boundary passes agree";
+		details << ", calibration (frames)";
+		const char* names[] = {" raw", " Q-only", " audio+Q"};
+		bool calibrated = false;
+		for (size_t i = 0; i < calibration.size(); ++i) {
+			if (!calibration[i]) continue;
+			details << names[i] << "=" << *calibration[i];
+			calibrated = true;
+		}
+		if (!calibrated) details << " unavailable";
+		details << "; tail retries=" << targeted << ", P-guided=" << guided;
+		if (edge && PauseEdge(*edge)) details << ", P corroborates INDEX 00";
+		else if (pause.empty() && pauseSamples) details << ", P pause seen without reliable timing";
+		else if (pause.empty()) details << ", P unavailable";
+		else details << ", no corroborating P transition";
+		details << "\n";
+		if (!edge) {
+			details << "    Stopped at LBA " << problem << ": " << reason
+				<< " (I/O=" << stats.failed << ", short reads=" << stats.shortReads
+				<< ", CRC=" << stats.badCrc << ", non-position=" << stats.nonPosition
+				<< ", invalid=" << stats.invalid << ", displaced >4=" << stats.stale
+				<< ", conflicts=" << conflicts << ")\n";
+		}
+	}
+
+	// Only repeated contrary labels at the same address can veto a normal
+	// measurement. A later confirmed replacement still takes precedence.
+	void CheckOriginal(const Record& q, std::optional<Form> mode = {}) {
+		if (!original || contraryLBA || q.lba < floor || q.lba >= start) return;
+		const auto contrary = q.lba < *original ? Position::Gap : Position::Previous;
+		if (Classify(q) != contrary) return;
+		// Treat retries in the same independent format as one observation.
+		const int source = mode ? -1 - static_cast<int>(*mode) : commands;
+		const auto [it, inserted] = contraryReads.emplace(q.lba, source);
+		if (!inserted && it->second != source) contraryLBA = q.lba;
+	}
+
+	std::optional<DWORD> Find();
+};
+
+std::optional<DWORD> PregapProbe::Find() {
+	// Process 16 addresses per block. Four extra sectors on each side let
+	// the reader re-align delayed subcode without crossing the track limits.
+	constexpr DWORD WIDTH = 16;
+	std::optional<DWORD> candidate;
+	DWORD high = start;
+	int missing = 0;
+	for (;;) {
+		const DWORD low = high - std::min(WIDTH - 1, high - floor);
+		const DWORD first = low - std::min<DWORD>(4, low - floor);
+		const DWORD last = high + std::min<DWORD>(4, track.endLBA - high);
+		std::array<PositionVotes, WIDTH> votes{};
+		auto collect = [&](const std::vector<Record>& data) {
+			std::array<bool, WIDTH> seen{};
+			for (const auto& q : data) {
+				if (q.lba < low || q.lba > high || seen[q.lba - low]) continue;
+				seen[q.lba - low] = true;
+				auto& vote = votes[q.lba - low];
+				vote.Add(Classify(q));
+				// A missing anchor can stop the backward walk before it
+				// visits any of the other voted addresses in this block.
+				if (vote.total >= 2) observed[q.lba] = vote.Result();
+			}
+		};
+		std::vector<Record> data;
+		auto sampleSingle = [&](DWORD target, Form form) {
+			if (!Single(target, form, data)) return false;
+			collect(data);
+			return true;
+		};
+		// Prefer two different commands. Repeat a working form when the
+		// drive accepts only raw P-W or only formatted Q.
+		for (Form form : forms) {
+			if (!Read(first, last - first + 1, form, data)) return {};
+			collect(data);
+			if (std::all_of(votes.begin(), votes.begin() + (high - low + 1),
+				[](const PositionVotes& v) { return v.Result() != Position::Unknown; })) break;
+		}
+
+		for (DWORD lba = high;; --lba) {
+			problem = lba;
+			const auto& v = votes[lba - low];
+			// Narrow reads can isolate a boundary from a failing sector in
+			// a larger transfer. Include the two previous-track frames
+			// required to verify a gap exactly 15 frames long.
+			const bool hint = PauseEdge(lba) || (lba < start && PauseEdge(lba + 1));
+			if (v.Result() == Position::Unknown && (hint || (start - lba <= TAIL + 2 && !singleForm))) {
+				for (Form form : {Form::RawPW, Form::QOnly, Form::AudioQ, Form::RawPW}) {
+					const int shift = calibration[static_cast<size_t>(form)].value_or(0);
+					const int64_t center = static_cast<int64_t>(lba) + shift;
+					if (center < floor || center > track.endLBA) continue;
+					const DWORD at = static_cast<DWORD>(center);
+					const DWORD begin = at - std::min<DWORD>(hint ? 1 : 2, at - floor);
+					const DWORD end = at + std::min<DWORD>(hint ? 1 : 2, track.endLBA - at);
+					if (!Read(begin, end - begin + 1, form, data)) return {};
+					if (hint) ++guided; else ++targeted;
+					collect(data);
+					if (v.Result() != Position::Unknown) break;
+				}
+			}
+			// Some devices reject multi-sector reads or fail the entire
+			// transfer when just one sector is damaged. Retry locally.
+			// Reuse a successful single-sector mode on drives that refuse
+			// blocks, so a typical two-second gap fits in the command budget.
+			if (singleForm && v.Result() == Position::Unknown) {
+				for (int n = 0; n < 2 && v.Result() == Position::Unknown; ++n)
+					if (!sampleSingle(lba, *singleForm)) return {};
+			}
+			for (Form form : forms) {
+				if (v.Result() != Position::Unknown) break;
+				if (!sampleSingle(lba, form)) return {};
+				if (v.Result() != Position::Unknown) singleForm = form;
+			}
+			const Position pos = v.Result();
+			// Keep a transition provisional until a second adjacent address
+			// confirms the previous track, even across a block boundary.
+			if (candidate && pos != Position::Previous) { reason = "previous track not sustained"; return {}; }
+			if (lba == start) {
+				if (pos != Position::Start) { reason = "cannot confirm TOC INDEX 01"; return {}; }
+			}
+			else if (pos == Position::Previous) {
+				// The very next address must have been confirmed as INDEX 00
+				// (or INDEX 01 for zero gap), with no missing frames between.
+				if (missing) { problem = lba + 1; reason = "missing Q at INDEX 00 boundary"; return {}; }
+				// An isolated previous-track report inside a run of INDEX 00
+				// would shorten the gap. Reject a contradictory block.
+				for (DWORD earlier = low; earlier < lba; ++earlier) {
+					const auto before = votes[earlier - low].Result();
+					if (before == Position::Gap || before == Position::Start) {
+						reason = "reversed Q transition"; return {};
+					}
+				}
+				if (candidate) return candidate;
+				// The previous INDEX 01 is itself anchored by the TOC. Do not
+				// read into the track before it if only one sector is available.
+				if (lba == floor) return lba + 1;
+				candidate = lba + 1;
+			}
+			else if (pos == Position::Gap) {
+				missing = 0;
+			}
+			else if (pos == Position::Unknown && v.total == 0 && lba < start - 1) {
+				// Isolated non-position records (e.g. ISRC) are harmless only
+				// when surrounded by confirmed gap frames on both sides.
+				if (++missing > 3) { reason = "more than three missing Q frames"; return {}; }
+			}
+			else {
+				reason = v.total ? "conflicting or insufficient Q votes" : "no usable Q at boundary";
+				return {};
+			}
+			if (lba == low) break;
+		}
+		if (low == floor) { reason = "previous TOC start reached"; return {}; }
+		high = low - 1;
+	}
+}
+
+// Preserve both Q addresses. The TOC remains authoritative for audio reads
+// and for the primary image layout, including where INDEX 00 equals the TOC.
+struct QBoundary {
+	DWORD edge, index01;
+	bool operator==(const QBoundary&) const = default;
+
+	Position Expected(DWORD lba) const {
+		return lba < edge ? Position::Previous : lba < index01 ? Position::Gap : Position::Start;
+	}
+};
+
+// Vote on the implied absolute origin, once per distinct timestamp in a
+// sweep. The first reconstruction still requires unanimous clocks.
+struct ClockVotes {
+	std::map<int64_t, int> counts;
+	int total = 0, best = 0;
+	int64_t origin = 0;
+
+	void Add(int64_t value) {
+		++total;
+		const int count = ++counts[value];
+		if (count > best) { best = count; origin = value; }
+	}
+
+	bool Consistent(bool local) const {
+		return best == total || (local && total - best <= 2 && best * 5 >= total * 4);
+	}
+};
+
+// Each direction must locate the transition by itself. Never fill holes in
+// one sweep with samples from the other speed or carry calibration across
+// speed changes. Transfer() enforces the original time and command budgets.
+struct PregapSweep {
+	PregapProbe& probe;
+	// A fixed mode is used only by the last-resort sweeps. Never fill
+	// their missing Q positions with a different command format.
+	const std::optional<Form> mode;
+	std::map<DWORD, Record> positions;
+	std::map<DWORD, std::pair<bool, int>> levels; // pause and raw displacement
+	const char* reason = "insufficient Q positions";
+	int guided = 0;
+	bool inferred = false;
+
+	explicit PregapSweep(PregapProbe& p, std::optional<Form> only = {})
+		: probe(p), mode(only) {}
+
+	// Calibrate P locally, even when the exact TOC frame carries no Q
+	// position. Two different absolute addresses must agree on the shift.
+	void Calibrate(const std::vector<Record>& data, DWORD lo, DWORD hi) {
+		if (data.size() < 2) return;
+		const int shift = data.front().displacement;
+		bool distinct = false;
+		for (const auto& q : data) {
+			if (q.displacement != shift) return;
+			if (q.lba != data.front().lba) distinct = true;
+		}
+		if (!distinct) return;
+		for (const auto& level : probe.stats.levels) {
+			const int64_t at = static_cast<int64_t>(level.requested) - shift;
+			if (at >= lo && at <= hi)
+				levels[static_cast<DWORD>(at)] = {level.pause, shift};
+		}
+	}
+
+	bool Collect(DWORD lo, DWORD hi, const std::vector<Record>& data) {
+		for (const auto& q : data) {
+			if (q.lba < lo || q.lba > hi) continue;
+			const auto [it, inserted] = positions.emplace(q.lba, q);
+			// Count an address once per independent mode, even when the mode
+			// later fails to locate a complete boundary. Ignore overlapping reads.
+			if (inserted && mode) probe.CheckOriginal(q, mode);
+			if (!inserted && (it->second.track != q.track || it->second.index != q.index ||
+				it->second.relativeFrames != q.relativeFrames)) {
+				reason = "conflicting Q at one address";
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool Block(DWORD lo, DWORD hi) {
+		const DWORD first = lo - std::min<DWORD>(4, lo - probe.floor);
+		const DWORD last = hi + std::min<DWORD>(4, probe.track.endLBA - hi);
+		std::vector<Record> data;
+		for (Form form : {Form::RawPW, Form::QOnly, Form::AudioQ}) {
+			if (mode && *mode != form) continue;
+			if (!probe.Transfer(first, last - first + 1, form, data)) return false;
+			if (data.empty()) continue;
+			if (form == Form::RawPW) Calibrate(data, lo, hi);
+			return Collect(lo, hi, data);
+		}
+		return true;
+	}
+
+	bool RetryPauseEdges() {
+		for (const auto& [at, level] : levels) {
+			if (!level.first || at <= probe.floor || at >= probe.start || guided >= 4) continue;
+			const auto before = levels.find(at - 1);
+			if (before == levels.end() || before->second.first || before->second.second != level.second) continue;
+			if (positions.contains(at) && positions.contains(at - 1)) continue;
+			// P only chooses where to retry. Even a perfect P transition
+			// cannot substitute for the Q frames on either side of the edge.
+			const int64_t center = static_cast<int64_t>(at) + level.second;
+			if (center <= probe.floor || center >= probe.track.endLBA) continue;
+			std::vector<Record> data;
+			++guided;
+			if (!probe.Transfer(static_cast<DWORD>(center - 1), 3, Form::RawPW, data) ||
+				!Collect(at - 1, at + 1, data)) return false;
+		}
+		return true;
+	}
+
+	bool Scan(bool forward) {
+		// Cover the ordinary six-second search plus a possible one-second
+		// discrepancy, two preceding sectors and room to check elapsed time.
+		const DWORD low = probe.start - std::min(PREGAP_WINDOW + TOC_TOLERANCE + 2, probe.start - probe.floor);
+		const DWORD high = probe.start + std::min(TOC_TOLERANCE + 8, probe.track.endLBA - probe.start);
+		for (DWORD offset = 0; offset <= high - low; offset += 16) {
+			const DWORD span = std::min<DWORD>(15, high - low - offset);
+			const DWORD lo = forward ? low + offset : high - offset - span;
+			if (!Block(lo, lo + span)) return false;
+			// Avoid a full sweep on drives that reject all three modes.
+			if (!offset && positions.empty()) {
+				const DWORD from = probe.start - std::min<DWORD>(7, probe.start - low);
+				const DWORD to = probe.start + std::min<DWORD>(8, high - probe.start);
+				if (!Block(from, to) || positions.empty()) return false;
+			}
+		}
+		return RetryPauseEdges();
+	}
+
+	// Keep the detailed frame dump in the report, bounded to the TOC and
+	// observed transitions. P is only available on locally aligned raw reads.
+	void TraceFrames(std::ostream& details, std::optional<DWORD> gap,
+		std::optional<DWORD> firstStart, std::optional<DWORD> lastBefore) const {
+		std::set<DWORD> addresses;
+		for (auto center : {std::optional<DWORD>(probe.start), gap, firstStart, lastBefore}) {
+			if (!center) continue;
+			for (int offset = -3; offset <= 3; ++offset) {
+				const int64_t at = static_cast<int64_t>(*center) + offset;
+				if (at >= probe.floor && at <= probe.track.endLBA)
+					addresses.insert(static_cast<DWORD>(at));
+			}
+		}
+		for (const auto lba : addresses) {
+			details << "      LBA " << lba;
+			if (const auto it = positions.find(lba); it != positions.end()) {
+				const auto& q = it->second;
+				details << " track=" << q.track << " index=" << q.index << " relative=";
+				if (q.relativeFrames < 0) details << "invalid";
+				else details << q.relativeFrames << "f";
+				details << " displacement=" << q.displacement;
+			} else details << " Q=missing";
+			const auto p = levels.find(lba);
+			details << " P=" << (p == levels.end() ? "n/a" : p->second.first ? "pause" : "program") << '\n';
+		}
+	}
+
+	std::optional<QBoundary> Locate(std::ostream& details, bool trace = true) {
+		std::optional<DWORD> gap, firstStart, lastBefore;
+		int starts = 0;
+		for (const auto& [lba, q] : positions) {
+			const auto pos = probe.Classify(q);
+			if (pos == Position::Start) {
+				if (!firstStart) firstStart = lba;
+				++starts;
+			} else if (pos == Position::Gap) {
+				if (!gap) gap = lba;
+				lastBefore = lba;
+			} else if (pos == Position::Previous) lastBefore = lba;
+		}
+		const bool local = mode.has_value();
+		if (local && trace) TraceFrames(details, gap, firstStart, lastBefore);
+		if (!firstStart || starts < 3) { reason = "fewer than three INDEX 01 positions"; return {}; }
+		if (!lastBefore) { reason = "no preceding program or INDEX 00 positions"; return {}; }
+		if (*lastBefore >= *firstStart) { reason = "reversed INDEX 01 transition"; return {}; }
+
+		// Scope only timing votes to the 16 frames on each side of the
+		// transition. Track/index contradictions still veto the entire sweep.
+		constexpr DWORD window = 16;
+		ClockVotes elapsed, countdown;
+		bool allZero = true;
+		for (const auto& [lba, q] : positions) {
+			if (q.relativeFrames < 0) continue;
+			const auto pos = probe.Classify(q);
+			if (pos == Position::Start && (!local || lba - *firstStart < window))
+				elapsed.Add(static_cast<int64_t>(lba) - q.relativeFrames);
+			if (pos == Position::Gap && (!local || *lastBefore - lba < window)) {
+				countdown.Add(static_cast<int64_t>(lba) + q.relativeFrames);
+				if (q.relativeFrames != 0) allZero = false;
+			}
+		}
+		if (local) {
+			details << "      Local timing votes: elapsed " << elapsed.best << "/" << elapsed.total;
+			if (elapsed.total) details << " at " << elapsed.origin;
+			details << ", countdown " << countdown.best << "/" << countdown.total;
+			if (countdown.total) details << " at " << countdown.origin;
+			details << ".\n";
+		}
+		inferred = *lastBefore + 1 != *firstStart;
+		const bool direct = local && !inferred;
+		if (direct) {
+			// A directly observed transition can survive an unusable clock.
+			// Require uninterrupted new program data as well as the preceding
+			// frames checked below. Never bridge a hole on index labels alone.
+			for (DWORD i = 1; i <= 2; ++i) {
+				const auto it = positions.find(*firstStart + i);
+				if (it == positions.end() || probe.Classify(it->second) != Position::Start) {
+					reason = "direct INDEX 01 not sustained for three frames";
+					return {};
+				}
+			}
+		}
+		if (!direct && !elapsed.Consistent(local)) { reason = "split elapsed time votes"; return {}; }
+		if (!direct && !countdown.Consistent(local)) { reason = "split countdown votes"; return {}; }
+		if (inferred && elapsed.best < 3) { reason = "insufficient elapsed time votes"; return {}; }
+		const int64_t anchor = inferred ? elapsed.origin : *firstStart;
+		// Never override a consistent competing origin. The countdown
+		// can end at either zero or one on the last INDEX 00 sector.
+		if (elapsed.total && elapsed.Consistent(local) && elapsed.origin != anchor) {
+			reason = "elapsed time contradicts observed INDEX 01"; return {};
+		}
+		if (countdown.total && countdown.Consistent(local) &&
+			countdown.origin != anchor && countdown.origin != anchor - 1) {
+			reason = "countdown disagrees with INDEX 01"; return {};
+		}
+		reason = "INDEX 01 outside search range";
+		const auto delta = anchor - probe.start;
+		if (std::abs(delta) > TOC_TOLERANCE || anchor <= *lastBefore || anchor > *firstStart) return {};
+		// A larger hole around 01 needs independent timing on both sides.
+		if (*firstStart - *lastBefore > 4 && (countdown.best < 2 || *firstStart - *lastBefore > 16)) {
+			reason = "unconfirmed hole around INDEX 01"; return {};
+		}
+		const DWORD index01 = static_cast<DWORD>(anchor);
+		const DWORD edge = gap.value_or(index01);
+		reason = "no exact INDEX 00 boundary compatible with TOC";
+		if (!gap && index01 != probe.start) return {};
+		if (gap && edge >= probe.start) {
+			// Both markers belong only to the companion CUE. Require direct
+			// transitions and a running elapsed clock in each independent mode.
+			if (!direct) { reason = "Gap at or after TOC needs direct, independent Q reads"; return {}; }
+			reason = "Missing previous program between TOC and INDEX 00";
+			for (DWORD at = probe.start; at < edge; ++at) {
+				const auto it = positions.find(at);
+				if (it == positions.end() || probe.Classify(it->second) != Position::Previous) return {};
+			}
+			reason = "Gap at or after TOC lacks reliable elapsed timing";
+			if (!elapsed.Consistent(true) || elapsed.best < 3) return {};
+			for (int i = 0; i < 3; ++i)
+				if (positions.at(index01 + i).relativeFrames != i) return {};
+			const bool frozen = allZero && countdown.total >= 2;
+			if (!countdown.total || (!frozen && !countdown.Consistent(true))) {
+				reason = "Gap at or after TOC has contradictory countdowns"; return {};
+			}
+			if (frozen) details << "      Frozen zero countdown. Direct index change and elapsed clock agree.\n";
+		}
+		reason = "missing preceding program frames at boundary";
+		if (edge <= probe.floor || !positions.contains(edge - 1) ||
+			(edge - probe.floor > 1 && !positions.contains(edge - 2))) return {};
+		const QBoundary boundary{edge, index01};
+		reason = "contradictory track or index";
+		DWORD last = edge - 1;
+		for (const auto& [lba, q] : positions) {
+			if (probe.Classify(q) != boundary.Expected(lba)) return {};
+			if (lba < edge || lba >= index01) continue;
+			if (lba - last > 4) { reason = "missing Q within pregap"; return {}; }
+			last = lba;
+		}
+		return boundary;
+	}
+};
+
+using Labels = std::map<DWORD, Position>;
+
+void AddLabel(Labels& labels, DWORD lba, Position pos) {
+	const auto [it, inserted] = labels.emplace(lba, pos);
+	if (!inserted && it->second != pos) it->second = Position::Other;
+}
+
+// Prefer a hole immediately before the earliest gap label. A normal
+// measurement and the stopped backward walk are useful even without a sweep.
+DWORD MissingAddress(const PregapProbe& probe, const Labels& labels) {
+	for (const auto& [at, pos] : labels) {
+		if (pos != Position::Gap) continue;
+		if (at > probe.floor && !labels.contains(at - 1)) return at - 1;
+		if (at > probe.floor + 1 && !labels.contains(at - 2)) return at - 2;
+		break;
+	}
+	if (probe.problem != probe.start && !labels.contains(probe.problem)) return probe.problem;
+	if (probe.original && *probe.original > probe.floor &&
+		(labels.empty() || labels.contains(probe.start))) return *probe.original - 1;
+	return probe.start;
+}
+
+// Only position Q carries two MSF clocks. ADR 2/3 borrow those bytes
+// for a catalog number or ISRC, with just an absolute frame in byte 9.
+std::optional<std::string> DecodeQMetadata(const PregapCrc::Packet& q) {
+	if (q[9] >= 0x75 || (q[9] & 15) > 9) return {};
+	const bool isrc = (q[0] & 15) == 3;
+	std::string code;
+	if (isrc) {
+		if ((q[4] & 3) || (q[8] & 15)) return {};
+		const unsigned packed = (unsigned(q[1]) << 24) | (unsigned(q[2]) << 16) |
+			(unsigned(q[3]) << 8) | q[4];
+		for (int shift = 26; shift >= 2; shift -= 6) {
+			const unsigned c = (packed >> shift) & 63;
+			if (c >= 0x11 && c <= 0x2a) code += static_cast<char>('A' + c - 0x11);
+			else if (c <= 9 && code.size() >= 2) code += static_cast<char>('0' + c);
+			else return {};
+		}
+	} else if ((q[0] & 15) != 2 || (q[7] & 15) || q[8]) return {};
+	const int offset = isrc ? 5 : 1;
+	for (int i = 0; i < (isrc ? 7 : 13); ++i) {
+		const int digit = (q[offset + i / 2] >> (i % 2 ? 0 : 4)) & 15;
+		if (digit > 9) return {};
+		code += static_cast<char>('0' + digit);
+	}
+	return code;
+}
+
+void TraceBoundaryPacket(std::ostream& out, const ScsiDrive::PregapReadStats::Trace& trace,
+	DWORD first, DWORD count, Form mode) {
+	std::ostringstream line;
+	line << "      Requested LBA " << trace.requested << " in " << first << '+' << count
+		<< ": " << trace.result;
+	const auto& q = trace.bytes;
+	if (trace.present) {
+		line << " ADR=" << (q[0] & 15) << " Q=" << std::hex << std::setfill('0');
+		for (auto b : q) line << std::setw(2) << unsigned(b);
+		line << " CRC stored=" << std::setw(4) << trace.stored
+			<< " computed=" << std::setw(4) << trace.calculated;
+		const int adr = q[0] & 15;
+		if (adr == 1) {
+			for (int i : {3, 7}) {
+				line << (i == 3 ? " relative" : " absolute") << "(raw BCD)="
+					<< std::setw(2) << unsigned(q[i]) << ':' << std::setw(2) << unsigned(q[i + 1])
+					<< ':' << std::setw(2) << unsigned(q[i + 2]);
+			}
+		} else if (adr == 2 || adr == 3) {
+			line << (adr == 2 ? " MCN" : " ISRC");
+			if (mode != Form::RawPW && !trace.stored) line << " (CRC omitted)";
+			else if (!PregapCrc::Matches(q)) line << " (CRC mismatch)";
+			else if (const auto code = DecodeQMetadata(q))
+				line << '=' << *code << " frame=" << std::setw(2) << unsigned(q[9]) << " (CRC valid)";
+			else line << " (invalid encoding)";
+		}
+	}
+	out << line.str() << '\n';
+}
+
+// Use the same cache-size rule as the other hardware scans. Leave room
+// for the actual Q requests and never count a seek as proof of eviction.
+bool EvictBoundary(PregapProbe& probe, DWORD first, DWORD last, std::ostream& details) {
+	std::vector<BYTE> page;
+	if (!probe.Reserve(2)) return false;
+	int kb = 0;
+	if (probe.drive.GetModePage2A(page) && page.size() >= 14)
+		kb = (page[12] << 8) | page[13];
+	const int budget = (384 - probe.commands - 32) * (24 * AUDIO_SECTOR_SIZE / 1024);
+	if (budget <= 0 || probe.Stop()) return false;
+	const bool known = kb > 0 && kb <= budget;
+	const int size = known ? kb : std::min(budget, 64);
+	const bool read = DiscRot::EvictAudioCacheRange(first, last,
+		{{probe.floor, probe.track.endLBA}}, size,
+		[&](DWORD at, DWORD count, BYTE* audio) {
+			return probe.Reserve() && probe.drive.ReadSectorsAudioOnly(at, count, audio);
+		}, [&]() { return probe.Stop(); });
+	details << "    Cache eviction: reported " << kb << " KiB, "
+		<< (known && read ? "read past reported capacity" : "unconfirmed") << ".\n";
+	return known && read && !probe.Stop();
+}
+
+void ApproachBoundary(PregapProbe& probe, DWORD first, DWORD last, bool reverse, std::ostream& details) {
+	const bool before = first - probe.floor > 100;
+	const bool after = probe.track.endLBA - last > 100;
+	if (!before && !after) { details << "      No safe distant audio range.\n"; return; }
+	const bool above = (reverse && after) || !before;
+	const DWORD distantLBA = above ? last + std::min<DWORD>(1500, probe.track.endLBA - last - 7)
+		: first - std::min<DWORD>(1500, first - probe.floor);
+	if (!probe.Reserve()) return;
+	const bool moved = probe.drive.SeekToLBA(distantLBA);
+	std::array<BYTE, 8 * AUDIO_SECTOR_SIZE> buf{};
+	if (!probe.Reserve()) return;
+	const bool read = probe.drive.ReadSectorsAudioOnly(distantLBA, 8, buf.data());
+	if (!probe.Reserve()) return;
+	const bool back = probe.drive.SeekToLBA(above ? last : first);
+	details << "      Reseek from LBA " << distantLBA << " (" << (above ? "above" : "below")
+		<< "), seek=" << moved << " distant read=" << read << " return=" << back << ".\n";
+}
+
+std::optional<std::string> AudioKey(PregapReader& probe, DWORD first, DWORD second) {
+	if (probe.disc.tocRepaired) return {};
+	std::vector<BYTE> window(8 * AUDIO_SECTOR_SIZE);
+	auto sample = [&](DWORD lba) -> std::optional<uint64_t> {
+		if (!probe.Reserve() || !probe.drive.ReadSectorsAudioOnly(lba, 8, window.data()) ||
+			probe.Stop()) return {};
+		return PregapHistory::Sample(window);
+	};
+	const auto left = sample(first);
+	if (!left) return {};
+	const auto right = sample(second);
+	if (!right || *left == *right) return {};
+	return PregapHistory::Key(probe.disc, probe.track.trackNumber, *left, *right);
+}
+
+std::optional<std::string> HistoryKey(PregapProbe& probe) {
+	// Bind observations to the whole TOC and to the content of the two
+	// adjacent tracks. Never store audio bytes or match on silence alone.
+	if (probe.start - probe.floor < 32 || probe.track.endLBA - probe.start < 32) return {};
+	return AudioKey(probe, probe.floor + (probe.start - probe.floor) / 2,
+		probe.start + (probe.track.endLBA - probe.start) / 2);
+}
+
+// A repair never goes into the normal Q reader, its vote map or the
+// direct-observation history. Inspect a new raw window with one marked
+// exception, only after the unmodified formats have had their full chance.
+struct BoundaryRepair {
+	PregapCrc::Consensus raw;
+	std::vector<std::pair<Form, Record>> direct;
+
+	std::optional<QBoundary> Try(PregapProbe& probe, std::ostream& details, DWORD target,
+		DWORD lo, DWORD hi, const Labels& evidence, std::optional<QBoundary> agreed) const {
+		if (probe.Stop() || probe.conflicts || probe.contraryLBA || !raw.original) return {};
+		auto reject = [&](const char* reason) -> std::optional<QBoundary> {
+			details << "    CRC recovery rejected: " << reason << ".\n";
+			return {};
+		};
+		if (!raw.Ready()) return reject(raw.split ? "different damaged packets" : "fewer than three raw layouts");
+		const auto fix = PregapCrc::UniqueRepair(*raw.original, target);
+		if (!fix) return reject("no unique one-bit position repair at the exact target LBA");
+		std::ostringstream packet;
+		packet << std::hex << std::setfill('0');
+		for (auto b : *raw.original) packet << std::setw(2) << unsigned(b);
+		packet << " corrected=";
+		for (auto b : fix->packet) packet << std::setw(2) << unsigned(b);
+		packet << " byte[" << std::dec << fix->byte << "] xor=0x" << std::hex << std::setw(2) << unsigned(fix->mask);
+		details << "    CRC candidate at LBA " << target << " from " << raw.layouts.size()
+			<< " raw layouts: original=" << packet.str() << " track=" << fix->track
+			<< " index=" << fix->index << " relative=" << fix->relative << "f.\n";
+
+		const Record repaired{target, fix->track, fix->index, 0, fix->relative, false};
+		if (probe.Classify(repaired) == Position::Other) return reject("unexpected track or index");
+		auto samePosition = [&](const Record& q) {
+			return q.track == repaired.track && q.index == repaired.index &&
+				q.relativeFrames == repaired.relativeFrames;
+		};
+		// A clean raw retry can veto a repair, but cannot independently
+		// corroborate a checksum-only change to another raw packet.
+		bool formattedMatch = false;
+		for (const auto& [form, q] : direct) {
+			if (!samePosition(q)) return reject("direct target reading disagrees");
+			if (form == Form::QOnly || form == Form::AudioQ) formattedMatch = true;
+		}
+		if (fix->byte >= 10 && !formattedMatch)
+			return reject("checksum-only change without matching CRC-checked Q-only or audio+Q");
+
+		probe.drive.SetSpeed(8);
+		ApproachBoundary(probe, lo, hi, true, details);
+		PregapSweep check(probe, Form::RawPW);
+		for (DWORD end = hi;;) {
+			const DWORD first = end - std::min<DWORD>(15, end - lo);
+			if (!check.Block(first, end) || probe.Stop()) return {};
+			if (first == lo) break;
+			end = first - 1;
+		}
+		const auto [it, inserted] = check.positions.emplace(target, repaired);
+		if (!inserted && !samePosition(it->second)) return reject("fresh raw target disagrees");
+		const auto result = check.Locate(details, false);
+		if (!result || check.inferred) return reject("no complete track and index transition");
+		if (agreed && *agreed != *result) return reject("another boundary was observed");
+		const auto [edge, start] = *result;
+		if (edge - probe.floor < 2 || target <= lo || target >= hi ||
+			target < edge - 2 || target > start) return reject("target outside the supported transition");
+		// A repaired packet must not invent a displaced TOC start on its own.
+		if (start != probe.start && !agreed) return reject("shifted INDEX 01 lacks independent support");
+
+		for (const auto& [lba, pos] : evidence)
+			if (lba >= lo && lba <= hi && pos != result->Expected(lba))
+				return reject("another read mode contradicts the repair");
+		for (const auto& [lba, pos] : probe.observed)
+			if (pos != Position::Unknown && pos != result->Expected(lba))
+				return reject("earlier Q votes contradict the repair");
+
+		// Require intact immediate neighbors, two preceding program frames
+		// and the actual start with its elapsed clock running from zero.
+		for (DWORD lba : {target - 1, target + 1, edge - 2, edge - 1, edge,
+			start - 1, start, start + 1, start + 2}) {
+			const auto pos = check.positions.find(lba);
+			if (pos == check.positions.end() || (lba != target && !pos->second.crcChecked) ||
+				pos->second.relativeFrames < 0) return reject("missing or invalid neighboring position");
+		}
+		if (check.positions.at(edge - 2).relativeFrames + 1 != check.positions.at(edge - 1).relativeFrames)
+			return reject("previous program clock disagrees");
+		for (DWORD i = 0; i < 3; ++i)
+			if (check.positions.at(start + i).relativeFrames != static_cast<int>(i))
+				return reject("elapsed clock disagrees");
+
+		// Each usable countdown must resolve to the same end convention.
+		// An isolated repaired INDEX 00 with no clean countdown cannot vote.
+		std::optional<int> convention;
+		bool cleanCountdown = false;
+		for (const auto& [lba, q] : check.positions) {
+			if (lba < edge || lba >= start) continue;
+			const int difference = static_cast<int>(start - lba) - q.relativeFrames;
+			if ((difference != 0 && difference != 1) || (convention && difference != *convention))
+				return reject("inconsistent pregap countdown");
+			convention = difference;
+			if (lba != target && q.crcChecked) cleanCountdown = true;
+		}
+		if (start > edge && !cleanCountdown) return reject("no clean countdown to corroborate the gap");
+		if (auto key = HistoryKey(probe)) {
+			const auto prior = PregapHistory::Lookup(std::filesystem::path(GetWorkingDirectory()) / L"PregapLogs",
+				*key, edge, start, [&]() { return probe.Stop(); });
+			if (prior.conflict) return reject("conflicting prior direct boundary");
+		}
+		if (probe.Stop() || probe.contraryLBA) return {};
+		details << "    CRC-recovered LBA " << target << ": Q boundary " << edge << " to " << start
+			<< " (" << start - edge << " frames). Neighboring clocks and indexes agree.\n";
+		probe.crcRecovered = true;
+		return result;
+	}
+};
+
+// A fresh pass per format. Only that format's own aligned target reads
+// may fill its hole. No frame is borrowed from another pass or log.
+std::optional<QBoundary> FocusBoundary(PregapProbe& probe, std::ostream& details,
+	Labels& evidence, std::optional<QBoundary> agreed, int required) {
+	if (probe.Stop() || probe.contraryLBA || probe.conflicts >= 2) return {};
+	const DWORD target = MissingAddress(probe, evidence);
+	// An unreadable INDEX 01 can be many sectors beyond the start of a
+	// known countdown. Keep both transitions in this mode's fresh read.
+	DWORD left = std::min(target, probe.original.value_or(probe.start));
+	DWORD anchor = probe.start;
+	for (const auto& [lba, pos] : evidence) {
+		if (pos == Position::Gap) left = std::min(left, lba);
+		if (pos == Position::Start) { anchor = lba; break; }
+	}
+	const DWORD right = std::max({target, anchor, probe.start});
+	const DWORD lo = left - std::min<DWORD>(4, left - probe.floor);
+	const DWORD hi = right + std::min<DWORD>(5, probe.track.endLBA - right);
+	details << "    Focused boundary at LBA " << target << " (range " << lo << '-' << hi << ").\n";
+	probe.drive.SetSpeed(8);
+	const bool evicted = EvictBoundary(probe, lo, hi, details);
+	BoundaryRepair repair;
+	int matches = 0;
+	unsigned modes = 0;
+	bool split = false, firstReverse = false;
+	for (Form mode : {Form::RawPW, Form::QOnly, Form::AudioQ}) {
+		if (probe.Stop()) return {};
+		const bool reverse = matches ? !firstReverse : mode == Form::QOnly;
+		probe.drive.SetSpeed(reverse ? 8 : 4);
+		details << "    Focused " << (mode == Form::RawPW ? "raw P-W" :
+			mode == Form::QOnly ? "Q-only" : "audio+Q") << " (requested " << (reverse ? 8 : 4) << "x):\n";
+		ApproachBoundary(probe, lo, hi, reverse, details);
+		if (probe.Stop()) return {};
+		PregapSweep sweep(probe, mode);
+		bool usable = true, checkedTarget = false;
+		const int shift = probe.calibration[static_cast<size_t>(mode)].value_or(0);
+		const auto slot = static_cast<int64_t>(target) + shift;
+		if (slot < probe.floor || slot > probe.track.endLBA) continue;
+		// Vary the target slot independently of the device's subcode lag.
+		for (auto [before, after] : {std::pair{0u, 4u}, {3u, 3u}, {8u, 0u}, {0u, 0u}}) {
+			const DWORD at = static_cast<DWORD>(slot);
+			const DWORD first = at - std::min<DWORD>(before, at - probe.floor);
+			const DWORD last = at + std::min<DWORD>(after, probe.track.endLBA - at);
+			std::vector<Record> data;
+			probe.stats.trace.requested = at;
+			if (!probe.Transfer(first, last - first + 1, mode, data)) return {};
+			TraceBoundaryPacket(details, probe.stats.trace, first, last - first + 1, mode);
+			const auto& trace = probe.stats.trace;
+			// The trace uses the calibrated command slot. UniqueRepair still
+			// requires the corrected Q clock to address the logical target.
+			if (mode == Form::RawPW && trace.present && trace.requested == at)
+				repair.raw.Observe(trace.bytes, first, last - first + 1);
+			probe.stats.trace.requested = MAXDWORD;
+			for (const auto& q : data) {
+				if (q.lba == target && q.crcChecked) {
+					checkedTarget = true;
+					repair.direct.emplace_back(mode, q);
+				}
+				if (q.lba >= lo && q.lba <= hi) AddLabel(evidence, q.lba, probe.Classify(q));
+			}
+			if (!sweep.Collect(lo, hi, data)) usable = false;
+		}
+		if (!usable) { split = true; continue; }
+		if (!checkedTarget) {
+			details << "      No CRC-validated position at target.\n";
+			continue;
+		}
+		// Read the entire intervening countdown in the same mode, so an
+		// isolated label cannot create a new edge disconnected from INDEX 01.
+		for (DWORD at = lo; at <= hi; at += 16) {
+			if (!sweep.Block(at, std::min(hi, at + 15))) { usable = false; break; }
+		}
+		if (probe.Stop()) return {};
+		for (const auto& [lba, q] : sweep.positions) AddLabel(evidence, lba, probe.Classify(q));
+		if (!usable) { split = true; continue; }
+		const auto result = sweep.Locate(details, false);
+		if (!result || sweep.inferred) {
+			details << "      Rejected: " << (result ? "inferred INDEX 01" : sweep.reason) << ".\n";
+			continue;
+		}
+		const auto& q = *result;
+		// The target must address this transition. Require intact CRCs on
+		// both sides of the gap and a running elapsed clock at INDEX 01.
+		if (target < q.edge - std::min<DWORD>(2, q.edge) || target > q.index01) continue;
+		const auto& packet = sweep.positions.at(target);
+		if (target >= q.edge && target < q.index01) {
+			const int countdown = static_cast<int>(q.index01 - target);
+			if (packet.relativeFrames != countdown && packet.relativeFrames != countdown - 1 &&
+				!(q.edge >= probe.start && packet.relativeFrames == 0)) usable = false;
+		}
+		if (target < q.edge && target > lo) {
+			const auto before = sweep.positions.find(target - 1);
+			if (before == sweep.positions.end() || before->second.relativeFrames < 0 ||
+				packet.relativeFrames != before->second.relativeFrames + 1) usable = false;
+		}
+		for (DWORD lba : {q.edge - 1, q.edge, q.index01 - 1, q.index01, q.index01 + 1, q.index01 + 2}) {
+			const auto it = sweep.positions.find(lba);
+			if (it == sweep.positions.end() || !it->second.crcChecked ||
+				(lba >= q.index01 && it->second.relativeFrames != static_cast<int>(lba - q.index01)))
+				usable = false;
+		}
+		if (!usable) { details << "      Missing CRC or elapsed clock at transition.\n"; continue; }
+		details << "      Direct boundary " << q.edge << " to " << q.index01 << ".\n";
+		if (!matches) firstReverse = reverse;
+		if (agreed && *agreed != q) split = true;
+		else { agreed = q; ++matches; modes |= 1u << static_cast<unsigned>(mode); }
+	}
+	if (probe.Stop() || split) {
+		if (split) details << "    Focused reads disagree.\n";
+		return {};
+	}
+	if (!agreed || !matches) {
+		details << "    Focused reads inconclusive.\n";
+		return repair.Try(probe, details, target, lo, hi, evidence, agreed);
+	}
+	for (const auto& [lba, pos] : evidence) {
+		if (lba >= lo && lba <= hi && pos != agreed->Expected(lba)) {
+			details << "    Focused reads vetoed by contrary Q at LBA " << lba << ".\n";
+			return {};
+		}
+	}
+	for (const auto& [lba, pos] : probe.observed)
+		if (pos != Position::Unknown && pos != agreed->Expected(lba)) return {};
+
+	bool corroborated = false;
+	if (auto key = HistoryKey(probe)) {
+		const auto prior = PregapHistory::Lookup(std::filesystem::path(GetWorkingDirectory()) / L"PregapLogs",
+			*key, agreed->edge, agreed->index01, [&]() { return probe.Stop(); });
+		if (probe.Stop()) return {};
+		// Persist only what this scan actually read, never imported votes.
+		details << PregapHistory::Observation(*key, agreed->edge, agreed->index01, modes,
+			probe.drive.GetDriveLetter()) << '\n';
+		if (prior.conflict) {
+			details << "    Conflicting earlier boundary for matching TOC and audio.\n";
+			return {};
+		}
+		if (prior.agrees) {
+			corroborated = evicted || (prior.modes & ~modes) != 0;
+			details << "    Matching prior scan from " << prior.source << (corroborated ?
+				" corroborates current Q.\n" : " lacks an independent read.\n");
+		}
+	} else details << "    No reliable audio match key for cross-scan verification.\n";
+	if (probe.Stop()) return {};
+	if (matches + int(corroborated) < required) {
+		details << "    Insufficient focused evidence: " << matches
+			<< " current format(s), " << int(corroborated) << " prior vote.\n";
+		return repair.Try(probe, details, target, lo, hi, evidence, agreed);
+	}
+	details << "    Confirmed by " << matches << " current format(s)"
+		<< (matches < required ? " and a prior scan" : "") << ".\n";
+	probe.focused = true;
+	return agreed;
+}
+
+// Retry an inconclusive reconstruction with a separate frame map per
+// command format. Two modes must each establish the entire transition.
+// Always check the third mode for contradictions, even after two matches.
+std::optional<QBoundary> CompareReadModes(PregapProbe& probe, std::ostream& details,
+	std::optional<QBoundary> agreed, int required) {
+	int matches = 0;
+	bool forward = true, disagreement = false;
+	Labels evidence;
+	for (Form mode : {Form::RawPW, Form::QOnly, Form::AudioQ}) {
+		if (probe.Stop()) return {};
+		// If one mode is unsupported, the next one must still scan from
+		// the opposite end at a different speed from the successful one.
+		const int speed = forward ? 4 : 8;
+		probe.drive.SetSpeed(speed);
+		PregapSweep sweep(probe, mode);
+		const int before = probe.commands;
+		const bool complete = sweep.Scan(forward);
+		if (g_interrupt.IsInterrupted()) return {};
+		const char* name = mode == Form::RawPW ? "raw P-W" : mode == Form::QOnly ? "Q-only" : "audio+Q";
+		details << "    Independent " << name << (forward ? " forward" : " backward")
+			<< " (requested " << speed << "x): " << probe.commands - before << " commands, "
+			<< sweep.positions.size() << " positions, P-guided=" << sweep.guided << ".\n";
+		if (probe.exhausted) { details << "      Stopped: " << probe.reason << ".\n"; return {}; }
+		// Failed modes cannot contribute missing frames to another mode,
+		// but keep any contrary observations for the final boundary check.
+		for (const auto& [lba, q] : sweep.positions)
+			AddLabel(evidence, lba, probe.Classify(q));
+		const auto result = complete ? sweep.Locate(details) : std::nullopt;
+		if (!result) {
+			details << "      Rejected: " << sweep.reason << ".\n";
+			if (!matches) forward = !forward;
+			continue;
+		}
+		details << "      Edge LBA " << result->edge << ", Q INDEX 01 " << result->index01
+			<< (sweep.inferred ? " (local timing consensus)" : " (direct track/index transition)") << ".\n";
+		if (agreed && *agreed != *result) disagreement = true;
+		else { agreed = result; ++matches; }
+		forward = !forward;
+	}
+	if (disagreement) {
+		details << "    Rejected: independent boundaries disagree.\n";
+		return {};
+	}
+	if (!agreed || matches < required) {
+		details << "    Insufficient independent modes (" << matches << "/" << required << ").\n";
+		return FocusBoundary(probe, details, evidence, agreed, required);
+	}
+	for (const auto& [lba, pos] : evidence) {
+		if (lba >= std::min(probe.start, agreed->edge - 1) && lba <= agreed->index01 + 2 &&
+			pos != agreed->Expected(lba)) {
+			details << "    Rejected: contrary mode evidence at LBA " << lba << ".\n";
+			return {};
+		}
+	}
+	details << "    " << matches << " independent read modes agree.\n";
+	return agreed;
+}
+
+std::optional<QBoundary> ReconstructPregap(PregapProbe& probe, std::ostream& details) {
+	std::optional<QBoundary> agreed;
+	// Keep the three-match rule after a contrary confirmation pass.
+	const int required = probe.conflicts && !probe.matches ? 3 : 2;
+	int matches = 0;
+	bool forward = true;
+	for (int speed : {4, 8, 2}) {
+		// For a measured but unverified gap, go straight to independent
+		// formats. A single-format sweep must not replace that measurement.
+		if (probe.original) break;
+		if (probe.Stop() || (speed == 2 && !agreed)) break;
+		probe.drive.SetSpeed(speed);
+		PregapSweep sweep(probe);
+		const int before = probe.commands;
+		const auto result = sweep.Scan(forward) ? sweep.Locate(details) : std::nullopt;
+		if (g_interrupt.IsInterrupted()) return {};
+		details << "    Reconstruction " << (forward ? "forward" : "backward")
+			<< " (requested " << speed << "x): " << probe.commands - before << " commands, "
+			<< sweep.positions.size() << " positions, P-guided=" << sweep.guided << ", ";
+		if (!result) {
+			details << (probe.exhausted ? probe.reason : sweep.reason) << ".\n";
+			if (!agreed) forward = !forward;
+			continue;
+		}
+		details << "edge LBA " << result->edge << ", Q INDEX 01 " << result->index01
+			<< (sweep.inferred ? " (relative time)" : " (direct)") << ".\n";
+		if (agreed && *agreed != *result) {
+			details << "    Different speed requests produced different boundaries.\n";
+			return {};
+		}
+		agreed = result;
+		if (++matches >= required) break;
+		forward = !forward;
+	}
+	if (matches < required) {
+		if (probe.original) details << "    Checking the unverified measurement across independent modes.\n";
+		else details << "    Insufficient agreement (" << matches << "/" << required << " sweeps).\n";
+		if (probe.Stop()) return {};
+		if (!probe.valid && !probe.original) {
+			Labels empty;
+			agreed = FocusBoundary(probe, details, empty, agreed, required);
+		} else agreed = CompareReadModes(probe, details, agreed, required);
+		if (!agreed) return {};
+	}
+	for (const auto& [lba, pos] : probe.observed) {
+		if (pos != Position::Unknown && pos != agreed->Expected(lba)) {
+			details << "    Earlier Q votes disagree at LBA " << lba << ".\n";
+			return {};
+		}
+	}
+	details << (probe.crcRecovered ? "    Corrected raw Q." :
+		probe.focused ? "    Focused Q confirmed." : "    Both directions agree.")
+		<< " Keeping TOC INDEX 01 at LBA " << probe.start << ".\n";
+	return agreed;
+}
+
+struct PregapResult {
+	std::optional<QBoundary> boundary;
+	bool conflicting = false;
+	bool reconstructed = false;
+	bool crcRecovered = false;
+};
+
+PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackInfo& prev,
+	const TrackInfo& track, std::optional<DWORD> original, std::ostream& details) {
+	if (g_interrupt.IsInterrupted()) return {};
+	if (track.startLBA <= prev.startLBA || track.endLBA < track.startLBA ||
+		prev.session != track.session || !prev.isAudio || prev.endLBA != track.startLBA - 1) {
+		details << "  Track " << track.trackNumber << ": Q scan skipped: no adjacent audio track in this session.\n";
+		return {};
+	}
+	details << "  Track " << std::setw(2) << track.trackNumber
+		<< (original ? ": verifying short or zero pregap" : ": starting advanced pregap recovery")
+		<< " (requesting 2x)...\n";
+	PregapProbe probe(drive, disc, prev, track, original);
+	drive.SetSpeed(2);
+	struct RestoreSpeed {
+		ScsiDrive& drive;
+		~RestoreSpeed() { drive.SetSpeed(4); }
+	} restore{drive};
+	auto edge = probe.Find();
+	if (edge && !probe.Confirm(*edge)) edge.reset();
+	if (g_interrupt.IsInterrupted()) return {};
+	probe.Report(details, edge);
+	if (edge) return {QBoundary{*edge, track.startLBA}};
+	if (!probe.contraryLBA && !probe.Stop() && probe.conflicts < 2) {
+		if (const auto rebuilt = ReconstructPregap(probe, details))
+			return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
+	}
+	// A failed reconstruction can still have disproved the original edge.
+	const bool conflicting = original && (probe.contraryLBA || probe.conflicts >= 2);
+	if (conflicting) {
+		details << "    Rejected normal estimate of " << track.startLBA - *original << " frames";
+		if (probe.contraryLBA) details << " due to repeated contrary Q at LBA " << *probe.contraryLBA;
+		details << ".\n";
+	}
+	return {std::nullopt, conflicting};
+}
+
+// The first audio track has no preceding program clock. Verify the TOC
+// transition in place, without moving INDEX 01 or discarding any leading audio.
+struct FirstTrackScan : PregapReader {
+	enum class Result { Inconclusive, Direct, Timing, Repaired };
+	using Positions = std::map<DWORD, Record>;
+	std::ostream& log;
+	const DWORD last;
+	Positions seen; // contradictions only, never stitched into a passing sweep
+	std::set<DWORD> formatted;
+	struct Damage {
+		PregapCrc::Consensus packets;
+		std::set<int> speeds;
+	};
+	std::map<DWORD, Damage> damage;
+	bool conflict = false, split = false;
+	unsigned direct = 0, timed = 0;
+
+	FirstTrackScan(ScsiDrive& d, const DiscInfo& info, std::ostream& out)
+		: PregapReader(d, info, info.tracks.front(), 0), log(out),
+		  last(std::min<DWORD>(106, track.endLBA)) {}
+
+	// The basic reader returns labels only. A displaced drive can report
+	// the expected pair at the wrong addresses, even on repeated reads.
+	static bool CheckAnchor(ScsiDrive& drive, const TrackInfo& t, std::ostream& details) {
+		const DWORD first = t.startLBA ? t.startLBA - 1 : 0;
+		const DWORD count = t.startLBA - first + 1;
+		ScsiDrive::PregapReadStats stats;
+		const auto positions = drive.ReadPregapQBlock(first, count, Form::RawPW, stats);
+		if (g_interrupt.IsInterrupted()) return false;
+		if (positions.size() != count) {
+			details << "    Track 1 anchor lacks CRC-checked Q at the requested sectors.\n";
+			return false;
+		}
+		for (const auto& q : positions) {
+			const bool gap = q.lba < t.startLBA;
+			if (!q.crcChecked || q.displacement != 0 || q.track != t.trackNumber ||
+				q.index != (gap ? 0 : 1) || q.relativeFrames < 0 || q.relativeFrames > (gap ? 1 : 0)) {
+				details << "    Track 1 anchor mismatch at Q LBA " << q.lba
+					<< " displacement=" << q.displacement << " relative=" << q.relativeFrames << "f.\n";
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool Expected(const Record& q, DWORD origin) const {
+		if (q.track != track.trackNumber || q.index != (q.lba < origin ? 0 : 1)) return false;
+		if (q.lba >= origin) return q.relativeFrames == static_cast<int>(q.lba - origin);
+		const int remaining = static_cast<int>(origin - q.lba);
+		return q.relativeFrames == remaining || q.relativeFrames == remaining - 1;
+	}
+
+	// One countdown convention per sweep. A flat zero countdown is usable
+	// only with a direct transition and a running elapsed clock.
+	bool Consistent(const Positions& positions, DWORD origin, bool allowFrozen) const {
+		std::optional<int> countdown;
+		bool frozen = true;
+		for (const auto& [lba, q] : positions) {
+			if (lba >= origin) {
+				if (q.track != track.trackNumber || q.index != 1) return false;
+				if (lba <= origin + 8 && !Expected(q, origin)) return false;
+				continue;
+			}
+			if (q.track != track.trackNumber || q.index != 0) return false;
+			if (q.relativeFrames != 0) frozen = false;
+			const int end = static_cast<int>(origin - lba) - q.relativeFrames;
+			if (!countdown) countdown = end;
+			else if (*countdown != end) countdown = -1;
+		}
+		return !countdown || *countdown == 0 || *countdown == 1 || (allowFrozen && frozen);
+	}
+
+	Result Evaluate(const Positions& positions, DWORD origin) const {
+		const bool missingLeft = origin && !positions.contains(origin - 1);
+		const bool missingRight = !positions.contains(origin);
+		const bool infer = missingLeft || missingRight;
+		if (!Consistent(positions, origin, !infer)) return Result::Inconclusive;
+		// Bridge only the two boundary slots. Never infer a positive gap
+		// from a lone frame, a pause bit or an elapsed clock by itself.
+		const DWORD before = origin - DWORD(missingLeft);
+		if (infer && before < 3) return Result::Inconclusive;
+		for (DWORD i = 0; i < std::min<DWORD>(3, before); ++i)
+			if (!positions.contains(before - 1 - i)) return Result::Inconclusive;
+		for (DWORD i = 0; i < 3; ++i)
+			if (!positions.contains(origin + DWORD(missingRight) + i)) return Result::Inconclusive;
+		return infer ? Result::Timing : Result::Direct;
+	}
+
+	void Collect(Positions& pass, Form mode, const std::vector<Record>& data) {
+		for (const auto& q : data) {
+			if (q.lba > last || !q.crcChecked) continue;
+			// Inspect all of the prefix for a displaced transition. Later
+			// program subindexes are unrelated to the first boundary.
+			if (q.lba > start + 8 && (q.track != track.trackNumber || q.index > 1)) continue;
+			if (q.track != track.trackNumber || q.index != (q.lba < start ? 0 : 1)) {
+				log << "      Contrary Q at LBA " << q.lba << " track=" << q.track
+					<< " index=" << q.index << ".\n";
+				conflict = true;
+			}
+			if (q.relativeFrames < 0) continue;
+			const auto [it, added] = seen.emplace(q.lba, q);
+			if (!added && (it->second.relativeFrames != q.relativeFrames ||
+				it->second.track != q.track || it->second.index != q.index)) {
+				log << "      Contrary positions at LBA " << q.lba << ".\n";
+				conflict = split = true;
+			}
+			if (mode != Form::RawPW) formatted.insert(q.lba);
+			pass.emplace(q.lba, q);
+		}
+	}
+
+	// Each speed and format starts from scratch. Read in opposite block
+	// orders, mapping Q by its own timestamp even for displaced drives.
+	bool Sweep(Form mode, int speed, Positions& pass, bool fresh = false) {
+		const char* name = mode == Form::RawPW ? "raw P-W" : mode == Form::QOnly ? "Q-only" : "audio+Q";
+		const DWORD width = speed == 2 ? 18 : speed == 4 ? 20 : 24;
+		const DWORD length = last + 1;
+		std::vector<Record> data;
+		for (DWORD n = 0; n < length; n += width) {
+			const DWORD count = std::min(width, length - n);
+			const DWORD first = speed == 4 ? length - n - count : n;
+			if (!Transfer(first, count, mode, data)) return false;
+			Collect(pass, mode, data);
+		}
+		// Only distinct checked timestamps near the boundary calibrate its
+		// request slot. A distant stale packet cannot invalidate the offset.
+		std::optional<int> shift;
+		const auto low = pass.lower_bound(start - std::min<DWORD>(start, 8));
+		const auto high = pass.upper_bound(start + 8);
+		if (low != high && std::next(low) != high) {
+			const int delta = low->second.displacement;
+			if (std::all_of(low, high, [delta](const auto& row) {
+				return row.second.displacement == delta;
+			})) shift = delta;
+		}
+		log << "    " << (fresh ? "Fresh " : "") << name << " requested " << speed << "x calibration="
+			<< (shift ? std::to_string(*shift) : "unavailable") << " frames, " << pass.size()
+			<< " checked positions.\n";
+		std::optional<DWORD> lastGap, firstProgram;
+		for (const auto& [lba, q] : pass) {
+			if (q.index == 0) lastGap = lba;
+			if (q.index == 1 && !firstProgram) firstProgram = lba;
+		}
+		log << "      Last INDEX 00 LBA " << (lastGap ? std::to_string(*lastGap) : "missing")
+			<< ", first INDEX 01 LBA " << (firstProgram ? std::to_string(*firstProgram) : "missing") << ".\n";
+		if (fresh) return true;
+
+		// Request both sides independently, even when the first one failed.
+		// Rotate the packet slot across the three speeds and a single read.
+		for (DWORD target = start ? start - 1 : 0; target <= start; ++target) {
+			const int slot = static_cast<int>(target) + shift.value_or(0);
+			if (slot < 0 || slot > static_cast<int>(last)) {
+				log << "      LBA " << target << " outside calibrated read range.\n";
+				continue;
+			}
+			const DWORD at = static_cast<DWORD>(slot);
+			constexpr std::array<std::pair<DWORD, DWORD>, 4> layouts{{{0,4}, {3,3}, {8,0}, {0,0}}};
+			const size_t primary = speed == 2 ? 0 : speed == 4 ? 1 : 2;
+			// A failed first layout must not prevent the other three
+			// from supplying an independent, CRC-repairable packet.
+			bool retry = mode == Form::RawPW && shift && !pass.contains(target);
+			std::set<std::pair<DWORD, DWORD>> attempted;
+			for (size_t n = 0; n < layouts.size(); ++n) {
+				const size_t layout = (primary + n) % layouts.size();
+				if (n && !retry && !(speed == 8 && layout == 3)) break;
+				const auto [before, after] = layouts[layout];
+				const DWORD first = at - std::min(at, before);
+				const DWORD count = std::min(last, at + after) - first + 1;
+				if (!attempted.emplace(first, count).second) continue;
+				stats.trace.requested = at;
+				if (!Transfer(first, count, mode, data)) return false;
+				TraceBoundaryPacket(log, stats.trace, first, count, mode);
+				if (mode == Form::RawPW && shift && stats.trace.present && stats.trace.requested == at &&
+					!PregapCrc::Matches(stats.trace.bytes) && (stats.trace.bytes[0] & 15) == 1) {
+					// One working speed can supply all four layouts. Only
+					// distinct layouts count, even across different speeds.
+					retry = true;
+					auto& candidate = damage[target];
+					candidate.packets.Observe(stats.trace.bytes, first, count);
+					candidate.speeds.insert(speed);
+				}
+				stats.trace.requested = MAXDWORD;
+				Collect(pass, mode, data);
+			}
+		}
+		for (DWORD lba = start - std::min<DWORD>(4, start); lba <= std::min(last, start + 4); ++lba) {
+			const auto it = pass.find(lba);
+			log << "      LBA " << lba;
+			if (it == pass.end()) log << " no CRC-checked position\n";
+			else log << " track=" << it->second.track << " index=" << it->second.index
+				<< " relative=" << it->second.relativeFrames << "f displacement=" << it->second.displacement << '\n';
+		}
+		return true;
+	}
+
+	// A repair must independently fit an otherwise intact, fresh raw sweep.
+	// Do not fill two holes or promote a repaired packet to a history vote.
+	bool Repair() {
+		for (const auto& [target, candidate] : damage) {
+			const auto& raw = candidate.packets;
+			if (!raw.original || Stop()) continue;
+			log << "    Track 1 CRC at LBA " << target << " from " << raw.layouts.size() << " raw layouts";
+			if (!raw.Ready()) {
+				log << (raw.split ? ": conflicting damaged packets.\n" : ": insufficient layouts.\n");
+				continue;
+			}
+			const auto fix = PregapCrc::UniqueRepair(*raw.original, target);
+			if (!fix) { log << ": no unique single-bit repair at this LBA.\n"; continue; }
+			std::ostringstream bits;
+			bits << " byte[" << fix->byte << "] xor=0x" << std::hex << std::setfill('0')
+				<< std::setw(2) << unsigned(fix->mask) << " corrected=";
+			for (BYTE b : fix->packet) bits << std::setw(2) << unsigned(b);
+			log << bits.str() << '\n';
+			const Record q{target, fix->track, fix->index, 0, fix->relative, false};
+			if (!Expected(q, start) || (seen.contains(target) && seen.at(target).relativeFrames != q.relativeFrames)) {
+				log << "      Rejected: repaired position contradicts the TOC or direct Q.\n";
+				conflict = true;
+				return false;
+			}
+			if (fix->byte >= 10 && !formatted.contains(target)) {
+				log << "      Rejected: checksum-only change lacks matching CRC-checked formatted Q.\n";
+				continue;
+			}
+			if (target == 0) {
+				log << "      Rejected: no preceding sector for a repair at LBA 0.\n";
+				continue;
+			}
+			// Recheck neighbors at a speed that actually returned this packet.
+			for (int speed : candidate.speeds) {
+				if (Stop()) return false;
+				Positions check;
+				drive.SetSpeed(speed);
+				if (!Sweep(Form::RawPW, speed, check, true) || Stop() || conflict) return false;
+				if (!Consistent(seen, start, true)) {
+					log << "      Rejected: fresh raw clocks contradict earlier readings.\n";
+					conflict = true;
+					return false;
+				}
+				if (check.contains(target) && check.at(target).relativeFrames != q.relativeFrames) {
+					conflict = true;
+					return false;
+				}
+				check.emplace(target, q);
+				if (!check.contains(target - 1) || !check.contains(target + 1) ||
+					!Consistent(check, start, false) || Evaluate(check, start) != Result::Direct) {
+					log << "      Rejected: missing neighbors or inconsistent clocks.\n";
+					continue;
+				}
+				log << "    CRC-recovered LBA " << target << ". Neighboring clocks and indexes agree.\n";
+				return true;
+			}
+		}
+		return false;
+	}
+
+	Result Run() {
+		if (last < start + 2 || Stop()) return Result::Inconclusive;
+		log << "  Track 1 recovery at TOC LBA " << start << ", scanning LBA 0-" << last << ".\n";
+		std::map<DWORD, unsigned> alternatives;
+		for (int speed : {2, 4, 8}) {
+			if (Stop()) return Result::Inconclusive;
+			drive.SetSpeed(speed);
+			for (Form mode : {Form::RawPW, Form::QOnly, Form::AudioQ}) {
+				Positions pass;
+				if (!Sweep(mode, speed, pass)) return Result::Inconclusive;
+				const auto result = Evaluate(pass, start);
+				const unsigned bit = 1u << static_cast<unsigned>(mode);
+				if (result == Result::Direct) direct |= bit;
+				if (result == Result::Timing) timed |= bit;
+				// Independently test the observed INDEX 01 clock origin. Only
+				// a complete direct transition can oppose another scan.
+				for (const auto& [lba, q] : pass) {
+					if (lba == start || q.index != 1 || q.relativeFrames != 0) continue;
+					if (Evaluate(pass, lba) == Result::Direct) alternatives[lba] |= bit;
+				}
+				log << "      " << (result == Result::Direct ? "Direct transition" :
+					result == Result::Timing ? "Countdown and elapsed clocks agree" : "Inconclusive")
+					<< " at LBA " << start << ".\n";
+			}
+		}
+		if (Stop()) return Result::Inconclusive;
+		const bool contradictory = conflict || !Consistent(seen, start, true);
+		const bool reliableAlternative = contradictory && !split && alternatives.size() == 1 &&
+			Consistent(seen, alternatives.begin()->first, true);
+		// No previous track exists. Fingerprint two disjoint windows inside
+		// track 1, away from both transitions. Never match on the TOC alone.
+		std::optional<std::string> key;
+		if ((reliableAlternative || direct || timed || !damage.empty()) && track.endLBA - start >= 450) {
+			const DWORD step = (track.endLBA - start) / 3;
+			key = AudioKey(*this, start + step, start + 2 * step);
+			if (!key) log << "    No reliable Track 1 audio fingerprints for history.\n";
+		}
+		if (Stop()) return Result::Inconclusive;
+		if (contradictory) {
+			if (key && reliableAlternative) {
+				const auto [actual, modes] = *alternatives.begin();
+				log << "    Direct Track 1 observation at LBA " << actual << " contradicts the TOC.\n"
+					<< PregapHistory::Observation(*key, 0, actual, modes, drive.GetDriveLetter()) << '\n';
+			}
+			log << "    Conflicting Track 1 Q positions or clocks. Retaining TOC.\n";
+			return Result::Inconclusive;
+		}
+		bool corroborated = false;
+		if (key) {
+			const auto prior = PregapHistory::Lookup(std::filesystem::path(GetWorkingDirectory()) / L"PregapLogs",
+				*key, 0, start, [&]() { return Stop(); });
+			if (Stop()) return Result::Inconclusive;
+			if (prior.conflict) {
+				log << "    Conflicting prior Track 1 boundary. Retaining TOC.\n";
+				return Result::Inconclusive;
+			}
+			if (direct) {
+				corroborated = prior.agrees && (prior.modes & ~direct) != 0;
+				if (prior.agrees) log << "    Prior Track 1 observation from " << prior.source
+					<< (corroborated ? " confirms a different format.\n" : " repeats the current format.\n");
+			}
+		}
+		if (Stop()) return Result::Inconclusive;
+		auto multiple = [](unsigned modes) { return (modes & (modes - 1)) != 0; };
+		Result result = Result::Inconclusive;
+		if (multiple(direct) || corroborated) result = Result::Direct;
+		else if (Repair()) result = Result::Repaired;
+		else if (multiple(direct | timed)) result = Result::Timing;
+		// A fresh CRC check may have uncovered a conflicting observation.
+		if (Stop() || conflict) return Result::Inconclusive;
+		if (direct && key)
+			log << PregapHistory::Observation(*key, 0, start, direct, drive.GetDriveLetter()) << '\n';
+		return result;
+	}
+};
+}
+
+// Diagnose unresolved regions without treating readable audio as proof of
+// either a zero gap or a healthy disc.
 static double ProbePregapAudioReadable(ScsiDrive& drive, DWORD windowStart, DWORD windowEnd) {
 	if (windowEnd <= windowStart) return 1.0;       // nothing to sample
 	if (InterruptHandler::Instance().IsInterrupted()) return 1.0;  // cancelling — don't probe
@@ -128,7 +1663,7 @@ static double ProbePregapAudioReadable(ScsiDrive& drive, DWORD windowStart, DWOR
 	DWORD span = windowEnd - windowStart;           // 1..450 in practice (no overflow below)
 	BYTE buf[AUDIO_SECTOR_SIZE];
 	int attempted = 0, ok = 0;
-	for (int k = 0; k < SAMPLES; k++) {
+	for (int k = 0; k < SAMPLES && !g_interrupt.IsInterrupted(); k++) {
 		// Spread evenly across the whole window, inclusive of the boundary-
 		// adjacent sector (windowEnd-1). A pregap — and the failing subchannel
 		// reads — sit right before the track boundary, so that end must be
@@ -142,32 +1677,73 @@ static double ProbePregapAudioReadable(ScsiDrive& drive, DWORD windowStart, DWOR
 	return attempted ? static_cast<double>(ok) / attempted : 1.0;
 }
 
-// Prints the "pregap not determined" line for an abandoned scan, classified by
-// whether the audio in the search window is actually readable (audioOk = the
-// fraction from ProbePregapAudioReadable) — so the message no longer blames
-// "read errors" when the audio is fine and only the drive's subchannel decode
-// failed.  In every case the fallback is the same (no pregap); only the
-// diagnosis differs.  Takes a precomputed fraction so the caller can reuse the
-// same probe it used to decide whether a low-speed retry was worthwhile.
-static void ReportPregapScanSkipped(int trackNumber, double audioOk) {
-	std::cout << "  Track " << std::setw(2) << trackNumber << ": ";
-	if (audioOk >= 0.999) {
-		// Every sampled audio sector read fine — the drive simply can't decode
-		// the unprotected Q subchannel here.  Not a disc fault.
-		std::cout << "no pregap detected (subchannel unreadable on this drive, "
-			"audio reads fine); assuming no pregap\n";
+// Write each result as one complete row. Keep troubleshooting detail out
+// of the live display without losing it from the standard and secure logs.
+static void PrintPregapRow(std::ostream& details, int track, std::optional<DWORD> frames,
+	const std::string& status) {
+	std::ostringstream row;
+	row << "  Track " << std::setw(2) << track << ": ";
+	if (frames) {
+		row << *frames / 75 << ":" << std::setfill('0') << std::setw(2) << *frames % 75
+			<< std::setfill(' ') << " (" << std::setw(3) << *frames << " frames)";
+	} else {
+		row << std::left << std::setw(17) << "--:--";
 	}
-	else if (audioOk > 0.0) {
-		std::cout << "pregap scan incomplete - some audio read errors in this region "
-			"(possible disc damage); assuming no pregap\n";
+	if (!status.empty()) row << " [" << status << "]";
+	row << '\n';
+	std::cout << row.str();
+	details << row.str();
+}
+
+// A prescan runs before a copy has a destination or any sector read log.
+// Keep each completed scan so results from different runs can be compared.
+static std::filesystem::path SavePregapLog(const DiscInfo& disc, wchar_t driveLetter,
+	const std::string& summary) {
+	namespace fs = std::filesystem;
+	const fs::path directory = fs::path(GetWorkingDirectory()) / L"PregapLogs";
+	std::error_code ec;
+	fs::create_directories(directory, ec);
+	if (ec) return {};
+
+	SYSTEMTIME now{};
+	GetLocalTime(&now);
+	char stamp[32]{};
+	std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d-%02d-%02d-%03d",
+		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+	std::ostringstream log;
+	log << "# OptiScan pregap diagnostics\n# Completed (local): " << stamp << '\n';
+	if (driveLetter) log << "# Drive: " << static_cast<char>(driveLetter) << ":\n";
+	log << "# " << summary << "\n# TOC starts (track=LBA):";
+	for (const auto& track : disc.tracks) log << ' ' << track.trackNumber << '=' << track.startLBA;
+	log << " lead-out=" << disc.leadOutLBA << "\n\n# === Pregap scan ===\n"
+		<< disc.pregapDiagnostics << PregapHistory::Footer << '\n';
+	const auto text = log.str();
+	if (text.size() > MAXDWORD) return {};
+
+	// Exclusive creation protects earlier logs even on a clock collision.
+	const std::string stem = std::string("Pregap_") + stamp;
+	for (int n = 0; n < 100; ++n) {
+		const auto path = directory / (stem + (n ? "_" + std::to_string(n) : "") + ".log");
+		HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) {
+			if (GetLastError() == ERROR_FILE_EXISTS) continue;
+			return {};
+		}
+		DWORD written = 0;
+		const bool complete = WriteFile(file, text.data(), static_cast<DWORD>(text.size()),
+			&written, nullptr) && written == text.size();
+		if (!CloseHandle(file) || !complete) {
+			DeleteFileW(path.c_str());
+			return {};
+		}
+		return path;
 	}
-	else {
-		std::cout << "pregap scan skipped - audio unreadable in this region "
-			"(likely disc damage); assuming no pregap\n";
-	}
+	return {};
 }
 
 bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
+	disc.pregapDiagnostics.clear();
 	if (!ReadFullTOC(disc) || g_interrupt.IsInterrupted()) return false;
 
 	if (skipPregapScan) {
@@ -184,7 +1760,12 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		return true;
 	}
 
-	std::cout << "\nScanning pregaps (slowing drive for accuracy)...\n";
+	std::cout << "\nScanning pregaps...\n";
+	std::ostringstream details;
+	int recoveredCount = 0, unknownCount = 0, audioWarnings = 0;
+	int unverifiedCount = 0, conflictingCount = 0, reconstructedCount = 0, qConfirmedCount = 0;
+	int crcRecoveredCount = 0;
+	const char* firstStatus = "TOC";
 	m_drive.SetSpeed(4);
 
 	constexpr bool USE_COARSE_PREGAP_SCAN = true;
@@ -200,7 +1781,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
 				disc.tracks[0].index01LBA = 150;
-				std::cout << "  Track  1: 2:00 (150 frames) pregap (default)\n";
+				firstStatus = "default";
 			}
 			else {
 				constexpr DWORD MAX_PREGAP_SEARCH = 225;
@@ -243,10 +1824,6 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				disc.tracks[0].pregapLBA = 0;
 				disc.tracks[0].index01LBA = index01;
 
-				int frames = static_cast<int>(index01);
-				std::cout << "  Track " << std::setw(2) << 1 << ": " << frames / 75 << ":"
-					<< std::setfill('0') << std::setw(2) << frames % 75 << std::setfill(' ')
-					<< " (" << std::setw(3) << frames << " frames) pregap\n";
 			}
 		}
 		else {
@@ -255,7 +1832,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
 				disc.tracks[0].index01LBA = 150;
-				std::cout << "  Track  1: 2:00 (150 frames) pregap (default)\n";
+				firstStatus = "default";
 			}
 			else {
 				DWORD firstIndex0 = track1Start;
@@ -345,68 +1922,79 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					firstIndex0 = track1Start;
 				}
 
-				if (!trackSkipped && foundIndex0 && consecutiveIndex0 >= 3) {
-					if (firstIndex0 > scanStart) {
-						DWORD backLimit = (firstIndex0 > scanStart + 8) ? firstIndex0 - 8 : scanStart;
-						for (DWORD lba = firstIndex0 - 1; lba >= backLimit; lba--) {
-							if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
-							int qt = 0, qi = -1;
-							if (m_drive.ReadSectorQ(lba, qt, qi) && qt == 1 && qi == 0) {
-								firstIndex0 = lba;
-							}
-							else {
-								break;
-							}
-							if (lba == 0) break;
-						}
-					}
-					// Red Book: Track 1's pregap (and any HTOA) always begins at LBA 0.
-					// firstIndex0 only confirms a pregap region exists; the true
-					// start is spec-defined as 0, since subchannel may have
-					// missed early sectors and pregapLBA is consumed as a read
-					// boundary by SecureRead/Fingerprinting.
-					disc.tracks[0].pregapLBA = 0;
-				}
-				else if (trackSkipped) {
-					disc.tracks[0].pregapLBA = track1Start;
-				}
-				else {
-					disc.tracks[0].pregapLBA = 0;
-				}
-
-				// Do NOT clamp startLBA or index01LBA up to 150. They are track 1's
-				// real INDEX 01 (TOC) boundary, consumed verbatim by the AccurateRip
-				// disc ID, the .cue INDEX 01, PregapMode::Skip rip boundaries, and
-				// Verification's isInPregap test. Discs legitimately place track 1
-				// below LBA 150 (a short or zero program-area pregap; the mandatory
-				// 2-second pregap lives in the lead-in, not the program area).
-				// Forcing them to 150 shifts the disc ID — breaking AccurateRip
-				// lookups — would skip real audio on a Skip rip, and would misreport
-				// the pregap length below. Only anchor track 1's pregap origin at
-				// LBA 0, since any HTOA/pregap audio begins there.
-				if (disc.tracks[0].index01LBA < 150) {
-					disc.tracks[0].pregapLBA = 0;
-				}
-
-				if (trackSkipped) {
-					// Suppress the diagnosis if we stopped due to a cancel request.
-					if (!g_interrupt.IsInterrupted()) {
-						double audioOk = ProbePregapAudioReadable(m_drive, scanStart, track1Start);
-						ReportPregapScanSkipped(1, audioOk);
+				if (!trackSkipped && foundIndex0 && consecutiveIndex0 >= 3 && firstIndex0 > scanStart) {
+					DWORD backLimit = (firstIndex0 > scanStart + 8) ? firstIndex0 - 8 : scanStart;
+					for (DWORD lba = firstIndex0 - 1; lba >= backLimit; lba--) {
+						if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
+						int qt = 0, qi = -1;
+						if (!m_drive.ReadSectorQ(lba, qt, qi) || qt != 1 || qi != 0) break;
+						if (lba == 0) break;
 					}
 				}
-				else {
-					int frames = static_cast<int>(disc.tracks[0].index01LBA - disc.tracks[0].pregapLBA);
-					std::cout << "  Track " << std::setw(2) << 1 << ": " << frames / 75 << ":"
-						<< std::setfill('0') << std::setw(2) << frames % 75 << std::setfill(' ')
-						<< " (" << std::setw(3) << frames << " frames) pregap\n";
-				}
+
+				// Track 1 has no preceding program track. The trusted TOC
+				// already defines its full program-area prefix, including HTOA.
+				disc.tracks[0].pregapLBA = 0;
+				if (trackSkipped && !g_interrupt.IsInterrupted())
+					details << "Track 1: Q scan incomplete, preserving " << track1Start
+						<< " frames before INDEX 01 from the TOC\n";
 			}
 		}
 	}
 	else if (!disc.tracks.empty() && !disc.tracks[0].isAudio
 		&& (disc.selectedSession == 0 || disc.tracks[0].session == disc.selectedSession)) {
 		std::cout << "  Track " << std::setw(2) << disc.tracks[0].trackNumber << ": DATA track, skipping\n";
+	}
+
+	// Track 1 has no previous program track. Check its TOC anchor and
+	// last prefix frame separately, retaining all prefix audio on failure.
+	if (!disc.tracks.empty() && disc.tracks.front().isAudio &&
+		(!disc.tocRepaired || disc.tocLBAsRecovered) && !g_interrupt.IsInterrupted()) {
+		const auto& t = disc.tracks.front();
+		if (t.startLBA <= SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession)) {
+			int matches = 0;
+			for (int pass = 0; pass < 3 && matches < 2 && !g_interrupt.IsInterrupted(); ++pass) {
+				auto matchesIndex = [&](DWORD lba, int expected) {
+					int number = 0, index = -1;
+					const bool ok = m_drive.ReadSectorQ(lba, number, index);
+					details << "    First track pass " << pass + 1 << " LBA " << lba;
+					if (ok) details << " track=" << number << " index=" << index;
+					else details << " Q unavailable";
+					details << '\n';
+					return ok && number == t.trackNumber && index == expected;
+				};
+				if (t.startLBA && !matchesIndex(t.startLBA - 1, 0)) continue;
+				if (!g_interrupt.IsInterrupted() && matchesIndex(t.startLBA, 1)) ++matches;
+			}
+			const bool verified = matches == 2 && !g_interrupt.IsInterrupted() &&
+				FirstTrackScan::CheckAnchor(m_drive, t, details);
+			firstStatus = verified ? "verified" : "TOC only";
+			details << "First track Q verification: " << matches << " matching passes.\n";
+			if (!verified && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
+				FirstTrackScan scan(m_drive, disc, details);
+				const auto result = scan.Run();
+				m_drive.SetSpeed(4);
+				const auto& stats = scan.stats;
+				details << "    Track 1 recovery: " << scan.commands << " commands, " << scan.valid
+					<< " positions, I/O=" << stats.failed << ", short reads=" << stats.shortReads
+					<< ", CRC=" << stats.badCrc << ", non-position=" << stats.nonPosition
+					<< ", invalid=" << stats.invalid << ", displaced >4=" << stats.stale << ".\n";
+				switch (result) {
+				case FirstTrackScan::Result::Direct: firstStatus = "Q-confirmed"; ++qConfirmedCount; break;
+				case FirstTrackScan::Result::Timing: firstStatus = "reconstructed"; ++reconstructedCount; break;
+				case FirstTrackScan::Result::Repaired: firstStatus = "CRC-recovered"; ++crcRecoveredCount; break;
+				default:
+					details << "    Retaining TOC start at LBA " << t.startLBA << " ("
+						<< (scan.exhausted ? scan.reason : "insufficient independent evidence") << ").\n";
+					break;
+				}
+			}
+		}
+	}
+	if (!disc.tracks.empty() && !g_interrupt.IsInterrupted()) {
+		const auto& t = disc.tracks.front();
+		if (t.isAudio && (!disc.selectedSession || t.session == disc.selectedSession))
+			PrintPregapRow(details, t.trackNumber, t.index01LBA - t.pregapLBA, firstStatus);
 	}
 
 	// ── Tracks 2+ ───────────────────────────────────────────────────────
@@ -430,10 +2018,12 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		int targetTrack = disc.tracks[i].trackNumber;
 		DWORD pregapStart = trackStart;
 		const DWORD scanFloor = std::min(trackStart, disc.tracks[i - 1].startLBA);
-		DWORD scanStart = std::max(scanFloor, trackStart > 450 ? trackStart - 450 : 0);
+		DWORD scanStart = std::max(scanFloor, trackStart > PREGAP_WINDOW ? trackStart - PREGAP_WINDOW : 0);
 		DWORD firstIndex0 = trackStart;
 		bool foundAny = false;
 		bool shortGapConfirmed = false;
+		bool previousAtLastFrame = false;
+		bool fineBoundaryConfirmed = false;
 		int consecutiveIndex0 = 0;
 		bool trackSkipped = false;
 		int totalFails = 0;
@@ -493,6 +2083,9 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			}
 
 			// Reset failure tally — see Track 1 note above.
+			previousAtLastFrame = false;
+			fineBoundaryConfirmed = false;
+			bool previousProgram = false;
 			totalFails = 0;
 			int consecutiveFails = 0;
 			for (DWORD lba = fineStart; lba < fineEnd; lba++) {
@@ -500,6 +2093,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				int qTrack = 0, qIndex = -1;
 				bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
 				if (!readOk) {
+					previousProgram = false;
 					if (consecutiveIndex0 < 3) { foundAny = false; consecutiveIndex0 = 0; }
 					totalFails++;
 					if (++consecutiveFails >= MAX_CONSECUTIVE_READ_FAILS
@@ -510,13 +2104,17 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					continue;
 				}
 				consecutiveFails = 0;
-				bool isIndex0 = qTrack == targetTrack && qIndex == 0;
+				const bool isIndex0 = qTrack == targetTrack && qIndex == 0;
+				if (isIndex0 && !foundAny) fineBoundaryConfirmed = previousProgram;
+				previousProgram = qTrack == disc.tracks[i - 1].trackNumber && qIndex >= 1;
+				if (lba == trackStart - 1) previousAtLastFrame = previousProgram;
 
 				if (isIndex0) {
 					if (!foundAny) { firstIndex0 = lba; foundAny = true; consecutiveIndex0 = 1; }
 					else { consecutiveIndex0++; }
 				}
 				else {
+					if (previousProgram && consecutiveIndex0 >= 3) { trackSkipped = true; break; }
 					if (foundAny && consecutiveIndex0 < 3) {
 						foundAny = false; consecutiveIndex0 = 0; firstIndex0 = trackStart;
 					}
@@ -535,90 +2133,21 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			firstIndex0 = trackStart;
 		}
 
-		// ── Retry at minimum speed if coarse or fine phase failed ────────
-		if (trackSkipped) {
-			// If the scan was abandoned because of a cancel request (not a real
-			// read failure), don't probe or retry — just stop the whole scan.
-			if (g_interrupt.IsInterrupted()) {
-				disc.tracks[i].pregapLBA = trackStart;
-				break;
-			}
-
-			// Before paying for a slow 2x subchannel retry, check whether the
-			// audio in this window is even the problem. If every sampled audio
-			// sector reads fine, the failures are subchannel-only (a drive
-			// limitation, e.g. MediaTek/Lite-On) and reading the same Q data
-			// slower won't decode it — skip straight to "no pregap" rather than
-			// grinding through the whole window again at 2x.
-			double audioOk = ProbePregapAudioReadable(m_drive, scanStart, trackStart);
-			if (audioOk >= 0.999) {
-				disc.tracks[i].pregapLBA = trackStart;
-				ReportPregapScanSkipped(targetTrack, audioOk);
-				continue;
-			}
-
-			// Audio is marginal/failing — a low-speed retry may recover it.
-			std::cout << "  Track " << std::setw(2) << targetTrack
-				<< ": retrying at minimum speed...\n";
-			m_drive.SetSpeed(2);
-			trackSkipped = false;
-			totalFails = 0;
-			foundAny = false;
-			shortGapConfirmed = false;
-			consecutiveIndex0 = 0;
-			firstIndex0 = trackStart;
-			trackClock = std::chrono::steady_clock::now();
-
-			int retryConsecFails = 0;
-			for (DWORD lba = scanStart; lba < trackStart; lba++) {
-				if (PregapShouldStop(trackClock)) { trackSkipped = true; break; }
-				int qTrack = 0, qIndex = -1;
-				bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
-				if (!readOk) {
-					if (consecutiveIndex0 < 3) { foundAny = false; consecutiveIndex0 = 0; }
-					totalFails++;
-					if (++retryConsecFails >= MAX_CONSECUTIVE_READ_FAILS
-						|| totalFails >= MAX_TOTAL_READ_FAILS) {
-						trackSkipped = true;
-						break;
-					}
-					continue;
-				}
-				retryConsecFails = 0;
-				bool isIndex0 = qTrack == targetTrack && qIndex == 0;
-				if (isIndex0) {
-					if (!foundAny) { firstIndex0 = lba; foundAny = true; consecutiveIndex0 = 1; }
-					else { consecutiveIndex0++; }
-				}
-				else {
-					if (foundAny && consecutiveIndex0 < 3) {
-						foundAny = false; consecutiveIndex0 = 0; firstIndex0 = trackStart;
-					}
-					if (foundAny && consecutiveIndex0 >= 3 && qTrack == targetTrack && qIndex == 1) {
-						break;
-					}
-				}
-			}
-
-			if (trackSkipped) {
-				m_drive.SetSpeed(4);
-				disc.tracks[i].pregapLBA = trackStart;
-				// Reuse the pre-retry audio probe — readability doesn't change.
-				ReportPregapScanSkipped(targetTrack, audioOk);
-				continue;
-			}
-			shortGapConfirmed = ConfirmShortPregap(m_drive, firstIndex0, consecutiveIndex0,
-				trackStart, targetTrack, disc.tracks[i - 1].trackNumber, trackClock);
-			// Stay at speed 2 for backward refinement, restore after
-		}
-
 		// ── Backward refinement ─────────────────────────────────────────
-		if (foundAny && consecutiveIndex0 >= 3 && firstIndex0 > scanStart) {
+		if (!trackSkipped && foundAny && consecutiveIndex0 >= 3 && firstIndex0 > scanStart) {
 			DWORD backLimit = (firstIndex0 > scanStart + 8) ? firstIndex0 - 8 : scanStart;
 			for (DWORD lba = firstIndex0 - 1; lba >= backLimit; lba--) {
-				if (PregapShouldStop(trackClock)) break;
+				// A failed repeat cannot erase a voted previous-track frame
+				// directly followed by three or more INDEX 00 frames. A
+				// conflicting repeat, however, needs independent recovery.
+				if (PregapShouldStop(trackClock)) { trackSkipped = !fineBoundaryConfirmed; break; }
 				int qt = 0, qi = -1;
-				if (m_drive.ReadSectorQ(lba, qt, qi) && qt == targetTrack && qi == 0) {
+				if (!m_drive.ReadSectorQ(lba, qt, qi)) { trackSkipped = !fineBoundaryConfirmed; break; }
+				if (fineBoundaryConfirmed && (qt != disc.tracks[i - 1].trackNumber || qi < 1)) {
+					trackSkipped = true;
+					break;
+				}
+				if (qt == targetTrack && qi == 0) {
 					firstIndex0 = lba;
 				}
 				else {
@@ -628,23 +2157,115 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			}
 		}
 
-		// ── Result ──────────────────────────────────────────────────────
-		if ((foundAny && consecutiveIndex0 >= 3) || shortGapConfirmed) pregapStart = firstIndex0;
+		if (g_interrupt.IsInterrupted()) break;
+		const bool normalGap = (foundAny && consecutiveIndex0 >= 3) || shortGapConfirmed;
+		// A clean previous-track reading right up to INDEX 01 establishes
+		// zero. A failed final read or unconfirmed short gap does not.
+		const bool needsRecovery = trackSkipped || (!normalGap && !previousAtLastFrame);
+		const DWORD original = normalGap ? firstIndex0 : trackStart;
+		const auto& prior = disc.tracks[i - 1];
+		const bool verify = !needsRecovery && trackStart - original <= SHORT_GAP &&
+			prior.isAudio && prior.session == disc.tracks[i].session && trackStart > prior.startLBA &&
+			prior.endLBA == trackStart - 1;
+		bool normalOnly = false;
+		bool reconstructed = false;
+		bool qConfirmed = false;
+		bool crcRecovered = false;
+		if (needsRecovery || verify) {
+			details << "  Track " << std::setw(2) << targetTrack << " normal scan at LBA " << trackStart;
+			if (verify) details << " measured " << trackStart - original << " frames";
+			else if (trackSkipped) details << " incomplete";
+			else details << " could not establish a boundary or a zero gap";
+			details << ".\n";
+			const auto result = RecoverPregap(m_drive, disc, prior, disc.tracks[i],
+				verify ? std::optional<DWORD>(original) : std::nullopt, details);
+			if (g_interrupt.IsInterrupted()) break;
+			if (result.boundary) {
+				const auto& q = *result.boundary;
+				// Q may place both indexes after the TOC. Keep those sectors
+				// in this track's continuous image and preserve the TOC split.
+				pregapStart = std::min(q.edge, trackStart);
+				disc.tracks[i].qIndexes = QTrackIndexes{q.edge, q.index01};
+				reconstructed = result.reconstructed;
+				crcRecovered = result.crcRecovered;
+				qConfirmed = reconstructed && (verify || (q.edge >= trackStart && q.index01 > q.edge));
+				if (q.index01 != trackStart)
+					details << "    Q INDEX 00 LBA " << q.edge << ", Q INDEX 01 LBA " << q.index01
+						<< " (" << q.index01 - q.edge << " frames). TOC start remains " << trackStart << ".\n";
+				if (verify && original != pregapStart)
+					details << "    Corrected initial estimate from " << trackStart - original
+						<< " to " << trackStart - pregapStart << " frames.\n";
+			}
+			else if (verify && !result.conflicting) {
+				// Only a completed normal scan can supply a fallback. This
+				// includes a voted previous-track frame at INDEX 01 minus one.
+				normalOnly = true;
+				pregapStart = original;
+				++unverifiedCount;
+				details << "    Verification inconclusive. Retaining normal measurement of "
+					<< trackStart - original << " frames.\n";
+			}
+			else {
+				const double audioOk = ProbePregapAudioReadable(m_drive, scanStart, trackStart);
+				if (g_interrupt.IsInterrupted()) break;
+				if (result.conflicting) ++conflictingCount;
+				else ++unknownCount;
+				std::string status = result.conflicting ? "conflicting" : "unknown";
+				if (audioOk < 0.999) {
+					++audioWarnings;
+					status += audioOk > 0.0 ? ", audio read errors" : ", sampled audio unreadable";
+				}
+				PrintPregapRow(details, targetTrack, std::nullopt, status);
+				details << "    Sampled audio readable: " << audioOk * 100
+					<< "%. Keeping TOC start without INDEX 00.\n";
+				continue; // ReadFullTOC left the preceding track intact.
+			}
+		}
+		else if (normalGap) pregapStart = firstIndex0;
 		disc.tracks[i].pregapLBA = pregapStart;
 
 		auto& prev = disc.tracks[i - 1];
 		if (pregapStart > 0 && pregapStart - 1 < prev.endLBA) prev.endLBA = pregapStart - 1;
 
-		int frames = static_cast<int>(trackStart - pregapStart);
-		std::cout << "  Track " << std::setw(2) << targetTrack << ": " << frames / 75 << ":"
-			<< std::setfill('0') << std::setw(2) << frames % 75 << std::setfill(' ')
-			<< " (" << std::setw(3) << frames << " frames)\n";
-
-		m_drive.SetSpeed(4);  // restore after refinement (no-op if retry wasn't used)
+		const auto& indexes = disc.tracks[i].qIndexes;
+		const DWORD frames = (qConfirmed || crcRecovered) ?
+			indexes->index01LBA - indexes->index00LBA : trackStart - pregapStart;
+		if (crcRecovered) ++crcRecoveredCount;
+		else if (qConfirmed) ++qConfirmedCount;
+		else if (reconstructed) ++reconstructedCount;
+		else if (needsRecovery && frames) ++recoveredCount;
+		const char* status = "";
+		if (normalOnly) status = "unverified";
+		else if (crcRecovered) status = "CRC-recovered";
+		else if (qConfirmed) status = "Q-confirmed";
+		else if (reconstructed) status = "reconstructed";
+		else if (verify && original != pregapStart) status = "corrected";
+		else if ((verify || needsRecovery) && !frames) status = "confirmed no pregap";
+		else if (needsRecovery) status = "recovered";
+		else if (verify) status = "verified";
+		PrintPregapRow(details, targetTrack, frames, status);
 	}
 
 	m_drive.SetSpeed(0);
-	std::cout << "\nTOC: " << disc.tracks.size() << " tracks\n";
+	if (!g_interrupt.IsInterrupted()) {
+		disc.pregapDiagnostics = details.str();
+		std::ostringstream summary;
+		summary << "TOC: " << disc.tracks.size() << " tracks";
+		if (recoveredCount) summary << " | " << recoveredCount << " recovered";
+		if (reconstructedCount) summary << " | " << reconstructedCount << " reconstructed";
+		if (qConfirmedCount) summary << " | " << qConfirmedCount << " Q-confirmed";
+		if (crcRecoveredCount) summary << " | " << crcRecoveredCount << " CRC-recovered";
+		if (unverifiedCount) summary << " | " << unverifiedCount << " unverified";
+		if (conflictingCount) summary << " | " << conflictingCount << " conflicting";
+		if (unknownCount) summary << " | " << unknownCount << " unknown";
+		if ((unknownCount || conflictingCount) && !audioWarnings) summary << " (sampled audio OK)";
+		std::cout << '\n' << summary.str() << std::endl;
+		if (!disc.pregapDiagnostics.empty() && (!disc.tocRepaired || disc.tocLBAsRecovered)) {
+			const auto path = SavePregapLog(disc, m_drive.GetDriveLetter(), summary.str());
+			if (path.empty()) std::cout << "Warning: Could not save the pregap log.\n";
+			else std::wcout << L"Pregap log: " << path.native() << std::endl;
+		}
+	}
 
 	// Skip hidden-track detection (another ~150 audio reads) if cancellation was
 	// requested during the pregap scan, so the worker can exit promptly.
