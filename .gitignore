@@ -366,11 +366,7 @@ FodyWeavers.xsd
 .claude/
 # Scratch dumps produced by scans
 toc_dump.bin
-installer/Output/OptiScan-3.34-Setup.exe
-installer/Output/OptiScan-3.36-Setup.exe
 docs/fbe-berl-support.md
-installer/Output/OptiScan-3.38-Setup.exe
-installer/Output/OptiScan-3.36-Setup.exe
-installer/Output/OptiScan-3.39-Setup.exe
-installer/Output/OptiScan-3.40-Setup.exe
-installer/Output/OptiScan-3.41-Setup.exe
+
+# Generated Inno Setup installers and packaging files
+/installer/Output/
