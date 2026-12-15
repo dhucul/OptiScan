@@ -39,11 +39,13 @@ std::string BurnResult(OpticalDrive& copier, const std::wstring& base) {
     if (stopped()) return cancelled;
     if (!image.ready) {
         const auto reason = image.reason.empty() ? "CUE does not declare the SUB" : image.reason;
-        return "[WARN] Burn suitability | Raw P-W unavailable (" + reason +
-            "). SAO would regenerate subchannels.";
+        const bool hasFullFile = image.sub.size() == sectors;
+        return "[WARN] Burn suitability | Archival checks failed (" + reason +
+            "). SAO would regenerate subchannels." +
+            (hasFullFile ? " Raw P-W as saved keeps the errors." : "");
     }
     if (image.repaired)
-        return "[WARN] Burn suitability | Raw P-W requires " + std::to_string(image.repaired) +
+        return "[WARN] Burn suitability | Archival mode requires " + std::to_string(image.repaired) +
             " Q packet repair(s) at write time. Saved SUB unchanged.";
     return "[OK] Burn suitability | Captured P-W passed archival checks. Requires a compatible recorder and medium.";
 }
@@ -72,9 +74,10 @@ void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& d
     else if (omittedPregaps)
         out << "[WARN] Burn suitability | Pregaps are missing from the main image. Full P-W cannot be preserved.\n";
     else if (disc.missingSubchannelSectors || (recovery && recovery->subchannelFailures))
-        out << "[WARN] Burn suitability | " << BurnSource::IncompletePW << '\n';
+        out << "[WARN] Burn suitability | " << BurnSource::IncompletePW
+            << " Raw P-W as saved keeps any missing data as placeholders.\n";
     else if (!disc.badSectors.empty() || (recovery && recovery->unrecovered))
-        out << "[WARN] Burn suitability | Unreadable sectors prevent a complete archival copy.\n";
+        out << "[WARN] Burn suitability | Unreadable sectors prevent a complete archival copy. Raw P-W as saved keeps the placeholders.\n";
     else {
         try {
             out << BurnResult(copier, base) << '\n';

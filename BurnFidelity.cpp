@@ -74,7 +74,7 @@ static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at) {
 }
 
 bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped) {
-    ready = partial = playbackPlanned = false;
+    approved = loadedAsSaved = ready = partial = playbackPlanned = false;
     reason = "missing or mis-sized SUB";
     if (file.empty() || !sectors || sectors > 443100) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
@@ -86,7 +86,9 @@ bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped)
 }
 
 bool Image::Analyze(const std::function<bool()>& stopped) {
-    partial = playbackPlanned = false;
+    approved = loadedAsSaved = ready = partial = playbackPlanned = false;
+    repaired = 0;
+    if (mode == BurnMode::RawAsSaved) return PrepareAsSaved(stopped);
     for (auto& t : tracks) {
         t.playbackEdge.reset();
         t.unconfirmedClock = false;
@@ -103,6 +105,13 @@ bool Image::Analyze(const std::function<bool()>& stopped) {
     return false;
 }
 
+// The CRC alone does not establish that a packet is a usable position.
+static bool AudioPositionAt(const Q& q, DWORD at) {
+    return (q[0] & 0x4f) == 1 && !q[6] && Frames(q.data()+7) == int(at)+150 &&
+        Frames(q.data()+3) >= 0 && q[1] && q[1] <= 0x99 && (q[1] & 15) <= 9 &&
+        q[2] <= 0x99 && (q[2] & 15) <= 9;
+}
+
 // Read-only salvage. Never publish a tentative repair to the recording stream.
 // Accept a local INDEX 01 only with a running elapsed clock. Walk backwards
 // to an adjacent track transition to establish INDEX 00 independently.
@@ -112,15 +121,15 @@ void Image::RecoverReferences(const std::function<bool()>& stopped) {
         if (at >= sectors) return {};
         auto q = Extract(sub[at]);
         if (!Valid(q)) {
+            // As-saved recording sends the original bytes, even for repairable CRCs.
+            if (mode == BurnMode::RawAsSaved) return {};
             auto fixed = Correct(sub, at);
             if (!fixed) return {};
             q = *fixed;
         }
         const int adr = q[0] & 15;
         if ((adr == 2 || adr == 3) && q[9] == BinToBcd(BYTE(at % 75))) return q;
-        if ((q[0] & 0x4f) != 1 || q[6] || Frames(q.data() + 7) != int(at) + 150 ||
-            Frames(q.data() + 3) < 0 || !q[1] || q[1] > 0x99 || (q[1] & 15) > 9 ||
-            q[2] > 0x99 || (q[2] & 15) > 9) return {};
+        if (!AudioPositionAt(q, at)) return {};
         return q;
     };
     for (size_t i = 0; i < result.size(); ++i) {
@@ -178,17 +187,70 @@ void Image::RecoverReferences(const std::function<bool()>& stopped) {
     partial = true;
 }
 
-bool Image::ValidateRaw(const std::function<bool()>& stopped) {
-    ready = false;
-    repaired = 0;
-    reason = "incompatible SUB layout";
+bool Image::LayoutFits() const {
     if (!sectors || sectors > 443100 || sub.size() != sectors || tracks.empty() || tracks.size() > 99)
         return false;
-    auto layout = tracks;
-    for (size_t i = 0; i < layout.size(); ++i) {
-        auto& t = layout[i];
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const auto& t = tracks[i];
         if (t.number != int(i + 1) || t.toc >= sectors || t.cueEdge > t.toc ||
-            (i && t.cueEdge <= layout[i - 1].toc)) return false;
+            (i && t.cueEdge <= tracks[i - 1].toc)) return false;
+    }
+    return true;
+}
+
+bool Image::PrepareAsSaved(const std::function<bool()>& stopped) {
+    reason = "incompatible SUB layout";
+    if (!LayoutFits()) return false;
+    // Keep CUE geometry for the generated TOC. Only program positions in
+    // their own CUE track may vote on that track's lead-in control flags.
+    for (auto& t : tracks) t = Track(t.number, t.toc, t.cueEdge);
+    std::vector<std::array<unsigned, 16>> votes(tracks.size());
+    unsigned errors = 0;
+    for (DWORD at = 0; at < sectors; ++at) {
+        if (at % 1024 == 0 && stopped()) return false;
+        const auto q = Extract(sub[at]);
+        if (!Valid(q)) { ++errors; continue; }
+        if (!AudioPositionAt(q, at) || !q[2]) continue;
+        const size_t i = BcdToBin(q[1]) - 1;
+        if (i >= tracks.size() || at < tracks[i].toc ||
+            (i + 1 < tracks.size() && at >= tracks[i+1].cueEdge)) continue;
+        ++votes[i][q[0] >> 4];
+    }
+    std::string uncertain;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const auto& counts = votes[i];
+        const auto best = std::max_element(counts.begin(), counts.end());
+        unsigned total = 0;
+        for (auto count : counts) total += count;
+        if (*best >= 2 && *best > total / 2)
+            tracks[i].control = BYTE(best - counts.begin());
+        else
+            uncertain += " T" + std::to_string(tracks[i].number);
+    }
+    // Derive the reference separately from the stream. Unknown boundaries
+    // stay unknown and cannot be replaced with the CUE on a raw readback.
+    RecoverReferences(stopped);
+    if (!partial || stopped()) return false;
+    reason = "Raw P-W as saved. Q CRC errors in the SUB: " + std::to_string(errors) + ".";
+    if (!uncertain.empty()) reason += " Using default audio TOC flags for" + uncertain + ".";
+    loadedAsSaved = true;
+    return true;
+}
+
+bool Image::ConfirmAsSaved(const std::function<bool(const std::string&)>& confirm) {
+    approved = false;
+    if (mode != BurnMode::RawAsSaved || !loadedAsSaved || !confirm) return false;
+    approved = confirm(reason + "\n\nWrite the saved program subchannels exactly as they are, "
+        "including any errors or missing data? Track seeking or playback may be affected. "
+        "This write cannot be certified as an archival copy.");
+    return approved;
+}
+
+bool Image::ValidateRaw(const std::function<bool()>& stopped) {
+    reason = "incompatible SUB layout";
+    if (!LayoutFits()) return false;
+    auto layout = tracks;
+    for (auto& t : layout) {
         t.knownStart = true;
         t.edge = t.index01 = MAXDWORD;
     }
@@ -307,11 +369,13 @@ void Image::PlanPlayback() {
     playbackPlanned = true;
 }
 
-Track Image::Expected(const Track& source) const {
-    if (mode == BurnMode::Archival) return source;
+Track Image::Expected(const Track& source, bool rawWritten) const {
+    // SAO generates positions from the CUE. Unknowns in a partial SUB must
+    // not suppress reads on either side of the recorded INDEX 00.
+    if (rawWritten && (mode == BurnMode::Archival || mode == BurnMode::RawAsSaved)) return source;
     Track target = source;
     target.index01 = target.toc;
-    if (playbackPlanned && source.playbackEdge) target.cueEdge = *source.playbackEdge;
+    if (mode == BurnMode::Playback && playbackPlanned && source.playbackEdge) target.cueEdge = *source.playbackEdge;
     target.edge = target.cueEdge;
     target.exactEdge = target.knownStart = true;
     return target;
@@ -456,11 +520,12 @@ bool Image::Normalize(const std::function<bool()>& stopped) {
 }
 
 bool AllowSAO(const Image& image, bool rawUnavailable, const ConfirmFallback& confirm) {
-    if (!rawUnavailable && (image.ready || image.reason.empty())) return true;
+    if (image.mode == BurnMode::RawAsSaved && !image.CanWriteRaw()) return false;
+    if (!rawUnavailable && (image.CanWriteRaw() || image.reason.empty())) return true;
     const auto reason = rawUnavailable ? "The recorder or medium cannot use raw P-W." : image.reason;
     std::string message = reason + "\n\nSAO lets the drive generate subchannels. "
         "Captured P-W, including CD+G, cannot be preserved.";
-    if (image.mode == BurnMode::Archival)
+    if (image.mode != BurnMode::Playback)
         message += "\nThis will not be an archival copy. Archival verification cannot pass.";
     if (image.playbackPlanned) message += "\nOptiScan will use the playback pregaps.";
     else message += "\nOptiScan will use the CUE track layout.";
@@ -527,7 +592,7 @@ bool SameTOC(const Image& image, const BYTE* data, size_t length, bool rawWritte
         const bool last = i == image.tracks.size();
         const DWORD start = (DWORD(desc[4]) << 24) | (DWORD(desc[5]) << 16) | (DWORD(desc[6]) << 8) | desc[7];
         // Only a submitted raw image supplies a known lead-in control nibble.
-        if (!last && rawWritten && image.ready && (desc[1] & 15) != image.tracks[i].control)
+        if (!last && rawWritten && image.CanWriteRaw() && (desc[1] & 15) != image.tracks[i].control)
             return false;
         if (desc[2] != (last ? 0xaa : image.tracks[i].number) ||
             (!last && (desc[1] & 4)) || start != (last ? image.sectors : image.tracks[i].toc)) return false;
@@ -617,7 +682,8 @@ Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
 // TOC/Q discrepancy is compatible with an archive only at the same addresses
 // and with the same track, index and relative time as the validated SUB.
 Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read) {
-    if (image.mode != BurnMode::Archival || !image.ready || image.sub.size() != image.sectors ||
+    const bool saved = image.mode == BurnMode::RawAsSaved && image.partial;
+    if ((!saved && (image.mode != BurnMode::Archival || !image.ready)) || image.sub.size() != image.sectors ||
         !t.knownStart || t.index01 >= image.sectors || t.toc >= image.sectors)
         return Match::Unknown;
 
@@ -642,6 +708,11 @@ Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read
     for (DWORD at : positions) {
         if (at >= image.sectors) return Match::Unknown;
         const auto expected = Extract(image.sub[at]);
+        if (saved && (!Valid(expected) || (!AudioPositionAt(expected, at) &&
+            (expected[9] != BinToBcd(BYTE(at % 75)) || !PregapCrc::DecodeQMetadata(expected))))) {
+            missing = true;
+            continue;
+        }
         const auto actual = read(at);
         if (!actual || actual->evidence == QEvidence::Conflict ||
             actual->evidence == QEvidence::UnconfirmedPosition) {
@@ -665,7 +736,7 @@ Match CheckCapturedTiming(const Image& image, const Track& t, const Lookup& read
 
 // IMAPI may seek or split a request anywhere, including inside the 96 subcode bytes.
 bool Render(const Image& image, ULONGLONG offset, BYTE* dest, DWORD bytes, const Read& audio) {
-    if (!image.ready || offset > image.Bytes() || bytes > image.Bytes() - offset) return false;
+    if (!image.CanWriteRaw() || offset > image.Bytes() || bytes > image.Bytes() - offset) return false;
     std::array<BYTE, Stride> block{};
     while (bytes) {
         const DWORD sector = DWORD(offset / Stride);

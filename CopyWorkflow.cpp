@@ -145,7 +145,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	if (pregapMode == -1) return false;
 	disc.pregapMode = static_cast<PregapMode>(pregapMode);
 
-	int errorMode = copier.SelectErrorHandling();
+	int errorMode = copier.SelectErrorHandling(disc.includeSubchannel);
 	if (errorMode == -1) return false;
 
 	int secureMode = copier.SelectSecureRipMode(speed);
@@ -729,10 +729,12 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
             "    Keep validated pregap lengths at the CUE track starts.\n\n"
             "2. Archival preservation\n"
             "    Keep captured timing, including any TOC/Q differences.\n\n"
-            "Both prefer raw P-W. SAO can also use the playback pregaps.",
-            1, 2, 1, &ok);
+            "3. Raw P-W as saved (even with errors)\n"
+            "    Write the SUB unchanged. No archival certification.",
+            1, 3, 1, &ok);
         if (!ok) return;
         if (choice == 2) mode = BurnMode::Archival;
+        if (choice == 3) mode = BurnMode::RawAsSaved;
     }
 
     // Give the user a chance to stop before requesting or erasing any media.
@@ -814,6 +816,10 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 
     bool restoreTest = false, restoreVariRec = false;
     WriteFeatureGuard featureGuard{copier.GetDriveRef(), restoreTest, restoreVariRec};
+    if (mode == BurnMode::RawAsSaved && (plxTestWrite || WorkflowChecks::SimulationRequested())) {
+        Console::Error("Raw P-W as saved does not support test writing. No disc was written.\n");
+        return;
+    }
     if (plxTestWrite || WorkflowChecks::SimulationRequested()) {
         bool full = false, rewritable = false, blank = false;
         if (!copier.CheckRewritableDisk(full, rewritable, true, &blank) || !blank) {

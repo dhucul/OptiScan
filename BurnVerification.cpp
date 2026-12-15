@@ -85,25 +85,47 @@ bool AlignForDirectCheck(DiscInfo& disc, int shift) {
 }
 }
 
-Recording IncompleteReadback(BurnMode mode, Match toc, const std::vector<TrackReadback>& checks,
-    Match audio) {
+Recording EvaluateReadback(const Image& image, WriteDiscInternal::WriteMethod method, Match toc,
+    const TrackReadback& checks, const Audio& audio) {
+    using WriteDiscInternal::WriteMethod;
+    if (image.mode == BurnMode::Archival && method == WriteMethod::SAO)
+        return ArchivalSaoResult(toc, checks.gap, checks.index, checks.timing, checks.captured, audio);
+    const bool raw = method == WriteMethod::RawPW;
+    return ReadbackResult(image, raw, toc, checks.gap, checks.index,
+        UsesCapturedQ(image.mode, raw) ? checks.captured : checks.timing, audio);
+}
+
+Recording IncompleteReadback(const Image& image, WriteDiscInternal::WriteMethod method, Match toc,
+    const std::vector<TrackReadback>& checks, Match audio) {
     if (toc == Match::Different || audio == Match::Different) return Recording::Differences;
+    // Apply the same reference as a completed pass. Only differences are final here.
     for (const auto& check : checks) {
-        const auto timing = mode == BurnMode::Archival ? check.captured : check.timing;
-        if (check.gap == Match::Different || check.index == Match::Different || timing == Match::Different)
+        if (EvaluateReadback(image, method, toc, check, {}) == Recording::Differences)
             return Recording::Differences;
     }
     return Recording::Inconclusive;
 }
 
-TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read) {
+// A verified SAO layout and an unverified original P-W capture can coexist.
+// Never upgrade missing boundary evidence or hide a source contradiction.
+Recording ArchivalSaoResult(Match toc, Match gaps, Match indexes, Match cueTiming,
+    Match capturedTiming, const Audio& audio) {
+    if (capturedTiming == Match::Different) return Recording::Differences;
+    const auto layout = Verdict(toc, gaps, indexes, audio, true, cueTiming);
+    if (layout == Recording::Verified || layout == Recording::VerifiedWithOffset)
+        return Recording::SaoLayoutMatch;
+    return layout;
+}
+
+TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read,
+    bool rawWritten) {
     const auto& track = image.tracks[i];
-    const auto target = image.Expected(track);
+    const auto target = image.Expected(track, rawWritten);
     const auto end = i + 1 < image.tracks.size()
-        ? image.Expected(image.tracks[i+1]).cueEdge : image.sectors;
+        ? image.Expected(image.tracks[i+1], rawWritten).cueEdge : image.sectors;
     const auto outcome = Compare(target, read, i ? image.tracks[i-1].number : 0);
     const auto timing = toc == Match::Same ? CheckTiming(target, end, read) : Match::Unknown;
-    const auto captured = image.mode == BurnMode::Archival
+    const auto captured = UsesCapturedQ(image.mode, rawWritten)
         ? CheckCapturedTiming(image, track, read) : Match::Unknown;
     TrackReadback result{outcome.gap, outcome.index, timing, captured};
     // Firmware may put a catalog/ISRC at the last LBA of the previous
@@ -124,12 +146,13 @@ TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup&
     return result;
 }
 
-std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks) {
+std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks,
+    bool rawWritten) {
     std::ostringstream message;
     for (size_t i = 0; i < checks.size() && i < image.tracks.size(); ++i) {
         if (checks[i].gap != Match::Unknown) continue;
         const auto& track = image.tracks[i];
-        const auto target = image.Expected(track);
+        const auto target = image.Expected(track, rawWritten);
         if (message.tellp() > 0) message << ", ";
         message << "T" << track.number << " (CUE " << track.toc - track.cueEdge;
         if (target.knownStart && target.exactEdge && target.index01 - target.edge != track.toc - track.cueEdge)
@@ -209,7 +232,8 @@ std::optional<Point> ReadbackRetries::Probe(const Image& image, DWORD at, const 
                 const auto expected = hasSource ? Extract(image.sub[at]) : Q{};
                 if (hasSource && q == expected) {
                     found = Point::Marker(QEvidence::MatchingMetadata, q);
-                } else if (hasSource && image.mode == BurnMode::Archival && image.ready) {
+                } else if (hasSource && ((image.mode == BurnMode::Archival && image.ready) ||
+                    (image.mode == BurnMode::RawAsSaved && !driveGenerated && Valid(expected)))) {
                     // Neither a displaced position in this command nor a later
                     // matching packet can erase a difference in the raw slot.
                     log << "Q LBA " << at << " metadata mismatch | expected " << PacketLabel(expected)
@@ -417,6 +441,8 @@ const char* Describe(Recording result) {
     case Recording::VerifiedWithOffset: return "Disc recorded. Layout and overlapping audio verified.";
     case Recording::ReferenceMismatch: return "Disc recorded. AccurateRip mismatch.";
     case Recording::Differences: return "Disc recorded with readback differences.";
+    case Recording::SaoLayoutMatch:
+        return "Disc recorded. CUE layout and compared audio match. SAO regenerated subchannels, so archival P-W preservation is unverified.";
     case Recording::Inconclusive: return "Disc recorded. Verification inconclusive.";
     case Recording::Simulated: return "Simulation completed. No data burned.";
     default: return "Disc recording failed.";

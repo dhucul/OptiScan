@@ -36,17 +36,23 @@ struct Image {
     std::vector<PW> sub;
     std::vector<BYTE> cdText;
     unsigned repaired = 0;
-    bool ready = false; // raw stream is safe to submit
+    bool ready = false; // validated raw stream
+    // A user-approved copy of the saved bytes is never a validated source.
+    bool CanWriteRaw() const { return mode == BurnMode::RawAsSaved ? approved : ready; }
+    bool ConfirmAsSaved(const std::function<bool(const std::string&)>& confirm);
     bool playbackPlanned = false; // also usable when raw metadata placement fails
     bool partial = false; // independently checked boundaries only, never authorizes raw
     std::string reason;
     bool Load(const std::wstring& file, const std::function<bool()>& stopped);
     bool Analyze(const std::function<bool()>& stopped);
-    Track Expected(const Track& source) const;
+    Track Expected(const Track& source, bool rawWritten = true) const;
     std::string Changes() const;
     PW Subcode(DWORD sector) const;
     ULONGLONG Bytes() const { return ULONGLONG(Program + sectors + LeadOut) * Stride; }
 private:
+    bool loadedAsSaved = false, approved = false;
+    bool LayoutFits() const;
+    bool PrepareAsSaved(const std::function<bool()>& stopped);
     bool ValidateRaw(const std::function<bool()>& stopped);
     void PlanPlayback();
     bool Normalize(const std::function<bool()>& stopped);
@@ -123,11 +129,15 @@ inline Recording Verdict(Match toc, Match gaps, Match indexes, const Audio& audi
         return Recording::Inconclusive;
     return audio.shift ? Recording::VerifiedWithOffset : Recording::Verified;
 }
-// The timing reference is the planned layout for playback and the validated SUB for
-// archival. Regenerated SAO cannot prove preservation of captured subcode.
+// A raw as-saved write can compare intact Q evidence without certifying the capture.
+inline bool UsesCapturedQ(BurnMode mode, bool rawWritten) {
+    return mode == BurnMode::Archival || (mode == BurnMode::RawAsSaved && rawWritten);
+}
 inline Recording ReadbackResult(const Image& image, bool rawWritten, Match toc, Match gaps,
     Match indexes, Match referenceTiming, const Audio& audio) {
     const bool archival = image.mode == BurnMode::Archival;
+    if (image.mode == BurnMode::RawAsSaved)
+        return Verdict(toc, gaps, indexes, audio, false, referenceTiming);
     bool complete = image.reason.empty();
     if (archival) complete = complete && rawWritten && image.ready;
     else if (image.playbackPlanned) {

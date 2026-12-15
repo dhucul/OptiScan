@@ -49,7 +49,7 @@ public:
 	// Configuration menus
 	int SelectSpeed();
 	int SelectSubchannel();
-	int SelectErrorHandling();
+	int SelectErrorHandling(bool rawImage = false);
 	LogOutput SelectLogging(bool* outOk = nullptr);
 	int SelectC2Detection();
 	int SelectScanSpeed();

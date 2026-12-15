@@ -1132,7 +1132,25 @@ int main() {
                     prompt.find(BurnSource::IncompletePW) != std::string::npos;
             };
             Check(rejectsRaw(BurnMode::Archival) && rejectsRaw(BurnMode::Playback),
-                "Both writing modes require explicit SAO fallback after incomplete Secure Copy");
+                "Playback and archival modes require explicit SAO fallback after incomplete Secure Copy");
+            auto asSaved = inspect(BurnMode::RawAsSaved);
+            bool warned = false;
+            Check(!asSaved.CanWriteRaw() && asSaved.ConfirmAsSaved([&](const std::string& message) {
+                    warned = message.find(BurnSource::IncompletePW) != std::string::npos;
+                    return true;
+                }) && warned && asSaved.CanWriteRaw() && !asSaved.ready &&
+                std::equal(asSaved.sub[12].begin(), asSaved.sub[12].end(),
+                    captureDisc.rawSectors[12].begin()+AUDIO_SECTOR_SIZE),
+                "Incomplete hash-matched capture can be written as saved after a specific warning");
+            {
+                std::fstream changed(path+L".sub", std::ios::binary | std::ios::in | std::ios::out);
+                changed.put('\x7f');
+            }
+            auto changedSource = inspect(BurnMode::RawAsSaved);
+            Check(!changedSource.ConfirmAsSaved([](const auto&){return true;}) && !changedSource.CanWriteRaw() &&
+                changedSource.reason.find("do not match") != std::string::npos,
+                "As-saved approval cannot override a SUB manifest mismatch");
+            Check(save(), "Restore the original raw image for normal archival checks");
             const auto badImage = inspect(BurnMode::Archival);
             const auto same = BurnFidelity::Match::Same;
             Check(BurnFidelity::ReadbackResult(badImage, false, same, same, same, same, {same}) ==

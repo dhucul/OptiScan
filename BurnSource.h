@@ -14,7 +14,7 @@ public:
     ~BurnSource();
     static constexpr const char* IncompletePW =
         "P-W capture incomplete. Q recovery cannot restore missing P or R-W.";
-    enum class State { CueOnly, Associated, Rejected };
+    enum class State { CueOnly, Associated, Incomplete, Rejected };
     static bool DeclaresSub(const std::wstring& cue, const std::wstring& sub);
     State Check(const std::wstring& bin, const std::wstring& cue, const std::wstring& sub,
         std::string& reason);

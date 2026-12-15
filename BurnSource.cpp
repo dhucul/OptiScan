@@ -155,7 +155,10 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
         if (ec || (present && (!lock(3, manifest) ||
             !ManifestMatches(manifest, {sub, cue, bin}, incompletePW))))
             return reject("image files do not match the preservation manifest");
-        if (incompletePW) return reject(IncompletePW);
+        if (incompletePW) {
+            reason = IncompletePW;
+            return State::Incomplete;
+        }
         return State::Associated;
     } catch (const winrt::hresult_error&) {
         return reject("unreadable SUB association or manifest");
@@ -171,7 +174,13 @@ BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const s
     image.mode = mode;
     image.sectors = sectors;
     for (const auto& t : tracks) image.tracks.emplace_back(t.trackNumber, t.startLBA, CueEdge(t));
-    if (source.Check(bin, cue, sub, image.reason) == BurnSource::State::Associated)
-        image.Load(sub, stopped);
+    const auto state = source.Check(bin, cue, sub, image.reason);
+    // Incomplete still means a declared, hash-matched source. A missing,
+    // mismatched or corrupt file association is never eligible for an override.
+    if (state == BurnSource::State::Associated ||
+        (state == BurnSource::State::Incomplete && mode == BurnMode::RawAsSaved)) {
+        if (image.Load(sub, stopped) && state == BurnSource::State::Incomplete)
+            image.reason = std::string(BurnSource::IncompletePW) + " " + image.reason;
+    }
     return image;
 }

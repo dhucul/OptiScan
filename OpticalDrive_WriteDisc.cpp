@@ -45,6 +45,23 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
     }
     auto image = std::make_shared<BurnFidelity::Image>(InspectSource(source, binFile,
         cueFile, subFile, mode, sectors, tracks, [] { return g_interrupt.IsInterrupted(); }));
+    if (g_interrupt.IsInterrupted()) return {};
+    if (mode == BurnMode::RawAsSaved) {
+        bool prompted = false;
+        if (!image->ConfirmAsSaved([&](const std::string& message) {
+            prompted = true;
+            return GuiInput::PromptYesNo("Confirm raw P-W as saved", message.c_str(), true);
+        })) {
+            if (!prompted) {
+                Console::Error("Cannot write raw P-W as saved. ");
+                std::cout << (image->reason.empty() ? "No associated SUB." : image->reason) << '\n';
+            } else {
+                g_interrupt.SetInterrupted(true);
+                Console::Info("Write cancelled before recording.\n");
+            }
+            return {};
+        }
+    }
     if (g_interrupt.IsInterrupted() || !BurnFidelity::AllowSAO(*image, false, ConfirmSAO)) return {};
     bin = binFile;
     cue = cueFile;
@@ -75,7 +92,11 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
         ? (review ? *review : localReview).Check(binFile, cueFile, subFile, mode, totalSectors, tracks)
         : std::make_shared<BurnFidelity::Image>();
     if (!image || g_interrupt.IsInterrupted()) return Recording::Failed;
-    const bool captured = image->ready || !image->reason.empty();
+    if (mode == BurnMode::RawAsSaved && !image->CanWriteRaw()) {
+        Console::Error("Raw P-W as saved requires a confirmed audio image and a real write.\n");
+        return Recording::Failed;
+    }
+    const bool captured = image->CanWriteRaw() || !image->reason.empty();
     const auto cueTracks = tracks; // Preserve the original input for the non-exact Windows fallback.
     WriteDiscInternal::ApplyPlaybackPregaps(*image, tracks);
     using WriteDiscInternal::WriteMethod;
@@ -360,7 +381,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             Console::Warning("Unconfirmed Q timing. Using CUE pregaps on tracks ");
             std::cout << fallbackTracks << ".\n";
         }
-        if (image->ready) {
+        if (image->CanWriteRaw()) {
             if (mode == BurnMode::Playback && !changes.empty() && fallbackTracks.empty())
                 Console::Info("Playback | Aligning validated pregaps to TOC starts.\n");
             if (WriteDiscInternal::HasCDTextContent(discTitle, discPerformer, tracks)) {
@@ -375,13 +396,13 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             if (!ensureBlankWritableMedia(false, false) || !verifyCapacity()) return Recording::Failed;
             m_drive.SetSpeed(speed, speed);
         }
-        if (!image->ready || mode == BurnMode::Archival) {
+        if (!image->CanWriteRaw() || mode != BurnMode::Playback) {
             Console::Warning("SAO fallback | ");
-            std::cout << (image->ready ? "raw P-W unavailable" : image->reason);
+            std::cout << (image->CanWriteRaw() ? "raw P-W unavailable" : image->reason);
             if (image->playbackPlanned) std::cout << " | Using playback pregaps";
             else if (!changes.empty()) std::cout << " | Pregaps (source->SAO frames): " << changes;
             else if (!image->partial) std::cout << " | CUE timing only";
-            if (mode == BurnMode::Archival)
+            if (mode != BurnMode::Playback)
                 std::cout << " | Captured P-W cannot be preserved";
             std::cout << '\n';
         } else {

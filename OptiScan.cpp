@@ -843,7 +843,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         AppendBatchBoundary(i + 1, choices.size(), choice,
                                             CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2 ? L"CANCELLED"
                                                 : (stepStatus == 0 ? L"COMPLETED" : stepStatus == 3 ? L"RECORDED WITH DIFFERENCES" :
-                                                   stepStatus == 4 ? L"RECORDED, VERIFICATION INCONCLUSIVE" : L"FAILED"));
+                                                   stepStatus == 4 ? L"RECORDED, VERIFICATION INCONCLUSIVE" :
+                                                   stepStatus == 5 ? L"SAO LAYOUT AND COMPARED AUDIO MATCH, ARCHIVE UNVERIFIED" : L"FAILED"));
                                         batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
                                             stepStatus == 0 && !g_interrupt.IsInterrupted());
                                         if (batchOpId == 25) {
@@ -871,7 +872,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                             " steps ran; the rest were skipped.\n";
                                         if (batchEnd == BatchEnd::Cancelled)
                                             Console::Warning(("Batch cancelled — " + msg).c_str());
-                                        else if (stopStatus == 3 || stopStatus == 4)
+                                        else if (HasRecordedDisc(stopStatus))
                                             Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
                                         else if (batchEnd == BatchEnd::StepFailed)
                                             Console::Error(("Batch stopped after a failed step — " + msg).c_str());
@@ -1085,6 +1086,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             completed.outcome == 2 ? L"Operation cancelled." :
             completed.outcome == 3 ? L"Disc recorded with verification differences." :
             completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :
+            completed.outcome == 5 ? L"Disc recorded. CUE layout and compared audio match. SAO regenerated subchannels." :
             L"Operation failed or incomplete. See the output.");
         return 0;
     }

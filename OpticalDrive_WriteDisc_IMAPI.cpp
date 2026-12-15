@@ -442,7 +442,7 @@ static BurnFidelity::Result WriteRawImage(wchar_t letter, const std::wstring& bi
     caps.confirmed = SUCCEEDED(writer->put_RequestedSectorType(IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW)) &&
         SUCCEEDED(writer->get_RequestedSectorType(&actual)) && actual == IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW &&
         SUCCEEDED(writer->get_LastPossibleStartOfLeadout(&limit)) && limit >= LONG(image->sectors);
-    const bool prepared = caps.CanPrepare(WorkflowChecks::SimulationRequested(), image->ready);
+    const bool prepared = caps.CanPrepare(WorkflowChecks::SimulationRequested(), image->CanWriteRaw());
     auto result = Submit(prepared, g_interrupt.IsInterrupted(), [&] {
         if (speed > 0 && FAILED(writer->SetWriteSpeed(speed * 75, VARIANT_FALSE)))
             Console::Warning("Raw writer could not set the requested speed.\n");
@@ -457,7 +457,9 @@ static BurnFidelity::Result WriteRawImage(wchar_t letter, const std::wstring& bi
             connection->Advise(sink, &cookie);
         Console::Info(image->mode == BurnMode::Playback
             ? "Writing raw P-W (DAO-96, playback compatibility)"
-            : "Writing raw P-W (DAO-96, archival preservation)");
+            : image->mode == BurnMode::RawAsSaved
+                ? "Writing raw P-W as saved (DAO-96, unverified)"
+                : "Writing raw P-W (DAO-96, archival preservation)");
         if (image->repaired) std::cout << " | Q repairs: " << image->repaired;
         std::cout << '\n';
         hr = g_interrupt.IsInterrupted() || WorkflowChecks::SimulationRequested()
@@ -482,7 +484,7 @@ BurnFidelity::Result WriteDiscInternal::TryRawPW(ScsiDrive& drive, const std::ws
     const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate) {
     using namespace BurnFidelity;
     const auto letter = drive.GetDriveLetter();
-    if (!letter || simulate || WorkflowChecks::SimulationRequested() || !image->ready)
+    if (!letter || simulate || WorkflowChecks::SimulationRequested() || !image->CanWriteRaw())
         return Result::Unavailable;
     if (g_interrupt.IsInterrupted()) return Result::Failed;
     const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

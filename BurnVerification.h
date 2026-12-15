@@ -11,7 +11,7 @@ enum class Database { Skipped, Unavailable, NoRecords, Inconclusive, Verified, M
 inline Recording WithDatabase(Recording local, Database reference) {
     if (reference == Database::Mismatch &&
         (local == Recording::Verified || local == Recording::VerifiedWithOffset ||
-         local == Recording::Inconclusive))
+         local == Recording::SaoLayoutMatch || local == Recording::Inconclusive))
         return Recording::ReferenceMismatch;
     return local;
 }
@@ -27,10 +27,16 @@ struct TrackReadback {
     // Previously observed differences remain definitive after a partial reread.
     void Update(const TrackReadback& next);
 };
-std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks);
-Recording IncompleteReadback(BurnMode mode, Match toc, const std::vector<TrackReadback>& checks,
-    Match audio);
-TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read);
+std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks,
+    bool rawWritten = true);
+Recording EvaluateReadback(const Image& image, WriteDiscInternal::WriteMethod method, Match toc,
+    const TrackReadback& checks, const Audio& audio);
+Recording IncompleteReadback(const Image& image, WriteDiscInternal::WriteMethod method, Match toc,
+    const std::vector<TrackReadback>& checks, Match audio);
+TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read,
+    bool rawWritten = true);
+Recording ArchivalSaoResult(Match toc, Match gaps, Match indexes, Match cueTiming,
+    Match capturedTiming, const Audio& audio);
 
 // Retry reads have different request boundaries. They never become additional
 // sectors in the AccurateRip stream or borrow PCM from the reference BIN.

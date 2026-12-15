@@ -570,6 +570,10 @@ Two separate rereads must return the same CRC-valid Q packet. Position packets m
 
 If agreement is missing, OptiScan retains the original Q bytes and warns before saving. The final copy summary shows the number of packets checked, errors found, recoveries, unresolved errors and rereads. It lists up to 12 unresolved LBAs. The read log or recovery report and the manifest’s `q_crc` section list recovered and unresolved disc LBAs. Recovery Rip saves each confirmed Q repair to the checkpoint before reporting it. It keeps the resume files when Q errors remain, so a later pass can recover other packets without losing earlier repairs. An AccurateRip match verifies audio independently of these checks. Existing SUB files require a fresh copy from the disc to obtain new readings.
 
+### Saving a raw image with errors
+
+In **Copy Disc**, choose **1. Save raw BIN/CUE/SUB** and **3. Save raw even with errors**. OptiScan continues past unreadable sectors, saves the best available data and records failed captures in the manifest. **Recovery Rip** also saves incomplete images when raw capture is enabled. Confirmed Q repairs are included in the saved SUB. Unresolved packets remain as read. Missing data cannot be reconstructed by selecting raw output.
+
 ### Results after copying
 
 **Copy Disc** and **Recovery Rip** show three separate results after saving and verifying the files.
@@ -892,14 +896,15 @@ OptiScan checks the declared SUB before asking for a blank disc or offering CD-R
 
 ### Subchannel Writing
 
-For audio images with a companion SUB, **Write disc** offers two choices before you select the recorder.
+For audio images with a companion SUB, **Write disc** offers three choices before you select the recorder.
 
 | Mode | When to use it | Program timing |
 |---|---|---|
 | **1. Playback compatibility** (default) | A copy for everyday listening and seeking across players | P marks the validated pauses. Q counts down for the recovered duration and starts its elapsed clock at the CUE track start. |
 | **2. Archival preservation** | A copy that retains the captured disc's timing quirks | Raw P–W keeps the captured program subcode, including differences between Q and the TOC, after validated CRC repairs. |
+| **3. Raw P-W as saved** | A best-effort burn, including unresolved errors or incomplete captures | Sends the saved program SUB bytes unchanged. No extra repairs or timing changes. |
 
-Both raw modes build the lead-in TOC from the same CUE, keep every 2,352-byte BIN sector in place and generate the negative-LBA pause and lead-out separately. Playback mode places an exact, validated countdown immediately before the CUE’s `INDEX 01`. For example, a two-frame countdown at LBAs 29800 and 29801 originally led to Q start 29802. If the TOC starts that track at 29797, playback writes the countdown at 29795 and 29796. Archival raw writing keeps the original positions. The BIN, SUB and single CUE stay unchanged.
+All three raw modes build the lead-in TOC from the same CUE, keep every 2,352-byte BIN sector in place and generate the negative-LBA pause and lead-out separately. Playback mode places an exact, validated countdown immediately before the CUE’s `INDEX 01`. For example, a two-frame countdown at LBAs 29800 and 29801 originally led to Q start 29802. If the TOC starts that track at 29797, playback writes the countdown at 29795 and 29796. Archival raw writing keeps the original positions. The BIN, SUB and single CUE stay unchanged.
 
 Track 1 retains the pause from sector zero to its TOC start. For later tracks, OptiScan checks the captured countdown and elapsed clocks before moving a pause. A countdown may end at zero or one if it does so consistently. Some short gaps at or after the TOC start have a frozen zero countdown. OptiScan requires direct boundaries and three consecutive elapsed clocks to accept those gaps.
 
@@ -907,9 +912,13 @@ If the clocks disagree, OptiScan warns once, keeps the CUE gap for that track an
 
 Playback mode keeps R–W at the original sectors. When a catalog or ISRC packet covers a boundary, OptiScan looks for a stable run of positions on the same program index, including `INDEX 02` and higher. It leaves at least three intact positions on each side of a relocated packet and updates its frame number and CRC. To assign an ISRC between tracks, it checks the surrounding positions and codes observed inside both tracks. Conflicting evidence or a lack of safe positions disables raw playback writing. It reserves position readings on the approach to each track start so frequent catalog packets leave room for a direct reading. The changes apply only to the in-memory write stream.
 
-OptiScan checks the SUB size, sector clocks, track order and CRCs. A damaged Q packet needs a unique single-bit correction and support from two intact nearby packets. The repair changes only Q in memory. The source files remain untouched. Unresolved damage or an incompatible capture disables raw recording. When a packet is damaged in an associated capture, OptiScan checks the track boundaries independently for SAO warnings and readback. A question mark identifies a gap that could not be established. A failed file association excludes that SUB from both recording and verification.
+**Raw P-W as saved** requires a matching CUE, BIN and full-length SUB. OptiScan checks the manifest when present and asks for confirmation before recorder selection. This mode can reproduce errors or placeholders, which may affect playback and seeking. The generated TOC uses a track’s control flags only when at least two valid program positions agree and form a majority within that track. Otherwise OptiScan identifies the track and uses default audio flags. Raw readback compares independently confirmed saved Q boundaries and reports TOC timing separately. Missing or damaged evidence can leave a boundary unconfirmed. It cannot earn archival certification. If the recorder or medium cannot write raw P-W, you can choose SAO or cancel before recording. A failed write is never retried on the same disc. Test writing is unavailable for this mode.
+
+For playback and archival modes, OptiScan checks the SUB size, sector clocks, track order and CRCs. A damaged Q packet needs a unique single-bit correction and support from two intact nearby packets. The repair changes only Q in memory. The source files remain untouched. Unresolved damage or an incompatible capture disables automatic raw recording in these two modes. When a packet is damaged in an associated capture, OptiScan checks the track boundaries independently for SAO warnings and readback. A question mark identifies a gap that could not be established. A failed file association excludes that SUB from both recording and verification.
 
 Playback mode prepares the pregap layout before placing raw metadata. If the drive lacks raw P–W support or an ISRC or catalog packet prevents raw recording, the SAO recorder still receives the validated pregaps. Drive firmware generates the subcode, so readback checks what the drive actually wrote. Archival SAO uses the original CUE and warns about timing changes. For example, `T3 2->0 (Q start -5)` means a two-frame countdown is omitted and the Q start moves five frames earlier. SAO cannot verify archival P–W preservation and may lose captured R–W data such as CD+G.
+
+When archival mode falls back to SAO, readback checks both sides of each pregap against the CUE sent to the recorder. An uncertain source SUB boundary does not prevent the drive from checking the recorded boundary. OptiScan reports a CUE layout and audio match separately from archival preservation, which SAO cannot establish. A missing readback position can still leave a pregap unconfirmed.
 
 ### CD-Text Embedding
 

@@ -187,10 +187,12 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     const bool rawWritten = method == WriteMethod::RawPW;
     using namespace BurnFidelity;
     const bool archival = image.mode == BurnMode::Archival;
+    const bool compareSource = UsesCapturedQ(image.mode, rawWritten);
     std::ostringstream log;
     const auto filename = std::filesystem::path(bin).u8string();
     log << "Drive " << char(drive.GetDriveLetter()) << ": | "
-        << (archival ? "Archival preservation" : "Playback compatibility") << " | "
+        << (image.mode == BurnMode::RawAsSaved ? "Raw P-W as saved (unverified)" :
+            archival ? "Archival preservation" : "Playback compatibility") << " | "
         << (rawWritten ? "Raw P-W" : method == WriteMethod::ImapiFallback ? "IMAPI fallback" : "SAO")
         << "\nBIN " << reinterpret_cast<const char*>(filename.c_str())
         << "\nExpected lead-out LBA " << image.sectors << " | SUB "
@@ -199,6 +201,8 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         << " | Q repairs " << image.repaired << '\n';
     if (!image.reason.empty()) log << "SUB warning: " << image.reason << '\n';
     if (archival && !rawWritten) log << "Captured P-W preservation cannot be confirmed.\n";
+    if (archival && method == WriteMethod::SAO)
+        log << "Pregap and track start readback use the written CUE. Captured SUB evidence is separate.\n";
     auto finish = [&](Recording result) {
         log << "\nResult: " << Describe(result) << '\n';
         const auto path = SaveBurnLog(GetWorkingDirectory(), log.str());
@@ -219,7 +223,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     auto incomplete = [&] {
         reader.Log(log);
         log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
-        return finish(IncompleteReadback(image.mode, toc, checks, audioStatus));
+        return finish(IncompleteReadback(image, method, toc, checks, audioStatus));
     };
     if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return incomplete();
     toc = CheckLayout(drive, image, rawWritten);
@@ -230,7 +234,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     auto checkBoundaries = [&](bool recheck) {
         for (size_t i = 0; i < image.tracks.size(); ++i) {
             if (g_interrupt.IsInterrupted()) return false;
-            const auto current = CheckTrackQ(image, i, toc, std::ref(reader));
+            const auto current = CheckTrackQ(image, i, toc, std::ref(reader), rawWritten);
             if (recheck) {
                 const auto previous = checks[i];
                 checks[i].Update(current);
@@ -239,7 +243,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
                 checks.push_back(current);
             }
             const auto& track = image.tracks[i];
-            const auto target = image.Expected(track);
+            const auto target = image.Expected(track, rawWritten);
             const auto& result = checks[i];
             log << "Track " << track.number << " TOC=" << track.toc << " CUE gap=" << track.toc - track.cueEdge;
             if ((image.ready || image.playbackPlanned || image.partial) && track.knownStart) {
@@ -257,7 +261,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
             if (result.bracketed) log << " (metadata at previous boundary, adjacent clocks agree)";
             log << " | Q start " << label(result.index)
                 << " | TOC/Q timing " << label(result.timing);
-            if (archival) log << " | Source Q timing/metadata " << label(result.captured);
+            if (compareSource) log << " | Source Q timing/metadata " << label(result.captured);
             log << '\n';
         }
         return !g_interrupt.IsInterrupted();
@@ -353,20 +357,20 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         gaps.Add(number, checks[i].gap);
         indexes.Add(number, checks[i].index);
         timing.Add(number, checks[i].timing);
-        if (archival) capturedTiming.Add(number, checks[i].captured);
+        if (compareSource) capturedTiming.Add(number, checks[i].captured);
     }
     const auto reference = ar.Finish(audio);
     log << "AccurateRip " << Describe(reference) << '\n';
     std::cout << "Readback | TOC " << label(toc);
     std::cout << " | Pregap readback";
     gaps.Print(" changed ", false);
-    const auto unconfirmed = UnconfirmedPregaps(image, checks);
+    const auto unconfirmed = UnconfirmedPregaps(image, checks, rawWritten);
     if (!unconfirmed.empty()) std::cout << " unconfirmed " << unconfirmed;
     std::cout << " | Q starts";
     indexes.Print();
-    if (archival) {
+    if (compareSource) {
         std::cout << " | Source Q timing/metadata";
-        if (!image.ready) std::cout << " unavailable (no validated SUB)";
+        if (archival && !image.ready) std::cout << " unavailable (no validated SUB)";
         else capturedTiming.Print();
     }
     std::cout << " | TOC/Q timing";
@@ -377,10 +381,10 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     std::cout << '\n' << Describe(audio) << " | AccurateRip " << Describe(reference) << '\n';
     if (retries.audioBlocks && audio.match == Match::Same)
         Console::Warning("Audio matched on reread. See the burn log for the initial differences.\n");
-    if (archival && timing.Status() == Match::Different)
+    if (compareSource && timing.Status() == Match::Different)
         Console::Warning("TOC and Q timing differ. Track seeking may vary between players.\n");
-    const auto local = ReadbackResult(image, rawWritten, toc, gaps.Status(), indexes.Status(),
-        archival ? capturedTiming.Status() : timing.Status(), audio);
+    const auto local = EvaluateReadback(image, method, toc,
+        {gaps.Status(), indexes.Status(), timing.Status(), capturedTiming.Status()}, audio);
     const auto overall = WithDatabase(local, reference);
     if (overall != local) log << "Local readback: " << Describe(local) << '\n';
     if (g_interrupt.IsInterrupted() && overall != Recording::Differences) {

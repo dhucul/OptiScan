@@ -145,7 +145,50 @@ int RunBurnFidelityTests() {
     auto bad = Example();
     bad.sub[95][67] ^= 0x40;
     bad.sub[95][68] ^= 0x40;
-    test(!bad.Analyze(running) && !bad.ready, "ambiguous damage disables raw");
+    test(!bad.Analyze(running) && !bad.ready, "ambiguous damage disables automatic raw writing");
+    {
+        auto saved = Example();
+        saved.mode = BurnMode::RawAsSaved;
+        saved.sub[95][67] ^= 0x40;
+        saved.sub[95][68] ^= 0x40; // unrepairable
+        saved.sub[22][34] ^= 0x40; // repairable in archival mode
+        const auto savedBytes = saved.sub;
+        const auto pcm = [](DWORD, DWORD, BYTE* data) { std::fill_n(data, AUDIO_SECTOR_SIZE, BYTE(0x33)); return true; };
+        std::array<BYTE, Stride> buffer{};
+        auto render = [&](DWORD sector) {
+            return Render(saved, ULONGLONG(Program + sector)*Stride, buffer.data(), Stride, pcm);
+        };
+        const auto accept = [](const std::string&) { return true; };
+        std::string message;
+        test(saved.Analyze(running) && !saved.ready && !saved.CanWriteRaw() && !render(95) &&
+            !saved.ConfirmAsSaved([&](const std::string& msg){ message=msg; return false; }) &&
+            message.find("SUB: 2") != std::string::npos && !saved.CanWriteRaw() &&
+            !AllowSAO(saved, false, accept), "As-saved writing needs consent and reports both damaged Q packets");
+        test(saved.ConfirmAsSaved(accept) && saved.CanWriteRaw() && !saved.ready &&
+            !saved.repaired && saved.sub == savedBytes && AllowSAO(saved, false, {}),
+            "Explicit raw mode preserves repairable and unrepairable packets without certification");
+        for (DWORD sector : {22ul, 95ul}) {
+            test(render(sector) && buffer[0] == 0x33 &&
+                std::equal(savedBytes[sector].begin(), savedBytes[sector].end(), buffer.begin()+AUDIO_SECTOR_SIZE),
+                "DAO-96 stream includes every original P-W symbol at the damaged sector");
+        }
+        int asked=0;
+        test(!AllowSAO(saved, true, [&](const std::string& msg){ ++asked; message=msg; return false; }) &&
+            asked==1 && message.find("SAO")!=std::string::npos && message.find("cannot be preserved")!=std::string::npos &&
+            AllowSAO(saved, true, accept), "Unavailable raw recorder asks before SAO and honors either choice");
+        const auto matched = Match::Same;
+        for (bool raw : {false,true})
+            test(ReadbackResult(saved,raw,matched,matched,matched,matched,{matched})==Recording::Inconclusive &&
+                ReadbackResult(saved,raw,matched,matched,matched,matched,{Match::Different})==Recording::Differences,
+                "As-saved and SAO readback report differences but cannot certify the capture");
+        test(!saved.Analyze([]{return true;}) && !saved.CanWriteRaw() &&
+            !saved.ConfirmAsSaved(accept), "Cancelled reinspection clears raw approval");
+        saved.sub.pop_back();
+        test(!saved.Analyze(running) && !saved.ConfirmAsSaved(accept), "Raw override rejects truncated SUB");
+        saved.sub = savedBytes;
+        saved.tracks.back().toc = saved.sectors;
+        test(!saved.Analyze(running) && !saved.ConfirmAsSaved(accept), "Raw override rejects out-of-bounds CUE");
+    }
     {
         int prompts=0;
         const auto decline=[&](const std::string&) {
@@ -183,6 +226,197 @@ int RunBurnFidelityTests() {
 
     const auto same = Match::Same, diff = Match::Different, unknown = Match::Unknown;
     const Audio exact{same}, shifted{same,667}, failedAudio{diff,0,50};
+    using WriteDiscInternal::WriteMethod;
+    {
+        auto saved = Example();
+        saved.mode = BurnMode::RawAsSaved;
+        const auto accept = [](const std::string&) { return true; };
+        const auto read = [&](DWORD at) { return ReadPosition(saved, at); };
+        test(saved.Analyze(running) && saved.ConfirmAsSaved(accept) && !saved.ready &&
+            saved.sub == original && saved.tracks[1].index01 == 55 && saved.tracks[1].edge == 53,
+            "As-saved analysis retains original Q and independently finds a shifted track start");
+        const auto raw = CheckTrackQ(saved,1,same,read,true);
+        test(raw.gap==same && raw.index==same && raw.captured==same && raw.timing==diff &&
+            EvaluateReadback(saved,WriteMethod::RawPW,same,raw,exact)==Recording::Inconclusive &&
+            IncompleteReadback(saved,WriteMethod::RawPW,same,{raw},unknown)==Recording::Inconclusive,
+            "Faithful as-saved timing can differ from CUE without a false difference or certification");
+        auto altered = CheckTrackQ(saved,1,same,[&](DWORD at) {
+            auto point = read(at);
+            if (at==56 && point) ++point->relative;
+            return point;
+        },true);
+        test(altered.captured==diff &&
+            EvaluateReadback(saved,WriteMethod::RawPW,same,altered,exact)==Recording::Differences &&
+            IncompleteReadback(saved,WriteMethod::RawPW,same,{altered},unknown)==Recording::Differences,
+            "A changed elapsed clock in the saved Q survives both complete and cancelled verification");
+        const auto generated = CheckTrackQ(saved,1,same,[](DWORD at)->std::optional<Point> {
+            if (at<50) return Point{1,1,int(at)-2};
+            return Point{2,1,int(at)-50};
+        },false);
+        test(generated.gap==same && generated.index==same && generated.timing==same &&
+            generated.captured==unknown &&
+            EvaluateReadback(saved,WriteMethod::SAO,same,generated,exact)==Recording::Inconclusive &&
+            EvaluateReadback(saved,WriteMethod::SAO,same,raw,exact)==Recording::Differences,
+            "As-saved fallback verifies the generated CUE layout instead of the displaced raw boundary");
+
+        saved.sub[55][67] ^= 0x40;
+        const auto damagedStart = saved.sub;
+        test(saved.Analyze(running) && saved.ConfirmAsSaved(accept) && saved.sub==damagedStart &&
+            !saved.tracks[1].knownStart && saved.tracks[2].knownStart &&
+            CheckTrackQ(saved,1,same,read,true).index==unknown,
+            "A repairable CRC at as-saved INDEX 01 remains unknown without disturbing other tracks");
+        saved = Example();
+        saved.mode = BurnMode::RawAsSaved;
+        saved.sub[56][67] ^= 0x40;
+        const auto missing = saved.sub;
+        test(saved.Analyze(running) && saved.sub==missing && !saved.tracks[1].knownStart,
+            "A bad as-saved CRC cannot corroborate the preceding start");
+
+        saved.sub = original;
+        saved.sub[57][67] ^= 0x40;
+        const auto intactRead = [&](DWORD at) { return ReadPosition(im,at); };
+        test(saved.Analyze(running) && saved.tracks[1].knownStart &&
+            CheckTrackQ(saved,1,same,intactRead,true).captured==unknown,
+            "An intact readback cannot validate a damaged supporting Q packet from the saved capture");
+
+        saved.sub = original;
+        Q catalog{}, changedCatalog{};
+        EncodeMCN(catalog.data(),"0075677229726",57);
+        EncodeMCN(changedCatalog.data(),"0075677229733",57);
+        Overlay(saved.sub[57],catalog);
+        auto catalogCheck = [&](const Q& packet) {
+            std::ostringstream details;
+            ReadbackRetries reader(details);
+            return CheckTrackQ(saved,1,same,[&](DWORD at) {
+                if (at!=57) return read(at);
+                return reader.Position(saved,at,[&](DWORD,DWORD,ReadbackRetries::Mode,
+                    ScsiDrive::PregapReadStats& stats,bool) {
+                    stats.trace.present = true;
+                    stats.trace.bytes = packet;
+                    return std::vector<ScsiDrive::QPosition>{};
+                });
+            },true);
+        };
+        test(saved.Analyze(running) && saved.ConfirmAsSaved(accept) && catalogCheck(catalog).captured==same &&
+            EvaluateReadback(saved,WriteMethod::RawPW,same,catalogCheck(changedCatalog),exact)==Recording::Differences,
+            "As-saved raw readback distinguishes matching and changed catalog packets at a shifted boundary");
+    }
+    {
+        auto saved = BoundaryImage();
+        saved.mode = BurnMode::RawAsSaved;
+        const auto approve = [](const std::string&) { return true; };
+        auto put = [&](DWORD at, BYTE track, BYTE flags) {
+            auto q = Extract(saved.sub[at]);
+            q[0] = BYTE(1 | (flags << 4));
+            q[1] = track;
+            SubchannelFillCRC(q.data());
+            Overlay(saved.sub[at],q);
+        };
+        put(10,2,1);
+        put(1010,2,1);
+        const auto bytes = saved.sub;
+        const auto lead = [&] { return Extract(saved.Subcode(12)); };
+        test(saved.Analyze(running) && saved.ConfirmAsSaved(approve) && saved.sub==bytes &&
+            lead()[2]==2 && (lead()[0]>>4)==0,
+            "Misplaced and isolated CRC-valid PRE flags cannot change the as-saved lead-in");
+        for (DWORD at=1011; at<saved.sectors; ++at) put(at,2,2);
+        BYTE toc[28]={0,26,1,2,0,0x10,1,0,0,0,0,0,0,0x10,2,0,0,0,3,242,0,0x10,0xaa,0,0,0,8,152};
+        test(saved.Analyze(running) && saved.ConfirmAsSaved(approve) && (lead()[0]>>4)==2 &&
+            !SameTOC(saved,toc,sizeof(toc)) && SameTOC(saved,toc,sizeof(toc),false),
+            "Corroborated flags reach the as-saved TOC and only raw readback checks them");
+        toc[13] |= 2;
+        test(SameTOC(saved,toc,sizeof(toc)), "Matching as-saved lead-in flags pass readback");
+        for (DWORD at=1011; at<saved.sectors; ++at) saved.sub[at].fill(0);
+        test(saved.Analyze(running) && (lead()[0]>>4)==0 && saved.reason.find("T2")!=std::string::npos,
+            "A lone in-track vote and an out-of-track duplicate cannot authorize pre-emphasis");
+        saved.sub = bytes;
+        for (DWORD at=1014; at<saved.sectors; ++at) saved.sub[at].fill(0);
+        put(1011,2,2);
+        put(1012,2,1);
+        put(1013,2,2);
+        test(saved.Analyze(running) && (lead()[0]>>4)==0 && saved.reason.find("T2")!=std::string::npos,
+            "Evenly divided program flags fall back to default audio with a track warning");
+    }
+    {
+        auto source = BoundaryImage();
+        source.mode = BurnMode::Archival;
+        source.sub[1500].fill(0);
+        test(!source.Analyze(running) && source.partial, "Damaged archive has only partial timing evidence");
+        const auto frozen = CheckTrackQ(source,1,same,[&](DWORD at) {
+            auto point = ReadPosition(source,at);
+            if (at==1009 && point) point->relative=10;
+            return point;
+        },false);
+        test(frozen.gap==same && frozen.index==same && frozen.timing==diff && frozen.captured==unknown &&
+            EvaluateReadback(source,WriteMethod::SAO,same,frozen,exact)==Recording::Differences &&
+            IncompleteReadback(source,WriteMethod::SAO,same,{frozen},unknown)==Recording::Differences &&
+            IncompleteReadback(source,WriteMethod::RawPW,same,{frozen},unknown)==Recording::Inconclusive,
+            "Cancelling after an SAO countdown mismatch retains the difference against the written CUE");
+        test(IncompleteReadback(source,WriteMethod::SAO,same,{{same,same,same,diff}},unknown)==Recording::Differences &&
+            IncompleteReadback(source,WriteMethod::SAO,same,{{same,same,same,unknown}},same)==Recording::Inconclusive,
+            "Cancelled SAO retains contrary source evidence and cannot upgrade incomplete checks");
+    }
+    {
+        // The saved Q clock lags three frames just before INDEX 01.
+        // The SAO writer used the CUE; the drive generated a fresh countdown.
+        auto lagged = BoundaryImage();
+        lagged.mode = BurnMode::Archival;
+        lagged.sub[1009] = lagged.sub[1006];
+        test(!lagged.Analyze(running) && lagged.partial && lagged.tracks[1].knownStart &&
+            !lagged.tracks[1].exactEdge && lagged.Expected(lagged.tracks[1],false).edge == 1000,
+            "A displaced source Q clock cannot hide a written SAO boundary");
+        for (const auto& [number, prior, edge, start] : std::array{
+                std::array<DWORD,4>{16,228382,238362,238475},
+                std::array<DWORD,4>{17,238475,262475,262627},
+                std::array<DWORD,4>{18,262627,276897,277147},
+                std::array<DWORD,4>{19,277147,287137,287475}}) {
+            Image source;
+            source.mode = BurnMode::Archival;
+            source.partial = true;
+            source.sectors = 299110;
+            source.tracks = {{int(number)-1,prior,prior},{int(number),start,edge}};
+            auto& track = source.tracks[1];
+            track.exactEdge = false;
+            track.edge = start;
+            bool sampled = false;
+            auto observed = [&](DWORD at)->std::optional<Point> {
+                if (at == edge-1) sampled = true;
+                if (at < edge) return Point{int(number)-1,1,int(at-prior)};
+                if (at < start) return Point{int(number),0,int(start-at)};
+                return Point{int(number),1,int(at-start)};
+            };
+            const auto rawCheck = CheckTrackQ(source,1,same,observed,true);
+            const auto recorded = CheckTrackQ(source,1,same,observed,false);
+            test(rawCheck.gap==unknown && sampled && recorded.gap==same && recorded.index==same &&
+                recorded.timing==same && recorded.captured==unknown && !track.exactEdge &&
+                UnconfirmedPregaps(source,{{same,same,same,unknown},recorded},false).empty(),
+                "SAO verifies both sides of a 19-track CUE gap independently of incomplete captured Q");
+            auto missing = CheckTrackQ(source,1,same,[&](DWORD at) {
+                return at == edge-1 ? std::nullopt : observed(at);
+            },false);
+            test(missing.gap==unknown && missing.timing==same &&
+                ArchivalSaoResult(same,missing.gap,same,same,unknown,exact)==Recording::Inconclusive,
+                "A matching countdown alone cannot prove the missing preceding position");
+            missing.Update(recorded);
+            const auto contradiction = CheckTrackQ(source,1,same,[&](DWORD at)->std::optional<Point>{
+                if (at == edge-1) return Point{int(number),0,int(start-at)};
+                return observed(at);
+            },false);
+            test(missing.gap==same && contradiction.gap==diff,
+                "SAO recheck accepts a recovered predecessor and rejects a longer recorded pause");
+        }
+        const auto result = ArchivalSaoResult(same,same,same,same,unknown,exact);
+        test(result==Recording::SaoLayoutMatch && RecordingOutcome(result)==5 &&
+            CompletionOutcome(RecordingOutcome(result),true)==5 &&
+            WithDatabase(result,Database::Verified)==result &&
+            WithDatabase(result,Database::Mismatch)==Recording::ReferenceMismatch,
+            "A matching SAO recording reports layout and audio separately from archive preservation");
+        test(ArchivalSaoResult(same,same,same,same,diff,exact)==Recording::Differences &&
+            ArchivalSaoResult(same,same,same,diff,unknown,exact)==Recording::Differences &&
+            ArchivalSaoResult(same,same,same,same,unknown,failedAudio)==Recording::Differences &&
+            ArchivalSaoResult(same,same,same,unknown,unknown,exact)==Recording::Inconclusive,
+            "SAO never conceals contrary timing, metadata, audio or missing clock evidence");
+    }
     test(Verdict(same,same,same,exact,true)==Recording::Verified &&
         RecordingOutcome(Recording::Verified)==0 && RecordingOutcome(Recording::Simulated)==0,
         "exact verification and successful simulation complete normally");
@@ -271,12 +505,13 @@ int RunBurnFidelityTests() {
             AfterRecorderReopen(Result::Failed,true,false)==Result::Failed,
             "Completed raw recording survives a failed reopen or late cancellation without fallback");
         const TrackReadback changed{same,same,diff,same};
-        test(IncompleteReadback(BurnMode::Playback,same,{},unknown)==Recording::Inconclusive &&
-            IncompleteReadback(BurnMode::Playback,diff,{},unknown)==Recording::Differences &&
-            IncompleteReadback(BurnMode::Playback,same,{changed},unknown)==Recording::Differences &&
-            IncompleteReadback(BurnMode::Archival,same,{changed},unknown)==Recording::Inconclusive &&
-            IncompleteReadback(BurnMode::Archival,same,{{same,same,same,diff}},unknown)==Recording::Differences &&
-            IncompleteReadback(BurnMode::Playback,same,{},diff)==Recording::Differences,
+        const Image playback;
+        test(IncompleteReadback(playback,WriteMethod::RawPW,same,{},unknown)==Recording::Inconclusive &&
+            IncompleteReadback(playback,WriteMethod::RawPW,diff,{},unknown)==Recording::Differences &&
+            IncompleteReadback(playback,WriteMethod::RawPW,same,{changed},unknown)==Recording::Differences &&
+            IncompleteReadback(im,WriteMethod::RawPW,same,{changed},unknown)==Recording::Inconclusive &&
+            IncompleteReadback(im,WriteMethod::RawPW,same,{{same,same,same,diff}},unknown)==Recording::Differences &&
+            IncompleteReadback(playback,WriteMethod::RawPW,same,{},diff)==Recording::Differences,
             "Interrupted readback retains known differences against the selected reference");
     }
     {

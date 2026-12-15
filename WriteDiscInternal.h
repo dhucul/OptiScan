@@ -30,7 +30,6 @@ namespace WriteDiscInternal {
 
     BurnFidelity::Result TryRawPW(ScsiDrive& drive, const std::wstring& bin,
         const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate);
-    enum class WriteMethod { RawPW, SAO, ImapiFallback };
     Recording VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
         const BurnFidelity::Image& image, WriteMethod method);
 

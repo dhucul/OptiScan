@@ -29,12 +29,12 @@ int OpticalDrive::SelectSpeed() {
 int OpticalDrive::SelectSubchannel() {
 	std::cout << "\n=== Subchannel Data ===\n";
 	std::cout << "0. Back to menu\n";
-	std::cout << "1. Include subchannel (for accurate rip, creates .sub file)\n";
+	std::cout << "1. Save raw BIN/CUE/SUB (keep unresolved Q errors)\n";
 	std::cout << "2. Audio only (smaller output, no .sub file)\n";
 	std::cout << "Choice: ";
 	int c = GetMenuChoice("Subchannel Data",
 		"0. Back to menu\n"
-		"1. Include subchannel (for accurate rip, creates .sub file)\n"
+		"1. Save raw BIN/CUE/SUB (keep unresolved Q errors)\n"
 		"2. Audio only (smaller output, no .sub file)",
 		0, 2, 1);
 	if (c == 0) return -1;
@@ -43,21 +43,25 @@ int OpticalDrive::SelectSubchannel() {
 	return include ? 1 : 0;
 }
 
-int OpticalDrive::SelectErrorHandling() {
-	std::cout << "\n=== Error Handling ===\n";
-	std::cout << "0. Back to menu\n";
-	std::cout << "1. Abort on error (safest)\n";
-	std::cout << "2. Skip bad sectors (fill with silence)\n";
-	std::cout << "3. Skip bad sectors (keep reading)\nChoice: ";
-	int c = GetMenuChoice("Error Handling",
-		"0. Back to menu\n"
-		"1. Abort on error (safest)\n"
-		"2. Skip bad sectors (fill with silence)\n"
-		"3. Skip bad sectors (keep reading)",
-		0, 3, 1);
+int OpticalDrive::SelectErrorHandling(bool rawImage) {
+    const char* options = rawImage
+        ? "0. Back to menu\n"
+          "1. Abort on unreadable sectors\n"
+          "2. Skip bad sectors (fill with silence)\n"
+          "3. Save raw even with errors (keep reading and flag missing data)"
+        : "0. Back to menu\n"
+          "1. Abort on error (safest)\n"
+          "2. Skip bad sectors (fill with silence)\n"
+          "3. Skip bad sectors (keep reading)";
+    std::cout << "\n=== Error Handling ===\n" << options << "\nChoice: ";
+    int c = GetMenuChoice("Error Handling", options, 0, 3, 1);
 	if (c == 0) return -1;
 	if (c == 2) { std::cout << "Will fill bad sectors with silence\n"; return 2; }
-	if (c == 3) { std::cout << "Will skip bad sectors\n"; return 3; }
+	if (c == 3) {
+        std::cout << (rawImage ? "Saving raw files even with errors. Missing reads will be flagged.\n"
+                               : "Will skip bad sectors\n");
+        return 3;
+    }
 	std::cout << "Will abort on error\n";
 	return 1;
 }
