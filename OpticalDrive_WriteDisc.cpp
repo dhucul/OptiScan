@@ -109,10 +109,55 @@ bool OpticalDrive::LoadWriteSource(const std::wstring& binFile,
     return true;
 }
 
+namespace {
+bool ConfirmSAO(const std::string& message) {
+    Console::Warning("Raw P-W unavailable. ");
+    std::cout << message << '\n';
+    if (!g_interrupt.IsInterrupted() &&
+        GuiInput::PromptYesNo("Confirm SAO fallback", message.c_str(), true) &&
+        !g_interrupt.IsInterrupted()) return true;
+    g_interrupt.SetInterrupted(true);
+    Console::Info("Write cancelled before recording.\n");
+    return false;
+}
+}
+
+std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
+    const std::wstring& binFile, const std::wstring& cueFile, const std::wstring& subFile,
+    BurnMode mode, DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks) {
+    if (g_interrupt.IsInterrupted()) return {};
+    auto edge = [](const auto& t) {
+        return t.trackNumber == 1 ? 0ul : (t.hasPregap ? t.pregapLBA : t.startLBA);
+    };
+    if (checked) {
+        // The writer reparses the CUE and BIN before using the reviewed plan.
+        if (bin == binFile && cue == cueFile && sub == subFile && checked->mode == mode &&
+            checked->sectors == sectors && std::equal(tracks.begin(), tracks.end(),
+                checked->tracks.begin(), checked->tracks.end(), [&](const auto& t, const auto& ref) {
+                    return t.trackNumber == ref.number && t.startLBA == ref.toc && edge(t) == ref.cueEdge;
+                })) return checked;
+        Console::Error("Image layout changed after validation. Select the image again.\n");
+        return {};
+    }
+    auto image = std::make_shared<BurnFidelity::Image>();
+    image->mode = mode;
+    image->sectors = sectors;
+    for (const auto& t : tracks) image->tracks.emplace_back(t.trackNumber, t.startLBA, edge(t));
+    const auto state = source.Check(binFile, cueFile, subFile, image->reason);
+    if (state == BurnSource::State::Associated)
+        image->Load(subFile, [] { return g_interrupt.IsInterrupted(); });
+    if (g_interrupt.IsInterrupted() || !BurnFidelity::AllowSAO(*image, false, ConfirmSAO)) return {};
+    bin = binFile;
+    cue = cueFile;
+    sub = subFile;
+    checked = image;
+    return image;
+}
+
 Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	const std::wstring& cueFile, const std::wstring& subFile,
 	int speed, bool usePowerCalibration, bool discAlreadyBlanked,
-	BurnMode mode, bool simulate) {
+	BurnMode mode, bool simulate, WriteDiscInternal::SourceReview* review) {
 
 	if (g_interrupt.IsInterrupted()) return Recording::Failed;
 	Console::BoxHeading("Write Disc from Files");
@@ -124,21 +169,14 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
     if (!LoadWriteSource(binFile, cueFile, subFile, tracks, totalSectors,
         discTitle, discPerformer, discMCN)) return Recording::Failed;
     if (g_interrupt.IsInterrupted()) return Recording::Failed;
-    auto image = std::make_shared<BurnFidelity::Image>();
-    image->mode = mode;
-    image->sectors = totalSectors;
     const bool audioOnly = std::all_of(tracks.begin(), tracks.end(),
         [](const TrackWriteInfo& t) { return t.isAudio; });
-    for (const auto& t : tracks)
-        image->tracks.emplace_back(t.trackNumber, t.startLBA,
-            t.trackNumber == 1 ? 0 : (t.hasPregap ? t.pregapLBA : t.startLBA));
-    BurnSource source;
-    const auto association = audioOnly && !simulate
-        ? source.Check(binFile, cueFile, subFile, image->reason) : BurnSource::State::CueOnly;
-    const bool captured = association != BurnSource::State::CueOnly;
-    if (association == BurnSource::State::Associated)
-        image->Load(subFile, [] { return g_interrupt.IsInterrupted(); });
-    if (g_interrupt.IsInterrupted()) return Recording::Failed;
+    WriteDiscInternal::SourceReview localReview;
+    auto image = audioOnly && !simulate
+        ? (review ? *review : localReview).Check(binFile, cueFile, subFile, mode, totalSectors, tracks)
+        : std::make_shared<BurnFidelity::Image>();
+    if (!image || g_interrupt.IsInterrupted()) return Recording::Failed;
+    const bool captured = image->ready || !image->reason.empty();
     const auto cueTracks = tracks; // Preserve the original input for the non-exact Windows fallback.
     WriteDiscInternal::ApplyPlaybackPregaps(*image, tracks);
     using WriteDiscInternal::WriteMethod;
@@ -433,6 +471,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             const auto raw = WriteDiscInternal::TryRawPW(m_drive, binFile, image, speed, simulate);
             if (raw == BurnFidelity::Result::Written) return completed(WriteMethod::RawPW);
             if (raw == BurnFidelity::Result::Failed || g_interrupt.IsInterrupted()) return Recording::Failed;
+            if (!BurnFidelity::AllowSAO(*image, true, ConfirmSAO)) return Recording::Failed;
             // Recorder ownership changed. Re-check without allowing a second erase.
             if (!ensureBlankWritableMedia(false, false) || !verifyCapacity()) return Recording::Failed;
             m_drive.SetSpeed(speed, speed);

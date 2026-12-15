@@ -146,6 +146,25 @@ int RunBurnFidelityTests() {
     bad.sub[95][67] ^= 0x40;
     bad.sub[95][68] ^= 0x40;
     test(!bad.Analyze(running) && !bad.ready, "ambiguous damage disables raw");
+    {
+        int prompts=0;
+        const auto decline=[&](const std::string&) {
+            ++prompts;
+            return false;
+        };
+        Image cueOnly;
+        test(AllowSAO(cueOnly,false,decline) && AllowSAO(im,false,decline) && prompts==0,
+            "CUE-only and valid raw sources need no fallback consent at preflight");
+        test(!AllowSAO(im,true,decline) && prompts==1 && !AllowSAO(bad,false,{}),
+            "Unavailable raw recorder and damaged sources require explicit SAO approval");
+        bad.mode=BurnMode::Archival;
+        bad.reason="unconfirmed Q damage at LBA 52834";
+        std::string notice;
+        test(!AllowSAO(bad,false,[&](const auto& msg){notice=msg; return false;}) &&
+            notice.find("52834")!=std::string::npos && notice.find("archival")!=std::string::npos &&
+            notice.find("SAO")!=std::string::npos && AllowSAO(bad,false,[](const auto&){return true;}),
+            "Damaged archival source explains the exact LBA and stops unless SAO is accepted");
+    }
     bad = Example();
     bad.sub[154][42] ^= 0x40;
     bad.sub[158][53] ^= 0x40;
@@ -662,6 +681,55 @@ int RunBurnFidelityTests() {
         using Modes=ReadbackRetries::Mode;
         using Positions=std::vector<ScsiDrive::QPosition>;
         auto qImage=BoundaryImage();
+        // From a 19-track SAO readback. Drive-generated Q was non-position
+        // immediately before a start, a zero gap and an INDEX 00 respectively.
+        for (const auto& [number,prior,edge,start,hole] : std::array{
+            std::array<DWORD,5>{4,21577,46740,46840,46839},
+            std::array<DWORD,5>{5,46840,58640,58640,58639},
+            std::array<DWORD,5>{16,228382,238362,238475,238361}}) {
+            Image source;
+            source.mode=BurnMode::Archival;
+            source.partial=true;
+            source.sectors=299110;
+            source.tracks={{int(number)-1,prior,prior},{int(number),start,edge}};
+            std::ostringstream report;
+            ReadbackRetries driveRetries(report,true);
+            Q driveCatalog{};
+            EncodeMCN(driveCatalog.data(),"0075677229726",BYTE(hole%75));
+            const auto query=[&](DWORD,DWORD,Modes,ScsiDrive::PregapReadStats& stats,bool)->Positions {
+                stats.trace.present=true;
+                stats.trace.bytes=driveCatalog;
+                return {};
+            };
+            const auto marker=driveRetries.Position(source,hole,query);
+            auto read=[&](DWORD at)->std::optional<Point> {
+                if (at==hole) return marker;
+                if (at<edge) return Point{int(number)-1,1,int(at-prior)};
+                if (at<start) return Point{int(number),0,int(start-at-1)};
+                return Point{int(number),1,int(at-start)};
+            };
+            const auto check=CheckTrackQ(source,1,same,read);
+            test(marker && marker->evidence==QEvidence::GeneratedMetadata &&
+                check.timing==same && check.index==same && check.captured==unknown &&
+                (number==4 ? check.gap==same : check.gap==unknown && check.bracketed),
+                "Regenerated catalog slots support countdowns but cannot prove a hidden predecessor");
+            const auto absent=CheckTrackQ(source,1,same,[&](DWORD at){
+                return at==hole ? std::nullopt : read(at);
+            });
+            const auto summary=UnconfirmedPregaps(source,{{same,same,same,unknown},absent});
+            test(absent.gap==unknown && !absent.bracketed &&
+                summary.find("T"+std::to_string(number)+" (CUE "+std::to_string(start-edge)+" frames)")!=std::string::npos,
+                "Missing readback lists the exact CUE length, including a known zero");
+            const auto split=CheckTrackQ(source,1,same,[&](DWORD at){
+                auto p=read(at);
+                if (at==hole-1) ++p->relative;
+                return p;
+            });
+            test(split.gap!=same && !split.bracketed,
+                "Conflicting adjacent clocks cannot corroborate an obscured edge");
+            driveCatalog[10]^=1;
+            test(!driveRetries.Position(source,hole,query),"Missing CRC evidence cannot bridge a generated metadata slot");
+        }
         std::ostringstream qLog;
         ReadbackRetries recovery(qLog);
         unsigned qCalls=0;
@@ -700,7 +768,7 @@ int RunBurnFidelityTests() {
         // Exercise the final verdict, including the two optional elapsed
         // positions where missing Q and conflicting Q have different meanings.
         const auto verdictAt=[&](const Image& image,DWORD at,const std::optional<Point>& sample,
-                                 bool otherDamage=false) {
+                                 bool otherDamage=false, bool rawWritten=true) {
             const auto target=image.Expected(image.tracks.back());
             const auto read=[&](DWORD pos) {
                 if (pos==at) return sample;
@@ -711,7 +779,7 @@ int RunBurnFidelityTests() {
             const auto outcome=Compare(target,read);
             const auto timing=image.mode==BurnMode::Archival ? CheckCapturedTiming(image,target,read)
                 : CheckTiming(target,image.sectors,read);
-            return ReadbackResult(image,true,same,outcome.gap,outcome.index,timing,exact);
+            return ReadbackResult(image,rawWritten,same,outcome.gap,outcome.index,timing,exact);
         };
         test(qImage.Analyze(running) && verdictAt(qImage,1011,{})==Recording::Verified &&
             verdictAt(qImage,1012,{})==Recording::Verified,
@@ -736,12 +804,56 @@ int RunBurnFidelityTests() {
             qLog.str().find("conflicting Q")!=std::string::npos,
             "contradictory positions in one transfer cannot confirm elapsed or countdown timing");
 
+        // An SAO recorder may place metadata at the final countdown frame.
+        // Only identical raw packets can corroborate one another, including
+        // when the two votes straddle the sequential audio pass.
+        {
+            constexpr DWORD at=1009;
+            Q mcn{},otherMcn{},isrcVote{};
+            EncodeMCN(mcn.data(),"0075677229726",BYTE(at%75));
+            EncodeMCN(otherMcn.data(),"0075677229733",BYTE(at%75));
+            EncodeISRC(isrcVote.data(),codeA,BYTE(at%75));
+            auto control=mcn;
+            control[0]^=0x10;
+            SubchannelFillCRC(control.data());
+            for (const auto& next : {mcn,otherMcn,isrcVote,control}) {
+                for (bool splitPass : {false,true}) {
+                    ReadbackRetries generated(qLog,true);
+                    ReadbackRetries::Samples samples;
+                    unsigned votes=0;
+                    bool after=false;
+                    auto reply=[&](DWORD,DWORD,Modes mode,ScsiDrive::PregapReadStats& stats,bool retry)->Positions {
+                        if (mode==Modes::RawPW && retry && (!splitPass || !votes || after)) {
+                            stats.trace.present=true;
+                            stats.trace.bytes=votes++ ? next : mcn;
+                        }
+                        return {};
+                    };
+                    samples[at]=generated.Position(qImage,at,reply);
+                    if (splitPass) {
+                        after=true;
+                        generated.RecheckMissing(qImage,samples,reply);
+                    }
+                    const auto& point=samples.at(at);
+                    const auto result=verdictAt(qImage,at,point,false,false);
+                    const bool agree=next==mcn;
+                    test(votes==2 && point && (agree ?
+                        point->evidence==QEvidence::GeneratedMetadata && point->packet==mcn &&
+                            generated.qRecovered==1 && result==Recording::Verified :
+                        point->evidence==QEvidence::Conflict && !generated.qRecovered &&
+                            result==Recording::Inconclusive),
+                        splitPass ? "SAO metadata agreement across audio readback requires identical packets" :
+                            "SAO metadata votes compare packet type, identifier and control bits");
+                }
+            }
+        }
+
         constexpr DWORD slot=1011;
         const auto rawRead=[&](const Image& image,const Q& observed,unsigned changeOn,
-                               bool displacedPositions=false) {
+                               bool displacedPositions=false, bool generated=false) {
             unsigned rawCalls=0;
             std::ostringstream log;
-            ReadbackRetries checks(log);
+            ReadbackRetries checks(log,generated);
             const auto point=checks.Position(image,slot,
                 [&](DWORD,DWORD,Modes mode,ScsiDrive::PregapReadStats& stats,bool retry)->Positions {
                     if (mode!=Modes::RawPW) return {};
@@ -752,7 +864,7 @@ int RunBurnFidelityTests() {
                     if (displacedPositions) return {{slot,2,1,1,1,true},{slot,2,1,2,9,true}};
                     return {};
                 });
-            return std::make_tuple(verdictAt(image,slot,point),rawCalls,log.str());
+            return std::make_tuple(verdictAt(image,slot,point,false,!generated),rawCalls,log.str());
         };
         for (bool useIsrc : {false,true}) {
             auto archive=BoundaryImage();
@@ -768,7 +880,13 @@ int RunBurnFidelityTests() {
             Overlay(archive.sub[slot],captured);
             test(archive.Analyze(running) && std::get<0>(rawRead(archive,captured,1))==Recording::Verified,
                 "exact archival metadata at an elapsed clock verifies against the validated SUB");
-            for (unsigned changeOn : {1u,3u}) {
+            test(std::get<0>(rawRead(archive,captured,1,false,true))==Recording::Inconclusive,
+                "Matching advisory metadata does not certify a drive-generated archival copy");
+            for (unsigned changeOn : {1u,2u,3u}) {
+                const auto [saoStatus,saoCommands,saoLog]=rawRead(archive,changedId,changeOn,false,true);
+                test(saoStatus==Recording::Differences && saoCommands==changeOn &&
+                    saoLog.find("Q LBA 1011 metadata mismatch")!=std::string::npos,
+                    "Archival SAO keeps a definite metadata mismatch regardless of earlier or later matching packets");
                 const auto [status,commands,report]=rawRead(archive,changedId,changeOn);
                 test(status==Recording::Differences && commands==changeOn &&
                     report.find("Q LBA 1011 metadata mismatch")!=std::string::npos &&

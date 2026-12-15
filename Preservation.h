@@ -66,6 +66,8 @@ struct FileHashSet {
 	std::string sha256;
 };
 
+namespace CopyQRecovery { struct Report; }
+
 struct PreservationManifestContext {
 	std::string workflow;
 	std::vector<std::wstring> artifacts;
@@ -77,6 +79,7 @@ struct PreservationManifestContext {
 	const RecoveryRipResult* recovery = nullptr;
 	const DataValidationSummary* dataValidation = nullptr;
 	const PreservationOffsetResult* writeOffset = nullptr;
+    const CopyQRecovery::Report* qRecovery = nullptr;
 };
 
 uint32_t PreservationCRC32(const BYTE* data, size_t size, uint32_t seed = 0);

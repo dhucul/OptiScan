@@ -13,6 +13,9 @@
 
 enum class PioneerCdCheckScanMode;
 struct PioneerCdCheckSummary;
+namespace WriteDiscInternal { class SourceReview; }
+namespace CopyQRecovery { struct Report; }
+class RecoveryCheckpoint;
 
 class OpticalDrive {
 public:
@@ -85,8 +88,9 @@ public:
 	// trusting the drive's C2.  See RecoveryTypes.h for the strategy.
 	bool ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& config,
 		RecoveryRipResult& result, std::function<void(int, int)> progress = nullptr,
-		const std::wstring& checkpointBasePath = L"");
-	bool SaveRecoveryReport(const RecoveryRipResult& result, const std::wstring& filename);
+		const std::wstring& checkpointBasePath = L"", RecoveryCheckpoint* retainedCheckpoint = nullptr);
+	bool SaveRecoveryReport(const RecoveryRipResult& result, const std::wstring& filename,
+        const CopyQRecovery::Report* q = nullptr);
 
 	// Quality scanning
 	// scanSpeed is mandatory on the three error-rate scans: it is both the SET
@@ -118,7 +122,8 @@ public:
 	bool SaveToFile(const DiscInfo& disc, const std::wstring& basePath);
 	bool SaveBlerLog(const BlerResult& result, const std::wstring& filename);
 	void PrintBlerGraph(const BlerResult& result, int width = 60, int height = 10);
-	bool SaveReadLog(const DiscInfo& disc, const std::wstring& filename);
+	bool SaveReadLog(const DiscInfo& disc, const std::wstring& filename,
+        const CopyQRecovery::Report* q = nullptr);
 	bool SaveSecureRipLog(const SecureRipResult& result, const std::wstring& filename,
 		const std::string& pregapDiagnostics = {});
 	bool GenerateCueSheet(const DiscInfo& disc, const std::wstring& audioFilePath,
@@ -230,11 +235,12 @@ public:
 
 	// ── Disk Writing Operations ─────────────────────────────────────
     // For captured audio images, negotiate raw P-W on the selected recorder.
-    // Use SAO when unavailable. Simulation never enters a real IMAPI session.
+    // Confirm SAO fallback before writing. Simulation never enters a real IMAPI session.
 	Recording WriteDisc(const std::wstring& binFile,
 		const std::wstring& cueFile, const std::wstring& subFile,
 		int speed, bool usePowerCalibration, bool discAlreadyBlanked = false,
-		BurnMode mode = BurnMode::Playback, bool simulate = false);
+		BurnMode mode = BurnMode::Playback, bool simulate = false,
+        WriteDiscInternal::SourceReview* review = nullptr);
 
 	// quiet=true suppresses the console readout (media type / status) for callers
 	// that only need the isFull/isRewritable results and re-report the disc state

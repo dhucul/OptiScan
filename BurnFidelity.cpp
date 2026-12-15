@@ -455,6 +455,19 @@ bool Image::Normalize(const std::function<bool()>& stopped) {
     return true;
 }
 
+bool AllowSAO(const Image& image, bool rawUnavailable, const ConfirmFallback& confirm) {
+    if (!rawUnavailable && (image.ready || image.reason.empty())) return true;
+    const auto reason = rawUnavailable ? "The recorder or medium cannot use raw P-W." : image.reason;
+    std::string message = reason + "\n\nSAO lets the drive generate subchannels. "
+        "Captured P-W, including CD+G, cannot be preserved.";
+    if (image.mode == BurnMode::Archival)
+        message += "\nThis will not be an archival copy. Archival verification cannot pass.";
+    if (image.playbackPlanned) message += "\nOptiScan will use the playback pregaps.";
+    else message += "\nOptiScan will use the CUE track layout.";
+    message += "\n\nContinue with SAO instead?";
+    return confirm && confirm(message);
+}
+
 std::string Image::Changes() const {
     std::ostringstream text;
     for (const auto& t : tracks) {
@@ -522,6 +535,18 @@ bool SameTOC(const Image& image, const BYTE* data, size_t length, bool rawWritte
     return true;
 }
 
+// A validated catalog or ISRC packet has no position. Only bridge the last
+// countdown frame when both earlier clocks agree with the exact gap edge.
+static bool CountdownAcrossMetadata(int number, DWORD edge, DWORD start, const Lookup& read) {
+    if (start < edge || start - edge < 3) return false;
+    const auto zero = read(edge), a = read(start - 3), b = read(start - 2);
+    const auto pause = [number](const auto& p) {
+        return p && p->IsPosition() && p->track == number && !p->index;
+    };
+    return pause(zero) && pause(a) && pause(b) && (a->relative == 3 || a->relative == 2) &&
+        b->relative == a->relative - 1 && zero->relative == int(start - edge) - (3 - a->relative);
+}
+
 Outcome Compare(const Track& t, const Lookup& read, int previousTrack) {
     if (previousTrack < 0) previousTrack = t.number - 1;
     if (!t.knownStart) return {Match::Unknown, Match::Unknown};
@@ -535,19 +560,8 @@ Outcome Compare(const Track& t, const Lookup& read, int previousTrack) {
     if (!t.exactEdge) return {Match::Unknown, index};
     const auto zero = t.edge < t.index01 ? read(t.edge) : one;
     const auto before = t.edge ? read(t.edge - 1) : std::nullopt;
-    bool endConfirmed = last && last->IsPosition();
-    if (last && last->evidence == QEvidence::MatchingMetadata) {
-        // A matching catalog/ISRC frame can replace the last countdown position.
-        // Check the two preceding clocks and the elapsed clock across the gap.
-        if (t.index01 >= t.edge + 3 && index == Match::Same) {
-            const auto a = read(t.index01 - 3), b = read(t.index01 - 2);
-            endConfirmed = a && b && a->IsPosition() && b->IsPosition() &&
-                a->track == t.number && b->track == t.number &&
-                !a->index && !b->index && (a->relative == 3 || a->relative == 2) &&
-                b->relative == a->relative - 1 && zero && zero->IsPosition() &&
-                zero->relative == int(t.index01 - t.edge) - (3 - a->relative);
-        }
-    }
+    const bool endConfirmed = last && (last->IsPosition() || (last->IsMetadata() &&
+        index == Match::Same && CountdownAcrossMetadata(t.number, t.edge, t.index01, read)));
     if ((before && before->IsPosition() && (before->track == t.number ||
             (previousTrack > 0 && (before->track != previousTrack || before->index < 1)))) ||
         (zero && zero->IsPosition() && (zero->track != t.number || zero->index != int(t.edge == t.index01))) ||
@@ -566,7 +580,7 @@ Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
     int clocks = 0;
     for (DWORD at = t.toc; at < end && at - t.toc <= 2; ++at) {
         const auto p = read(at);
-        if (!p || p->evidence == QEvidence::MatchingMetadata) {
+        if (!p || p->IsMetadata()) {
             if (at == t.toc) missing = true;
             continue;
         }
@@ -587,6 +601,8 @@ Match CheckTiming(const Track& t, DWORD end, const Lookup& read) {
         std::optional<int> convention;
         for (DWORD at : {t.cueEdge, t.toc - 1}) {
             const auto p = read(at);
+            if (at == t.toc - 1 && p && p->IsMetadata() &&
+                CountdownAcrossMetadata(t.number, t.cueEdge, t.toc, read)) continue;
             if (!p || !p->IsPosition()) { missing = true; continue; }
             const int delta = int(t.toc - at) - p->relative;
             if (p->track != t.number || p->index != 0 || (delta != 0 && delta != 1) ||

@@ -22,10 +22,12 @@ std::filesystem::path SaveBurnLog(const std::filesystem::path& root, const std::
 
 struct TrackReadback {
     Match gap, index, timing, captured;
+    bool bracketed = false; // metadata hides the exact end of the preceding track
     bool operator==(const TrackReadback&) const = default;
     // Previously observed differences remain definitive after a partial reread.
     void Update(const TrackReadback& next);
 };
+std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks);
 Recording IncompleteReadback(BurnMode mode, Match toc, const std::vector<TrackReadback>& checks,
     Match audio);
 TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup& read);
@@ -39,7 +41,8 @@ public:
         DWORD, DWORD, Mode, ScsiDrive::PregapReadStats&, bool)>;
     using Reread = std::function<bool(unsigned, DWORD, DWORD, BYTE*)>;
 
-    explicit ReadbackRetries(std::ostream& details) : log(details) {}
+    explicit ReadbackRetries(std::ostream& details, bool generated = false)
+        : log(details), driveGenerated(generated) {}
     std::optional<Point> Position(const Image& image, DWORD at, const Query& query);
     using Samples = std::map<DWORD, std::optional<Point>>;
     bool CanRecheck() const { return !unresolved.empty() && qCommands < MaxQCommands; }
@@ -49,6 +52,7 @@ public:
     unsigned audioBlocks = 0, qRecovered = 0;
 private:
     std::ostream& log;
+    const bool driveGenerated;
     static constexpr unsigned MaxQCommands = 48;
     unsigned qCommands = 0;
     // Keep a lone vote across the audio pass, even if it opposes the plan.

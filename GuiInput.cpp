@@ -551,12 +551,12 @@ namespace GuiInput {
         }));
     }
 
-    bool PromptYesNo(const char* title, const char* message) {
+    bool PromptYesNo(const char* title, const char* message, bool defaultNo) {
         std::wstring wTitle = ToWide(title ? title : "Confirm");
         std::wstring wMsg = ToWide(message ? message : "");
         int r = RunOnOwnerThread([&]() {
             return MessageBoxW(ModalOwnerWindow(), wMsg.c_str(), wTitle.c_str(),
-                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
+                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | (defaultNo ? MB_DEFBUTTON2 : MB_DEFBUTTON1));
         });
         return r == IDYES;
     }

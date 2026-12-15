@@ -21,6 +21,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "CopyQRecovery.h"
 #include "RecoveryCheckpoint.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
@@ -393,7 +394,7 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 // ── Whole-disc recovery rip ─────────────────────────────────────────────────
 bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& config,
 	RecoveryRipResult& result, std::function<void(int, int)> progress,
-	const std::wstring& checkpointBasePath) {
+	const std::wstring& checkpointBasePath, RecoveryCheckpoint* retainedCheckpoint) {
 
 	// Lock the tray for the duration of the recovery rip (auto-unlocked on return).
 	DriveDoorLockGuard doorLock(m_drive);
@@ -437,7 +438,9 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	disc.errorCount = 0;
 	disc.badSectors.clear();
 
-	RecoveryCheckpoint checkpoint;
+    // The workflow keeps the same checkpoint open through Q recovery.
+    RecoveryCheckpoint localCheckpoint;
+    auto& checkpoint = retainedCheckpoint ? *retainedCheckpoint : localCheckpoint;
 	int coordinateOffsetSamples = 0;
 	if (!checkpointBasePath.empty()) {
 		uint64_t contentFingerprint = 0;
@@ -675,11 +678,11 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 			: "Perfect - every sector read clean on the first pass";
 		result.durationSeconds = std::chrono::duration<double>(
 			std::chrono::steady_clock::now() - overallStart).count();
-		std::cout << "\n  All " << result.totalSectors << " sectors are complete";
+		std::cout << "\n  Read " << result.totalSectors << " sectors";
 		if (result.recovered > 0)
 			std::cout << " (" << result.recovered << " recovered from checkpoint)";
 		else
-			std::cout << " — no recovery needed";
+			std::cout << " — no main-channel recovery needed";
 		std::cout << "\n";
 		return true;
 	}
@@ -731,7 +734,10 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 				sr.passesUsed = retry + 1;
 			}
 			if (got) {
-				std::memcpy(audio, dataBuf.data(), dataBuf.size());
+                std::memcpy(audio, dataBuf.data(), AUDIO_SECTOR_SIZE);
+                if (disc.includeSubchannel)
+                    CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE,
+                        dataBuf.data() + AUDIO_SECTOR_SIZE);
 				sr.status = RecoverySectorStatus::Partial;   // captured, not consensus-verified
 				if (disc.includeSubchannel) subchannelValid = true;
 			}
@@ -742,11 +748,13 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 
 		if (pr.isAudio && disc.includeSubchannel && !subchannelValid) {
 			std::array<BYTE, AUDIO_SECTOR_SIZE> ignoredAudio{};
+            std::array<BYTE, SUBCHANNEL_SIZE> fresh{};
 			for (int retry = 0; retry < 3 && !subchannelValid; ++retry) {
 				if (config.cacheDefeat && retry > 0)
 					DefeatDriveCache(pr.lba, disc.leadOutLBA);
-				subchannelValid = m_drive.ReadSector(pr.lba, ignoredAudio.data(),
-					audio + AUDIO_SECTOR_SIZE);
+                subchannelValid = m_drive.ReadSector(pr.lba, ignoredAudio.data(), fresh.data());
+                if (subchannelValid)
+                    CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE, fresh.data());
 			}
 			if (!subchannelValid) {
 				result.subchannelFailures++;
@@ -837,7 +845,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 
 // ── Recovery report ─────────────────────────────────────────────────────────
 bool OpticalDrive::SaveRecoveryReport(const RecoveryRipResult& result,
-	const std::wstring& filename) {
+	const std::wstring& filename, const CopyQRecovery::Report* q) {
 	std::ofstream out(std::filesystem::path(filename), std::ios::out | std::ios::trunc);
 	if (!out) return false;
 
@@ -845,6 +853,7 @@ bool OpticalDrive::SaveRecoveryReport(const RecoveryRipResult& result,
 	out << "# Drive-Independent Recovery Rip Report\n";
 	out << "# ==============================\n";
 	out << "#\n";
+	if (q) q->Write(out);
 	out << "# Assessment:        " << result.assessment << "\n";
 	out << "# Resumed checkpoint:" << (result.resumedFromCheckpoint ? " YES" : " NO") << "\n";
 	if (result.resumedFromCheckpoint) {

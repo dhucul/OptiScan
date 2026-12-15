@@ -56,6 +56,10 @@ private:
 Q Extract(const PW& raw);
 void Overlay(PW& raw, const Q& q);
 bool Valid(const Q& q);
+// A nonempty reason means the source failed validation. Recorder capability
+// can independently force fallback after a successful source check.
+using ConfirmFallback = std::function<bool(const std::string&)>;
+bool AllowSAO(const Image& image, bool rawUnavailable, const ConfirmFallback& confirm);
 enum class Result { Unavailable, Written, Failed };
 // A disconnected recorder prevents verification or fallback, but it cannot
 // change a completed WriteMedia + ReleaseMedia into a failed submission.
@@ -81,12 +85,17 @@ enum class Match { Same, Different, Unknown };
 // An empty lookup means no usable observation. Preserve contrary evidence
 // even at addresses where a missing position would otherwise be tolerable.
 // One CRC-checked retry is evidence, but cannot establish a position alone.
-enum class QEvidence { Position, UnconfirmedPosition, MatchingMetadata, MetadataMismatch, Conflict };
+enum class QEvidence { Position, UnconfirmedPosition, MatchingMetadata, GeneratedMetadata, MetadataMismatch, Conflict };
 struct Point {
     int track, index, relative;
     QEvidence evidence = QEvidence::Position;
     BYTE control = 0;
-    static Point Marker(QEvidence kind) { return {0, 0, -1, kind}; }
+    // Metadata votes must agree on every packet byte, including control and CRC.
+    Q packet{};
+    static Point Marker(QEvidence kind, const Q& packet = {}) { return {0, 0, -1, kind, 0, packet}; }
+    bool IsMetadata() const {
+        return evidence == QEvidence::MatchingMetadata || evidence == QEvidence::GeneratedMetadata;
+    }
     bool IsPosition() const { return evidence == QEvidence::Position; }
     bool operator==(const Point&) const = default;
 };

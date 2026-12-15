@@ -3,6 +3,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "Preservation.h"
+#include "CopyQRecovery.h"
 #include "AccurateRip.h"
 #include "Constants.h"
 #include <windows.h>
@@ -646,7 +647,7 @@ bool WritePreservationManifest(const DiscInfo& disc,
 	}
 	out << "  ],\n";
 
-	auto writeTrackNumbers = [&](const std::vector<int>& numbers) {
+	auto writeNumbers = [&](const auto& numbers) {
 		out << '[';
 		for (size_t i = 0; i < numbers.size(); ++i) {
 			if (i) out << ", ";
@@ -654,17 +655,26 @@ bool WritePreservationManifest(const DiscInfo& disc,
 		}
 		out << ']';
 	};
+    if (const auto* q = context.qRecovery; q && q->checked) {
+        out << "  \"q_crc\": {\"checked\": " << q->checked
+            << ", \"invalid\": " << q->recovered.size() + q->unresolved.size()
+            << ", \"rereads\": " << q->reads << ", \"recovered_lbas\": ";
+        writeNumbers(q->recovered);
+        out << ", \"unresolved_lbas\": ";
+        writeNumbers(q->unresolved);
+        out << "},\n";
+    }
 	// Keep scan warnings separate from AccurateRip and extraction results.
 	if (disc.subchannelWarnings) {
 		const auto& warnings = *disc.subchannelWarnings;
 		out << "  \"subchannel_warnings\": {\"advanced_recovery_tracks\": ";
-		writeTrackNumbers(warnings.advancedRecovery);
+		writeNumbers(warnings.advancedRecovery);
 		out << ", \"crc_repair_tracks\": ";
-		writeTrackNumbers(warnings.crcRepair);
+		writeNumbers(warnings.crcRepair);
 		out << ", \"toc_q_mismatch_tracks\": ";
-		writeTrackNumbers(warnings.tocQMismatch);
+		writeNumbers(warnings.tocQMismatch);
 		out << ", \"conflicting_pregap_tracks\": ";
-		writeTrackNumbers(warnings.conflictingPregaps);
+		writeNumbers(warnings.conflictingPregaps);
 		out << "},\n";
 	}
 	else out << "  \"subchannel_warnings\": null,\n";
@@ -696,7 +706,7 @@ bool WritePreservationManifest(const DiscInfo& disc,
 			<< "\", \"method\": \"" << JsonEscape(context.verificationMethod)
 			<< "\", \"note\": \"" << JsonEscape(context.verificationNote)
 			<< "\", \"affected_tracks\": ";
-		writeTrackNumbers(context.verificationAffectedTracks);
+		writeNumbers(context.verificationAffectedTracks);
 		out << "},\n";
 	}
 	else out << "  \"verification\": null,\n";

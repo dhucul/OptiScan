@@ -105,10 +105,44 @@ TrackReadback CheckTrackQ(const Image& image, size_t i, Match toc, const Lookup&
     const auto timing = toc == Match::Same ? CheckTiming(target, end, read) : Match::Unknown;
     const auto captured = image.mode == BurnMode::Archival
         ? CheckCapturedTiming(image, track, read) : Match::Unknown;
-    return {outcome.gap, outcome.index, timing, captured};
+    TrackReadback result{outcome.gap, outcome.index, timing, captured};
+    // Firmware may put a catalog/ISRC at the last LBA of the previous
+    // program. Check both sides, but never claim a directly observed edge.
+    if (i && target.edge >= 3 && target.exactEdge && outcome.gap == Match::Unknown &&
+        outcome.index == Match::Same && timing == Match::Same && target.index01 == target.toc &&
+        target.edge == target.cueEdge) {
+        const auto slot = read(target.edge - 1);
+        const auto& prev = image.tracks[i-1];
+        if (slot && slot->evidence == QEvidence::GeneratedMetadata && target.edge - 3 >= prev.toc) {
+            const auto a = read(target.edge - 3), b = read(target.edge - 2);
+            result.bracketed = a && b && a->IsPosition() && b->IsPosition() &&
+                a->track == prev.number && b->track == prev.number && a->index >= 1 &&
+                b->index == a->index && a->relative == int(target.edge - 3 - prev.toc) &&
+                b->relative == a->relative + 1;
+        }
+    }
+    return result;
+}
+
+std::string UnconfirmedPregaps(const Image& image, const std::vector<TrackReadback>& checks) {
+    std::ostringstream message;
+    for (size_t i = 0; i < checks.size() && i < image.tracks.size(); ++i) {
+        if (checks[i].gap != Match::Unknown) continue;
+        const auto& track = image.tracks[i];
+        const auto target = image.Expected(track);
+        if (message.tellp() > 0) message << ", ";
+        message << "T" << track.number << " (CUE " << track.toc - track.cueEdge;
+        if (target.knownStart && target.exactEdge && target.index01 - target.edge != track.toc - track.cueEdge)
+            message << ", expected " << target.index01 - target.edge;
+        message << " frames";
+        if (checks[i].bracketed) message << ", adjacent clocks agree";
+        message << ")";
+    }
+    return message.str();
 }
 
 void TrackReadback::Update(const TrackReadback& next) {
+    bracketed = next.bracketed;
     if (gap != Match::Different) gap = next.gap;
     if (index != Match::Different) index = next.index;
     if (timing != Match::Different) timing = next.timing;
@@ -168,19 +202,21 @@ std::optional<Point> ReadbackRetries::Probe(const Image& image, DWORD at, const 
             std::optional<Point> found;
             const auto positions = query(first, count, mode, stats, retry);
             const auto& q = stats.trace.bytes;
-            if (mode == Mode::RawPW && (image.ready || image.partial) &&
-                at < image.sub.size() && stats.trace.present &&
+            if (mode == Mode::RawPW && stats.trace.present &&
                 ((q[0] & 15) == 2 || (q[0] & 15) == 3) && Valid(q) &&
                 q[9] == BinToBcd(BYTE(at % 75))) {
-                const auto expected = Extract(image.sub[at]);
-                if (q == expected) {
-                    found = Point::Marker(QEvidence::MatchingMetadata);
-                } else if (image.mode == BurnMode::Archival && image.ready) {
+                const bool hasSource = (image.ready || image.partial) && at < image.sub.size();
+                const auto expected = hasSource ? Extract(image.sub[at]) : Q{};
+                if (hasSource && q == expected) {
+                    found = Point::Marker(QEvidence::MatchingMetadata, q);
+                } else if (hasSource && image.mode == BurnMode::Archival && image.ready) {
                     // Neither a displaced position in this command nor a later
                     // matching packet can erase a difference in the raw slot.
                     log << "Q LBA " << at << " metadata mismatch | expected " << PacketLabel(expected)
                         << " | observed " << PacketLabel(q) << (retry ? " on retry\n" : "\n");
-                    return Point::Marker(QEvidence::MetadataMismatch);
+                    return Point::Marker(QEvidence::MetadataMismatch, q);
+                } else if (driveGenerated && PregapCrc::DecodeQMetadata(q)) {
+                    found = Point::Marker(QEvidence::GeneratedMetadata, q);
                 }
             }
             for (const auto& p : positions) {
@@ -234,7 +270,7 @@ std::optional<Point> ReadbackRetries::Probe(const Image& image, DWORD at, const 
         vote = next;
         log << "Q LBA " << at << " first vote ";
         if (vote->IsPosition()) log << vote->track << ' ' << vote->index << ' ' << vote->relative;
-        else log << "matching metadata";
+        else log << (vote->evidence == QEvidence::GeneratedMetadata ? "drive metadata" : "matching metadata");
         log << '\n';
     }
     if (!afterAudio) unresolved[at] = vote;

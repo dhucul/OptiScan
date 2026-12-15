@@ -3,6 +3,7 @@
 #include "../ImageSource.h"
 #include "../BurnSource.h"
 #include "../BurnFidelity.h"
+#include "../CopyQRecovery.h"
 #include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
@@ -22,6 +23,7 @@
 int RunCueSheetImportTests();
 int RunAuditRegressionTests();
 int RunBurnFidelityTests();
+int RunCopyQRecoveryTests(const std::wstring& checkpointPath);
 int RunWriteRetryTests();
 int RunScanQualityTests();
 int RunDiscRotTests();
@@ -793,6 +795,12 @@ int main() {
 			readText(standard).find(header) != std::string::npos &&
 			readText(standard).find("LBA,Track,ReadTimeMs\n75,2,1.00") != std::string::npos,
 			"Standard log keeps pregap details in comments and sector rows intact");
+        scanned.readLog.clear();
+        const CopyQRecovery::Report crcReport{100, 6, {11}, {27}};
+        Check(reader.SaveReadLog(scanned, standard.wstring(), &crcReport) &&
+            readText(standard).find("# Q CRC recovered LBA 11") != std::string::npos &&
+            readText(standard).find("# Q CRC unresolved LBA 27") != std::string::npos,
+            "Burst copies log both Q outcomes even without sector timing rows");
 		SecureRipResult result{};
 		result.log.phaseStats.emplace_back();
 		Check(reader.SaveSecureRipLog(result, secure.wstring(), scanned.pregapDiagnostics) &&
@@ -923,6 +931,40 @@ int main() {
 				raw + L".bin", raw + L".cue", raw + L".sub"},
 			"Raw SUB capture preserves one CUE and three manifest artifacts");
 
+
+        {
+            // Round trip a copy with real raw symbols through the image writer.
+            auto repaired = image;
+            auto position = [](DWORD at) {
+                BurnFidelity::Q q{};
+                BuildPositionQ(q.data(),0,BYTE(at/10+1),1,0,0,BYTE(at%10),0,2,BYTE(at));
+                return q;
+            };
+            std::vector<BYTE> expectedSub, expectedBin;
+            for (DWORD at=0; at<30; ++at) {
+                auto& sector = repaired.rawSectors[at];
+                BurnFidelity::PW pw{};
+                pw.fill(0xad);
+                BurnFidelity::Overlay(pw,position(at));
+                expectedSub.insert(expectedSub.end(),pw.begin(),pw.end());
+                expectedBin.insert(expectedBin.end(),sector.begin(),sector.begin()+AUDIO_SECTOR_SIZE);
+                if (at==12) pw[37] ^= 0x40;
+                std::copy(pw.begin(),pw.end(),sector.begin()+AUDIO_SECTOR_SIZE);
+            }
+            CopyQRecovery::Report report;
+            const auto status = CopyQRecovery::Check(repaired,report,
+                [&](const CopyQRecovery::Target& t, unsigned) { return position(t.lba); },
+                [] { return false; });
+            const auto output = (temp / L"crc-recovered").wstring();
+            auto bytes = [](const std::wstring& file) {
+                std::ifstream in(std::filesystem::path(file), std::ios::binary);
+                return std::vector<BYTE>(std::istreambuf_iterator<char>(in), {});
+            };
+            Check(status == CopyQRecovery::Status::Complete && report.reads==2 &&
+                report.recovered==std::vector<DWORD>{12} && reader.SaveToFile(repaired,output) &&
+                bytes(output+L".bin")==expectedBin && bytes(output+L".sub")==expectedSub,
+                "Saved SUB contains the confirmed repair with every original main-channel and P/R-W byte intact");
+        }
 
 		// An output name can be reused for a new capture. Only the matching
 		// CUE and preservation hashes may authorize the optional subcode.
@@ -1206,6 +1248,14 @@ int main() {
 		std::ifstream input(path);
 		return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 	};
+    const CopyQRecovery::Report crcReport{100, 6, {11}, {27}};
+    manifest.qRecovery = &crcReport;
+    const auto crcManifest = warningManifest(L"crc.json");
+    Check(crcManifest.find("\"q_crc\": {\"checked\": 100, \"invalid\": 2, \"rereads\": 6") != std::string::npos &&
+        crcManifest.find("\"recovered_lbas\": [11], \"unresolved_lbas\": [27]") != std::string::npos &&
+        crcManifest.find("\"status\": \"VERIFIED WITH CAUTION\"") != std::string::npos,
+        "Q results are recorded separately from audio verification");
+    manifest.qRecovery = nullptr;
 	disc.subchannelWarnings.emplace();
 	const auto clean = warningManifest(L"clean.json");
 	Check(clean.find(R"("subchannel_warnings": {"advanced_recovery_tracks": [], "crc_repair_tracks": [], "toc_q_mismatch_tracks": [], "conflicting_pregap_tracks": []})") != std::string::npos,
@@ -1231,6 +1281,7 @@ int main() {
 	failures += RunCueSheetImportTests();
     failures += RunAuditRegressionTests();
     failures += RunBurnFidelityTests();
+    failures += RunCopyQRecoveryTests((temp / L"q-resume").wstring());
     failures += RunWriteRetryTests();
     failures += RunScanQualityTests();
     failures += RunDiscRotTests();

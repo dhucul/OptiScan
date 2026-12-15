@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "CopyQRecovery.h"
 #include "ScanMeasurementReporting.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
@@ -505,8 +506,9 @@ static void WritePregapDetails(std::ostream& out, const std::string& details) {
 	out << "#\n";
 }
 
-bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filename) {
-	if (disc.readLog.empty()) {
+bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filename,
+    const CopyQRecovery::Report* q) {
+	if (disc.readLog.empty() && (!q || !q->checked)) {
 		return false;
 	}
 
@@ -517,6 +519,7 @@ bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filenam
 
 	log << "# Sector Read Log\n";
 	WritePregapDetails(log, disc.pregapDiagnostics);
+    if (q) q->Write(log);
 	log << "# Format: LBA,Track,ReadTime(ms)\n";
 	log << "LBA,Track,ReadTimeMs\n";
 

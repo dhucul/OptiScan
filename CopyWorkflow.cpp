@@ -9,8 +9,10 @@
 #include "MenuHelpers.h"
 #include "PioneerVendor.h"
 #include "Preservation.h"
+#include "CopyQRecovery.h"
 #include "ImageSource.h"
 #include "BurnSource.h"
+#include "WriteDiscInternal.h"
 #include "WorkflowChecks.h"
 #include "WriteFeatureGuard.h"
 #include <windows.h>
@@ -389,6 +391,9 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	prog.SetLabel("Reading");
 	prog.Start();
 
+    // Keep the same medium loaded through extraction and the Q rereads.
+    std::optional<DriveDoorLockGuard> captureLock;
+    if (disc.includeSubchannel) captureLock.emplace(copier.GetDriveRef());
 	bool readSuccess = false;
 	SecureRipResult secureResult;
 
@@ -544,6 +549,10 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		return false;
 	}
 
+    CopyQRecovery::Report qReport;
+    if (!CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, speed)) return false;
+    captureLock.reset();
+
 	// Ensure offset correction is applied before saving.
 	if (disc.driveOffset != 0) {
 		copier.ApplyOffsetCorrection(disc);
@@ -603,7 +612,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	std::vector<std::wstring> artifacts =
 		CollectPreservationArtifacts(path, disc);
 	std::wstring logPath = path + L".log";
-	if (copier.SaveReadLog(disc, logPath)) {
+	if (copier.SaveReadLog(disc, logPath, &qReport)) {
 		Console::Success("Log saved to: ");
 		std::wcout << logPath << L"\n";
 		artifacts.push_back(logPath);
@@ -628,6 +637,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	PreservationManifestContext manifest;
+    manifest.qRecovery = &qReport;
 	manifest.workflow = "Full-disc copy";
 	manifest.artifacts = artifacts;
 	manifest.drive = haveDriveCaps ? &driveCaps : nullptr;
@@ -684,11 +694,15 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			"Files written to: ");
 	}
 	else {
-		Console::Success("\nCOPY RESULT: VERIFIED by AccurateRip. Files written to: ");
+        if (qReport.unresolved.empty())
+            Console::Success("\nCOPY RESULT: VERIFIED by AccurateRip. Files written to: ");
+        else
+            Console::Warning("\nCOPY RESULT: Audio verified by AccurateRip. Q CRC errors remain. Files written to: ");
 	}
 	std::wcout << outputDir << L"\n";
 	Console::Info("Output basename: ");
 	std::wcout << path << L"\n";
+    qReport.PrintSummary(std::cout);
 	// Reaching this point means extraction, artifact write-back verification,
 	// and manifest creation all succeeded. The independent AccurateRip verdict
 	// is returned separately so an unverified saved copy is not misreported as
@@ -725,8 +739,9 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
     std::wcout << L"Source image: " << binFile << L"\n";
 
     BurnMode mode = BurnMode::Playback;
-    if (!subFile.empty() && std::all_of(validatedTracks.begin(), validatedTracks.end(),
-            [](const auto& t) { return t.isAudio; })) {
+    const bool audioOnly = std::all_of(validatedTracks.begin(), validatedTracks.end(),
+        [](const auto& t) { return t.isAudio; });
+    if (!subFile.empty() && audioOnly) {
         bool ok = false;
         const int choice = GetMenuChoice("Audio CD write mode",
             "1. Playback compatibility (recommended)\n"
@@ -737,6 +752,14 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
             1, 2, 1, &ok);
         if (!ok) return;
         if (choice == 2) mode = BurnMode::Archival;
+    }
+
+    // Give the user a chance to stop before requesting or erasing any media.
+    WriteDiscInternal::SourceReview review;
+    if (audioOnly && !WorkflowChecks::SimulationRequested() &&
+        !review.Check(binFile, cueFile, subFile, mode, validatedSectors, validatedTracks)) {
+        if (outStatus) *outStatus = 2;
+        return;
     }
 
 	// ── Burner drive selection ──────────────────────────────────────
@@ -958,5 +981,5 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	ReportRecording(copier.WriteDisc(binFile, cueFile, subFile, speed, useCal,
-		wasBlanked, mode, plxTestWrite), outStatus);
+		wasBlanked, mode, plxTestWrite, &review), outStatus);
 }

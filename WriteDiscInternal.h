@@ -1,12 +1,24 @@
 #pragma once
 #include "OpticalDrive.h"
 #include "BurnFidelity.h"
+#include "BurnSource.h"
 #include <memory>
 #include <string>
 #include <vector>
 #include <windows.h>
 
 namespace WriteDiscInternal {
+    // Keep the reviewed source locked through drive selection, blanking and write.
+    class SourceReview {
+        BurnSource source;
+        std::wstring bin, cue, sub;
+        std::shared_ptr<BurnFidelity::Image> checked;
+    public:
+        std::shared_ptr<BurnFidelity::Image> Check(const std::wstring& binFile,
+            const std::wstring& cueFile, const std::wstring& subFile, BurnMode mode,
+            DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks);
+    };
+
     BurnFidelity::Result TryRawPW(ScsiDrive& drive, const std::wstring& bin,
         const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate);
     enum class WriteMethod { RawPW, SAO, ImapiFallback };

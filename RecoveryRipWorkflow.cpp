@@ -5,6 +5,7 @@
 #include "Progress.h"
 #include "MenuHelpers.h"
 #include "Preservation.h"
+#include "CopyQRecovery.h"
 #include "RecoveryCheckpoint.h"
 #include <windows.h>
 #include <iostream>
@@ -135,14 +136,27 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	prog.SetLabel("Recover");
 	prog.Start();
 
+    std::optional<DriveDoorLockGuard> captureLock;
+    if (disc.includeSubchannel) captureLock.emplace(copier.GetDriveRef());
+    RecoveryCheckpoint checkpoint;
 	RecoveryRipResult result;
 	bool ok = copier.ReadDiscRecovery(disc, config, result,
-		MakeProgressCallback(&prog), path);
+		MakeProgressCallback(&prog), path, &checkpoint);
 	prog.Finish(ok);
 	if (!ok) {
 		Console::Warning("Recovery stopped. Resume sidecars were kept beside the planned output.\n");
 		return false;
 	}
+
+    CopyQRecovery::Report qReport;
+    if (!CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, config.maxSpeed, &checkpoint)) {
+        Console::Warning("Q verification stopped. Recovery sidecars retained.\n");
+        return false;
+    }
+    checkpoint.Close();
+    captureLock.reset();
+    if (!qReport.unresolved.empty())
+        result.assessment += ". Unresolved Q CRC errors remain in the SUB.";
 
 	if (disc.driveOffset != 0)
 		copier.ApplyOffsetCorrection(disc);
@@ -165,7 +179,7 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	std::wstring reportPath = path + L"_recovery.txt";
-	if (copier.SaveRecoveryReport(result, reportPath)) {
+	if (copier.SaveRecoveryReport(result, reportPath, &qReport)) {
 		Console::Success("Recovery report saved to: ");
 		std::wcout << reportPath << L"\n";
 	}
@@ -187,6 +201,7 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	PreservationManifestContext manifest;
+    manifest.qRecovery = &qReport;
 	manifest.workflow = "Recovery rip";
 	manifest.artifacts = artifacts;
 	manifest.drive = haveDriveCaps ? &driveCaps : nullptr;
@@ -209,7 +224,7 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const bool recoveryComplete =
 		result.partial == 0 &&
 		result.unrecovered == 0 &&
-		result.subchannelFailures == 0;
+		result.subchannelFailures == 0 && qReport.unresolved.empty();
 	if (recoveryComplete) {
 		if (!RemoveRecoveryCheckpointFiles(path))
 			Console::Warning("Output is complete, but recovery sidecars could not be removed.\n");
@@ -244,7 +259,9 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 	copier.Eject();
 
-	Console::Success("\nRecovery rip complete. Files written to: ");
+	if (recoveryComplete) Console::Success("\nRecovery rip complete. Files written to: ");
+    else Console::Warning("\nPartial recovery. Files written to: ");
 	std::wcout << outputDir << L"\n";
+    qReport.PrintSummary(std::cout);
 	return true;
 }

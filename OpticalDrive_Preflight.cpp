@@ -1,5 +1,7 @@
 ﻿#define NOMINMAX
 #include "OpticalDrive.h"
+#include "CopyQRecovery.h"
+#include "BurnFidelity.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
@@ -9,7 +11,66 @@
 #include <fstream>
 #include <iomanip>
 #include <unordered_set>
-// ... other includes as needed
+
+bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
+    RecoveryCheckpoint* checkpoint) {
+    const auto stopped = [] { return g_interrupt.IsInterrupted(); };
+    if (!disc.includeSubchannel) {
+        report = {};
+        return !stopped();
+    }
+    Console::Info("Checking Q-channel CRCs in the captured subchannels...\n");
+    const WORD initial = drive.GetCurrentSpeed();
+    std::optional<ScopedDriveSpeed> restore;
+    int lastPass = -1;
+    auto read = [&](const Target& t, unsigned pass) -> std::optional<PregapCrc::Packet> {
+        if (int(pass) != lastPass) {
+            if (!restore) restore.emplace(drive);
+            lastPass = int(pass);
+            const int speed = RetrySpeed(initial, pass, maxSpeed);
+            std::cout << "Q CRC recovery pass " << pass + 1 << ", requesting " << speed << "x\n";
+            drive.SetSpeed(speed);
+        }
+        if (stopped()) return {};
+        if (report.reads && report.reads % 256 == 0)
+            std::cout << "Q CRC | " << report.reads << " rereads | " << report.recovered.size()
+                << " recovered | checking LBA " << t.lba << '\n';
+        // Change command boundaries across passes. Inspect the requested slot
+        // even when the packet is catalog/ISRC rather than a position.
+        if (t.audio && (pass == 1 || pass == 2)) {
+            const DWORD radius = pass == 1 ? 1 : 3;
+            const DWORD first = t.lba - std::min(radius, t.lba - t.first);
+            const DWORD last = t.lba + std::min(radius, t.last - t.lba);
+            ScsiDrive::PregapReadStats stats;
+            stats.trace.requested = t.lba;
+            drive.ReadPregapQBlock(first, last - first + 1, ScsiDrive::PregapRead::RawPW, stats);
+            if (!stats.trace.present) return {};
+            return stats.trace.bytes;
+        }
+        std::array<BYTE, AUDIO_SECTOR_SIZE> discard{};
+        BurnFidelity::PW pw{};
+        const bool ok = t.audio ? drive.ReadSector(t.lba, discard.data(), pw.data())
+            : drive.ReadDataSectorWithSubchannel(t.lba, discard.data(), pw.data());
+        if (!ok) return {};
+        return BurnFidelity::Extract(pw);
+    };
+    const auto status = Check(disc, report, read, stopped, checkpoint);
+    if (status == Status::CheckpointError) {
+        Console::Error("Could not save a confirmed Q repair to the recovery checkpoint.\n");
+        return false;
+    }
+    if (status == Status::InvalidLayout) {
+        Console::Error("Cannot map the captured subchannels to the selected disc sectors.\n");
+        return false;
+    }
+    if (status == Status::Cancelled || stopped()) return false;
+    if (!report.unresolved.empty()) {
+        Console::Warning("Q CRC errors remain in ");
+        std::cout << report.unresolved.size()
+            << " sectors. Keeping the original Q bytes. Raw P-W preservation is uncertain.\n";
+    }
+    return true;
+}
 
 bool OpticalDrive::ValidateDiscStructure(const DiscInfo& disc, std::vector<std::string>& issues) {
 	issues.clear();

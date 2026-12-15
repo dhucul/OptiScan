@@ -40,6 +40,7 @@
     <ClInclude Include="CueSheetImport.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="WriteFromCueWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="CopyWorkflow.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="CopyQRecovery.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Drive.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveOffsetDatabase.h"><Filter>Header Files</Filter></ClInclude>
@@ -158,6 +159,7 @@
     <ClCompile Include="CueSheetImport.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="WriteFromCueWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CopyWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="CopyQRecovery.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="Drive.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveCharacterization.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveOffsetDatabase.cpp"><Filter>Source Files</Filter></ClCompile>

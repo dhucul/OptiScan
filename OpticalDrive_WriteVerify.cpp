@@ -138,6 +138,7 @@ public:
             else if (point->evidence == QEvidence::Conflict) output << "conflicting Q";
             else if (point->evidence == QEvidence::MetadataMismatch) output << "different metadata";
             else if (point->evidence == QEvidence::MatchingMetadata) output << "matching metadata";
+            else if (point->evidence == QEvidence::GeneratedMetadata) output << "drive-generated metadata";
             else {
                 if (point->evidence == QEvidence::UnconfirmedPosition) output << "unconfirmed vote ";
                 output << point->track << ' ' << point->index << ' ' << point->relative
@@ -167,7 +168,7 @@ struct Findings {
         if (!changed.empty()) return Match::Different;
         return unknown.empty() ? Match::Same : Match::Unknown;
     }
-    void Print(const char* difference = " changed ") const {
+    void Print(const char* difference = " changed ", bool showUnknown = true) const {
         if (Status() == Match::Same) std::cout << " match";
         auto list = [](const char* label, const std::vector<int>& tracks) {
             if (tracks.empty()) return;
@@ -176,7 +177,7 @@ struct Findings {
                 std::cout << (i ? "," : "") << tracks[i];
         };
         list(difference, changed);
-        list(" unknown ", unknown);
+        if (showUnknown) list(" unknown ", unknown);
     }
 };
 } // namespace
@@ -205,7 +206,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         else std::wcout << L"Burn log: " << path.native() << std::endl;
         return result;
     };
-    ReadbackRetries retries(log);
+    ReadbackRetries retries(log, !rawWritten);
     BoundaryReader reader(drive, image, retries);
     if (!drive.IsOpen()) {
         Console::Warning("Disc recorded. Could not reopen the recorder for verification.\n");
@@ -252,7 +253,9 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
                 if (target.exactEdge) log << " expected gap=" << target.index01 - target.edge
                     << " boundary=" << target.edge;
             }
-            log << " | Pregap " << label(result.gap) << " | Q start " << label(result.index)
+            log << " | Pregap readback " << label(result.gap);
+            if (result.bracketed) log << " (metadata at previous boundary, adjacent clocks agree)";
+            log << " | Q start " << label(result.index)
                 << " | TOC/Q timing " << label(result.timing);
             if (archival) log << " | Source Q timing/metadata " << label(result.captured);
             log << '\n';
@@ -355,22 +358,19 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     const auto reference = ar.Finish(audio);
     log << "AccurateRip " << Describe(reference) << '\n';
     std::cout << "Readback | TOC " << label(toc);
-    if (!archival && gaps.Status() == Match::Unknown && indexes.Status() == Match::Unknown &&
-        timing.Status() == Match::Unknown && gaps.unknown == indexes.unknown && gaps.unknown == timing.unknown) {
-        std::cout << " | Pregaps/Q starts/timing";
-        gaps.Print();
-    } else {
-        std::cout << " | Pregaps";
-        gaps.Print();
-        std::cout << " | Q starts";
-        indexes.Print();
-        if (archival) {
-            std::cout << " | Source Q timing/metadata";
-            capturedTiming.Print();
-        }
-        std::cout << " | TOC/Q timing";
-        timing.Print(" mismatch ");
+    std::cout << " | Pregap readback";
+    gaps.Print(" changed ", false);
+    const auto unconfirmed = UnconfirmedPregaps(image, checks);
+    if (!unconfirmed.empty()) std::cout << " unconfirmed " << unconfirmed;
+    std::cout << " | Q starts";
+    indexes.Print();
+    if (archival) {
+        std::cout << " | Source Q timing/metadata";
+        if (!image.ready) std::cout << " unavailable (no validated SUB)";
+        else capturedTiming.Print();
     }
+    std::cout << " | TOC/Q timing";
+    timing.Print(" mismatch ");
     if (retries.qRecovered) std::cout << " | Q positions recovered " << retries.qRecovered;
     if (image.partial) std::cout << " | Partial SUB evidence";
     else if (!image.ready && !image.playbackPlanned) std::cout << " | CUE reference only";
