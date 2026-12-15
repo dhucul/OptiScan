@@ -620,6 +620,7 @@ bool WritePreservationManifest(const DiscInfo& disc,
 		<< AccurateRip::CalculateCDDBID(disc) << std::dec << "\"},\n"
 		<< "  \"read_settings\": {\"drive_offset_samples\": " << disc.driveOffset
 		<< ", \"subchannel\": " << (disc.includeSubchannel ? "true" : "false")
+		<< ", \"subchannel_failures\": " << disc.missingSubchannelSectors
 		<< ", \"selected_session\": " << disc.selectedSession
 		<< ", \"pregap_mode\": " << static_cast<int>(disc.pregapMode) << "},\n";
 

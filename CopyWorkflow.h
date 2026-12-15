@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "OpticalDrive.h"
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,10 @@ enum class CopyVerificationStatus {
 	Mismatch,
 	Inconclusive
 };
+
+void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& disc,
+    const std::wstring& base, CopyVerificationStatus audio, const CopyQRecovery::Report& q,
+    const RecoveryRipResult* recovery = nullptr);
 
 bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& workDir,

@@ -584,14 +584,14 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			if (outVerificationStatus)
 				*outVerificationStatus = copyVerificationStatus;
 			if (accurateRipResult == AccurateRipVerificationResult::Mismatch) {
-				Console::Error("COPY RESULT: NOT VERIFIED - one or more AccurateRip track "
+				Console::Error("Audio integrity: one or more AccurateRip track "
 					"checksums did not match.\n");
 				Console::Info("The image will be saved for inspection. Re-rip the affected "
 					"track(s) in Safe mode or with verification/auto-retry.\n");
 			}
 			else if (accurateRipResult ==
 				AccurateRipVerificationResult::Inconclusive) {
-				Console::Warning("COPY RESULT: UNVERIFIED - AccurateRip verification was "
+				Console::Warning("Audio integrity: AccurateRip verification was "
 					"inconclusive. The image will be saved for inspection.\n");
 			}
 		}
@@ -679,30 +679,11 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 	copier.Eject();
 
-	if (accurateRipVerificationPerformed &&
-		accurateRipResult == AccurateRipVerificationResult::Mismatch) {
-		Console::Warning("\nCOPY RESULT: NOT VERIFIED - AccurateRip track mismatch(es). "
-			"Files written to: ");
-	}
-	else if (accurateRipVerificationPerformed &&
-		accurateRipResult == AccurateRipVerificationResult::Inconclusive) {
-		Console::Warning("\nCOPY RESULT: UNVERIFIED - AccurateRip was INCONCLUSIVE. "
-			"Files written to: ");
-	}
-	else if (!accurateRipVerificationPerformed) {
-		Console::Warning("\nCOPY RESULT: UNVERIFIED - AccurateRip was not performed. "
-			"Files written to: ");
-	}
-	else {
-        if (qReport.unresolved.empty())
-            Console::Success("\nCOPY RESULT: VERIFIED by AccurateRip. Files written to: ");
-        else
-            Console::Warning("\nCOPY RESULT: Audio verified by AccurateRip. Q CRC errors remain. Files written to: ");
-	}
+	Console::Info("\nCopy saved. Files written to: ");
 	std::wcout << outputDir << L"\n";
 	Console::Info("Output basename: ");
 	std::wcout << path << L"\n";
-    qReport.PrintSummary(std::cout);
+    PrintCopyResults(std::cout, copier, disc, path, copyVerificationStatus, qReport);
 	// Reaching this point means extraction, artifact write-back verification,
 	// and manifest creation all succeeded. The independent AccurateRip verdict
 	// is returned separately so an unverified saved copy is not misreported as

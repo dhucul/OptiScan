@@ -160,6 +160,7 @@
     <ClCompile Include="WriteFromCueWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CopyWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CopyQRecovery.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="CopyResults.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="Drive.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveCharacterization.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveOffsetDatabase.cpp"><Filter>Source Files</Filter></ClCompile>

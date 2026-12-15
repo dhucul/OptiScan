@@ -50,6 +50,7 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
 
 	disc.errorCount = 0;
 	disc.badSectors.clear();
+	disc.missingSubchannelSectors = 0;
 	disc.c2ErrorSectors.clear();
 	disc.totalC2Errors = 0;
 	disc.readLog.clear();
@@ -112,6 +113,7 @@ bool OpticalDrive::ReadDisc(DiscInfo& disc, int errorMode, std::function<void(in
                 std::fill(sec.begin(), sec.end(), 0);
 				disc.errorCount++;
 				disc.badSectors.push_back(lba);
+				if (disc.includeSubchannel) ++disc.missingSubchannelSectors;
 				std::cerr << "\n  Read error at LBA " << lba << " (Track " << t.trackNumber << ")";
 				if (errorMode == 1) { std::cerr << " - Aborting\n"; return false; }
 				else if (errorMode == 2) std::cerr << " - Filled with silence\n";

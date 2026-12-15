@@ -14,6 +14,7 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 	DriveDoorLockGuard doorLock(m_drive);
 	disc.errorCount = 0;
 	disc.badSectors.clear();
+	disc.missingSubchannelSectors = 0;
 	uint64_t total64 = 0;
 	for (size_t i = 0; i < disc.tracks.size(); i++) {
 		if (disc.selectedSession > 0 && disc.tracks[i].session != disc.selectedSession) continue;
@@ -118,6 +119,7 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 			if (!ok) {
 				disc.errorCount++;
 				disc.badSectors.push_back(lba);
+				if (disc.includeSubchannel) ++disc.missingSubchannelSectors;
 				// errorMode 1 = "Abort on error": stop the rip on the first
 				// unrecoverable sector (burst is single-pass, so there is no
 				// recovery to wait for). Modes 2/3 zero-fill and keep reading.

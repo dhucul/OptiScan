@@ -279,7 +279,7 @@ public:
     bool LoadWriteSource(const std::wstring& binFile, const std::wstring& cueFile,
         const std::wstring& subFile, std::vector<TrackWriteInfo>& tracks,
         DWORD& totalSectors, std::string& discTitle, std::string& discPerformer,
-        std::string& discMCN);
+        std::string& discMCN, bool printLayout = true);
     bool ValidatePreparedImage(const std::wstring& bin, const std::wstring& cue) {
         std::vector<TrackWriteInfo> tracks;
         DWORD sectors = 0;
@@ -293,7 +293,7 @@ public:
 	bool ParseCueSheet(const std::wstring& cueFile,
 		std::vector<TrackWriteInfo>& tracks,
 		std::string& discTitle, std::string& discPerformer,
-		std::string& discMCN);
+		std::string& discMCN, bool printLayout = true);
 
 	bool WriteAudioSectors(const std::wstring& binFile,
 		const std::wstring& subFile,

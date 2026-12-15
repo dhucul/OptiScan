@@ -570,6 +570,18 @@ Two separate rereads must return the same CRC-valid Q packet. Position packets m
 
 If agreement is missing, OptiScan retains the original Q bytes and warns before saving. The final copy summary shows the number of packets checked, errors found, recoveries, unresolved errors and rereads. It lists up to 12 unresolved LBAs. The read log or recovery report and the manifest’s `q_crc` section list recovered and unresolved disc LBAs. Recovery Rip saves each confirmed Q repair to the checkpoint before reporting it. It keeps the resume files when Q errors remain, so a later pass can recover other packets without losing earlier repairs. An AccurateRip match verifies audio independently of these checks. Existing SUB files require a fresh copy from the disc to obtain new readings.
 
+### Results after copying
+
+**Copy Disc** and **Recovery Rip** show three separate results after saving and verifying the files.
+
+- **Audio integrity** reports the existing AccurateRip result. Recovery Rip shows that AccurateRip was not performed. Its sector consensus is reported separately.
+- **Q-channel integrity** reports the CRC counts and any unresolved disc addresses. A fully recovered scan passes. Skipping subchannel capture is shown explicitly.
+- **Burn suitability** checks whether the audio image can reproduce the captured P-W subchannels. OptiScan uses the archival writer’s checks on the saved BIN, CUE, SUB and preservation manifest. It reports any repairs the writer would need or why raw P-W is unavailable. SAO regenerates subchannels. The assessment leaves all files unchanged. Write Disc still checks the recorder and medium before recording.
+
+If no full P-W read succeeded for a sector, recovering the audio and Q packet can still leave P and R-W missing. Keep the preservation manifest with the image. Write Disc checks the recorded failures, including those in older Recovery Rip manifests, and asks before switching to SAO. An SAO fallback cannot verify archival preservation.
+
+A clean Q scan can coexist with a burn warning if the packets have valid checksums but the timing conflicts with the image layout. An AccurateRip match can coexist with either warning.
+
 ### How to decide
 
 If you are unsure whether a disc has subchannel content worth preserving, run **option 18 — Verify Subchannel Burn Status** before ripping. This samples sectors across the disc and reports:

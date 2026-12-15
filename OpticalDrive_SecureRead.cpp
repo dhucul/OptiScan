@@ -95,6 +95,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 
 	disc.errorCount = 0;
 	disc.badSectors.clear();
+	disc.missingSubchannelSectors = 0;
 
 	bool trustC2Clean = effectiveConfig.useC2 && effectiveConfig.c2Guided;
 
@@ -503,6 +504,12 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				state.sectorSize, state.isAudio, effectiveConfig, secResult,
 				disc.leadOutLBA);
 			phase3Stats.sectorsProcessed++;
+
+			// hasValidHash means a whole sector was retained in phase 1 or 2,
+			// even if C2 prevented audio verification. Phase 3 can supply it
+			// too. Record missing P-W before audio-only rescue can change ok.
+			if (disc.includeSubchannel && !state.hasValidHash && !ok)
+				++disc.missingSubchannelSectors;
 
 			// Escalation: if whole-sector consensus could not secure an audio
 			// sector, rebuild its 2352-byte payload by aligned per-byte voting.

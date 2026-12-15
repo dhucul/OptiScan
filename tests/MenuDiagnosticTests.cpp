@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../Preservation.h"
 #include "../DiagnosticAssessment.h"
 #include "../ProtectionCheck.h"
 #include "../InterruptHandler.h"
@@ -11,9 +12,10 @@
 // Link-time drive double for the actual diagnostic .cpp files. No device is
 // opened. Keep transport failures distinct from readable zero-filled data.
 namespace {
-enum class Mode { Good, NoAudio, HalfAudio, NoRaw, EmptyRaw, HalfRaw, FormattedOnly, RawRW, BadCrc,
+enum class Mode { SecureCapture, Good, NoAudio, HalfAudio, NoRaw, EmptyRaw, HalfRaw, FormattedOnly, RawRW, BadCrc,
     BadQ, FailSeeks, PartialSeeks, PairFail, OriginFail, CancelControl, CancelQProbe };
 Mode mode = Mode::Good;
+int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 std::vector<DWORD> boundaryReads;
 void Reset(Mode next) {
@@ -44,6 +46,15 @@ bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* audio) {
 }
 bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* sub) {
     ++rawReads;
+    if (mode == Mode::SecureCapture) {
+        if (lba == 12 && ++targetReads != fullReadAttempt) return false;
+        std::memset(audio, 0x33, AUDIO_SECTOR_SIZE);
+        BYTE q[12]{};
+        BuildPositionQ(q, 0, 1, 1, 0, 0, BYTE(lba), 0, 2, BYTE(lba));
+        // A real capture with quiet P and R-W looks just like a Q-only repair.
+        for (int i = 0; i < 96; ++i) sub[i] = (q[i/8] & (0x80 >> (i%8))) ? 0x40 : 0;
+        return true;
+    }
     if (mode == Mode::NoRaw || mode == Mode::FormattedOnly || mode == Mode::CancelQProbe ||
         (mode == Mode::HalfRaw && rawReads % 2 == 0)) return false;
     std::memset(audio, 0, AUDIO_SECTOR_SIZE);
@@ -93,6 +104,42 @@ DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
     DWORD count=0;
     for (const auto& t : disc.tracks) if (t.isAudio) count += t.endLBA - ((t.trackNumber==1) ? 0 : t.pregapLBA) + 1;
     return count;
+}
+
+// Exercise the production secure sweeps and final whole-sector retry. Only
+// the drive and the PCM-only consensus engine are simulated.
+bool ScsiDrive::PreventMediumRemoval(bool) { return true; }
+bool ScsiDrive::ReadDataSector(DWORD, BYTE*) { return false; }
+bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD, BYTE*, BYTE*) { return false; }
+bool ScsiDrive::ValidateC2Accuracy(DWORD) { return false; }
+bool ScsiDrive::ReadSectorWithC2Ex(DWORD, BYTE*, BYTE*, int&, BYTE*, const C2ReadOptions&,
+    BYTE*, BYTE*, BYTE*, int*, int*) { return false; }
+ReadErrorRecoveryGuard::ReadErrorRecoveryGuard(ScsiDrive& drive, int, bool) : m_drive(drive) {}
+ReadErrorRecoveryGuard::~ReadErrorRecoveryGuard() = default;
+uint32_t OpticalDrive::HashSector(const BYTE* data, int size) {
+    return PreservationCRC32(data, size);
+}
+bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* data, const RecoveryRipConfig&,
+    DWORD, bool, RecoverySectorResult& sector, int) {
+    if (mode != Mode::SecureCapture || lba != 12)
+        throw std::runtime_error("Unexpected audio rescue");
+    std::memset(data, 0x33, AUDIO_SECTOR_SIZE);
+    sector.status = RecoverySectorStatus::Recovered;
+    sector.confirmedBytes = AUDIO_SECTOR_SIZE;
+    return true;
+}
+
+bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt) {
+    Reset(Mode::SecureCapture);
+    targetReads = 0;
+    fullReadAttempt = successfulAttempt;
+    SecureRipConfig config;
+    config.useC2 = false;
+    config.minPasses = config.maxPasses = config.requiredMatches = 2;
+    SecureRipResult result;
+    const bool ok = drive.ReadDiscSecure(disc, config, result);
+    Reset(Mode::Good);
+    return ok && result.byteRecoveredSectors == 1 && disc.badSectors.empty();
 }
 
 int RunMenuDiagnosticTests() {

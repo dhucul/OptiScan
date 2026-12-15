@@ -50,7 +50,7 @@ int RunCopyQRecoveryTests(const std::wstring& checkpointPath) {
     };
     test(summary({}).find("skipped") != std::string::npos,
         "The copy summary distinguishes omitted subchannels from a clean Q scan");
-    test(summary({30,0,{},{}}).starts_with("[OK] Q-channel CRC | 30 checked | 0 errors found") &&
+    test(summary({30,0,{},{}}).starts_with("[OK] Q-channel integrity | CRC | 30 checked | 0 errors found") &&
         summary({30,4,{6,9},{}}).find("2 errors found | 2 recovered | 0 unresolved | 4 rereads") != std::string::npos,
         "The final Q summary distinguishes clean and fully recovered copies");
     const auto partial = summary({100,10,{9},{11,27}});

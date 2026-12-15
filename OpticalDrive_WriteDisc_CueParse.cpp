@@ -2,6 +2,7 @@
 #include "OpticalDrive.h"
 #include "ConsoleColors.h"
 #include "WriteDiscInternal.h"
+#include "ImageSource.h"
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -47,6 +48,97 @@ static void TrimTrailing(std::wstring& s) {
 		s.clear();
 }
 
+// Shared by Write Disc and the read-only post-copy assessment.
+bool OpticalDrive::LoadWriteSource(const std::wstring& binFile,
+    const std::wstring& cueFile, const std::wstring& /*subFile*/,
+    std::vector<TrackWriteInfo>& tracks, DWORD& totalSectors,
+    std::string& discTitle, std::string& discPerformer, std::string& discMCN, bool printLayout) {
+    std::wstring referencedImage;
+    std::string sourceError;
+    std::error_code ec;
+    if (!ResolveCueImage(cueFile, referencedImage, sourceError) ||
+        !std::filesystem::equivalent(binFile, referencedImage, ec) || ec) {
+        Console::Error("The selected BIN does not match the CUE FILE reference.\n");
+        if (!sourceError.empty()) std::cout << sourceError << "\n";
+        return false;
+    }
+	// Validate the complete source image before checking or erasing destination
+	// media. Invalid inputs must never cause an existing CD-RW to be destroyed.
+	std::ifstream binStream(binFile, std::ios::binary);
+	if (!binStream.is_open()) {
+		Console::Error("Cannot open .bin file: ");
+		std::wcout << binFile << L"\n";
+		return false;
+	}
+	binStream.seekg(0, std::ios::end);
+	long long fileSize = binStream.tellg();
+	binStream.close();
+
+	constexpr DWORD PREGAP_SECTORS = 150;
+	constexpr DWORD MAX_PROGRAM_SECTORS =
+		static_cast<DWORD>((std::numeric_limits<int32_t>::max)()) -
+		PREGAP_SECTORS;
+	if (fileSize <= 0 || fileSize % AUDIO_SECTOR_SIZE != 0) {
+		Console::Error("Invalid .bin file size; expected a non-empty whole number of sectors\n");
+		return false;
+	}
+	const unsigned long long sectorCount =
+		static_cast<unsigned long long>(fileSize / AUDIO_SECTOR_SIZE);
+	if (sectorCount > MAX_PROGRAM_SECTORS) {
+		Console::Error("Invalid .bin file size; sector count exceeds the write-address limit\n");
+		return false;
+	}
+	totalSectors = static_cast<DWORD>(sectorCount);
+
+	// Parse CUE sheet -- also extracts TITLE/PERFORMER/CATALOG for CD-Text and MCN
+	if (!ParseCueSheet(cueFile, tracks, discTitle, discPerformer, discMCN, printLayout)) {
+		Console::Error("Failed to parse CUE sheet\n");
+		return false;
+	}
+
+	// Set the final audio boundary now that the BIN size is known. A non-zero
+	// end on the last retained track means trailing data tracks were filtered.
+	if (tracks.back().endLBA == (std::numeric_limits<DWORD>::max)()) {
+		tracks.back().endLBA = totalSectors - 1;
+	}
+	else if (tracks.back().endLBA >= totalSectors) {
+		Console::Error("CUE sheet extends beyond the end of the .bin file\n");
+		return false;
+	}
+	else if (tracks.back().endLBA < totalSectors - 1) {
+		const DWORD audioSectors = tracks.back().endLBA + 1;
+		Console::Info("Trimming to audio content: ");
+		std::cout << audioSectors << " of " << totalSectors << " sectors\n";
+		totalSectors = audioSectors;
+	}
+	// Validate every range after any enhanced-CD trim. This also catches
+	// unsigned underflow produced by a malformed INDEX 00 before any writer can
+	// turn it into a huge stream or silently pad a short BIN read with zeroes.
+	for (size_t i = 0; i < tracks.size(); ++i) {
+		const auto& track = tracks[i];
+		if (track.trackNumber < 1 || track.trackNumber > 99 ||
+			(i > 0 && track.trackNumber <= tracks[i - 1].trackNumber)) {
+			Console::Error("CUE sheet contains an invalid or non-increasing track number\n");
+			return false;
+		}
+		if (track.startLBA >= totalSectors ||
+			track.endLBA < track.startLBA ||
+			track.endLBA >= totalSectors) {
+			Console::Error("CUE track ");
+			std::cout << track.trackNumber
+				<< " has a sector range outside the .bin file\n";
+			return false;
+		}
+		if (track.hasPregap && track.pregapLBA > track.startLBA) {
+			Console::Error("CUE track ");
+			std::cout << track.trackNumber << " has an invalid pregap boundary\n";
+			return false;
+		}
+	}
+
+    return true;
+}
+
 // ============================================================================
 // ParseCueSheet - Parse CUE file to extract track information with pregaps
 // ============================================================================
@@ -59,7 +151,7 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 	std::vector<TrackWriteInfo>& tracks,
 	std::string& discTitle, std::string& discPerformer,
-	std::string& discMCN) {
+	std::string& discMCN, bool printLayout) {
 
 	std::ifstream rawFile(cueFile, std::ios::binary);
 	if (!rawFile.is_open()) {
@@ -298,6 +390,7 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		return false;
 	}
 
+	if (!printLayout) return true;
 	Console::Success("Parsed CUE sheet: ");
 	std::cout << tracks.size() << " tracks\n";
 

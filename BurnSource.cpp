@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "BurnSource.h"
+#include "WriteDiscInternal.h"
 #include "Preservation.h"
 #include "ImageSource.h"
 #include <filesystem>
@@ -40,7 +41,8 @@ bool Declared(const fs::path& cue, const fs::path& expected, bool& declared) {
     return !in.bad() && !in.fail();
 }
 
-bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& paths) {
+bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& paths,
+    bool& incompletePW) {
     std::ifstream file(manifest, std::ios::binary | std::ios::ate);
     const auto length = file.tellg();
     if (length <= 0 || length > 16 * 1024 * 1024) return false;
@@ -58,6 +60,16 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
     if (root.GetNamedString(L"format") != L"OptiScan preservation manifest" ||
         root.GetNamedNumber(L"version") != 1 ||
         !root.GetNamedObject(L"read_settings").GetNamedBoolean(L"subchannel")) return false;
+    // Older manifests report missing P-W only under recovery. A clean Q
+    // report cannot override a failed full capture in either location.
+    const auto missing = [](const JsonObject& object) {
+        return object.HasKey(L"subchannel_failures") &&
+            object.GetNamedNumber(L"subchannel_failures") != 0;
+    };
+    incompletePW = missing(root.GetNamedObject(L"read_settings"));
+    if (root.HasKey(L"recovery") && root.GetNamedValue(L"recovery").ValueType() != JsonValueType::Null)
+        incompletePW = incompletePW || missing(root.GetNamedObject(L"recovery"));
+
     const auto entries = root.GetNamedArray(L"artifacts");
     for (const auto& path : paths) {
         const auto name = path.filename().wstring();
@@ -76,7 +88,8 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
     return true;
 }
 
-bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& paths) {
+bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& paths,
+    bool& incompletePW) {
     // Use the Windows JSON parser so escaped names and nested records don't
     // get mistaken for another artifact's digest. Balance only our own init.
     const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
@@ -86,7 +99,7 @@ bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& pa
         ~Apartment() { if (owned) RoUninitialize(); }
     } apartment{SUCCEEDED(hr)};
     try {
-        return CheckArtifacts(manifest, paths);
+        return CheckArtifacts(manifest, paths, incompletePW);
     } catch (const winrt::hresult_error&) {
         return false;
     }
@@ -138,12 +151,27 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
             return reject("CUE and BIN do not match");
         const auto manifest = fs::path(bin).replace_extension(L".manifest.json");
         const bool present = fs::exists(manifest, ec);
-        if (ec || (present && (!lock(3, manifest) || !ManifestMatches(manifest, {sub, cue, bin}))))
+        bool incompletePW = false;
+        if (ec || (present && (!lock(3, manifest) ||
+            !ManifestMatches(manifest, {sub, cue, bin}, incompletePW))))
             return reject("image files do not match the preservation manifest");
+        if (incompletePW) return reject(IncompletePW);
         return State::Associated;
     } catch (const winrt::hresult_error&) {
         return reject("unreadable SUB association or manifest");
     } catch (const fs::filesystem_error&) {
         return reject("cannot validate SUB files");
     }
+}
+
+BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const std::wstring& bin,
+    const std::wstring& cue, const std::wstring& sub, BurnMode mode, DWORD sectors,
+    const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped) {
+    BurnFidelity::Image image;
+    image.mode = mode;
+    image.sectors = sectors;
+    for (const auto& t : tracks) image.tracks.emplace_back(t.trackNumber, t.startLBA, CueEdge(t));
+    if (source.Check(bin, cue, sub, image.reason) == BurnSource::State::Associated)
+        image.Load(sub, stopped);
+    return image;
 }

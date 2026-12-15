@@ -1,4 +1,5 @@
 #include "RecoveryRipWorkflow.h"
+#include "CopyWorkflow.h"
 #include "FileUtils.h"
 #include "ConsoleColors.h"
 #include "GuiInput.h"
@@ -262,6 +263,6 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	if (recoveryComplete) Console::Success("\nRecovery rip complete. Files written to: ");
     else Console::Warning("\nPartial recovery. Files written to: ");
 	std::wcout << outputDir << L"\n";
-    qReport.PrintSummary(std::cout);
+    PrintCopyResults(std::cout, copier, disc, path, CopyVerificationStatus::NotPerformed, qReport, &result);
 	return true;
 }

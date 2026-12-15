@@ -97,6 +97,9 @@ struct DiscInfo {
 	int sessionCount = 1;                               // Number of sessions on the disc
 	int selectedSession = 0;                            // Session to rip (0 = all)
 	int errorCount = 0;                                 // Total read errors encountered
+	// Requested full P-W reads that never supplied a sector. Audio-only
+	// consensus and subsequent Q repair cannot restore the other channels.
+	DWORD missingSubchannelSectors = 0;
 	std::vector<DWORD> badSectors;                      // LBAs that failed to read
 	std::vector<DWORD> c2ErrorSectors;                  // LBAs with C2 error flags
 	bool enableC2Detection = false;                     // Whether C2 reporting is active

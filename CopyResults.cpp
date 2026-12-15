@@ -1,0 +1,85 @@
+#define NOMINMAX
+#include "CopyWorkflow.h"
+#include "CopyQRecovery.h"
+#include "InterruptHandler.h"
+#include "WriteDiscInternal.h"
+#include <new>
+#include <ostream>
+
+namespace {
+const char* AudioResult(bool hasAudio, CopyVerificationStatus audio) {
+    if (!hasAudio) return "[N/A] Audio integrity | No audio tracks in this copy.";
+    switch (audio) {
+    case CopyVerificationStatus::Verified:
+        return "[OK] Audio integrity | Verified by AccurateRip.";
+    case CopyVerificationStatus::Mismatch:
+        return "[WARN] Audio integrity | AccurateRip mismatch on one or more tracks.";
+    case CopyVerificationStatus::Inconclusive:
+        return "[WARN] Audio integrity | AccurateRip inconclusive.";
+    default:
+        return "[SKIP] Audio integrity | AccurateRip not performed.";
+    }
+}
+
+// Assess only the saved source. Recorder and medium checks still belong to Write Disc.
+std::string BurnResult(OpticalDrive& copier, const std::wstring& base) {
+    const auto stopped = [] { return g_interrupt.IsInterrupted(); };
+    constexpr auto cancelled = "[SKIP] Burn suitability | Source check cancelled.";
+    if (stopped()) return cancelled;
+    const auto bin = base + L".bin", cue = base + L".cue", sub = base + L".sub";
+    std::vector<OpticalDrive::TrackWriteInfo> tracks;
+    DWORD sectors = 0;
+    std::string title, performer, catalog;
+    if (!copier.LoadWriteSource(bin, cue, sub, tracks, sectors, title, performer, catalog, false))
+        return "[WARN] Burn suitability | The saved BIN/CUE failed the writer's layout checks.";
+
+    BurnSource source;
+    const auto image = WriteDiscInternal::InspectSource(source, bin, cue, sub,
+        BurnMode::Archival, sectors, tracks, stopped);
+    if (stopped()) return cancelled;
+    if (!image.ready) {
+        const auto reason = image.reason.empty() ? "CUE does not declare the SUB" : image.reason;
+        return "[WARN] Burn suitability | Raw P-W unavailable (" + reason +
+            "). SAO would regenerate subchannels.";
+    }
+    if (image.repaired)
+        return "[WARN] Burn suitability | Raw P-W requires " + std::to_string(image.repaired) +
+            " Q packet repair(s) at write time. Saved SUB unchanged.";
+    return "[OK] Burn suitability | Captured P-W passed archival checks. Requires a compatible recorder and medium.";
+}
+}
+
+void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& disc,
+    const std::wstring& base, CopyVerificationStatus audio, const CopyQRecovery::Report& q,
+    const RecoveryRipResult* recovery) {
+    bool hasAudio = false, hasData = false, omittedPregaps = false;
+    for (const auto& track : disc.tracks) {
+        if (disc.selectedSession > 0 && track.session != disc.selectedSession) continue;
+        if (track.isAudio) hasAudio = true;
+        else hasData = true;
+        if (disc.pregapMode != PregapMode::Include && track.pregapLBA < track.startLBA)
+            omittedPregaps = true;
+    }
+
+    out << "\nCopy results\n" << AudioResult(hasAudio, audio) << '\n';
+    q.PrintSummary(out);
+    if (!hasAudio)
+        out << "[N/A] Burn suitability | The audio CD writer requires audio tracks.\n";
+    else if (hasData)
+        out << "[WARN] Burn suitability | The audio CD writer cannot preserve data tracks.\n";
+    else if (!disc.includeSubchannel)
+        out << "[SKIP] Burn suitability | No P-W captured. A CUE-only burn regenerates subchannels.\n";
+    else if (omittedPregaps)
+        out << "[WARN] Burn suitability | Pregaps are missing from the main image. Full P-W cannot be preserved.\n";
+    else if (disc.missingSubchannelSectors || (recovery && recovery->subchannelFailures))
+        out << "[WARN] Burn suitability | " << BurnSource::IncompletePW << '\n';
+    else if (!disc.badSectors.empty() || (recovery && recovery->unrecovered))
+        out << "[WARN] Burn suitability | Unreadable sectors prevent a complete archival copy.\n";
+    else {
+        try {
+            out << BurnResult(copier, base) << '\n';
+        } catch (const std::bad_alloc&) {
+            out << "[SKIP] Burn suitability | Insufficient memory for the source check.\n";
+        }
+    }
+}

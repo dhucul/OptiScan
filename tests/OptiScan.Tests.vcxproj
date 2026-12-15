@@ -67,6 +67,7 @@
     <ClCompile Include="..\BurnSource.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
     <ClCompile Include="..\CopyQRecovery.cpp" />
+    <ClCompile Include="..\CopyResults.cpp" />
     <ClCompile Include="CopyQRecoveryTests.cpp" />
     <ClCompile Include="..\BurnVerification.cpp" />
     <ClCompile Include="BurnFidelityTests.cpp" />
@@ -79,6 +80,8 @@
     <ClCompile Include="SpeedReportTests.cpp" />
     <ClCompile Include="ScanConsistencyTests.cpp" />
     <ClCompile Include="ScanPreparationTests.cpp" />
+    <ClCompile Include="..\OpticalDrive_SecureRead.cpp" />
+    <ClCompile Include="..\OpticalDrive_BasicReading.cpp" />
     <ClCompile Include="..\OpticalDrive_AudioAnalysis.cpp" />
     <ClCompile Include="..\OpticalDrive_Surface.cpp" />
     <ClCompile Include="..\OpticalDrive_Verification.cpp" />

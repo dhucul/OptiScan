@@ -2,8 +2,11 @@
 #include "../AccurateRip.h"
 #include "../ImageSource.h"
 #include "../BurnSource.h"
+#include "../WriteDiscInternal.h"
 #include "../BurnFidelity.h"
 #include "../CopyQRecovery.h"
+#include "../CopyWorkflow.h"
+#include "../InterruptHandler.h"
 #include "../OpticalDrive.h"
 #include "../DiscCrcComparison.h"
 #include "../DriveCapabilityParsing.h"
@@ -28,6 +31,7 @@ int RunWriteRetryTests();
 int RunScanQualityTests();
 int RunDiscRotTests();
 int RunMenuDiagnosticTests();
+bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt);
 int RunBalanceAssessmentTests();
 int RunHardwareSweepTests();
 int RunSpeedReportTests();
@@ -964,6 +968,211 @@ int main() {
                 report.recovered==std::vector<DWORD>{12} && reader.SaveToFile(repaired,output) &&
                 bytes(output+L".bin")==expectedBin && bytes(output+L".sub")==expectedSub,
                 "Saved SUB contains the confirmed repair with every original main-channel and P/R-W byte intact");
+
+            using Audio = CopyVerificationStatus;
+            auto results = [&](Audio audio, const CopyQRecovery::Report& q,
+                               const RecoveryRipResult* recovery = nullptr) {
+                std::ostringstream out;
+                PrintCopyResults(out, reader, repaired, output, audio, q, recovery);
+                return out.str();
+            };
+            PreservationManifestContext saved;
+            saved.workflow = "Full-disc copy";
+            saved.artifacts = CollectPreservationArtifacts(output, repaired);
+            auto updateManifest = [&] { return WritePreservationManifest(repaired, saved, output + L".manifest.json"); };
+            Check(updateManifest(), "Review a saved BIN, CUE, SUB and preservation manifest");
+            const auto clean = results(Audio::Verified, report);
+            Check(clean.find("[OK] Audio integrity | Verified by AccurateRip") != std::string::npos &&
+                clean.find("[OK] Q-channel integrity") != std::string::npos &&
+                clean.find("1 recovered | 0 unresolved") != std::string::npos &&
+                clean.find("[OK] Burn suitability | Captured P-W") != std::string::npos &&
+                clean.find("compatible recorder") != std::string::npos,
+                "A confirmed recovery can pass all three independent source checks");
+            const auto mismatch = results(Audio::Mismatch, report);
+            Check(mismatch.find("[WARN] Audio integrity | AccurateRip mismatch") != std::string::npos &&
+                mismatch.find("[OK] Q-channel integrity") != std::string::npos &&
+                mismatch.find("[OK] Burn suitability") != std::string::npos,
+                "An AccurateRip mismatch does not change Q or P-W results");
+            Check(results(Audio::Inconclusive, report).find("AccurateRip inconclusive") != std::string::npos,
+                "An inconclusive AccurateRip result is distinct from a mismatch or skipped check");
+            RecoveryRipResult recovery;
+            recovery.subchannelFailures = 1;
+            const auto missingPW = results(Audio::NotPerformed, report, &recovery);
+            Check(missingPW.find("AccurateRip not performed") != std::string::npos &&
+                missingPW.find("[OK] Q-channel integrity") != std::string::npos &&
+                missingPW.find("P-W capture incomplete") != std::string::npos,
+                "Recovery consensus and a valid Q cannot certify audio or missing P and R-W");
+            repaired.includeSubchannel = false;
+            const auto skipped = results(Audio::Verified, {});
+            Check(skipped.find("[SKIP] Q-channel integrity") != std::string::npos &&
+                skipped.find("[SKIP] Burn suitability") != std::string::npos,
+                "A copy without subchannels never claims a stale SUB beside the CUE");
+            repaired.includeSubchannel = true;
+            repaired.pregapMode = PregapMode::Separate;
+            repaired.tracks[1].pregapLBA = 8;
+            Check(results(Audio::Verified, report).find("Pregaps are missing") != std::string::npos,
+                "A separate pregap file cannot certify the main image for full P-W");
+            repaired.tracks[1].pregapLBA = 10;
+            repaired.pregapMode = PregapMode::Include;
+            repaired.tracks.push_back(TrackInfo{});
+            repaired.tracks.back().session = 2;
+            repaired.tracks.back().isAudio = false;
+            Check(results(Audio::NotPerformed, report).find("cannot preserve data tracks") != std::string::npos,
+                "Mixed-mode output does not promise an archival audio burn");
+            repaired.selectedSession = 2;
+            const auto dataOnly = results(Audio::NotPerformed, report);
+            Check(dataOnly.find("[N/A] Audio integrity") != std::string::npos &&
+                dataOnly.find("[N/A] Burn suitability") != std::string::npos,
+                "A data-only session has no audio integrity or audio burn verdict");
+            repaired.selectedSession = 1;
+            Check(results(Audio::Verified, report).find("[OK] Burn suitability") != std::string::npos,
+                "Data in an excluded session does not disqualify an audio image");
+            repaired.tracks.pop_back();
+            repaired.selectedSession = 0;
+            g_interrupt.SetInterrupted(true);
+            const auto cancelled = results(Audio::Verified, report);
+            g_interrupt.SetInterrupted(false);
+            Check(cancelled.find("Source check cancelled") != std::string::npos &&
+                cancelled.find("[OK] Audio integrity") != std::string::npos,
+                "Cancelling source inspection preserves the completed audio verdict");
+
+            const auto subPath = output + L".sub";
+            auto replaceSub = [&](const std::vector<BYTE>& data) {
+                std::ofstream file(subPath, std::ios::binary);
+                file.write(reinterpret_cast<const char*>(data.data()), data.size());
+                file.close();
+                return file.good();
+            };
+            auto damaged = expectedSub;
+            damaged[12 * SUBCHANNEL_SIZE + 37] ^= 0x40;
+            Check(replaceSub(damaged) &&
+                results(Audio::Verified, report).find("do not match the preservation manifest") != std::string::npos,
+                "An altered SUB fails the same association check used at burn time");
+            const CopyQRecovery::Report unresolved{30,4,{}, {12}};
+            Check(updateManifest() && results(Audio::Verified, unresolved).find("requires 1 Q packet repair") !=
+                std::string::npos && bytes(subPath) == damaged,
+                "A writer-side repair is reported separately without changing the SUB");
+            damaged[12 * SUBCHANNEL_SIZE + 38] ^= 0x40;
+            Check(replaceSub(damaged) && updateManifest(), "Save an unrepairable Q packet for burn assessment");
+            const auto fallback = results(Audio::Verified, unresolved);
+            Check(fallback.find("[OK] Audio integrity") != std::string::npos &&
+                fallback.find("[WARN] Q-channel integrity") != std::string::npos &&
+                fallback.find("unconfirmed Q damage at LBA 12") != std::string::npos &&
+                fallback.find("SAO would regenerate") != std::string::npos && bytes(subPath) == damaged,
+                "Unconfirmed Q damage predicts SAO fallback without changing audio verification or the source");
+            auto displaced = expectedSub;
+            std::copy_n(expectedSub.begin()+13*SUBCHANNEL_SIZE, SUBCHANNEL_SIZE,
+                displaced.begin()+12*SUBCHANNEL_SIZE);
+            Check(replaceSub(displaced) && updateManifest(), "Save a CRC-valid packet at the wrong address");
+            const auto invalidLayout = results(Audio::Verified, {30,0,{},{}});
+            Check(invalidLayout.find("[OK] Q-channel integrity") != std::string::npos &&
+                invalidLayout.find("[WARN] Burn suitability") != std::string::npos &&
+                invalidLayout.find("incompatible SUB layout") != std::string::npos,
+                "Clean Q checksums alone cannot certify the archival layout");
+        }
+
+        {
+            DiscInfo captureDisc;
+            captureDisc.includeSubchannel = true;
+            captureDisc.leadOutLBA = 30;
+            auto& track = captureDisc.tracks.emplace_back();
+            track.trackNumber = 1;
+            track.endLBA = captureDisc.leadOutLBA - 1;
+            Check(RunSecureCapture(reader, captureDisc, 0) && captureDisc.missingSubchannelSectors == 1,
+                "Secure PCM rescue keeps the full P-W failure even when audio has no bad sectors");
+            CopyQRecovery::Report q;
+            auto recoverQ = [&] {
+                return CopyQRecovery::Check(captureDisc, q, [](const CopyQRecovery::Target& t, unsigned) {
+                    BurnFidelity::Q packet{};
+                    BuildPositionQ(packet.data(), 0, 1, 1, 0, 0, BYTE(t.lba), 0, 2, BYTE(t.lba));
+                    return packet;
+                }, [] { return false; }) == CopyQRecovery::Status::Complete;
+            };
+            Check(recoverQ() && q.recovered == std::vector<DWORD>{12} && q.unresolved.empty() &&
+                captureDisc.missingSubchannelSectors == 1,
+                "Two valid Q votes do not restore missing P or R-W");
+            const auto path = (temp / L"secure-pw").wstring();
+            const auto manifestPath = path + L".manifest.json";
+            PreservationManifestContext context;
+            context.workflow = "Full-disc copy";
+            context.qRecovery = &q;
+            auto save = [&] {
+                if (!reader.SaveToFile(captureDisc, path)) return false;
+                context.artifacts = CollectPreservationArtifacts(path, captureDisc);
+                return WritePreservationManifest(captureDisc, context, manifestPath);
+            };
+            auto summary = [&] {
+                std::ostringstream out;
+                PrintCopyResults(out, reader, captureDisc, path, CopyVerificationStatus::Verified, q, context.recovery);
+                return out.str();
+            };
+            auto inspect = [&](BurnMode mode) {
+                std::vector<OpticalDrive::TrackWriteInfo> layout;
+                DWORD sectors = 0;
+                std::string title, performer, catalog;
+                BurnSource source;
+                if (!reader.LoadWriteSource(path+L".bin", path+L".cue", path+L".sub",
+                    layout, sectors, title, performer, catalog, false)) return BurnFidelity::Image{};
+                return WriteDiscInternal::InspectSource(source, path+L".bin", path+L".cue", path+L".sub",
+                    mode, sectors, layout, [] { return false; });
+            };
+            Check(save() && readText(manifestPath).find("\"subchannel_failures\": 1") != std::string::npos,
+                "Secure Copy records missing full captures in the preservation manifest");
+            const auto warning = summary();
+            Check(warning.find("[OK] Audio integrity") != std::string::npos &&
+                warning.find("[OK] Q-channel integrity") != std::string::npos &&
+                warning.find(BurnSource::IncompletePW) != std::string::npos,
+                "Secure Copy with repaired Q warns only about incomplete P-W");
+            auto rejectsRaw = [&](BurnMode mode) {
+                const auto src = inspect(mode);
+                std::string prompt;
+                const bool allowed = BurnFidelity::AllowSAO(src, false,
+                    [&](const std::string& message) { prompt = message; return false; });
+                return !src.ready && src.reason == BurnSource::IncompletePW && !allowed &&
+                    prompt.find(BurnSource::IncompletePW) != std::string::npos;
+            };
+            Check(rejectsRaw(BurnMode::Archival) && rejectsRaw(BurnMode::Playback),
+                "Both writing modes require explicit SAO fallback after incomplete Secure Copy");
+            const auto badImage = inspect(BurnMode::Archival);
+            const auto same = BurnFidelity::Match::Same;
+            Check(BurnFidelity::ReadbackResult(badImage, false, same, same, same, same, {same}) ==
+                Recording::Inconclusive, "Matching SAO readback cannot certify incomplete P-W as archival");
+
+            // A successful full read in any phase is sufficient, including
+            // a real P-W capture in which all non-Q bits happen to be zero.
+            const auto before = captureDisc.rawSectors;
+            for (int attempt : {1, 2, 3}) {
+                Check(RunSecureCapture(reader, captureDisc, attempt) && !captureDisc.missingSubchannelSectors &&
+                    captureDisc.rawSectors == before && recoverQ() && q.recovered.empty() &&
+                    save() && inspect(BurnMode::Archival).ready &&
+                    summary().find("[OK] Burn suitability") != std::string::npos,
+                    "A successful full read clears the warning even with quiet P and R-W");
+            }
+
+            RecoveryRipResult recovery;
+            recovery.subchannelFailures = 1;
+            recovery.partial = 1;
+            context.workflow = "Recovery rip";
+            context.recovery = &recovery;
+            Check(save() && rejectsRaw(BurnMode::Archival) &&
+                summary().find(BurnSource::IncompletePW) != std::string::npos,
+                "Recovery Rip and Write Disc agree when only recovery records missing P-W");
+            auto legacyManifest = readText(manifestPath);
+            const std::string newField = ", \"subchannel_failures\": 0";
+            const auto fieldAt = legacyManifest.find(newField);
+            if (fieldAt != std::string::npos) legacyManifest.erase(fieldAt, newField.size());
+            std::ofstream(manifestPath) << legacyManifest;
+            Check(fieldAt != std::string::npos && rejectsRaw(BurnMode::Archival),
+                "Legacy recovery manifests still block incomplete raw P-W");
+            const std::string oldField = "\"subchannel_failures\": 1";
+            const auto countAt = legacyManifest.find(oldField);
+            if (countAt != std::string::npos) legacyManifest[countAt + oldField.size() - 1] = '0';
+            std::ofstream(manifestPath) << legacyManifest;
+            Check(countAt != std::string::npos && inspect(BurnMode::Archival).ready,
+                "Complete legacy recovery manifests still allow raw P-W");
+            recovery.subchannelFailures = 0;
+            Check(save() && inspect(BurnMode::Archival).ready,
+                "Partial audio consensus alone does not indicate missing subchannels");
         }
 
 		// An output name can be reused for a new capture. Only the matching

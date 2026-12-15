@@ -116,10 +116,10 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
 
 void Report::PrintSummary(std::ostream& out) const {
     if (!checked) {
-        out << "Q-channel CRC check skipped. No subchannels captured.\n";
+        out << "[SKIP] Q-channel integrity | CRC check skipped. No subchannels captured.\n";
         return;
     }
-    out << (unresolved.empty() ? "[OK] " : "[WARN] ") << "Q-channel CRC | "
+    out << (unresolved.empty() ? "[OK] " : "[WARN] ") << "Q-channel integrity | CRC | "
         << checked << " checked | " << recovered.size() + unresolved.size() << " errors found | "
         << recovered.size() << " recovered | " << unresolved.size() << " unresolved | "
         << reads << " rereads\n";

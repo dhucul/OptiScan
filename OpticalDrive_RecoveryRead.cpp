@@ -437,6 +437,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	}
 	disc.errorCount = 0;
 	disc.badSectors.clear();
+	disc.missingSubchannelSectors = 0;
 
     // The workflow keeps the same checkpoint open through Q recovery.
     RecoveryCheckpoint localCheckpoint;
@@ -757,6 +758,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
                     CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE, fresh.data());
 			}
 			if (!subchannelValid) {
+				++disc.missingSubchannelSectors;
 				result.subchannelFailures++;
 				if (sr.status == RecoverySectorStatus::Recovered)
 					sr.status = RecoverySectorStatus::Partial;

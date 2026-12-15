@@ -8,6 +8,15 @@
 #include <windows.h>
 
 namespace WriteDiscInternal {
+    inline DWORD CueEdge(const OpticalDrive::TrackWriteInfo& track) {
+        return track.trackNumber == 1 ? 0 : (track.hasPregap ? track.pregapLBA : track.startLBA);
+    }
+
+    // No recorder access or fallback prompts. Any Q reconstruction stays in this image.
+    BurnFidelity::Image InspectSource(BurnSource& source, const std::wstring& bin,
+        const std::wstring& cue, const std::wstring& sub, BurnMode mode, DWORD sectors,
+        const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped);
+
     // Keep the reviewed source locked through drive selection, blanking and write.
     class SourceReview {
         BurnSource source;

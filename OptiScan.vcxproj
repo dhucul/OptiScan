@@ -230,6 +230,7 @@
     <ClCompile Include="OptiScanWorkflowHost.cpp" />
     <ClCompile Include="CopyWorkflow.cpp" />
     <ClCompile Include="CopyQRecovery.cpp" />
+    <ClCompile Include="CopyResults.cpp" />
     <ClCompile Include="CueSheetImport.cpp" />
     <ClCompile Include="Drive.cpp" />
     <ClCompile Include="DriveCharacterization.cpp" />
