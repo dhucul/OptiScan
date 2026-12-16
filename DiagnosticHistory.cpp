@@ -38,7 +38,8 @@ bool Load(const fs::path& path,const std::string& key,History& h) {
     if (!(rows>>stored>>h.score>>h.clusters>>std::quoted(h.confirmation)>>count) || stored!=key || count>450000) return false;
     for (unsigned n=0;n<count;++n) {
         DWORD at; unsigned bits;
-        if (!(rows>>at>>bits) || at>=450000 || bits>=4096 || !h.sites.emplace(at,bits).second)
+        if (!(rows>>at>>bits) || at>=450000 || bits>=(h.method.starts_with("MultiPass ") ? 32768u : 4096u) ||
+            !h.sites.emplace(at,bits).second)
             return false;
     }
     return (rows>>std::ws).eof();
@@ -48,7 +49,10 @@ bool Load(const fs::path& path,const std::string& key,History& h) {
 std::string HistoryKey(const History& h) {
     if (!h.comparable || h.fingerprint.empty() || h.drive.empty() || h.layout.empty() ||
         h.method.empty() || h.speeds.empty() || !h.coverage) return {};
-    return Digest("v1\n"+h.layout+"\n"+h.fingerprint+"\n"+h.drive+"\n"+h.method+
+    // Older multi-pass maps counted unavailable Q packets as anomalies
+    // and omitted confirmation conflicts from the final audio verdict.
+    const char* version=h.method.starts_with("MultiPass ") ? "v2\n" : "v1\n";
+    return Digest(version+h.layout+"\n"+h.fingerprint+"\n"+h.drive+"\n"+h.method+
         "\n"+h.speeds+"\n"+std::to_string(h.coverage));
 }
 
@@ -57,17 +61,24 @@ std::string CompareHistory(const History& old,const History& now) {
     if (key.empty() || key!=HistoryKey(old)) return "History unavailable: incompatible or incomplete scans.\n";
     std::ostringstream out;
     const bool balance=now.score>=0;
+    const bool multi=now.method.starts_with("MultiPass ");
     unsigned newIssues=0,repeat=0,cleared=0;
-    const unsigned issues=C2|Failure|Recovered|(balance ? Timing|Different : 0u);
+    std::ostringstream added,recurring,absent;
+    const unsigned issues=C2|Failure|Recovered|(balance ? Timing|Different : multi ? Different : 0u);
     auto flags=[](const History& h,DWORD at) {
         const auto it=h.sites.find(at);
         return it==h.sites.end() ? 0u : it->second;
     };
     for (auto [at,bits]:now.sites) if (bits&issues) {
-        if (flags(old,at)&issues) ++repeat;
-        else ++newIssues;
+        if (multi && !(flags(old,at)&Sampled)) continue;
+        if (flags(old,at)&issues) {
+            if (++repeat<=10 && multi) recurring<<' '<<at;
+        } else if (++newIssues<=10 && multi) added<<' '<<at;
     }
-    for (auto [at,bits]:old.sites) if ((bits&issues) && !(flags(now,at)&issues)) ++cleared;
+    for (auto [at,bits]:old.sites) if ((bits&issues) &&
+        (!multi || (flags(now,at)&Sampled)) && !(flags(now,at)&issues)) {
+        if (++cleared<=10 && multi) absent<<' '<<at;
+    }
     out<<"Previous -> current (matching sampled audio and measurement settings)\n";
     auto metric=[&](const char* label,unsigned bit,unsigned required) {
         unsigned before=0,after=0,shared=0;
@@ -91,20 +102,33 @@ std::string CompareHistory(const History& old,const History& now) {
     if (balance) {
         out<<"Balance score: "<<old.score<<" -> "<<now.score<<'\n';
         metric("Unstable timing",Timing,0);
+    } else if (multi) {
+        out<<"Shared addresses only. Unvisited sectors are excluded.\n";
+        metric("Primary unresolved audio",PrimaryUnresolved,Sampled);
+        metric("Unresolved audio",SampleFailure,Sampled);
     } else out<<"Error clusters: "<<old.clusters<<" -> "<<now.clusters<<'\n';
-    if (now.method.starts_with("READ-CD-C2") || now.method.starts_with("Plextor D8 C2"))
-        metric("C2 sectors",C2,0);
-    metric("Failed reads",Failure,0);
-    if (balance || (!now.confirmation.empty() && now.confirmation==old.confirmation))
+    if (now.method.find("READ-CD-C2")!=std::string::npos || now.method.find("Plextor D8 C2")!=std::string::npos)
+        metric("C2 sectors",C2,multi ? Sampled : 0u);
+    metric(multi ? "Primary failed reads" : "Failed reads",Failure,multi ? Sampled : 0u);
+    if (balance || (!now.confirmation.empty() && now.confirmation==old.confirmation)) {
         metric("Repeated faults",Persistent,Confirmed);
-    else out<<"Repeated faults: no matching confirmation speeds\n";
-    if (!balance) metric("Sample read failures",SampleFailure,Sampled);
-    metric("Audio differences",Different,Sampled);
+        if (multi) {
+            metric("Confirmation failed reads",ConfirmationFailure,Confirmed);
+            metric("Confirmation audio differences",ConfirmationDifference,Confirmed);
+        }
+    } else out<<"Repeated faults: no matching confirmation speeds\n";
+    if (!balance && !multi) metric("Sample read failures",SampleFailure,Sampled);
+    metric(multi ? "Primary audio differences" : "Audio differences",Different,Sampled);
     if (!balance) metric("Raw Q anomalies",QError,QChecked);
-    out<<"Affected primary LBAs: "<<newIssues<<" new, "<<repeat<<" repeated, "<<cleared<<" no longer seen.\n"
+    out<<(multi ? "Affected shared LBAs: " : "Affected primary LBAs: ")<<newIssues<<" new, "<<repeat<<" repeated, "<<cleared<<" no longer seen.\n"
        <<"Trend: "<<(newIssues>cleared ? "more affected addresses" : newIssues<cleared ? "fewer affected addresses" :
             newIssues ? "changed locations" : "unchanged affected addresses")
        <<". Changes alone cannot establish the physical cause or distinguish identical pressings.\n";
+    if (multi) {
+        if (newIssues) out<<"New LBAs (first 10):"<<added.str()<<'\n';
+        if (repeat) out<<"Repeated LBAs (first 10):"<<recurring.str()<<'\n';
+        if (cleared) out<<"No longer observed (first 10):"<<absent.str()<<'\n';
+    }
     return out.str();
 }
 
@@ -115,7 +139,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
     fs::create_directories(folder,ec);
     if (ec) return false;
     const auto key=HistoryKey(h);
-    const std::string prefix=std::string(balance ? "Balance_" : "DiscRot_")+
+    const std::string prefix=std::string(balance ? "Balance_" : h.method.starts_with("MultiPass ") ? "MultiPass_" : "DiscRot_")+
         (key.empty() ? "limited" : key)+"_";
     comparison=key.empty() ? "History unavailable: fingerprint, drive identity, speed or coverage unconfirmed.\n" :
         "History: first compatible measurement.\n";

@@ -10,7 +10,7 @@ inline bool HasConfirmedPioneerLoss(const ComprehensiveScanResult& result) {
 }
 
 inline bool HasConfirmedFailure(const ComprehensiveScanResult& result) {
-	return result.bler.HasConfirmedFailure() || HasConfirmedPioneerLoss(result) ||
+	return result.verification.confirmedFailures || result.bler.HasConfirmedFailure() || HasConfirmedPioneerLoss(result) ||
 		DiscRot::HasConfirmedFailure(result.rot);
 }
 
@@ -18,9 +18,14 @@ inline ScanQuality::C1Rating C1Assessment(const ComprehensiveScanResult& result)
 	return result.bler.c1.Rating();
 }
 
+inline bool LimitedVerification(const ComprehensiveScanResult& result) {
+    const auto& v=result.verification;
+    return v.started && (!v.complete || v.limited);
+}
+
 inline bool IsIncomplete(const ComprehensiveScanResult& result) {
 	return !HasConfirmedFailure(result) &&
-		(C1Assessment(result) == ScanQuality::C1Rating::Unrated || !result.bler.CanAssessC2() ||
+		(LimitedVerification(result) || C1Assessment(result) == ScanQuality::C1Rating::Unrated || !result.bler.CanAssessC2() ||
 			DiscRot::HasLimitedReadConfidence(result.rot));
 }
 
@@ -34,6 +39,10 @@ inline std::string MissingMeasurements(const ComprehensiveScanResult& result) {
 		if (!missing.empty()) missing += "; ";
 		missing += "disc rot scan read confidence was limited";
 	}
+    if (LimitedVerification(result)) {
+        if (!missing.empty()) missing += "; ";
+        missing += "multi-pass evidence was incomplete or unverified";
+    }
 	return missing;
 }
 
@@ -74,6 +83,12 @@ inline int CalculateScore(const ComprehensiveScanResult& result) {
 		double inconsistencyRate = (speedInconsistent * 100.0) / result.speedComparison.size();
 		score -= static_cast<int>(inconsistencyRate / 10);
 	}
+
+    // One unresolved address matters even on a long disc. A disagreement
+    // does not by itself establish an unreadable sector.
+    if (result.verification.unresolved) score=std::min(score,69);
+    else if (result.verification.warnings) score=std::min(score,89);
+    if (LimitedVerification(result)) score=std::min(score,79);
 
 	// Multi-pass consistency (up to -5 points)
 	int multiPassFailed = 0;
@@ -118,5 +133,6 @@ inline void Finalize(ComprehensiveScanResult& result) {
 		std::to_string(result.overallScore) + "/100";
 	if (HasConfirmedFailure(result)) result.summary += " (confirmed read failure or data loss)";
 	else if (IsIncomplete(result)) result.summary += " (incomplete: " + MissingMeasurements(result) + ")";
+    if (result.verification.unresolved) result.summary += " (unresolved multi-pass audio)";
 }
 } // namespace ComprehensiveQuality

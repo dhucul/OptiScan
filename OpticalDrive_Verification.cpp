@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "DiscCrcComparison.h"
+#include "MultiPassVerification.h"
+#include "FileUtils.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
 #include <iostream>
@@ -16,188 +18,84 @@
 // Multi-Pass Verification & Disc CRC Comparison
 // ============================================================================
 
-bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc, std::vector<MultiPassResult>& results, int passes, int scanSpeed) {
-	std::cout << "\n=== Multi-Pass Verification (" << passes << " passes) ===\n";
-	std::cout << "Testing read consistency with hash-based comparison...\n\n";
-	results.clear();
-
-	EnsureCapabilitiesDetected();
-
-	DWORD totalSectors = CalculateTotalAudioSectors(disc);
-	if (totalSectors == 0) {
-		std::cout << "No audio tracks to verify.\n";
-		return false;
-	}
-	m_drive.SetSpeed(scanSpeed);
-
-	int sampleInterval = std::max(1, static_cast<int>(totalSectors / 1000));
-
-	// Count expected samples accurately (sampling restarts per track)
-	int totalSamples = 0;
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-		if (t.endLBA < start) continue; // guard malformed track bounds
-		DWORD trackSectors = t.endLBA - start + 1;
-		totalSamples += static_cast<int>((trackSectors + sampleInterval - 1) / sampleInterval);
-	}
-	totalSamples = std::max(1, totalSamples);
-
-	int tested = 0, perfectMatches = 0, partialMatches = 0, failures = 0;
-
-	std::cout << "Testing ~" << totalSamples << " sample sectors...\n";
-	std::cout << "  (Press ESC or Ctrl+C to cancel)\n\n";
-
-	ProgressIndicator progress(40);
-	progress.SetLabel("  Multi-Pass");
-	progress.Start();
-
-	std::vector<std::vector<BYTE>> reads(passes, std::vector<BYTE>(AUDIO_SECTOR_SIZE));
-	std::vector<uint32_t> hashes(passes);
-
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-		if (t.endLBA < start) continue; // guard malformed track bounds
-
-		for (DWORD lba = start; lba <= t.endLBA; lba += sampleInterval) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-				std::cout << "\n\n*** Verification cancelled by user ***\n";
-				m_drive.SetSpeed(0);
-				progress.Finish(false);
-				return false;
-			}
-
-			bool readSuccess = true;
-
-			for (int i = 0; i < passes; i++) {
-				if (i > 0 && !m_hasAccurateStream) {
-					DefeatDriveCache(lba, t.endLBA);
-				}
-
-				if (!m_drive.ReadSectorAudioOnly(lba, reads[i].data())) {
-					readSuccess = false;
-					break;
-				}
-
-				hashes[i] = CalculateSectorHash(reads[i].data());
-			}
-
-			if (!readSuccess) {
-				MultiPassResult r{};
-				r.lba = lba;
-				r.passesMatched = 0;
-				r.totalPasses = passes;
-				r.allMatch = false;
-				r.majorityHash = 0;
-				results.push_back(r);
-				failures++;
-				tested++;
-				progress.Update(tested, totalSamples);
-				continue;
-			}
-
-			std::unordered_map<uint32_t, int> counts;
-			counts.reserve(static_cast<size_t>(passes));
-			for (int i = 0; i < passes; i++) {
-				counts[hashes[i]]++;
-			}
-
-			uint32_t majorityHash = 0;
-			int maxCount = 0;
-			for (const auto& kv : counts) {
-				if (kv.second > maxCount) {
-					maxCount = kv.second;
-					majorityHash = kv.first;
-				}
-			}
-
-			int matchCount = 0;
-			int majorityIdx = -1;
-			for (int i = 0; i < passes; i++) {
-				if (hashes[i] == majorityHash) {
-					if (majorityIdx < 0) majorityIdx = i;
-					matchCount++;
-				}
-			}
-			if (passes > 1 && majorityIdx >= 0) {
-				for (int i = 0; i < passes; i++) {
-					if (i == majorityIdx) continue;
-					if (hashes[i] == majorityHash &&
-						memcmp(reads[i].data(), reads[majorityIdx].data(), AUDIO_SECTOR_SIZE) != 0) {
-						matchCount--;
-					}
-				}
-			}
-
-			bool allMatch = (matchCount == passes);
-
-			MultiPassResult r{};
-			r.lba = lba;
-			r.passesMatched = matchCount;
-			r.totalPasses = passes;
-			r.allMatch = allMatch;
-			r.majorityHash = majorityHash;
-
-            if (allMatch) {
-                results.push_back(r);
-                perfectMatches++;
-			}
-			else if (matchCount >= (passes + 1) / 2) {
-				partialMatches++;
-				results.push_back(r);
-			}
-			else {
-				failures++;
-				results.push_back(r);
-			}
-
-			tested++;
-			progress.Update(tested, totalSamples);
-		}
-	}
-
-	progress.Finish(true);
-	m_drive.SetSpeed(0);
-
-	std::cout << "\n=== Multi-Pass Results ===\n";
-	std::cout << "  Total sectors tested: " << tested << "\n";
-	Console::Success("  Perfect matches: ");
-	std::cout << perfectMatches << " ("
-		<< std::fixed << std::setprecision(1)
-		<< (tested > 0 ? (perfectMatches * 100.0 / tested) : 0.0) << "%)\n";
-
-	if (partialMatches > 0) {
-		Console::Warning("  Partial matches: ");
-		std::cout << partialMatches << "\n";
-	}
-
-	if (failures > 0) {
-		Console::Error("  Failed/Inconsistent: ");
-		std::cout << failures << "\n";
-	}
-
-	if (partialMatches > 0 || failures > 0) {
-		std::cout << "\n=== Most Inconsistent Sectors ===\n";
-		std::sort(results.begin(), results.end(),
-			[](const MultiPassResult& a, const MultiPassResult& b) {
-				return a.passesMatched < b.passesMatched;
-			});
-
-		int shown = 0;
-        for (const auto& r : results) {
-            if (r.allMatch) continue;
-            if (shown++ >= 10) break;
-			if (r.passesMatched == 0 && r.majorityHash == 0)
-				std::cout << "  LBA " << std::setw(6) << r.lba << ": READ FAILURE\n";
-			else
-				std::cout << "  LBA " << std::setw(6) << r.lba
-				<< ": " << r.passesMatched << "/" << r.totalPasses
-				<< " matches (hash: " << std::hex << r.majorityHash << std::dec << ")\n";
-		}
-	}
-
-	return true;
+bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc,std::vector<MultiPassResult>& results,
+    int passes,int scanSpeed,MultiPassMode mode,MultiPassSummary* output,const std::wstring& workDir) {
+    using namespace MultiPass;
+    results.clear();
+    MultiPassSummary local;
+    auto& summary=output ? *output : local;
+    summary={};
+    summary.started=true;
+    const auto ranges=Extents(disc);
+    if (passes<2 || passes>10 || ranges.empty() || scanSpeed<0 ||
+        (mode!=MultiPassMode::Quick && mode!=MultiPassMode::Adaptive && mode!=MultiPassMode::Full)) {
+        Console::Warning("Invalid pass count, mode or audio layout. Verification incomplete.\n");
+        return false;
+    }
+    auto stop=[] {return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey();};
+    if (stop()) return false;
+    DriveDoorLockGuard door(m_drive);
+    ScopedDriveSpeed restore(m_drive);
+    try {
+        DriveCapabilities caps;
+        if (!m_drive.DetectCapabilities(caps) || stop()) {
+            Console::Warning("Cannot establish drive capabilities. Verification incomplete.\n");
+            return false;
+        }
+        const auto transport=Diagnostics::DiagnosticC2Mode(m_drive,caps);
+        if (stop()) return false;
+        Scan scan(mode,passes,ranges);
+        scan.c2=transport!=C2Mode::NotSupported;
+        scan.bufferKB=caps.bufferSizeKB;
+        auto& history=scan.history;
+        history.layout=Diagnostics::ScanDiscIdentity(disc);
+        history.method=std::string("MultiPass ")+Name(mode)+" / "+std::to_string(passes)+" passes / "+
+            Diagnostics::ReadMethod(transport)+" / buffer KiB "+std::to_string(scan.bufferKB);
+        std::cout<<"\n=== "<<Name(mode)<<" multi-pass verification ("<<passes<<" passes) ===\n"
+                 <<"Press Escape or Ctrl+C to cancel.\n";
+        ProgressIndicator progress(40);
+        progress.SetShowTransferRate(false);
+        bool active=false;
+        auto update=[&](int done,int total) {
+            if (done==1) {
+                progress.SetLabel("  Audio");
+                progress.Start();
+                active=true;
+            }
+            progress.Update(done,total);
+            if (done==total) {progress.Finish(true);active=false;}
+        };
+        if (!Measure(scan,m_drive,disc,scanSpeed,caps.supportedReadSpeeds,stop,update) || stop()) {
+            if (active) progress.Finish(false);
+            Console::Warning("Verification cancelled. No final grade or history entry.\n");
+            return false;
+        }
+        int rawErrors=0;
+        // A failed raw channel never invalidates the audio measurement.
+        RunSubchannelScan(disc,rawErrors,scanSpeed,nullptr,{},&scan.q);
+        if (stop()) return false;
+        m_drive.SetSpeed(scanSpeed);
+        Diagnostics::Identify(history,m_drive,caps,ranges,stop);
+        if (stop()) return false;
+        std::ostringstream report;
+        Publish(scan,disc,summary,results,report);
+        if (stop()) {results.clear();summary.complete=false;return false;}
+        summary.report=report.str();
+        std::cout<<summary.report;
+        std::filesystem::path path;
+        std::string comparison;
+        if (Diagnostics::SaveDiagnostic(workDir.empty() ? GetWorkingDirectory() : workDir,false,history,
+                [&](const auto& file){return SaveMap(file,scan,disc,summary.report);},path,comparison)) {
+            std::cout<<comparison;
+            std::wcout<<L"Multi-pass report: "<<path.wstring()<<L"\n";
+        } else Console::Warning("Could not save the multi-pass report.\n");
+        return summary.complete;
+    } catch (const std::exception& e) {
+        results.clear();
+        summary.complete=false;
+        std::cout<<"\nVerification incomplete: "<<e.what()<<'\n';
+        return false;
+    }
 }
 
 uint32_t OpticalDrive::CalculateSectorHash(const BYTE* data) {

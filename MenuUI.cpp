@@ -204,10 +204,10 @@ void PrintHelpMenu() {
 		"Visual documentation of disc condition or identifying damaged regions." });
 
 	PrintEntry({ "12. Multi-Pass Verification",
-		"Reads the disc multiple times (2-10 passes) and compares results.\n"
-		"   Inconsistent reads indicate marginal sectors or drive issues.\n"
-		"   Sectors that differ between passes are flagged as unreliable.",
-		"Maximum confidence in rip accuracy." });
+		"Compares audio bytes over 2-10 passes. Choose Quick, Adaptive or Full.\n"
+        "   Reports audio agreement, C2 activity, Q integrity and confidence.\n"
+        "   Saves a sector map and compares compatible earlier scans.",
+        "Checking whether the drive reads the same audio consistently." });
 
 	PrintEntry({ "13. Compare Disc CRCs (Original vs. Copy)",
 		"Performs a full read of two discs (original then copy) and compares\n"

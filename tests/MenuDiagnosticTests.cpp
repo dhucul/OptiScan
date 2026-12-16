@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../MultiPassVerification.h"
+#include "../ComprehensiveQuality.h"
 #include "../Preservation.h"
 #include "../DiagnosticAssessment.h"
 #include "../ProtectionCheck.h"
@@ -33,6 +35,8 @@ Packet Position(DWORD at, BYTE index=1) {
         BYTE(absolute/4500),BYTE(absolute/75%60),BYTE(absolute%75));
     return q;
 }
+bool verificationFixture=false;
+std::function<bool(DWORD,BYTE*)> verifyRead;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 std::vector<DWORD> boundaryReads;
@@ -82,10 +86,19 @@ bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) { read = m_currentSpeed;
 int ScsiDrive::GetLowestHonoredSpeed(bool apply) { if (apply) SetSpeed(1); return 1; }
 bool ScsiDrive::SpinDown() { return true; }
 bool ScsiDrive::CheckC2Support() { return true; }
+bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
+    caps.model="Simulated";caps.firmware="1";caps.bufferSizeKB=1;
+    caps.activeCDReadProbesPerformed=true;
+    caps.supportsC2ErrorReporting=false;
+    return true;
+}
+bool ScsiDrive::ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {return true;}
 bool ScsiDrive::TestOverread(bool) { return false; }
 bool ScsiDrive::GetMediaProfile(WORD& profile, std::string& name) { profile = 0x0009; name = "CD-R"; return true; }
-bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* audio) {
+bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio) {
     ++audioReads;
+    if (verifyRead) return verifyRead(at,audio);
+    if (verificationFixture) {std::memset(audio,0x33,AUDIO_SECTOR_SIZE);return true;}
     if (mode == Mode::NoAudio || mode == Mode::OriginFail || (mode == Mode::HalfAudio && audioReads % 2 == 0)) return false;
     std::memset(audio, 0, AUDIO_SECTOR_SIZE);
     return true;
@@ -570,6 +583,360 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     TrackInfo track; track.trackNumber=1; track.startLBA=0; track.pregapLBA=0; track.endLBA=999; track.isAudio=true;
     disc.tracks.push_back(track); disc.leadOutLBA=1000;
     bool ok=false; std::string text;
+    verificationFixture=true;
+    logRoot=folder/L"menu12";
+    {
+        using namespace MultiPass;
+        Samples storage;
+        auto vote=[&](std::initializer_list<int> values){
+            Point p;
+            p.r.totalPasses=int(values.size());
+            int i=0;
+            for (int v:values) {
+                PCM data{}; data.back()=BYTE(v);
+                p.Record(i++,data,v>=0,0,true,storage);
+            }
+            p.Evaluate();
+            return p.r;
+        };
+        check(vote({1,2}).verdict==AudioVerdict::Unresolved &&
+              vote({1,1,2,2}).verdict==AudioVerdict::Unresolved &&
+              vote({1,1,2,3}).verdict==AudioVerdict::Unresolved &&
+              vote({1,2,3}).verdict==AudioVerdict::Unresolved,
+              "12: ties, pluralities and three different last bytes have no strict majority");
+        check(vote({2,1,1}).verdict==AudioVerdict::Majority && vote({-1,1,1}).passesMatched==2 &&
+              vote({1,1,-1,-1}).verdict==AudioVerdict::Unresolved &&
+              vote({1,1,1,1,1,1,1,1,1,1}).allMatch,
+              "12: one failed read keeps the original denominator and permits later agreement");
+        Point collision;
+        PCM a{},b{}; b.back()=1;
+        collision.r.totalPasses=2;
+        collision.Record(0,a,true,0,true,storage);
+        collision.variants.front().hash=unsigned(HashBytes(b.data(),b.size()));
+        collision.Record(1,b,true,0,true,storage);
+        collision.Evaluate();
+        check(collision.r.different && !collision.r.allMatch,"12: equal hash keys still require identical PCM");
+        Point disputed;
+        disputed.r.totalPasses=3;
+        for (int i=0;i<3;++i) disputed.Record(i,a,true,1,true,storage);
+        disputed.Evaluate();
+        for (int i=3;i<6;++i) disputed.Record(i,b,true,0,true,storage);
+        disputed.Confirm({8,12,16});
+        check(disputed.r.allMatch && disputed.r.confirmationConflict && disputed.FollowUpAudioIssue(),
+              "12: unanimous primary reads cannot hide a conflicting confirmation majority");
+        Point failedConfirmation;
+        failedConfirmation.r.totalPasses=3;
+        for (int i=0;i<3;++i) failedConfirmation.Record(i,a,true,1,true,storage);
+        failedConfirmation.Evaluate();
+        for (int i=3;i<6;++i) failedConfirmation.Record(i,a,false,999,true,storage);
+        failedConfirmation.Confirm({8,12,16});
+        check(failedConfirmation.r.allMatch && failedConfirmation.r.confirmedFailure &&
+            failedConfirmation.FollowUpAudioIssue() && failedConfirmation.reads[3].c2<0,
+            "12: confirmation read failures survive primary agreement and discard invalid C2 buffers");
+        auto splitFailure=[&](bool primaryFresh,bool confirmationFresh) {
+            Point p;
+            p.r.totalPasses=3;
+            p.Record(0,a,true,0,true,storage);
+            p.Record(1,a,false,0,primaryFresh,storage);
+            p.Record(2,a,true,0,true,storage);
+            p.Evaluate();
+            p.Record(3,a,false,0,confirmationFresh,storage);
+            for (int i=4;i<6;++i) p.Record(i,a,true,0,true,storage);
+            p.extra=3;
+            p.Confirm({8,12,16});
+            return p;
+        };
+        auto weak=splitFailure(false,true);
+        check(weak.r.failures==1 && !weak.r.confirmedFailure && !weak.r.recurring &&
+              !splitFailure(true,false).r.confirmedFailure && splitFailure(true,true).r.confirmedFailure,
+              "12: both failures must be independent across the primary and confirmation passes");
+        Scan limitedScan(MultiPassMode::Quick,3,Extents(disc));
+        limitedScan.data[0]=weak;
+        limitedScan.unprepared=limitedScan.initial=limitedScan.q.planned=1;
+        limitedScan.history.coverage=1000;
+        ComprehensiveScanResult limitedGrade;
+        std::ostringstream limitedText;
+        Publish(limitedScan,disc,limitedGrade.verification,limitedGrade.multiPass,limitedText);
+        limitedGrade.verification.started=true;
+        ComprehensiveQuality::Finalize(limitedGrade);
+        check(limitedGrade.overallRating=="INCOMPLETE" && limitedGrade.verification.warnings==1,
+              "12: a failed cache eviction and one independent failure cannot force an F");
+
+        PCM c{}; c.back()=2;
+        auto noWinner=[&](const PCM& last) {
+            Point p;
+            p.r.totalPasses=3;
+            p.Record(0,a,true,0,true,storage);
+            p.Record(1,b,true,0,true,storage);
+            p.Record(2,c,true,0,true,storage);
+            p.Evaluate();
+            p.Record(3,a,true,0,true,storage);
+            p.Record(4,b,true,0,true,storage);
+            p.Record(5,last,true,0,true,storage);
+            p.extra=3;
+            p.Confirm({8,12,16});
+            return p;
+        };
+        auto split=noWinner(c);
+        check(split.r.confirmationConflict && split.FollowUpAudioIssue() &&
+              std::string(split.ConfirmationLabel())=="conflicting" &&
+              std::string(noWinner(a).ConfirmationLabel())=="warning",
+              "12: split confirmations cannot report consistent even without a primary winner");
+        auto speedTest=[&](int middle) {
+            Point p;
+            p.r.totalPasses=3;
+            for (int i=0;i<3;++i) p.Record(i,a,true,4,true,storage);
+            p.Evaluate();
+            for (int i=3;i<6;++i) p.Record(i,a,true,i==4 ? middle : 4,true,storage);
+            p.Confirm({8,12,16});
+            return p.r;
+        };
+        check(!speedTest(-1).speedDependent && speedTest(-1).recurring && speedTest(0).speedDependent,
+              "12: missing C2 at one speed is distinct from a measured clean result");
+
+        Scan audit(MultiPassMode::Quick,3,Extents(disc));
+        audit.c2=true;
+        audit.data[0]=disputed;
+        audit.data[1]=failedConfirmation;
+        audit.data[2]=split;
+        for (auto& [at,p]:audit.data) { p.extra=3; p.r.lba=at; }
+        audit.initial=audit.q.planned=3;
+        audit.q.sites[0]=MultiPassQ::Missing;
+        audit.q.sites[1]=MultiPassQ::Checked|MultiPassQ::Original;
+        audit.q.sites[2]=MultiPassQ::Checked;
+        audit.q.scanned=3; audit.q.missing=audit.q.affected=1;
+        auto& h=audit.history;
+        h.method="MultiPass Quick / 3 passes / READ-CD-C2";
+        h.drive="fixture"; h.layout="test"; h.fingerprint="audio"; h.speeds="8/8"; h.coverage=1000;
+        h.confirmation="8/8 12/12 16/16";
+        MultiPassSummary result;
+        std::ostringstream report;
+        std::vector<MultiPassResult> published;
+        Publish(audit,disc,result,published,report);
+        check(result.unresolved==3 && result.confirmedFailures==1 && published[0].allMatch &&
+              published[0].FinalVerdict()==AudioVerdict::Unresolved && published[1].Unresolved() &&
+              report.str().find("Requested passes: identical 2")!=std::string::npos &&
+              report.str().find("Track 1: 3 tested, 0 identical, 0 majority, 3 unresolved")!=std::string::npos &&
+              report.str().find("inner: 3 tested, 0 identical, 0 majority, 3 unresolved")!=std::string::npos,
+              "12: final track and region results include confirmation conflicts and confirmed failures");
+        check((h.sites.at(0)&SampleFailure) && !(h.sites.at(0)&PrimaryUnresolved) &&
+              (h.sites.at(1)&SampleFailure) && (h.sites.at(2)&PrimaryUnresolved) &&
+              !(h.sites.at(0)&(QChecked|QError)) && (h.sites.at(1)&QError),
+              "12: history distinguishes primary votes, final failures and unavailable raw Q");
+        auto save=[&](const auto& file){return SaveMap(file,audit,disc,report.str());};
+        std::filesystem::path path;
+        std::string comparison;
+        const auto historyDir=(folder/L"confirmation-history").wstring();
+        const bool saved=SaveDiagnostic(historyDir,false,h,save,path,comparison);
+        std::ifstream mapFile(path);
+        const std::string mapText(std::istreambuf_iterator<char>(mapFile),{});
+        mapFile.close();
+        check(saved && mapText.find(",conflicting,unavailable,unresolved,0")!=std::string::npos &&
+              mapText.find(",read failure,affected,unresolved,0")!=std::string::npos &&
+              mapText.find(",conflicting,passed initial checks,unresolved,0")!=std::string::npos,
+              "12: sector map saves the confirmation result and final audio status separately");
+        History repeat=h;
+        repeat.sites[0]|=QChecked;
+        repeat.sites[1]&=~(QChecked|QError);
+        check(SaveDiagnostic(historyDir,false,repeat,save,path,comparison) &&
+              comparison.find("Unresolved audio: 3 -> 3")!=std::string::npos &&
+              comparison.find("Confirmation failed reads: 1 -> 1")!=std::string::npos &&
+              comparison.find("Confirmation audio differences: 2 -> 2")!=std::string::npos &&
+              comparison.find("Raw Q anomalies: 0 -> 0 (1 shared LBAs)")!=std::string::npos,
+              "12: reloaded history preserves confirmation evidence and compares only available Q packets");
+        repeat.confirmation="other";
+        check(CompareHistory(h,repeat).find("Confirmation audio differences:")==std::string::npos,
+              "12: differing confirmation speeds cannot produce a confirmation trend");
+        DiscInfo mixed=disc;
+        auto second=track;
+        second.trackNumber=3;second.pregapLBA=7000;second.startLBA=7150;second.endLBA=16000;
+        mixed.tracks.push_back(second);mixed.leadOutLBA=16001;
+        const auto ranges=Extents(mixed);
+        const auto quick=Plan(mixed,ranges,MultiPassMode::Quick);
+        auto hit=[&](DWORD at){return std::binary_search(quick.begin(),quick.end(),at);};
+        check(quick.size()<1100 && hit(0) && hit(999) && hit(7000) && hit(7150) && hit(16000) &&
+            !hit(1000) && !hit(6999) && Plan(mixed,ranges,MultiPassMode::Full).size()==10001,
+            "12: sample both sides of track boundaries, cover known pregaps and skip non-audio gaps");
+        mixed.tracks.back().pregapLBA=999;
+        check(Extents(mixed).empty(),"12: reject overlapping tracks before any drive access");
+
+        struct Transport {
+            int speed=0;
+            bool clamp=false,eviction=true,missingC2=false;
+            unsigned blocks=0;
+            std::map<DWORD,int> times;
+            std::vector<DWORD> order;
+            void SetSpeed(int x){speed=x;}
+            bool GetActualSpeed(WORD& x,WORD&){x=WORD((clamp?8:speed)*CD_SPEED_1X);return true;}
+            bool ReadSectorsAudioOnly(DWORD,DWORD,BYTE*){++blocks;return eviction;}
+            bool ReadSectorAudioOnly(DWORD at,BYTE* buf) {
+                order.push_back(at);
+                ++times[at];
+                buf[0]=BYTE(at);
+                return true;
+            }
+            bool ReadSectorWithC2(DWORD at,BYTE* buf,BYTE*,int& c2) {
+                if (missingC2 && at==2 && times[at]==0) { c2=999; return false; }
+                ReadSectorAudioOnly(at,buf);
+                if (missingC2) { c2=0; return true; }
+                c2=at==2 || at==4 ? 3 : 0;
+                if (at==6 && (times[at]==1 || speed==12)) buf[2351]^=1;
+                return true;
+            }
+        };
+        DiscInfo large=disc;
+        large.tracks[0].endLBA=3999;large.leadOutLBA=4000;
+        auto run=[&](Scan& scan,Transport& d) {
+            return Measure(scan,d,large,8,{8*CD_SPEED_1X,12*CD_SPEED_1X,16*CD_SPEED_1X},
+                []{return false;},[](int,int){});
+        };
+        Transport fullDrive;
+        Scan full(MultiPassMode::Full,3,Extents(large));full.bufferKB=1;
+        bool complete=run(full,fullDrive);
+        bool sequential=fullDrive.order.size()==12000;
+        for (size_t i=0;i<fullDrive.order.size();++i) sequential&=fullDrive.order[i]==i%4000;
+        check(complete && sequential && !fullDrive.blocks && full.data.at(3999).r.allMatch &&
+              !full.unprepared,"12: Full performs whole sequential passes, exact scratch comparisons and cache turnover");
+        Transport adaptiveDrive;
+        Scan adaptive(MultiPassMode::Adaptive,3,Extents(large));adaptive.bufferKB=1;adaptive.c2=true;
+        check(run(adaptive,adaptiveDrive) && adaptive.data.at(4).r.expanded && adaptive.data.at(6).r.expanded &&
+            adaptive.data.at(10).r.expanded && !adaptive.data.contains(11) &&
+            adaptiveDrive.times[6]==6 && adaptive.data.at(2).r.allMatch && adaptive.data.at(2).r.recurring &&
+            adaptive.data.at(6).r.speedDependent && adaptive.data.at(6).r.verdict==AudioVerdict::Majority,
+            "12: adaptive expansion follows new faults, distinguishes C2 from PCM and checks different speeds");
+        Transport fallback;
+        fallback.missingC2=true;
+        Scan gap(MultiPassMode::Adaptive,3,Extents(large));
+        gap.bufferKB=1; gap.c2=true; gap.history.coverage=4000;
+        check(run(gap,fallback) && gap.missingC2==1 && gap.data.at(2).r.missingC2==1 &&
+              gap.data.at(2).reads[0].c2<0 && gap.data.at(2).r.allMatch && !gap.data.at(2).r.c2Reads &&
+              gap.data.at(2).extra==3 && fallback.times[2]==6 && gap.data.at(4).r.expanded &&
+              !gap.data.contains(5) && !gap.data.at(2).r.speedDependent,
+              "12: failed C2 triggers local expansion and confirmation despite matching fallback audio");
+        MultiPassSummary fallbackSummary;
+        std::vector<MultiPassResult> fallbackRows;
+        std::ostringstream fallbackText;
+        Publish(gap,large,fallbackSummary,fallbackRows,fallbackText);
+        check(!fallbackSummary.unresolved && fallbackSummary.warnings==1 &&
+              fallbackText.str().find("C2 incomplete 1")!=std::string::npos &&
+              !gap.history.comparable && full.data.at(2).extra==0 && full.missingC2==0,
+              "12: unavailable C2 is reported locally without penalizing drives lacking C2 support");
+        Transport sparse;
+        sparse.clamp=true;
+        Scan sampled(MultiPassMode::Quick,2,Extents(large));sampled.bufferKB=1;sampled.c2=true;
+        check(run(sampled,sparse) && !sampled.data.contains(4) && sampled.data.at(2).r.confirmationLimited &&
+            !sampled.data.at(2).r.recurring,
+            "12: Quick keeps its grid and clamped readbacks cannot prove cross-speed recurrence");
+        Transport cached;
+        cached.eviction=false;
+        Scan unavailable(MultiPassMode::Full,3,{{0,99}});unavailable.bufferKB=1;
+        check(run(unavailable,cached) && unavailable.unprepared==200 &&
+              unavailable.data.at(0).r.verdict==AudioVerdict::Unconfirmed && !unavailable.data.at(0).r.allMatch,
+              "12: insufficient unrelated audio cannot turn cached agreement into perfect matches");
+        Transport blocked;blocked.eviction=false;
+        Scan failedEviction(MultiPassMode::Quick,2,{{0,499}});
+        failedEviction.bufferKB=900;
+        check(run(failedEviction,blocked) && blocked.blocks>0 && failedEviction.unprepared==500 &&
+            !failedEviction.data.at(0).r.allMatch,
+            "12: actual failed eviction commands cannot certify matching cached reads");
+        Transport unknown;
+        Scan unknownBuffer(MultiPassMode::Quick,2,Extents(large));
+        check(run(unknownBuffer,unknown) && unknownBuffer.unprepared==unknownBuffer.initial &&
+            !unknownBuffer.data.at(0).r.allMatch,"12: unknown capacity withholds independent votes");
+        Scan aborted(MultiPassMode::Quick,3,Extents(large));
+        Transport interrupted;
+        check(!Measure(aborted,interrupted,large,8,{},[&]{return interrupted.order.size()==3;},[](int,int){}) &&
+            interrupted.order.size()==3,"12: cancellation interrupts a pass immediately");
+        MultiPassSummary summary;
+        std::vector<MultiPassResult> rows;
+        Reset(Mode::Good);
+        drive.GetDriveRef().SetSpeed(16);
+        auto call=[&](int passes=3) {
+            text=Capture([&]{ok=drive.RunMultiPassVerification(disc,rows,passes,8,MultiPassMode::Full,&summary,folder.wstring());});
+        };
+        call(1);
+        check(!ok && rows.empty() && !summary.complete && !audioReads,"12: invalid pass count fails before reading");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned n) {
+            auto q=Position(at);
+            if (at==40 || (at==27 && n==1)) q[11]^=3;
+            return q;
+        };
+        const auto before=disc.rawSectors;
+        call();
+        check(ok && summary.complete && !summary.unresolved && rows.size()==1000 && rows[27].allMatch &&
+            (rows[27].q&MultiPassQ::Reread) && (rows[40].q&MultiPassQ::Inferred) &&
+            text.find("Q integrity: RECOVERABLE")!=std::string::npos && text.find("C2 activity: NOT MEASURED")!=std::string::npos &&
+            summary.report.find("Track 1:")!=std::string::npos && summary.report.find("outer:")!=std::string::npos &&
+            disc.rawSectors==before && drive.GetDriveRef().GetCurrentSpeed()==16*CD_SPEED_1X,
+            "12: production Q recovery, inference, coverage and region reports leave audio and settings intact");
+        Reset(Mode::NoRaw);
+        call();
+        check(ok && !summary.unresolved && rows[0].allMatch && text.find("Q integrity: INCOMPLETE")!=std::string::npos &&
+            (rows[0].q&MultiPassQ::Missing) && !(rows[0].q&(MultiPassQ::Checked|MultiPassQ::Original)) &&
+            text.find("Initially affected 0")!=std::string::npos &&
+            text.find("Raw Q anomalies: no shared samples")!=std::string::npos,
+            "12: unavailable raw Q cannot fail the audio vote or claim clean subchannels");
+        Reset(Mode::Good);
+        call();
+        check(ok && text.find("Baseline: MultiPass_")!=std::string::npos &&
+              text.find("Raw Q anomalies: no shared samples")!=std::string::npos,
+            "12: timestamped history reloads only a compatible multi-pass report");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned n)->std::optional<Packet> {
+            if (at==50 && n==1) return {};
+            return Position(at);
+        };
+        call();
+        check(ok && (rows[50].q&MultiPassQ::Missing) && (rows[50].q&MultiPassQ::Reread) &&
+              !(rows[50].q&(MultiPassQ::Checked|MultiPassQ::Original)) &&
+              text.find("Raw Q anomalies: 0 -> 0 (999 shared LBAs)")!=std::string::npos &&
+              text.find("missing then recovered")!=std::string::npos,
+              "12: a packet recovered after an absent initial read stays separate from measured Q anomalies");
+        Reset(Mode::Good);
+        unsigned calls=0;
+        verifyRead=[&](DWORD at,BYTE* bytes) {
+            std::memset(bytes,0x33,AUDIO_SECTOR_SIZE);
+            if (at==333) return ++calls!=1;
+            return at!=666;
+        };
+        call();
+        check(ok && rows[333].passesMatched==2 && rows[333].failures==1 &&
+            rows[333].verdict==AudioVerdict::Majority && rows[666].confirmedFailure &&
+            summary.confirmedFailures==1 && summary.unresolved==1,
+            "12: keep reading after an isolated failure and escalate a reproducible failure");
+        verifyRead={};
+        Reset(Mode::Good);
+        call();
+        History old=adaptive.history;
+        old.method="MultiPass Adaptive / 3 passes / audio-only";
+        old.drive="fake";old.layout="layout";old.fingerprint="id";old.speeds="8/8";old.comparable=true;old.coverage=4000;
+        old.sites[4]=Sampled|Failure;old.sites[2]=Sampled|Different;
+        History current=old;
+        current.sites.erase(4);current.sites[2]=Sampled;current.sites[7]=Sampled|Failure;
+        check(CompareHistory(old,current).find("0 new, 0 repeated, 1 no longer seen")!=std::string::npos,
+            "12: differing adaptive coverage cannot invent a new or cleared defect");
+        ComprehensiveScanResult composite;
+        composite.rot.totalRereadTests=1000;
+        composite.bler.hasC1Data=true;
+        composite.bler.c2PointerDataRecorded=true;
+        composite.bler.c1Samples={{0,75,1},{75,75,1},{150,75,1}};
+        composite.bler.c1=ScanQuality::SummarizeC1(composite.bler.c1Samples,true);
+        composite.verification=summary;
+        composite.verification.unresolved=1;
+        ComprehensiveQuality::Finalize(composite);
+        check(composite.overallRating=="D","12: one unresolved multi-pass sector limits a comprehensive grade");
+        composite.verification.limited=true;
+        ComprehensiveQuality::Finalize(composite);
+        check(composite.overallRating=="INCOMPLETE","12: limited repeat evidence prevents a complete grade");
+        composite.verification.confirmedFailures=1;
+        ComprehensiveQuality::Finalize(composite);
+        check(composite.overallRating=="F","12: confirmed multi-pass failures override incomplete composite coverage");
+        Reset(Mode::Good);
+    }
+
+    verificationFixture=false;
+    logRoot=folder/L"menu17";
     AudioAnalysisResult audio;
     Reset(Mode::NoAudio);
     text=Capture([&]{ok=drive.AnalyzeAudioContent(disc,audio,4);});

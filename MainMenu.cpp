@@ -447,18 +447,25 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 			  // ── 10. Multi-pass verification ─────────────────────────────
 		case 10: {
-			int speed = copier.SelectScanSpeed();
+            bool modeOk=false;
+            const int selection=GetMenuChoice("Multi-Pass Verification",
+                "1. Quick - sample audio and track boundaries\n"
+                "2. Adaptive - expand around problems (recommended)\n"
+                "3. Full - every audio sector on every pass, temporary disk space required",
+                1,3,2,&modeOk);
+            if (!modeOk) {dispatchStatus=2;break;}
+            const auto mode=static_cast<MultiPassMode>(selection-1);
 			std::cout << "\n=== Multi-Pass Verification ===\n";
 			std::cout << "Select number of passes (2-10, recommended: 3): ";
 			bool passesOk = false;
 			int passes = GetMenuChoice("Multi-Pass Verification",
-				"Number of full read passes to compare for consistency.\n\n"
+				"Read passes per selected audio sector. Odd counts reduce ties.\n\n"
 				"Enter a value from 2 to 10 (recommended: 3).",
 				2, 10, 3, &passesOk);
 			if (!passesOk) { Console::Info("Verification cancelled.\n"); dispatchStatus = 2; break; }
 			std::vector<MultiPassResult> results;
-			if (!copier.RunMultiPassVerification(disc, results, passes, speed))
-				dispatchStatus = 1;
+            if (!copier.RunMultiPassVerification(disc,results,passes,copier.SelectScanSpeed(),mode,nullptr,workDir))
+                dispatchStatus=g_interrupt.IsInterrupted() ? 2 : 1;
 			break;
 		}
 

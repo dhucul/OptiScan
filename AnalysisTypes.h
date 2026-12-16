@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <vector>
+#include <string>
 
 // ── Speed comparison test result ────────────────────────────────────────────
 // One entry per tested LBA.  Compares C2 error counts at low vs. high speed
@@ -17,13 +18,42 @@ struct SpeedComparisonResult {
 };
 
 // ── Multi-pass verification result ──────────────────────────────────────────
-// Per-sector result from reading the disc N times and comparing hashes.
+enum class MultiPassMode { Quick, Adaptive, Full };
+enum class AudioVerdict { Identical, Majority, Unresolved, Unreadable, Unconfirmed };
 struct MultiPassResult {
-	DWORD lba = 0;               // Sector address
-	int passesMatched = 0;       // Number of passes that returned the same data
-	int totalPasses = 0;         // Total number of read passes
-	bool allMatch = false;       // true if every pass returned identical data
-	uint32_t majorityHash = 0;   // Hash of the most-common read result
+    DWORD lba=0;
+    int passesMatched=0, totalPasses=0;
+    bool allMatch=false;
+    unsigned majorityHash=0; // display only, never a vote
+    AudioVerdict verdict=AudioVerdict::Unconfirmed;
+    int failures=0, c2Reads=0, independent=0;
+    int independentFailures=0, missingC2=0;
+    bool confirmationConflict=false, confirmationFailed=false, confirmationDifferent=false;
+    bool expanded=false, different=false, recurring=false, confirmedFailure=false;
+    bool speedDependent=false, confirmationLimited=false;
+    unsigned q=0;
+    // The requested passes remain available even if confirmation invalidates them.
+    AudioVerdict FinalVerdict() const {
+        if (verdict==AudioVerdict::Unreadable) return verdict;
+        return confirmationConflict || confirmedFailure ? AudioVerdict::Unresolved : verdict;
+    }
+    bool Unresolved() const {
+        return FinalVerdict()==AudioVerdict::Unresolved || FinalVerdict()==AudioVerdict::Unreadable;
+    }
+};
+
+// Indexed by LBA to preserve holes in sampled subchannel evidence.
+struct MultiPassQ {
+    enum Flag : unsigned { Selected=1, Checked=2, Original=4, Reread=8, Inferred=16, Unresolved=32, Missing=64 };
+    std::vector<unsigned char> sites;
+    unsigned planned=0, scanned=0, affected=0, crc=0, missing=0, reread=0, inferred=0, unresolved=0;
+    bool complete=false;
+};
+
+struct MultiPassSummary {
+    bool started=false, complete=false, limited=false;
+    unsigned confirmedFailures=0, unresolved=0, warnings=0;
+    std::string report;
 };
 
 // ── Seek time analysis result ───────────────────────────────────────────────

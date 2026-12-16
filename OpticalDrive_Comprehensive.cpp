@@ -13,7 +13,7 @@
 bool OpticalDrive::RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult& result, int speed) {
 	std::cout << "\n=== COMPREHENSIVE DISC QUALITY SCAN ===\n";
 	std::cout << "This will run all available quality tests on the disc.\n";
-	std::cout << "Estimated time: 15-30 minutes depending on disc condition.\n\n";
+	std::cout << "Duration varies with disc condition, drive speed and cache size.\n\n";
 	
 	result = ComprehensiveScanResult{};
 
@@ -39,8 +39,8 @@ bool OpticalDrive::RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult&
 	}
 
 	// Test 4: Multi-Pass Verification
-	std::cout << "\n[4/5] Running multi-pass verification (3 passes)...\n";
-	if (!RunMultiPassVerification(disc, result.multiPass, 3, speed)) {
+	std::cout << "\n[4/5] Running adaptive multi-pass verification (3 passes)...\n";
+	if (!RunMultiPassVerification(disc, result.multiPass, 3, speed, MultiPassMode::Adaptive, &result.verification)) {
 		std::cout << "Multi-pass verification failed or was cancelled.\n";
 		return false;
 	}
@@ -130,22 +130,7 @@ void OpticalDrive::PrintComprehensiveReport(const ComprehensiveScanResult& resul
 		std::cout << "  (not tested)\n";
 	}
 
-	// Multi-Pass Summary
-	std::cout << "\n--- Read Consistency ---\n";
-	if (!result.multiPass.empty()) {
-		int perfect = 0, partial = 0, failed = 0;
-		for (const auto& r : result.multiPass) {
-			if (r.allMatch) perfect++;
-			else if (r.passesMatched >= (r.totalPasses + 1) / 2) partial++;
-			else failed++;
-		}
-		std::cout << "  Perfect matches:   " << perfect << "\n";
-		std::cout << "  Partial matches:   " << partial << "\n";
-		std::cout << "  Failed/Inconsist.: " << failed << "\n";
-	}
-	else {
-		std::cout << "  (not tested)\n";
-	}
+	std::cout << result.verification.report << "\n";
 
 	// Audio Content Summary
 	std::cout << "\n--- Audio Content ---\n";
@@ -257,6 +242,7 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 			<< PioneerCdCheckStatus(result.rot) << "\n\n";
 	}
 
+	file << result.verification.report << "\n";
 	file << "Audio Content\n";
 	file << "-------------\n";
 	file << "Silent sectors:  " << result.audio.silentSectors << "\n";

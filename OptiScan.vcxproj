@@ -158,6 +158,7 @@
     <ClInclude Include="DiagnosticEvidence.h" />
     <ClInclude Include="DiscFollowUp.h" />
     <ClInclude Include="BalanceMeasurements.h" />
+    <ClInclude Include="MultiPassVerification.h" />
     <ClInclude Include="HardwareSweep.h" />
     <ClInclude Include="ScanTelemetry.h" />
     <ClInclude Include="QualityScanPreparation.h" />

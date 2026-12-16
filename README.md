@@ -130,7 +130,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **BLER scan** — detailed observed error rates with shared C1 rating bands
 - **Disc rot detection** — two-phase spatial degradation pattern analysis
 - **Surface map** — per-sector C2 error CSV for external visualization
-- **Multi-pass verification** — reads sectors N times to detect read inconsistency
+- [**Multi-pass verification**](#multi-pass-verification) — compares audio bytes, C2 activity and Q integrity over 2–10 read passes
 
 ### Disc Information
 - **Audio content analysis** — detects silent, clipped, low-level, and DC-offset sectors
@@ -509,6 +509,31 @@ The saved report includes an LBA map with track, region, original issue, three f
 **Interpretation:** A single clean C2 pass does not establish disc health. Independent rereads can reveal differing audio, and supported C1 measurements provide additional error observations. These tests cannot distinguish chemical deterioration from scratches or other causes on their own; both can produce the same spatial indicators.
 
 ---
+
+## Multi-Pass Verification
+
+Menu item **12** checks whether the drive returns the same 2,352 audio bytes when it rereads a sector. Choose a mode and 2–10 passes. The default is **Adaptive with three passes**.
+
+| Mode | Coverage |
+|---|---|
+| Quick | About 1,000 audio sectors in short windows, plus track and pregap boundaries |
+| Adaptive | The Quick grid, expanded around failed reads, audio disagreements and C2 activity. New problems extend the search within contiguous audio |
+| Full | Every audio sector, including known pregaps, in order on every pass |
+
+The report shows exactly how much of the disc was tested. Full scans can take a long time. For large scans, the program keeps one copy of each distinct audio value per address in private temporary storage. A 74-minute disc with matching reads needs about 750 MiB of temporary space. Repeated disagreements can require more. Closing the scan removes the temporary file, including on cancellation. The diagnostic leaves disc data, saved images, manifests and rip settings unchanged.
+
+### Interpreting the four results
+
+- **Audio consistency** compares every byte. A strict majority needs more than half of the requested passes. For example, two equal reads and one failure establish a majority with a warning. Two votes on each side of a four-pass split leave the address unresolved. Extra confirmation reads stay separate from the requested votes.
+- **C2 activity** records drive-reported errors when available. A failed C2 command triggers an audio-only fallback and marks the address for confirmation. Adaptive mode also checks nearby sectors around a gap in the initial grid. Missing C2 observations cannot establish a difference between speeds. Drives without C2 support still run audio checks.
+- **Q integrity** uses the read-only checks from item 17 on the same addresses. Matching rereads, possible CRC reconstructions and unresolved errors are separate. Gaps in sampled coverage cannot provide neighbor evidence. A Q error alone never fails the audio vote.
+- **Measurement confidence** depends on the reported buffer capacity, successful cache preparation and speed readbacks. Sequential passes count successful intervening reads outside the target neighborhood. Otherwise the scan attempts explicit cache eviction. Unverified repeats cannot supply independent votes. Accurate Stream drives follow the same rules.
+
+Suspect audio addresses get three additional reads at different supported speeds when available. If the drive clamps the requests to one speed, cross-speed confirmation remains limited. A confirmed read failure requires two independent failures across the requested and confirmation passes. The sector map preserves both the requested vote and the final result. Track and region counts use the final result, including confirmation conflicts. Agreement measures repeatability and cannot guarantee a bit-perfect rip.
+
+Find timestamped sector maps under `DiagnosticHistory/MultiPass_*.txt` and detailed Q observations under `SubchannelLogs`. The map uses letters for distinct audio values within each address, `!` for a failed read and `?` for an unverified repeat. History comparisons require matching audio fingerprints, layout, drive identity, mode, pass count, measurement method and primary speeds. Only shared addresses are compared. Raw Q comparisons require an initial packet in both scans, even if a later reread succeeded. Reports from before the confirmation and Q history corrections remain readable. The first corrected scan starts a new baseline. Keep identical physical copies in separate working folders.
+
+Comprehensive Scan uses three Adaptive passes. A confirmed read failure forces grade F, insufficient confidence marks the assessment incomplete and an unresolved audio disagreement caps the score at 69. Other observed multi-pass warnings cap the score at 89.
 
 ## Disc Balance Check
 

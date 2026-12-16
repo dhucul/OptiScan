@@ -166,7 +166,8 @@ public:
 
 	// Additional error detection methods
 	bool RunMultiPassVerification(DiscInfo& disc, std::vector<MultiPassResult>& results,
-		int passes = 3, int scanSpeed = 8);
+		int passes = 3, int scanSpeed = 8, MultiPassMode mode = MultiPassMode::Adaptive,
+        MultiPassSummary* summary = nullptr, const std::wstring& workDir = {});
 	bool AnalyzeAudioContent(DiscInfo& disc, AudioAnalysisResult& result, int scanSpeed = 16);
 	bool RunSeekTimeAnalysis(DiscInfo& disc, std::vector<SeekTimeResult>& results);
     // Reports affected sectors from the original scan. Analysis is read-only.
@@ -320,7 +321,7 @@ public:
 
 private:
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
-		SubchannelBurnResult* burn, const std::wstring& sourceSub);
+		SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* multi = nullptr);
 	ScsiDrive m_drive;
 	bool m_hasAccurateStream = false;            // Cached from DetectDriveCapabilities
 	bool m_capabilitiesDetected = false;         // Whether capabilities have been queried

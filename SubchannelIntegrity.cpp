@@ -291,7 +291,7 @@ bool OpticalDrive::VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBu
 }
 
 bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int scanSpeed,
-    SubchannelBurnResult* burn, const std::wstring& sourceSub) {
+    SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* mp) {
     using namespace CopyQRecovery;
     errorCount=0;
     const DWORD total=CalculateTotalAudioSectors(disc);
@@ -339,6 +339,11 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         std::cout<<(burn->fullScan ? "Full scan" : "Quick scan")<<" of "<<planned<<" / "<<total
                  <<" audio sectors. Original raw P-W reads only for comparison.\n";
         log.file<<"Planned raw P-W reads: "<<planned<<'\n';
+    } else if (mp) {
+        planned=mp->planned;
+        if (!planned || !previousEnd || mp->sites.size()<=*previousEnd) return false;
+        std::cout<<"\nChecking raw Q at "<<planned<<" multi-pass addresses...\n";
+        log.file<<"Multi-pass verification, selected addresses: "<<planned<<'\n';
     } else {
         std::cout << "\n=== Subchannel Integrity Verification ===\n"
             << "Reading raw P-W for every audio sector. No image files will be changed.\n";
@@ -359,7 +364,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     auto lastUpdate=began;
     constexpr unsigned abortLimit=200;
     bool aborted=false;
-    DWORD scanned=0;
+    DWORD scanned=0, missingRun=0;
     for (size_t i=0;i<layout.tracks.size() && !aborted && !Stopped();++i) {
         const auto& t=layout.tracks[i];
         if (!t.isAudio) continue;
@@ -367,7 +372,8 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         for (DWORD at=t.pregapLBA;at<=t.endLBA && !Stopped();++at) {
             const auto owner=PhysicalTrack(layout,i,at);
             auto& sample=samples.emplace_back();
-            if (check && !check->Selected(t,at)) {
+            if ((check && !check->Selected(t,at)) ||
+                (mp && !(mp->sites[at]&MultiPassQ::Selected))) {
                 sample.omitted=true;
                 readings.push_back({at,owner,0});
                 raw.streak=0;
@@ -403,6 +409,10 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 Describe(log.file,faults);
                 log.file << '\n';
             }
+            if (mp) {
+                missingRun=packet ? 0 : missingRun+1;
+                if (missingRun>=abortLimit) aborted=true;
+            }
             raw.Count(faults,at);
             readings.push_back({at,owner,faults});
             const auto now=std::chrono::steady_clock::now();
@@ -414,7 +424,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 lastUpdate=now;
             }
             progress.Update(int(scanned),int(planned));
-            if (raw.streak>=abortLimit) { aborted=true; break; }
+            if (aborted || raw.streak>=abortLimit) { aborted=true; break; }
         }
     }
     progress.Finish(!aborted && !Stopped());
@@ -431,6 +441,16 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         if (samples[i].omitted || (i && readings[i-1].at+1!=r.at)) raw.streak=0;
         if (samples[i].omitted) continue;
         raw.Count(r.faults,r.at);
+        if (mp) {
+            auto& mark=mp->sites[r.at];
+            // Compare initial packets only. A later successful reread is
+            // useful evidence, but cannot supply the missing original.
+            if (r.faults&ReadFailed) mark|=MultiPassQ::Missing;
+            else {
+                mark|=MultiPassQ::Checked;
+                if (r.faults) mark|=MultiPassQ::Original;
+            }
+        }
         if (r.at>=Start(layout.tracks[r.owner])) ++plannedPositions[r.owner];
         if (!r.faults) {
             if ((samples[i].packet[0]&15)==1) ++raw.positions;
@@ -477,7 +497,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     };
     if (complete) complete=CheckScan(layout,samples,recovery,retry,Stopped,leadOut,accept)==Status::Complete;
 
-    unsigned reread=0, single=0, multi=0, unresolved=0;
+    unsigned reread=0, single=0, multi=0, unresolved=0, stillMissing=0;
     Measurements after;
     Timeline finalClock;
     if (complete) {
@@ -501,9 +521,12 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             }
             after.Count(faults,at);
             if (!initialFaults && !faults) continue;
+            if (mp) mp->sites[at]|=faults ? MultiPassQ::Unresolved :
+                listed(recovery.crcOnly,at) ? MultiPassQ::Inferred : MultiPassQ::Reread;
             log.file << "LBA " << at << " result: ";
             if (faults) {
                 ++unresolved;
+                if (initialFaults&ReadFailed) ++stillMissing;
                 log.file << "unresolved";
                 Describe(log.file,faults);
                 if (listed(recovery.vetoed,at)) log.file << " | contradictory or insufficient evidence";
@@ -527,7 +550,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         }
     }
     m_drive.SetSpeed(0);
-    if (!burn && complete) complete=Controls(m_drive,layout,log.file);
+    if (!burn && !mp && complete) complete=Controls(m_drive,layout,log.file);
     if (burn && !Stopped() && !burn->validQCrc && !burn->invalidQCrc) {
         // A fallback timing probe must never supply raw P-W evidence.
         int probes=0;
@@ -588,6 +611,18 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         else if (raw.affected) out << "[WARN] RECOVERABLE - original Q defects detected. CRC reconstructions are inferred.\n";
         else out << "[OK] CLEAN - all scanned raw Q packets passed.\n";
     } else out << "[WARN] INCOMPLETE - no final integrity grade. Recovery checks may be unfinished.\n";
+    if (mp) {
+        mp->scanned=scanned;
+        mp->affected=raw.affected-raw.counts[0];
+        mp->crc=raw.counts[1];
+        mp->missing=raw.counts[0];
+        mp->complete=complete && !missing && !stillMissing;
+        if (complete) {
+            mp->reread=reread;
+            mp->inferred=single+multi;
+            mp->unresolved=unresolved-stillMissing;
+        }
+    }
     if (burn) {
         burn->tracksMissingPositions=missing;
         burn->affected=raw.affected;

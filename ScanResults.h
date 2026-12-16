@@ -606,6 +606,7 @@ struct ComprehensiveScanResult {
 	AudioAnalysisResult audio;                         // Audio anomaly data
 	std::vector<SpeedComparisonResult> speedComparison;// Speed-dependent error data
 	std::vector<MultiPassResult> multiPass;            // Multi-pass consistency data
+    MultiPassSummary verification;
 	std::vector<SeekTimeResult> seekTimes;             // Drive seek latency data
 
 	int overallScore = 0;           // Composite quality score (0–100)
