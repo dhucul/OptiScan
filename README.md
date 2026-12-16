@@ -130,8 +130,8 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Audio content analysis** — detects silent, clipped, low-level, and DC-offset sectors
 - **Disc fingerprint** — CDDB, MusicBrainz, and AccurateRip disc IDs
 - **Lead area check** — scans the first/last 150 sectors for edge damage
-- **Subchannel integrity check** — validates Q-channel CRC data across the disc
-- **Subchannel burn status** — determines whether subchannel data was mastered onto the disc
+- **Subchannel integrity check** — checks raw Q CRCs, timing and recoverability across audio tracks
+- **Subchannel burn status** — checks raw P–W readback and optionally compares it with an original SUB
 - **Copy-protection detection** — heuristic scan for common audio CD protection schemes
 
 ### Drive Diagnostics
@@ -566,7 +566,7 @@ The diagnostic menu distinguishes a completed observation from unavailable or in
 - **14 — Audio content analysis:** content counts and percentages use only successfully read samples. No readable samples means **NOT MEASURED**. Any sampled read failure leaves the analysis incomplete; zero counts do not certify silence, clipping, level or DC-offset absence.
 - **16 — Lead area check:** examines pre-program samples when accessible, or an inner program-area proxy, plus the final program-area sectors. It does not verify the actual lead-in TOC or lead-out. Successful proxy reads are reported only as boundary observations.
 - **17 — Subchannel integrity:** aborting after 200 consecutive errors returns an incomplete result. Cancellation during the final control-field check also propagates to the caller.
-- **18 — Subchannel burn status:** failed reads, zero-filled raw responses and formatted-Q-only support leave optional R-W content unknown. They never establish an empty subchannel or justify skipping extraction. A completed raw assessment requires no failed/empty sampled responses and at least 90% valid Q CRCs; even then, lack of R-W activity is only a statement about the sampled program-area sectors.
+- **18 — Subchannel burn status** offers a [quick or full read-only check](#verify-subchannel-burn-status). The report separates Q recovery, P and R–W observations, and original SUB fidelity.
 - **19 — Copy-protection check:** informational observations do not count as weak evidence. A likely-protection verdict requires two strong indicators, or one strong indicator plus two warning-level indicators.
 - **24 — Seek time analysis:** failed origin/seek attempts are reported separately and never enter timing medians or averages. Every tested pair remains in the result, including pairs with no successful attempts, marked as unmeasured. Only measured pairs enter timing statistics; failed and unmeasured pairs remain in the final abnormal-seek summary. Partial measurements return incomplete, and failed commands cannot be classified as fast/normal seeks.
 - **26 — Disc balance:** requires sufficient readable samples at two distinct drive-reported speeds. Unverified speed rows are excluded from comparisons and recommendations, and fewer than two distinct verified speeds produce no score. Qualified rows are compared in actual-speed order; equal or worsening timings at distinct speeds remain plateau/regression evidence. Recommendations never exceed the qualified measured speed or cross a measured speed with insufficient readable samples. Failed attempts remain visible even when another repeat succeeds, including failures during the timing re-test; they withhold the suggested rip setting and advise secure extraction with independent verification.
@@ -650,12 +650,7 @@ A clean Q scan can coexist with a burn warning if the packets have valid checksu
 
 ### How to decide
 
-If you are unsure whether a disc has subchannel content worth preserving, run **option 18 — Verify Subchannel Burn Status** before ripping. This samples sectors across the disc and reports:
-
-- Whether Q-channel CRC data is valid (indicating reliable subchannel data was mastered/burned)
-- Whether R–W channels contain CD-G graphics or CD-TEXT metadata
-- The media type (CD-ROM / CD-R / CD-RW)
-- A clear recommendation on whether to enable subchannel extraction
+Choose **18 — Verify Subchannel Burn Status** to [inspect raw subchannels and compare a burn with its source](#verify-subchannel-burn-status).
 
 **Rule of thumb:** If you are archiving and storage is not a concern, always include subchannel data — it costs ~4% extra file size and ensures nothing is lost. If you are ripping for playback only, skip it.
 
@@ -874,71 +869,44 @@ If you need maximum compatibility for special features (especially **CD+G**), us
 
 ### Subchannel Integrity Verification
 
-**Question answered:** *"Is the Q subchannel data on this disc readable, and could it affect track boundary detection?"*
+Menu item **17** reads raw P–W subchannels across the audio tracks, including known pregaps. It keeps the original measurements separate from a read-only recovery analysis. The scan writes a diagnostic log and leaves your image, manifest, track boundaries and rip settings unchanged.
 
-The Q subchannel is a narrow metadata channel embedded alongside the audio data on every CD sector. It carries the current track number, index point, and timestamps — the information a CD player uses for its real-time display ("Track 3, 2:47"). OptiScan reads and validates this data for every audio sector on the disc.
+#### Reading the results
 
-#### Why subchannel errors are expected
-
-Unlike audio data, subchannel data has **no error correction**:
-
-| Property | Audio Data | Q Subchannel |
-|---|---|---|
-| **Error correction** | CIRC — two layers of Reed-Solomon (C1 + C2) with interleaving | None — only a 16-bit CRC for detection |
-| **Interleaving** | Yes — data is spread across ~100 frames to survive scratches | No — each 96-bit frame stands alone |
-| **Redundancy** | ~25% of raw channel data is parity bytes | Zero — 10 bytes payload + 2 bytes CRC |
-| **On read failure** | Hardware reconstructs the original samples perfectly | Data is simply lost — no recovery possible |
-
-A single bit flip anywhere in a 96-bit subchannel frame causes the CRC to fail. The same bit flip in the audio channel would be silently corrected by the C1/C2 error correction hardware before the data ever reaches software.
-
-**A subchannel error rate of 1–3% is normal and expected on most CDs, even brand-new pressed discs.** This is not a defect — it reflects the physical limitations of a channel that was designed as best-effort navigational metadata, not as a reliable data transport.
-
-#### What the scan checks
-
-For every audio sector, OptiScan:
-
-1. Reads the raw 96-byte interleaved subchannel data via `READ CD` (subchannel mode 01h)
-2. De-interleaves the Q channel bits and validates the CRC-16-CCITT checksum
-3. If the raw CRC fails, retries once (transient errors are common)
-4. If raw reading fails twice, falls back to the drive's formatted Q subchannel (mode 02h)
-5. If a valid Q frame is recovered, validates that the reported track number matches the expected track from the TOC
-
-Errors are classified into three categories:
-
-| Error type | Meaning |
+| Result | What it means |
 |---|---|
-| **CRC/Read errors** | The Q subchannel CRC failed on both raw attempts and the formatted fallback also failed — the data for this sector is unrecoverable |
-| **Track mismatches** | The Q data was read and CRC-verified successfully, but the reported track number does not match the expected track from the TOC. Common at track boundaries and pregaps |
-| **Index errors** | The decoded index value is outside the valid BCD range (0–99) |
+| **CLEAN** | All scanned raw Q packets passed the initial checks. |
+| **RECOVERABLE** | Every affected sector had matching valid rereads or qualified for CRC reconstruction. |
+| **UNRESOLVED** | At least one sector still lacks sufficient evidence, or a timing or layout error remains. |
 
-The scan also tracks **burst errors** — consecutive sectors with failures — to identify localized damage versus uniformly distributed noise.
+Cancellation, incomplete coverage or a burst of 200 consecutive affected sectors produces **INCOMPLETE** without a final grade. The scan reports the largest burst, original error counts, scan speed and coverage. A sector can have several timing issues but counts once in the affected total. Q integrity alone cannot establish audio accuracy.
 
-#### Interpreting results
+#### How the check works
 
-| Error rate | Assessment |
-|---|---|
-| **0%** | Exceptionally clean — uncommon even on new discs |
-| **< 1%** | Excellent — no impact on ripping |
-| **1–3%** | Normal — typical baseline for most CDs and drives |
-| **3–5%** | Elevated — may indicate disc wear, but audio extraction is unaffected |
-| **5–10%** | High — disc surface may be degraded; cross-reference with C2 scan |
-| **> 10%** | Severe — likely physical damage; prioritize backup with secure rip mode |
+- The scanner compares the CRC stored in each 12-byte raw Q packet with the CRC computed from its first ten bytes. It records failed reads separately. Formatted Q cannot substitute for raw CRC evidence.
+- Position checks cover absolute time, track numbers, INDEX 00 countdowns, INDEX 01 elapsed time, higher indexes through 99 and known boundaries. Valid MCN and ISRC packets carry metadata and are counted separately. Near track boundaries the scanner compares two complete raw packets.
+- Each audio track needs valid program positions at two distinct addresses to establish timing, or one if there is only one program sector. MCN and ISRC packets cannot establish elapsed time. The scanner checks index order against the surrounding positions before classifying an outlier.
+- Affected sectors get up to four raw rereads at the [copy recovery](#automatic-q-channel-recovery) speeds, capped by your scan speed. The pair must agree with the requested address, track layout, index order and clock. If a matching pair fails these checks, the remaining rereads continue. The scanner checks the resulting timeline again.
+- If at least three rereads reproduce the same bad packet without contradictory reads, the copy recovery rules can infer a replacement CRC from intact neighbors and the track layout. The report separates single-bit and multi-bit inferences from actual reread recoveries. Inferring a CRC leaves the ten payload bytes unchanged. A final track endpoint also requires a fresh lead-out check.
+- A separate per-track control check covers pre-emphasis against the TOC, channel mode and copy permission.
 
-#### Why this does not affect audio quality
+The scanner prints the path to its **SubchannelLogs** report. For each affected sector, look up the LBA to see the original packet when available, stored and calculated CRCs, individual retry results and the final assessment.
 
-The subchannel and the audio data are physically separate channels on the disc. A subchannel CRC failure means the 96-bit navigational frame for that sector was unreadable — it says nothing about the 2,352-byte audio payload, which has its own independent and far more robust error correction.
+---
 
-OptiScan (and all modern rippers) determines track boundaries from the **Table of Contents** in the disc lead-in, not from per-sector subchannel data. The subchannel is useful for:
+### Verify Subchannel Burn Status
 
-- Detecting index points within tracks (e.g., hidden tracks in pregaps)
-- Extracting ISRC codes and MCN (Media Catalog Number)
-- Verifying that the TOC and the on-disc metadata are consistent
+Menu item **18** checks the disc in the drive. Select the scan speed and choose **Quick** or **Full**. Quick reads windows of adjacent sectors across audio tracks, targeting about 500 samples plus track boundaries. Gaps in coverage cannot count as neighboring evidence. Full reads every audio sector, including known pregaps. Both modes leave disc data, the source image and the recorded track layout unchanged.
 
-A high subchannel error rate is a signal to inspect the disc further (run a C2 or disc rot scan), but it does not indicate that the extracted audio will contain errors.
+Choose **Yes** at the comparison prompt to select an original interleaved raw P–W `.sub` file. It must contain 96 bytes per sector from LBA 0 through the sector before lead-out, including pregaps. Comparison requires a contiguous single-session audio disc. Split files, mixed-mode layouts and images with missing sectors cannot be aligned reliably from a standalone SUB. Choose **No** for a content and integrity check without a reference.
 
-**Output:** Sector count, per-category error totals, burst analysis, and measured read speed.
+#### Reading the three results
 
-**When to use:** Before ripping discs where index point accuracy matters (live albums, gapless recordings), or as a general disc health indicator to decide whether further diagnostics are warranted.
+1. **Q integrity** shows original failures, valid metadata and timing errors separately. The scanner uses [item 17’s recovery rules](#subchannel-integrity-verification) for matching rereads and possible single-bit or multi-bit CRC reconstructions. An incomplete scan has no final Q grade. Quick mode may lack the surrounding evidence needed for reconstruction.
+2. **Subchannel content** reports P pause/play agreement with the known layout, Q timing, repeated R–W activity and possible CD+G graphics. Only P and R–W observations associated with the accepted Q packet count. If Q requires recovery, the scanner checks the corresponding raw rereads for agreement. CD+G detection checks aligned packs, known commands and operand ranges on matching R–W reads. It does not verify graphics parity or playback. Missing, empty or unstable reads leave content unconfirmed. A scan with no observed R–W data cannot rule out content outside the sectors read, including lead-in CD-TEXT.
+3. **Burn fidelity** compares the original P, Q and R–W bits independently. The report shows matching sectors and percentages for each. An exact quick result is **SAMPLED MATCH**. **VERIFIED** requires a full scan, every original raw sector matching and no unresolved or recovered read anomalies. A differing original sector remains a **MISMATCH** even if Q recovery succeeds. Without a source the report says **NOT COMPARED**. These results cover subchannels only.
+
+Each scan saves a timestamped `SubchannelBurn_*.log` under `SubchannelLogs`. Search for the LBA to see affected channels, original and reread Q values, CRC checks and recovery decisions.
 
 ---
 

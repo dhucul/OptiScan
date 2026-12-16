@@ -169,15 +169,15 @@ public:
 		int passes = 3, int scanSpeed = 8);
 	bool AnalyzeAudioContent(DiscInfo& disc, AudioAnalysisResult& result, int scanSpeed = 16);
 	bool RunSeekTimeAnalysis(DiscInfo& disc, std::vector<SeekTimeResult>& results);
-	// Accept a scan speed for subchannel verification (default kept for compatibility)
-	bool VerifySubchannelIntegrity(DiscInfo& disc, int& errorCount, int scanSpeed = 8);
+    // Reports affected sectors from the original scan. Analysis is read-only.
+    bool VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed = 8);
 	bool RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult& result, int speed = 8);
 	void PrintComprehensiveReport(const ComprehensiveScanResult& result);
 	bool SaveComprehensiveReport(const ComprehensiveScanResult& result, const std::wstring& filename);
 
 	// Subchannel burn verification
-	bool VerifySubchannelBurnStatus(DiscInfo& disc, SubchannelBurnResult& result, int scanSpeed = 8);
-	void PrintSubchannelBurnReport(const SubchannelBurnResult& result);
+	bool VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBurnResult& result, int scanSpeed = 8,
+		bool fullScan = false, const std::wstring& sourceSub = {});
 
 	// Enhanced error checking
 	bool ValidateDiscStructure(const DiscInfo& disc, std::vector<std::string>& issues);
@@ -318,6 +318,8 @@ public:
 	bool CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport = nullptr);
 
 private:
+	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
+		SubchannelBurnResult* burn, const std::wstring& sourceSub);
 	ScsiDrive m_drive;
 	bool m_hasAccurateStream = false;            // Cached from DetectDriveCapabilities
 	bool m_capabilitiesDetected = false;         // Whether capabilities have been queried

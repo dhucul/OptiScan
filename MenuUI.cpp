@@ -252,20 +252,19 @@ void PrintHelpMenu() {
 		"Investigating read problems near the recorded audio boundaries." });
 
 	PrintEntry({ "17. Subchannel Integrity Check",
-		"Verifies the integrity of subchannel data (Q-channel timing, etc.).\n"
-		"   Subchannel errors can cause incorrect track indexing or timing issues.\n"
-		"   Reports total error count across all sectors, then cross-checks the\n"
-		"   in-track Q control field: pre-emphasis (vs. the TOC), 4-channel, and\n"
-		"   copy-permit flags per track.",
+		"Checks raw Q CRCs, track and pregap timing, indexes and control flags.\n"
+		"   Separates original errors, matching rereads, possible CRC repairs and\n"
+		"   unresolved sectors. Saves a detailed log under SubchannelLogs.\n"
+		"   This diagnostic leaves your disc image and track layout unchanged.",
 		"Diagnosing timing/indexing issues, verifying subchannel extraction, or\n"
 		"confirming whether a track needs de-emphasis for accurate audio." });
 
 	PrintEntry({ "18. Verify Subchannel Burn Status",
-		"Samples raw subchannels for Q CRC validity, timing and optional R-W content.\n"
-		"   Failed reads, zero-filled responses and formatted-Q-only support remain\n"
-		"   incomplete. They do not prove absent R-W content or justify skipping\n"
-		"   subchannel preservation. Even clean results describe sampled sectors only.",
-		"Checking whether optional subchannel content was observed and can be read reliably." });
+		"Choose quick sample windows or a full read-only scan of audio sectors.\n"
+		"   Reports Q timing and recovery, P pause markers, repeated R-W content\n"
+		"   and CD+G packet structure. Optionally compare original P-W reads with\n"
+		"   a whole-disc raw .SUB file. Saves details under SubchannelLogs.",
+		"Checking a burn against its source. Only a full scan can verify an exact match." });
 
 	PrintEntry({ "19. Copy-Protection Check",
 		"Scans the disc for common audio CD copy-protection mechanisms.\n"

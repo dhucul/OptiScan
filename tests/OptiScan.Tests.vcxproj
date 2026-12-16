@@ -85,6 +85,8 @@
     <ClCompile Include="..\OpticalDrive_AudioAnalysis.cpp" />
     <ClCompile Include="..\OpticalDrive_Surface.cpp" />
     <ClCompile Include="..\OpticalDrive_Verification.cpp" />
+    <ClCompile Include="..\SubchannelIntegrity.cpp" />
+    <ClCompile Include="..\SubchannelBurnCheck.cpp" />
     <ClCompile Include="..\OpticalDrive_SeekAnalysis.cpp" />
     <ClCompile Include="..\ScanQualityRating.cpp" />
     <ClCompile Include="..\AccessibleAnnounce.cpp" />

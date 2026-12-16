@@ -114,6 +114,8 @@
     <ClInclude Include="Constants.h" />
     <ClInclude Include="CopyWorkflow.h" />
     <ClInclude Include="CopyQRecovery.h" />
+    <ClInclude Include="QRecoveryRead.h" />
+    <ClInclude Include="SubchannelBurnCheck.h" />
     <ClInclude Include="CueSheetImport.h" />
     <ClInclude Include="DiscTypes.h" />
     <ClInclude Include="Drive.h" />
@@ -210,6 +212,8 @@
     <ClCompile Include="OpticalDrive_TOCScan.cpp" />
     <ClCompile Include="OpticalDrive_Utilities.cpp" />
     <ClCompile Include="OpticalDrive_Verification.cpp" />
+    <ClCompile Include="SubchannelIntegrity.cpp" />
+    <ClCompile Include="SubchannelBurnCheck.cpp" />
     <ClCompile Include="OpticalDrive_WriteAudioSectors.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc_CDText.cpp" />

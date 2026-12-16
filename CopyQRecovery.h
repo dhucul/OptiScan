@@ -46,6 +46,19 @@ enum class Status { Complete, Cancelled, InvalidLayout, CheckpointError };
 
 Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& stopped,
     RecoveryCheckpoint* checkpoint = nullptr, const ReadLeadOut& leadOut = {});
+// The integrity scan owns only Q packets. The copy path still stores
+// complete sectors and optionally writes its recovery checkpoint.
+struct ScanSector {
+    PregapCrc::Packet packet{};
+    std::optional<PregapCrc::Packet> boundaryRead;
+    bool retry = false;
+    bool omitted = false; // Unsampled quick-scan address. Cannot vote or trigger retries.
+};
+// In a diagnostic, matching address-valid reads can still violate the
+// known track, index or clock. Keep trying until the scan accepts a pair.
+using AcceptPair = std::function<bool(size_t, const PregapCrc::Packet&)>;
+Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Report& report,
+    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept);
 int RetrySpeed(WORD initialKBps, unsigned pass, int maxSpeed = 0);
 bool Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
     RecoveryCheckpoint* checkpoint = nullptr);

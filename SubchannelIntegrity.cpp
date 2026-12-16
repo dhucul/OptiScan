@@ -1,0 +1,610 @@
+#define NOMINMAX
+#include "OpticalDrive.h"
+#include "DiagnosticAssessment.h"
+#include "FileUtils.h"
+#include "InterruptHandler.h"
+#include "QRecoveryRead.h"
+#include "SubchannelBurnCheck.h"
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+
+namespace {
+using namespace CopyQRecovery;
+using Q = PregapCrc::Packet;
+namespace fs = std::filesystem;
+
+bool Stopped() { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); }
+
+class ScanLog {
+    fs::path path;
+public:
+    std::ofstream file;
+    explicit ScanLog(bool burn) {
+        std::error_code ec;
+        const auto dir = fs::path(GetWorkingDirectory()) / L"SubchannelLogs";
+        fs::create_directories(dir, ec);
+        if (ec) return;
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        char stamp[40]{};
+        std::snprintf(stamp, sizeof stamp, "%04d-%02d-%02d_%02d-%02d-%02d-%03d",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        for (int n = 0; n < 100; ++n) {
+            path = dir / (std::string(burn ? "SubchannelBurn_" : "Subchannel_") + stamp + (n ? "_" + std::to_string(n) : "") + ".log");
+            const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) {
+                if (GetLastError() == ERROR_FILE_EXISTS) continue;
+                return;
+            }
+            CloseHandle(handle);
+            file.open(path, std::ios::app);
+            file << (burn ? "# OptiScan raw P-W burn check" : "# OptiScan raw Q integrity scan") << " | local time " << stamp << '\n';
+            break;
+        }
+    }
+    void Finish() {
+        file.close();
+        if (!file) Console::Warning("Could not save the complete subchannel diagnostic log.\n");
+        else {
+            const auto u8 = path.u8string();
+            std::cout << "Subchannel log: " << std::string(u8.begin(), u8.end()) << '\n';
+        }
+    }
+};
+
+void LogPacket(std::ostream& log, DWORD at, const char* label, const std::optional<Q>& packet) {
+    log << "LBA " << at << ' ' << label;
+    if (!packet) {
+        log << " | raw read failed\n";
+        return;
+    }
+    const auto& q = *packet;
+    log << " Q=" << std::hex << std::setfill('0');
+    for (BYTE b : q) log << std::setw(2) << unsigned(b);
+    log << " stored=" << std::setw(4) << ((q[10] << 8) | q[11])
+        << " calculated=" << std::setw(4) << (SubchannelCRC16(q.data(),10) ^ 0xffff)
+        << std::dec << std::setfill(' ') << (BurnFidelity::Valid(q) ? " CRC valid" : " CRC mismatch") << '\n';
+}
+
+DWORD Edge(const TrackInfo& t) { return t.qIndexes ? t.qIndexes->index00LBA : t.pregapLBA; }
+DWORD Start(const TrackInfo& t) {
+    return t.qIndexes ? t.qIndexes->index01LBA : t.index01LBA ? t.index01LBA : t.startLBA;
+}
+
+bool NearBoundary(const TrackInfo& t, DWORD at) {
+    auto within = [&](DWORD boundary) { return std::max(at,boundary) - std::min(at,boundary) < 75; };
+    return within(Edge(t)) || within(Start(t)) || within(t.endLBA);
+}
+
+enum Issue : unsigned {
+    ReadFailed=1, BadCrc=2, Unstable=4, Invalid=8, Track=16, Absolute=32,
+    Elapsed=64, Countdown=128, Index=256, Boundary=512
+};
+constexpr std::pair<unsigned, const char*> labels[] = {
+    {ReadFailed,"Raw read failures"}, {BadCrc,"CRC errors"}, {Unstable,"Boundary read disagreements"},
+    {Invalid,"Invalid Q format or control"}, {Track,"Track mismatches"}, {Absolute,"Absolute time errors"},
+    {Elapsed,"Elapsed time errors"}, {Countdown,"Pregap countdown errors"},
+    {Index,"Index progression errors"}, {Boundary,"Track boundary errors"}
+};
+
+int Frames(const BYTE* p) {
+    for (int i=0;i<3;++i) if (p[i]>0x99 || (p[i]&15)>9) return -1;
+    if (p[1]>=0x60 || p[2]>=0x75) return -1;
+    return BcdToBin(p[0])*4500 + BcdToBin(p[1])*75 + BcdToBin(p[2]);
+}
+
+// A TOC extent can contain the tail of the previous track when a
+// confirmed Q boundary falls after the TOC start.
+size_t PhysicalTrack(const DiscInfo& layout, size_t extent, DWORD at) {
+    const auto& t=layout.tracks[extent];
+    if (at<Edge(t) && extent && layout.tracks[extent-1].session==t.session &&
+        layout.tracks[extent-1].isAudio) return extent-1;
+    return extent;
+}
+
+// Walk positions in physical order. Never move the TOC or rediscover
+// a pregap. Metadata has an absolute frame but no running track clock.
+struct Timeline {
+    const TrackInfo* owner = nullptr;
+    int previousIndex = 0;
+    std::optional<int> convention;
+
+    unsigned Inspect(const DiscInfo& layout, size_t extent, DWORD at, const Q& q) {
+        if (!BurnFidelity::Valid(q)) return BadCrc;
+        if ((q[0]&15)!=1) {
+            if (!PregapCrc::DecodeQMetadata(q)) return Invalid;
+            return q[9]==BinToBcd(BYTE(at%75)) ? 0u : Absolute;
+        }
+        const auto* t = &layout.tracks[extent];
+        if (owner != t) {
+            owner=t;
+            previousIndex=0;
+            convention.reset();
+        }
+        unsigned faults = 0;
+        if (q[6] || (q[0]&0x40)) faults |= Invalid;
+        if (Frames(q.data()+7) != int(at)+150) faults |= Absolute;
+        if (q[1]!=BinToBcd(BYTE(t->trackNumber))) faults |= Track | Boundary;
+        if (q[2]>0x99 || (q[2]&15)>9) faults |= Index | Invalid;
+        if (faults) return faults;
+        const DWORD start=Start(*t);
+        const int relative=Frames(q.data()+3);
+        if (at < Edge(*t) || (at < start) != (q[2]==0) || (at==start && q[2]!=1))
+            return Boundary;
+        if (at < start) {
+            const int delta=int(start-at)-relative;
+            if (relative<0 || (delta!=0 && delta!=1) || (convention && *convention!=delta))
+                faults |= Countdown;
+            else convention=delta;
+        } else {
+            if (relative != int(at-start)) faults |= Elapsed;
+            if (q[2]<previousIndex) faults |= Index;
+            previousIndex=q[2];
+        }
+        return faults;
+    }
+};
+
+struct Reading {
+    DWORD at;
+    size_t owner;
+    unsigned faults;
+    BYTE minIndex=1, maxIndex=0x99;
+    std::optional<int> convention{};
+};
+
+// Resolve order against both sides of a transition. A single high index
+// must not become the baseline for every later sector. Keep the longest
+// nondecreasing sequence of independently valid program positions per track.
+// A discarded packet is a retry target, never a vote for a nearby CRC.
+void SetIndexBounds(const DiscInfo& layout,std::vector<Reading>& readings,
+    std::vector<ScanSector>& samples,std::ostream& log) {
+    std::vector<size_t> tails, predecessor(samples.size());
+    auto index=[&](size_t i){return samples[i].packet[2];};
+    for (size_t begin=0;begin<readings.size();) {
+        const auto track=readings[begin].owner;
+        const auto start=Start(layout.tracks[track]);
+        tails.clear();
+        size_t end=begin;
+        std::optional<int> convention;
+        for (;end<readings.size() && readings[end].owner==track;++end) {
+            const auto& sample=samples[end];
+            const auto& r=readings[end];
+            if (sample.omitted || r.faults || (sample.packet[0]&15)!=1) continue;
+            if (r.at<start) {
+                convention=int(start-r.at)-Frames(sample.packet.data()+3);
+                continue;
+            }
+            auto next=std::upper_bound(tails.begin(),tails.end(),index(end),
+                [&](BYTE value,size_t slot){return value<index(slot);});
+            predecessor[end]=next==tails.begin() ? samples.size() : *(next-1);
+            if (next==tails.end()) tails.push_back(end);
+            else *next=end;
+        }
+        size_t anchor=tails.empty() ? samples.size() : tails.back();
+        BYTE high=0x99;
+        for (size_t i=end;i>begin;) {
+            --i;
+            auto& r=readings[i];
+            r.maxIndex=high;
+            if (r.at<start) {
+                r.convention=convention;
+                continue;
+            }
+            if (i==anchor) {
+                high=index(i);
+                anchor=predecessor[i];
+            } else if (!samples[i].omitted && !r.faults && (samples[i].packet[0]&15)==1) {
+                r.faults=Index;
+                samples[i].retry=true;
+                LogPacket(log,r.at,"original",samples[i].packet);
+                log<<"LBA "<<r.at<<" initial | Index progression errors\n";
+            }
+        }
+        BYTE low=1;
+        for (size_t i=begin;i<end;++i) {
+            auto& r=readings[i];
+            r.minIndex=low;
+            if (!samples[i].omitted && !r.faults && r.at>=start && (samples[i].packet[0]&15)==1)
+                low=index(i);
+        }
+        begin=end;
+    }
+}
+
+struct Measurements {
+    unsigned positions=0, metadata=0, affected=0, peak=0, streak=0, timing=0;
+    DWORD peakStart=0;
+    unsigned counts[std::size(labels)]{};
+    void Count(unsigned flags, DWORD at) {
+        for (size_t i=0;i<std::size(labels);++i) if (flags & labels[i].first) ++counts[i];
+        if (!flags) { streak=0; return; }
+        ++affected;
+        if (flags & (Invalid|Track|Absolute|Elapsed|Countdown|Index|Boundary)) ++timing;
+        if (++streak>peak) { peak=streak; peakStart=at+1-peak; }
+    }
+};
+
+void Describe(std::ostream& out, unsigned flags) {
+    for (const auto& [flag,name] : labels) if (flags & flag) out << " | " << name;
+}
+
+bool Controls(ScsiDrive& drive, const DiscInfo& disc, std::ostream& log) {
+    std::ostringstream out;
+    out << "\n=== Q Control Field (pre-emphasis / channel mode) ===\n";
+    unsigned unconfirmed=0, mismatches=0, fourChannel=0;
+    for (const auto& t : disc.tracks) {
+        if (!t.isAudio || t.startLBA>t.endLBA) continue;
+        const DWORD mid=t.startLBA+(t.endLBA-t.startLBA)/2;
+        int votes[16]{}, total=0, best=0;
+        for (DWORD n=0;n<5 && n<=t.endLBA-mid;++n) {
+            if (Stopped()) return false;
+            int ctrl=0;
+            if (drive.ReadSectorQControl(mid+n,ctrl) && ctrl>=0 && ctrl<16) {
+                ++total;
+                ++votes[ctrl];
+                if (votes[ctrl]>votes[best]) best=ctrl;
+            }
+        }
+        out << "  Track " << t.trackNumber << ": ";
+        if (total<2 || votes[best]*2<=total) {
+            ++unconfirmed;
+            out << "control field unconfirmed (insufficient agreement)\n";
+            continue;
+        }
+        const bool pre=(best&1)!=0;
+        out << "pre-emphasis=" << (pre ? "YES" : "no");
+        if (pre!=t.hasPreemphasis) {
+            ++mismatches;
+            out << " [!] TOC says " << (t.hasPreemphasis ? "YES" : "no");
+        }
+        if (best&8) { ++fourChannel; out << ", 4-channel audio"; }
+        if (best&4) out << ", DATA flag set (unexpected for an audio track)";
+        out << ", copy " << ((best&2) ? "permitted" : "prohibited") << '\n';
+    }
+    if (mismatches) out << "[WARN] Pre-emphasis differs from the TOC on " << mismatches << " track(s).\n";
+    else if (!unconfirmed) out << "In-track pre-emphasis flags match the TOC on all audio tracks.\n";
+    if (unconfirmed) out << "Unconfirmed control fields: " << unconfirmed << " track(s).\n";
+    if (fourChannel) out << "Four-channel audio: " << fourChannel << " track(s).\n";
+    std::cout << out.str();
+    log << out.str();
+    return !Stopped();
+}
+} // namespace
+
+bool OpticalDrive::VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed) {
+    return RunSubchannelScan(disc,errorCount,scanSpeed,nullptr,{});
+}
+
+bool OpticalDrive::VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBurnResult& result,
+    int scanSpeed, bool fullScan, const std::wstring& sourceSub) {
+    result={};
+    result.fullScan=fullScan;
+    int errors=0;
+    return RunSubchannelScan(disc,errors,scanSpeed,&result,sourceSub);
+}
+
+bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int scanSpeed,
+    SubchannelBurnResult* burn, const std::wstring& sourceSub) {
+    using namespace CopyQRecovery;
+    errorCount=0;
+    const DWORD total=CalculateTotalAudioSectors(disc);
+    if (!total || total>449850) {
+        Console::Warning("No usable audio sector range to verify.\n");
+        return false;
+    }
+    // Ignore rip selection and pregap output preferences. Retain all TOC
+    // entries so a data track or another session still bounds the analysis.
+    DiscInfo layout;
+    layout.tracks=disc.tracks;
+    layout.includeSubchannel=true;
+    layout.leadOutLBA=disc.leadOutLBA;
+    layout.tocRepaired=disc.tocRepaired;
+    layout.tocLBAsRecovered=disc.tocLBAsRecovered;
+    layout.subchannelWarnings=disc.subchannelWarnings;
+    std::optional<DWORD> previousEnd;
+    for (auto& t : layout.tracks) {
+        if (!t.isAudio) continue;
+        if (t.trackNumber==1) t.pregapLBA=0;
+        if (t.endLBA<t.pregapLBA || t.endLBA>=449850 || t.trackNumber<1 || t.trackNumber>99 ||
+            (previousEnd && t.pregapLBA<=*previousEnd)) {
+            Console::Warning("Invalid audio sector range. Scan INCOMPLETE.\n");
+            return false;
+        }
+        previousEnd=t.endLBA;
+    }
+    ScanLog log(burn!=nullptr);
+    std::optional<SubchannelBurnCheck::Check> check;
+    DWORD planned=total;
+    if (burn) {
+        check.emplace(*burn,log.file);
+        std::cout<<"\n=== Verify Subchannel Burn Status ===\n";
+        if (!check->Prepare(layout,sourceSub,total)) {
+            std::cout<<burn->fidelity<<'\n';
+            log.file<<burn->fidelity<<'\n';
+            log.Finish();
+            return false;
+        }
+        m_drive.GetMediaProfile(burn->mediaProfile,burn->mediaTypeName);
+        planned=0;
+        for (const auto& t : layout.tracks) if (t.isAudio)
+            for (DWORD at=t.pregapLBA;at<=t.endLBA;++at) if (check->Selected(t,at)) ++planned;
+        burn->planned=int(planned);
+        std::cout<<(burn->fullScan ? "Full scan" : "Quick scan")<<" of "<<planned<<" / "<<total
+                 <<" audio sectors. Original raw P-W reads only for comparison.\n";
+        log.file<<"Planned raw P-W reads: "<<planned<<'\n';
+    } else {
+        std::cout << "\n=== Subchannel Integrity Verification ===\n"
+            << "Reading raw P-W for every audio sector. No image files will be changed.\n";
+    }
+    log.file << "Expected audio sectors: " << total << " | Requested speed: " << scanSpeed << "x (0=max)\n";
+    ScopedDriveSpeed restore(m_drive,scanSpeed);
+    const WORD initial=m_drive.GetCurrentSpeed();
+    std::vector<ScanSector> samples;
+    std::vector<Reading> readings;
+    samples.reserve(total);
+    readings.reserve(total);
+    Measurements raw;
+    Timeline first;
+    ProgressIndicator progress(40);
+    progress.SetLabel("  Subchannel");
+    progress.Start();
+    const auto began=std::chrono::steady_clock::now();
+    auto lastUpdate=began;
+    constexpr unsigned abortLimit=200;
+    bool aborted=false;
+    DWORD scanned=0;
+    for (size_t i=0;i<layout.tracks.size() && !aborted && !Stopped();++i) {
+        const auto& t=layout.tracks[i];
+        if (!t.isAudio) continue;
+        if (!readings.empty() && readings.back().at+1!=t.pregapLBA) raw.streak=0;
+        for (DWORD at=t.pregapLBA;at<=t.endLBA && !Stopped();++at) {
+            const auto owner=PhysicalTrack(layout,i,at);
+            auto& sample=samples.emplace_back();
+            if (check && !check->Selected(t,at)) {
+                sample.omitted=true;
+                readings.push_back({at,owner,0});
+                raw.streak=0;
+                continue;
+            }
+            ++scanned;
+            const Target target{at,t.pregapLBA,t.endLBA,true};
+            bool repeated=false;
+            const auto packet=check ? check->Read(m_drive,at,at>=Edge(t) && at<Start(t),
+                NearBoundary(t,at),repeated,sample.boundaryRead) : ReadRaw(m_drive,target,0);
+            unsigned faults=ReadFailed;
+            if (packet) {
+                sample.packet=*packet;
+                // A disputed first read cannot set the countdown convention
+                // or advance the index used to judge the following sector.
+                auto candidate=first;
+                candidate.previousIndex=0; // SetIndexBounds checks order with both neighbors available.
+                faults=candidate.Inspect(layout,owner,at,*packet);
+                // Agree on the complete packet, never just a track/index
+                // pair. An unstable boundary needs a fresh pair on retry.
+                if (!check && !faults && NearBoundary(t,at) && !Stopped()) {
+                    sample.boundaryRead=ReadRaw(m_drive,target,0);
+                    repeated=true;
+                }
+                if (repeated && sample.boundaryRead!=packet) faults|=Unstable;
+                if (!faults) first=candidate;
+                sample.retry=(faults&Unstable) || (faults && !(faults&BadCrc));
+            }
+            if (faults) {
+                LogPacket(log.file,at,"original",packet);
+                if (faults&Unstable) LogPacket(log.file,at,check ? "P-W repeat" : "boundary repeat",sample.boundaryRead);
+                log.file << "LBA " << at << " initial";
+                Describe(log.file,faults);
+                log.file << '\n';
+            }
+            raw.Count(faults,at);
+            readings.push_back({at,owner,faults});
+            const auto now=std::chrono::steady_clock::now();
+            if (now-lastUpdate>=std::chrono::milliseconds(500)) {
+                const double elapsed=std::chrono::duration<double>(now-began).count();
+                char label[64]{};
+                std::snprintf(label,sizeof label,"  Subchannel [%.1fx]",scanned/(75.0*elapsed));
+                progress.SetLabel(label);
+                lastUpdate=now;
+            }
+            progress.Update(int(scanned),int(planned));
+            if (raw.streak>=abortLimit) { aborted=true; break; }
+        }
+    }
+    progress.Finish(!aborted && !Stopped());
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
+    WORD readSpeed=0, writeSpeed=0;
+    const bool speedKnown=!Stopped() && m_drive.GetActualSpeed(readSpeed,writeSpeed) && readSpeed && readSpeed!=CD_SPEED_MAX;
+    bool complete=Diagnostics::IntegrityComplete(aborted,Stopped(),scanned,planned);
+    if (complete) SetIndexBounds(layout,readings,samples,log.file);
+    // Include the index outliers in original totals and burst lengths.
+    raw={};
+    std::vector<unsigned> plannedPositions(layout.tracks.size()), positions(layout.tracks.size());
+    for (size_t i=0;i<samples.size();++i) {
+        const auto& r=readings[i];
+        if (samples[i].omitted || (i && readings[i-1].at+1!=r.at)) raw.streak=0;
+        if (samples[i].omitted) continue;
+        raw.Count(r.faults,r.at);
+        if (r.at>=Start(layout.tracks[r.owner])) ++plannedPositions[r.owner];
+        if (!r.faults) {
+            if ((samples[i].packet[0]&15)==1) ++raw.positions;
+            else ++raw.metadata;
+        }
+    }
+    errorCount=int(raw.affected);
+    Report recovery;
+    int lastPass=-1, requested=0;
+    auto retry=[&](const Target& t,unsigned pass)->std::optional<Q> {
+        if (lastPass!=int(pass)) {
+            lastPass=int(pass);
+            requested=RetrySpeed(initial,pass,scanSpeed);
+            std::cout << "Raw Q recovery pass " << pass+1 << ", requesting " << requested << "x\n";
+            m_drive.SetSpeed(requested);
+        }
+        if (Stopped()) return {};
+        const auto packet=check ? check->Retry(m_drive,t,pass) : ReadRaw(m_drive,t,pass);
+        log.file << "Pass " << pass+1 << " requested " << requested << "x | ";
+        LogPacket(log.file,t.lba,"reread",packet);
+        return packet;
+    };
+    auto leadOut=[&]()->std::optional<DWORD> {
+        if (Stopped()) return {};
+        const auto value=ReadDiscEnd(m_drive,layout.tracks.back().trackNumber);
+        log.file << "Fresh lead-out: " << (value ? std::to_string(*value) : "unconfirmed")
+                 << " | TOC: " << layout.leadOutLBA << '\n';
+        return value;
+    };
+    auto accept=[&](size_t slot,const Q& q) {
+        const auto& r=readings[slot];
+        Timeline context;
+        context.owner=&layout.tracks[r.owner];
+        context.previousIndex=r.minIndex;
+        context.convention=r.convention;
+        unsigned faults=context.Inspect(layout,r.owner,r.at,q);
+        if ((q[0]&15)==1 && q[2]>r.maxIndex) faults|=Index;
+        if (faults) {
+            log.file<<"LBA "<<r.at<<" rejected matching rereads";
+            Describe(log.file,faults);
+            log.file<<'\n';
+        }
+        return !faults;
+    };
+    if (complete) complete=CheckScan(layout,samples,recovery,retry,Stopped,leadOut,accept)==Status::Complete;
+
+    unsigned reread=0, single=0, multi=0, unresolved=0;
+    Measurements after;
+    Timeline finalClock;
+    if (complete) {
+        auto listed=[](const auto& list,DWORD at) { return std::binary_search(list.begin(),list.end(),at); };
+        for (size_t i=0;i<samples.size();++i) {
+            if (Stopped()) { complete=false; break; }
+            if (samples[i].omitted) continue;
+            const auto& reading=readings[i];
+            const auto at=reading.at;
+            const auto extent=reading.owner;
+            const auto initialFaults=reading.faults;
+            const auto& q=samples[i].packet;
+            const bool failed=listed(recovery.unresolved,at);
+            auto candidate=finalClock;
+            const unsigned faults=failed ? initialFaults : candidate.Inspect(layout,extent,at,q);
+            if (!faults) {
+                finalClock=candidate;
+                const auto& t=layout.tracks[extent];
+                if ((q[0]&15)==1 && at>=Start(t)) ++positions[extent];
+                if (check) check->Publish(at,at<Start(t),q,initialFaults!=0,listed(recovery.crcOnly,at));
+            }
+            after.Count(faults,at);
+            if (!initialFaults && !faults) continue;
+            log.file << "LBA " << at << " result: ";
+            if (faults) {
+                ++unresolved;
+                log.file << "unresolved";
+                Describe(log.file,faults);
+                if (listed(recovery.vetoed,at)) log.file << " | contradictory or insufficient evidence";
+            } else if (listed(recovery.multiBit,at)) {
+                ++multi;
+                log.file << "multi-bit CRC reconstructable (inferred)";
+            } else if (listed(recovery.crcOnly,at)) {
+                ++single;
+                log.file << "single-bit CRC reconstructable (inferred)";
+            } else {
+                ++reread;
+                log.file << "recovered by matching raw rereads";
+            }
+            log.file << '\n';
+            if (!faults && listed(recovery.crcOnly,at)) {
+                log.file << "LBA " << at << " CRC-only inference | track " << int(BcdToBin(q[1]))
+                         << " INDEX " << std::setfill('0') << std::setw(2) << int(BcdToBin(q[2])) << std::setfill(' ')
+                         << '\n';
+            }
+            if (!failed) LogPacket(log.file,at,initialFaults ? "analysis packet" : "original",q);
+        }
+    }
+    m_drive.SetSpeed(0);
+    if (!burn && complete) complete=Controls(m_drive,layout,log.file);
+    if (burn && !Stopped() && !burn->validQCrc && !burn->invalidQCrc) {
+        // A fallback timing probe must never supply raw P-W evidence.
+        int probes=0;
+        for (const auto& t : layout.tracks) {
+            if (Stopped() || probes>=5) break;
+            if (!t.isAudio || t.startLBA>t.endLBA) continue;
+            ++probes;
+            int track=0, index=0;
+            if (m_drive.ReadSectorQSingle(t.startLBA+(t.endLBA-t.startLBA)/2,track,index))
+                burn->formattedQVerified=true;
+        }
+    }
+    complete=complete && !Stopped();
+    std::ostringstream out;
+    out << "\n=== Raw Q measurements ===\nAudio sectors scanned: " << scanned << " / " << planned
+        << "\nValid Q positions: " << raw.positions << "\nValid MCN/ISRC packets: " << raw.metadata
+        << "\nInitial CRC errors: " << raw.counts[1]
+        << (burn ? "\nMissing raw packets: " : "\nRaw read failures: ") << raw.counts[0]
+        << (burn ? "\nQ repeat disagreements: " : "\nBoundary read disagreements: ") << raw.counts[2]
+        << "\nInitially affected sectors: " << raw.affected << " (" << std::fixed << std::setprecision(3)
+        << (scanned ? 100.0*raw.affected/scanned : 0.0) << "%)\n";
+    if (raw.peak) out << "Peak error burst: " << raw.peak << " sectors starting at LBA " << raw.peakStart << '\n';
+    if (aborted) out << "Aborted after " << abortLimit << " consecutive errors.\n";
+    const double throughput=seconds>0 ? scanned/(75.0*seconds) : 0;
+    out << "Requested speed: " << (scanSpeed ? std::to_string(scanSpeed)+"x" : "Max")
+        << " | Scan time: " << std::setprecision(1) << seconds << " s | Throughput: "
+        << throughput << "x\n";
+    if (scanSpeed>0 && throughput>scanSpeed*1.5) out << "[WARN] Drive may be ignoring the speed limit.\n";
+    if (speedKnown) out << "Drive-reported speed: " << double(readSpeed)/CD_SPEED_1X << "x\n";
+    out << "\n=== Q timing and layout (initial";
+    if (complete) out << " / remaining";
+    out << ") ===\n";
+    for (size_t i=3;i<std::size(labels);++i) {
+        out << labels[i].second << ": " << raw.counts[i];
+        if (complete) out << " / " << after.counts[i];
+        out << '\n';
+    }
+    int missing=0;
+    if (complete) {
+        // Two distinct program addresses establish a running clock. A
+        // one-sector program can supply only its own address.
+        for (size_t i=0;i<layout.tracks.size();++i) {
+            const auto& t=layout.tracks[i];
+            if (!t.isAudio) continue;
+            if (positions[i]<std::clamp(plannedPositions[i],1u,2u)) {
+                ++missing;
+                out<<"Track "<<t.trackNumber<<" has insufficient program Q positions ("
+                   <<positions[i]<<" validated).\n";
+            }
+        }
+        out << "\n=== Q recovery analysis ===\nRaw rereads: " << recovery.reads
+            << "\nRecovered by matching rereads: " << reread
+            << "\nSingle-bit CRC reconstructable: " << single
+            << "\nMulti-bit CRC reconstructable: " << multi
+            << "\nUnresolved sectors: " << unresolved << "\n";
+        if (unresolved) out << "[WARN] UNRESOLVED - some Q positions or metadata could not be verified.\n";
+        else if (missing) out<<"[WARN] INCOMPLETE - insufficient per-track Q timing evidence.\n";
+        else if (raw.affected) out << "[WARN] RECOVERABLE - original Q defects detected. CRC reconstructions are inferred.\n";
+        else out << "[OK] CLEAN - all scanned raw Q packets passed.\n";
+    } else out << "[WARN] INCOMPLETE - no final integrity grade. Recovery checks may be unfinished.\n";
+    if (burn) {
+        burn->tracksMissingPositions=missing;
+        burn->affected=raw.affected;
+        burn->validMsfTiming=raw.positions;
+        burn->metadata=raw.metadata;
+        burn->timingErrors=raw.timing;
+        if (complete) {
+            burn->recovered=reread;
+            burn->singleBit=single;
+            burn->multiBit=multi;
+            burn->unresolved=unresolved;
+            burn->remainingTimingErrors=after.timing;
+        }
+        check->Finish(complete,out);
+    }
+    std::cout << out.str();
+    log.file << out.str();
+    log.Finish();
+    return burn ? burn->complete : complete && (!missing || unresolved);
+}

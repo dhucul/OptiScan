@@ -739,16 +739,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			int speed = copier.SelectScanSpeed();
 			int errorCount = 0;
 			Console::Info("\nChecking subchannel integrity...\n");
-			if (copier.VerifySubchannelIntegrity(disc, errorCount, speed)) {
-				if (errorCount == 0) {
-					Console::Success("Subchannel data integrity verified - no errors found.\n");
-				}
-				else {
-					Console::Warning("Subchannel errors detected: ");
-					std::cout << errorCount << " issues found.\n";
-				}
-			}
-			else {
+			if (!copier.VerifySubchannelIntegrity(disc, errorCount, speed)) {
 				Console::Error("Subchannel integrity scan incomplete or cancelled; see coverage above.\n");
 				dispatchStatus = 1;
 			}
@@ -758,10 +749,26 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			   // ── 16. Verify subchannel burn status ─────────────────────
 		case 16: {
 			int speed = copier.SelectScanSpeed();
+			bool accepted = false;
+			const int mode = GetMenuChoice("Verify Subchannel Burn Status",
+				"1. Quick scan of sample windows across audio tracks\n"
+				"2. Full scan of every audio sector and known pregap\n\n"
+				"Only a full scan can verify a complete match to an original SUB file.",
+				1, 2, 1, &accepted);
+			if (!accepted) { dispatchStatus = 2; break; }
+			const int compare = GuiInput::PromptYesNoCancel("Compare original subchannels",
+				"Compare the original raw readback against a .SUB file?\n\n"
+				"Select Yes for a whole-disc raw P-W file starting at LBA 0.\n"
+				"Select No to check Q integrity and subchannel content alone.");
+			if (compare < 0) { dispatchStatus = 2; break; }
+			std::wstring source;
+			if (compare) {
+				source = GuiInput::PromptForFile(L"Select original raw P-W subchannels", L"Subchannel files", L"*.sub");
+				if (source.empty()) { dispatchStatus = 2; break; }
+			}
 			SubchannelBurnResult burnResult;
-			Console::Info("\nVerifying subchannel burn status...\n");
-			if (!copier.VerifySubchannelBurnStatus(disc, burnResult, speed)) {
-				Console::Error("Subchannel assessment incomplete or cancelled; optional content remains unverified.\n");
+			if (!copier.VerifySubchannelBurnStatus(disc, burnResult, speed, mode == 2, source)) {
+				Console::Warning("Subchannel assessment incomplete or cancelled. See the report above.\n");
 				dispatchStatus = 1;
 			}
 			break;

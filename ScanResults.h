@@ -606,23 +606,31 @@ struct ComprehensiveScanResult {
 };
 
 // ── Subchannel burn status result ───────────────────────────────────────────
-// Determines whether subchannel data was actually mastered/burned onto the
-// disc, or is empty filler.  Useful for deciding if subchannel extraction
-// during ripping is worthwhile.
+// First-read evidence stays separate from Q recovery.
 struct SubchannelBurnResult {
-	bool complete = false; // Raw sample coverage and CRC validity sufficient for assessment
+	bool complete = false; // Requested coverage obtained, Q resolved, P/R-W reads stable
+	bool fullScan = false;
+	bool referenceLoaded = false;
+	bool verified = false; // Exact full-disc first-read match only
+	int planned = 0, audioSectors = 0;
+	int affected = 0, recovered = 0, singleBit = 0, multiBit = 0, unresolved = 0;
+	int metadata = 0, timingErrors = 0, remainingTimingErrors = 0;
+	int unstableRW = 0, unstableP = 0;
+	int validatedPW = 0, tracksMissingPositions = 0;
+	int compared = 0, pMatches = 0, qMatches = 0, rwMatches = 0;
+	std::string fidelity;
 	bool formattedQVerified = false; // Timing fallback does not measure optional R-W content
 	int totalSampled = 0;           // Total sectors sampled
 	int readFailures = 0;           // Sectors where ReadSector failed entirely
 	int validQCrc = 0;              // Sectors with valid Q-channel CRC-16
-	int invalidQCrc = 0;            // Sectors with invalid / absent Q CRC
+	int invalidQCrc = 0;            // Nonempty raw returns with invalid Q CRC
 	int emptySubchannel = 0;        // Sectors where all 96 subchannel bytes are zero
-	int rwDataPresent = 0;          // Sectors with non-zero R-W channel data (CD-G, etc.)
-	int cdgPacketsFound = 0;        // Sectors with valid CD-G command (0x09) in pack structure
-	int validMsfTiming = 0;         // Sectors with correctly incrementing MSF addresses
+	int rwDataPresent = 0;          // Sectors with repeated, identical nonzero R-W
+	int cdgPacketsFound = 0;        // Structurally valid CD+G packs in matching reads
+	int validMsfTiming = 0;         // Initially valid position and clock
 	int pChannelCorrect = 0;        // Sectors with expected P-channel state (pause/play)
 	double qCrcValidPercent = 0.0;  // Percentage of CRC-tested sectors with valid Q CRC
-	bool subchannelBurned = false;  // Substantial R-W content observed in a completed sample assessment
+	bool subchannelBurned = false;  // Repeated nonzero R-W activity observed
 	std::string verdict;            // Human-readable summary of the result
 	WORD mediaProfile = 0;          // SCSI media profile code (0x0008=CD-ROM, 0x0009=CD-R, etc.)
 	std::string mediaTypeName;      // Human-readable media type ("CD-ROM", "CD-R", "CD-RW")

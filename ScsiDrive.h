@@ -149,6 +149,8 @@ public:
 
 	// ── Sector reading ───────────────────────────────────────
 	bool ReadSector(DWORD lba, BYTE* audio, BYTE* subchannel);
+	// Extract one complete raw P-W response from a focused audio reread.
+	bool ReadRawPWAt(DWORD first, DWORD count, DWORD at, BYTE* subchannel);
 	bool ReadSectorWithC2(DWORD lba, BYTE* audio, BYTE* subchannel, int& c2Errors);
 	bool ReadSectorAudioOnly(DWORD lba, BYTE* audio);
 	bool ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio);

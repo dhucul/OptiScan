@@ -9,6 +9,21 @@
 namespace CopyQRecovery {
 namespace {
 using PregapCrc::Packet;
+
+// CRC alone cannot rule out a displaced packet. Position packets carry the
+// full address. Catalog and ISRC packets carry only the frame within a second.
+bool AtAddress(const Packet& q, DWORD lba) {
+    if (!BurnFidelity::Valid(q)) return false;
+    if ((q[0] & 15) != 1)
+        return q[9] == BinToBcd(BYTE(lba % 75)) && PregapCrc::DecodeQMetadata(q).has_value();
+    if (!q[1] || q[6] || q[4] >= 0x60 || q[5] >= 0x75 || q[8] >= 0x60 || q[9] >= 0x75)
+        return false;
+    for (int i : {1, 2, 3, 4, 5, 7, 8, 9})
+        if (q[i] > 0x99 || (q[i] & 15) > 9) return false;
+    const int frame = BcdToBin(q[7]) * 4500 + BcdToBin(q[8]) * 75 + BcdToBin(q[9]);
+    return frame >= 150 && DWORD(frame - 150) == lba;
+}
+
 constexpr std::array speeds{8, 4, 2, 1};
 
 struct TrackEvidence {
@@ -53,25 +68,20 @@ struct Pending {
     bool confirmed = false;
 };
 
-// CRC alone cannot rule out a displaced packet. Position packets carry the
-// full address. Catalog and ISRC packets carry only the frame within a second.
-bool AtAddress(const Packet& q, DWORD lba) {
-    if (!BurnFidelity::Valid(q)) return false;
-    if ((q[0] & 15) != 1)
-        return q[9] == BinToBcd(BYTE(lba % 75)) && PregapCrc::DecodeQMetadata(q).has_value();
-    if (!q[1] || q[6] || q[4] >= 0x60 || q[5] >= 0x75 || q[8] >= 0x60 || q[9] >= 0x75)
-        return false;
-    for (int i : {1, 2, 3, 4, 5, 7, 8, 9})
-        if (q[i] > 0x99 || (q[i] & 15) > 9) return false;
-    const int frame = BcdToBin(q[7]) * 4500 + BcdToBin(q[8]) * 75 + BcdToBin(q[9]);
-    return frame >= 150 && DWORD(frame - 150) == lba;
-}
-
-Packet CapturedQ(const std::vector<BYTE>& sector) {
-    BurnFidelity::PW pw;
-    std::copy_n(sector.data() + AUDIO_SECTOR_SIZE, pw.size(), pw.begin());
-    return BurnFidelity::Extract(pw);
-}
+// Shared positional checks read either a captured image or a compact
+// diagnostic buffer. Only the image path can touch PCM/P-W or checkpoints.
+struct Capture {
+    const DiscInfo& disc;
+    std::vector<std::vector<BYTE>>* sectors;
+    std::vector<ScanSector>* scan;
+    size_t Size() const { return scan ? scan->size() : sectors->size(); }
+    Packet ReadQ(size_t slot) const {
+        if (scan) return (*scan)[slot].packet;
+        BurnFidelity::PW pw;
+        std::copy_n((*sectors)[slot].data() + AUDIO_SECTOR_SIZE, pw.size(), pw.begin());
+        return BurnFidelity::Extract(pw);
+    }
+};
 
 int Relative(const Packet& q) {
     return BcdToBin(q[3]) * 4500 + BcdToBin(q[4]) * 75 + BcdToBin(q[5]);
@@ -107,8 +117,9 @@ const Pending* PendingAt(const std::vector<Pending>& pending, size_t index) {
 
 // Both ends of the independently scanned gap must still fit the capture.
 // The previous program can straddle the TOC-based split between track files.
-bool ConfirmEdge(const DiscInfo& disc, const std::vector<bool>& intact,
+bool ConfirmEdge(const Capture& capture, const std::vector<bool>& intact,
     const std::vector<Pending>& pending, const Pending& item, bool first) {
+    const auto& disc = capture.disc;
     const auto& evidence = *item.evidence;
     const auto& track = evidence.track;
     if (!track.qIndexes || evidence.edge < item.target.first) return false;
@@ -144,7 +155,7 @@ bool ConfirmEdge(const DiscInfo& disc, const std::vector<bool>& intact,
             for (const auto& vote : other->votes)
                 if (!clocks.Observe(at, vote, false)) return false;
         }
-        const auto packet = CapturedQ(disc.rawSectors[index]);
+        const auto packet = capture.ReadQ(index);
         if (!intact[index] && !BurnFidelity::Valid(packet)) return true;
         return clocks.Observe(at, packet, intact[index]);
     });
@@ -173,9 +184,10 @@ bool ProgramLayout(const DiscInfo& disc, const TrackEvidence& e, BurnFidelity::P
     return true;
 }
 
-bool ConfirmProgram(const DiscInfo& disc, const std::vector<bool>& intact,
+bool ConfirmProgram(const Capture& capture, const std::vector<bool>& intact,
     const std::vector<Pending>& pending, const Pending& item, const Packet& corrected,
     const ReadLeadOut& leadOut, const Stop& stopped, ProgramEdge& result) {
+    const auto& disc = capture.disc;
     const auto at = item.target.lba;
     auto* owner = item.evidence;
     if (at < owner->edge) owner = owner->previous;
@@ -200,7 +212,7 @@ bool ConfirmProgram(const DiscInfo& disc, const std::vector<bool>& intact,
             for (const auto& vote : p->votes)
                 if (!observe(vote, false)) return false;
         }
-        const auto q = CapturedQ(disc.rawSectors[slot]);
+        const auto q = capture.ReadQ(slot);
         if (!intact[slot] && !BurnFidelity::Valid(q)) return true;
         return AtAddress(q, pos) && observe(q, intact[slot]);
     };
@@ -233,9 +245,10 @@ bool ConfirmProgram(const DiscInfo& disc, const std::vector<bool>& intact,
     return true;
 }
 
-bool ReconstructCRC(const DiscInfo& disc, const std::vector<bool>& intact,
+bool ReconstructCRC(const Capture& capture, const std::vector<bool>& intact,
     const std::vector<Pending>& pending, const Pending& item, Packet& corrected,
     const ReadLeadOut& leadOut, const Stop& stopped, ProgramEdge& program) {
+    const auto& disc = capture.disc;
     const auto& evidence = *item.evidence;
     const auto& track = evidence.track;
     const DWORD at = item.target.lba;
@@ -255,7 +268,7 @@ bool ReconstructCRC(const DiscInfo& disc, const std::vector<bool>& intact,
     if (!AtAddress(corrected, at)) return false;
 
     if (q[2] > 1 || (q[2] == 1 && (at == evidence.index01 || at == track.endLBA || at < evidence.edge)))
-        return ConfirmProgram(disc, intact, pending, item, corrected, leadOut, stopped, program);
+        return ConfirmProgram(capture, intact, pending, item, corrected, leadOut, stopped, program);
     if (q[1] != BinToBcd(BYTE(track.trackNumber)) || at == track.endLBA) return false;
     const int clock = Relative(q);
     // Choose the physical interval before trusting the failing index byte.
@@ -268,7 +281,7 @@ bool ReconstructCRC(const DiscInfo& disc, const std::vector<bool>& intact,
     const DWORD last = pregap ? index01 - 1 : track.endLBA;
     if (q[2] != (pregap ? 0 : 1) || at < first || at > last) return false;
     if ((at == first || at == last) &&
-        (!pregap || last - first < 2 || !ConfirmEdge(disc, intact, pending, item, at == first))) return false;
+        (!pregap || last - first < 2 || !ConfirmEdge(capture, intact, pending, item, at == first))) return false;
     if (pregap) {
         if (index01 > track.endLBA || !BurnFidelity::PlausibleStart(index01, 0, track.startLBA) ||
             !evidence.countdown.Fits(at, clock, index01)) return false;
@@ -296,7 +309,7 @@ bool ReconstructCRC(const DiscInfo& disc, const std::vector<bool>& intact,
                         if (!BurnFidelity::PositionAgrees(q, vote, delta)) return false;
                 }
             }
-            const auto neighbor = CapturedQ(disc.rawSectors[index]);
+            const auto neighbor = capture.ReadQ(index);
             // An unresolved packet gives no evidence. A recovered position can
             // contradict the proposed clock but cannot supply a supporting vote.
             if (!intact[index] && !BurnFidelity::Valid(neighbor)) continue;
@@ -340,29 +353,33 @@ bool RememberPosition(RecoveryCheckpoint& checkpoint, const DiscInfo& disc,
     return checkpoint.WriteSector(item.index, stored, entry) && checkpoint.Flush();
 }
 
-bool SavePacket(DiscInfo& disc, const Pending& item, const Packet& packet,
+bool SavePacket(const Capture& capture, const Pending& item, const Packet& packet,
     CheckpointQRepair method, RecoveryCheckpoint* checkpoint, Report& report) {
-    auto& sector = disc.rawSectors[item.index];
-    auto* sub = sector.data() + AUDIO_SECTOR_SIZE;
-    BurnFidelity::PW pw;
-    std::copy_n(sub, pw.size(), pw.begin());
-    BurnFidelity::Overlay(pw, packet);
-    if (checkpoint) {
-        RecoveryCheckpointEntry entry;
-        std::vector<BYTE> stored;
-        if (!checkpoint->ReadSector(item.index, stored, entry) ||
-            entry.lba != item.target.lba || entry.isAudio != item.target.audio ||
-            stored != sector) return false;
-        if (entry.track != item.evidence->track.trackNumber) return false;
-        entry.originalQ = method == CheckpointQRepair::None ? Packet{} : item.original;
-        entry.qRepair = method;
-        // The confirmed packet is already represented by the saved sector.
-        if (method == CheckpointQRepair::Reread && !entry.qOverflow)
-            std::erase(entry.qVotes, packet);
-        std::copy(pw.begin(), pw.end(), stored.begin() + AUDIO_SECTOR_SIZE);
-        if (!checkpoint->WriteSector(item.index, stored, entry) || !checkpoint->Flush()) return false;
+    if (capture.scan) {
+        (*capture.scan)[item.index].packet = packet;
+    } else {
+        auto& sector = (*capture.sectors)[item.index];
+        auto* sub = sector.data() + AUDIO_SECTOR_SIZE;
+        BurnFidelity::PW pw;
+        std::copy_n(sub, pw.size(), pw.begin());
+        BurnFidelity::Overlay(pw, packet);
+        if (checkpoint) {
+            RecoveryCheckpointEntry entry;
+            std::vector<BYTE> stored;
+            if (!checkpoint->ReadSector(item.index, stored, entry) ||
+                entry.lba != item.target.lba || entry.isAudio != item.target.audio ||
+                stored != sector) return false;
+            if (entry.track != item.evidence->track.trackNumber) return false;
+            entry.originalQ = method == CheckpointQRepair::None ? Packet{} : item.original;
+            entry.qRepair = method;
+            // The confirmed packet is already represented by the saved sector.
+            if (method == CheckpointQRepair::Reread && !entry.qOverflow)
+                std::erase(entry.qVotes, packet);
+            std::copy(pw.begin(), pw.end(), stored.begin() + AUDIO_SECTOR_SIZE);
+            if (!checkpoint->WriteSector(item.index, stored, entry) || !checkpoint->Flush()) return false;
+        }
+        std::copy(pw.begin(), pw.end(), sub);
     }
-    std::copy(pw.begin(), pw.end(), sub);
     if (method == CheckpointQRepair::None) return true; // Original restored.
     report.recovered.push_back(item.target.lba);
     if (method == CheckpointQRepair::CrcOnly) {
@@ -397,8 +414,9 @@ std::optional<DWORD> DecodeLeadOut(const std::array<BYTE,12>& toc, int lastTrack
     return lba;
 }
 
-Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& stopped,
-    RecoveryCheckpoint* checkpoint, const ReadLeadOut& leadOut) {
+static Status CheckCapture(const Capture& capture, Report& report, const Read& reread, const Stop& stopped,
+    RecoveryCheckpoint* checkpoint, const ReadLeadOut& leadOut, const AcceptPair& accept = {}) {
+    const auto& disc = capture.disc;
     report = {};
     if (!disc.includeSubchannel) return Status::Complete;
     std::vector<Pending> pending;
@@ -406,8 +424,9 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
     // this reserved buffer through all rereads and checkpoint revalidation.
     std::vector<TrackEvidence> evidence;
     evidence.reserve(disc.tracks.size());
-    std::vector<bool> intact(disc.rawSectors.size());
+    std::vector<bool> intact(capture.Size());
     for (const auto& t : disc.tracks) {
+        if (capture.scan && !t.isAudio) continue;
         if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
         const DWORD first = disc.pregapMode == PregapMode::Skip ? t.startLBA : t.pregapLBA;
         if (t.endLBA < first) continue;
@@ -419,10 +438,17 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
         positions.firstSlot = report.checked;
         for (DWORD lba = first;; ++lba) {
             if (stopped()) return Status::Cancelled;
-            if (report.checked >= disc.rawSectors.size()) return Status::InvalidLayout;
-            const auto& sector = disc.rawSectors[report.checked];
-            if (sector.size() < RAW_SECTOR_SIZE) return Status::InvalidLayout;
-            const auto packet = CapturedQ(sector);
+            if (report.checked >= capture.Size()) return Status::InvalidLayout;
+            if (!capture.scan && disc.rawSectors[report.checked].size() < RAW_SECTOR_SIZE)
+                return Status::InvalidLayout;
+            const auto* sample = capture.scan ? &(*capture.scan)[report.checked] : nullptr;
+            if (sample && sample->omitted) {
+                // Keep physical offsets intact across holes in a quick scan.
+                ++report.checked;
+                if (lba == t.endLBA) break;
+                continue;
+            }
+            const auto packet = capture.ReadQ(report.checked);
             const auto* prior = checkpoint ? checkpoint->QRepairAt(report.checked) : nullptr;
             const auto* saved = checkpoint ? checkpoint->QEvidenceAt(report.checked) : nullptr;
             if (prior || saved) {
@@ -430,7 +456,7 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
                 // checkpoint. Check the persisted payload before using its history.
                 std::vector<BYTE> stored;
                 RecoveryCheckpointEntry entry;
-                if (!checkpoint->ReadSector(report.checked, stored, entry) || stored != sector ||
+                if (!checkpoint->ReadSector(report.checked, stored, entry) || stored != disc.rawSectors[report.checked] ||
                     entry.lba != lba || entry.track != t.trackNumber || entry.isAudio != t.isAudio)
                     return Status::CheckpointError;
             }
@@ -443,9 +469,23 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
                     return Status::CheckpointError;
                 pending.push_back({{lba, first, t.endLBA, t.isAudio}, report.checked, &positions, prior->originalQ});
                 pending.back().previous = prior->qRepair;
-            } else if (!BurnFidelity::Valid(packet)) {
+            } else if (!BurnFidelity::Valid(packet) || (sample && sample->retry)) {
                 report.originals.push_back({lba, packet});
                 pending.push_back({{lba, first, t.endLBA, t.isAudio}, report.checked, &positions, packet});
+                if (sample && sample->retry) {
+                    // No majority or unusable position. Only a fresh matching
+                    // pair may replace it. Retain contradictory positions.
+                    auto& item = pending.back();
+                    item.conflict = true;
+                    auto retain = [&](const Packet& q) {
+                        if (!AtAddress(q, lba)) return;
+                        item.votes.push_back(q);
+                        positions.Observe(lba, q);
+                    };
+                    retain(packet);
+                    if (sample->boundaryRead) retain(*sample->boundaryRead);
+                    item.freshStart = item.votes.size();
+                }
             } else if (saved) {
                 // A later P-W rescue can fill a previously missing sector.
                 // Keep its earlier contradictory reads in the timeline.
@@ -477,7 +517,7 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
             if (lba == t.endLBA) break;
         }
     }
-    if (report.checked != disc.rawSectors.size()) return Status::InvalidLayout;
+    if (report.checked != capture.Size()) return Status::InvalidLayout;
 
     // Sweep in disc order at each speed. The original bad packet never votes.
     for (unsigned pass = 0; pass < speeds.size() && !pending.empty(); ++pass) {
@@ -496,8 +536,9 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
             if (q && AtAddress(*q, item.target.lba)) {
                 item.evidence->Observe(item.target.lba, *q);
                 const auto end = item.votes.end();
-                if (std::find(item.votes.begin() + item.freshStart, end, *q) != end) {
-                    if (!SavePacket(disc, item, *q, CheckpointQRepair::Reread, checkpoint, report))
+                if (std::find(item.votes.begin() + item.freshStart, end, *q) != end &&
+                    (!accept || accept(item.index, *q))) {
+                    if (!SavePacket(capture, item, *q, CheckpointQRepair::Reread, checkpoint, report))
                         return Status::CheckpointError;
                     item.confirmed = true;
                     continue;
@@ -516,7 +557,7 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
         ProgramEdge program{};
         if (item.previous == CheckpointQRepair::Reread) {
             report.resumed.push_back(lba);
-        } else if (ReconstructCRC(disc, intact, pending, item, corrected, leadOut, stopped, program)) {
+        } else if (ReconstructCRC(capture, intact, pending, item, corrected, leadOut, stopped, program)) {
             if (stopped()) return Status::Cancelled;
             if (item.previous == CheckpointQRepair::CrcOnly) {
                 report.resumed.push_back(lba);
@@ -524,7 +565,7 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
                 if (MultiBitCRC(item.original, corrected)) report.resumedMultiBit.push_back(lba);
                 if (corrected[2] == 0) report.resumedPregap.push_back(lba);
             } else {
-                if (!SavePacket(disc, item, corrected, CheckpointQRepair::CrcOnly, checkpoint, report))
+                if (!SavePacket(capture, item, corrected, CheckpointQRepair::CrcOnly, checkpoint, report))
                     return Status::CheckpointError;
             }
             if (corrected[2] > 1) report.subindexes.push_back(lba);
@@ -532,7 +573,7 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
         } else {
             if (stopped()) return Status::Cancelled;
             if (item.previous == CheckpointQRepair::CrcOnly &&
-                !SavePacket(disc, item, item.original, CheckpointQRepair::None, checkpoint, report))
+                !SavePacket(capture, item, item.original, CheckpointQRepair::None, checkpoint, report))
                 return Status::CheckpointError;
             // Do not let a one-bit writer correction undo a contrary read
             // or a failed subindex validation, including a revoked inference.
@@ -543,6 +584,16 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
         }
     }
     return Status::Complete;
+}
+
+Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& stopped,
+    RecoveryCheckpoint* checkpoint, const ReadLeadOut& leadOut) {
+    return CheckCapture({disc, &disc.rawSectors, nullptr}, report, reread, stopped, checkpoint, leadOut);
+}
+
+Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Report& report,
+    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept) {
+    return CheckCapture({layout, nullptr, &samples}, report, reread, stopped, nullptr, leadOut, accept);
 }
 
 void Report::PrintSummary(std::ostream& out) const {

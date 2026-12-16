@@ -4,6 +4,10 @@
 #include "../DiagnosticAssessment.h"
 #include "../ProtectionCheck.h"
 #include "../InterruptHandler.h"
+#include "../BurnFidelity.h"
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <sstream>
 #include <functional>
 #include <cstring>
@@ -15,10 +19,25 @@ namespace {
 enum class Mode { SecureCapture, Good, NoAudio, HalfAudio, NoRaw, EmptyRaw, HalfRaw, FormattedOnly, RawRW, BadCrc,
     BadQ, FailSeeks, PartialSeeks, PairFail, OriginFail, CancelControl, CancelQProbe };
 Mode mode = Mode::Good;
+using Packet = BurnFidelity::Q;
+std::filesystem::path logRoot;
+std::function<std::optional<Packet>(DWORD,unsigned)> scripted;
+std::map<DWORD,unsigned> attempts;
+std::function<void(DWORD,unsigned,BurnFidelity::PW&)> mutatePW;
+int formatted=0, tocReads=0;
+BYTE leadOut=70;
+Packet Position(DWORD at, BYTE index=1) {
+    Packet q{};
+    const DWORD absolute=at+150;
+    BuildPositionQ(q.data(),0,1,index,BYTE(at/4500),BYTE(at/75%60),BYTE(at%75),
+        BYTE(absolute/4500),BYTE(absolute/75%60),BYTE(absolute%75));
+    return q;
+}
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 std::vector<DWORD> boundaryReads;
 void Reset(Mode next) {
+    scripted={}; mutatePW={}; attempts.clear(); formatted=tocReads=0; leadOut=70;
     mode = next; audioReads = rawReads = seekCalls = 0; boundaryReads.clear();
     g_interrupt.SetInterrupted(false);
 }
@@ -29,6 +48,33 @@ std::string Capture(const std::function<void()>& run) {
     std::cout.rdbuf(previous);
     return text.str();
 }
+}
+
+std::wstring GetWorkingDirectory() { return logRoot.wstring(); }
+bool ReadDiagnosticLeadOut(void* buffer,DWORD* transferred) {
+    ++tocReads;
+    const BYTE toc[12]={0,10,1,1,0,0x10,0xaa,0,0,0,0,leadOut};
+    std::memcpy(buffer,toc,sizeof toc);
+    *transferred=sizeof toc;
+    return true;
+}
+bool ScsiDrive::ReadRawPWAt(DWORD first,DWORD count,DWORD at,BYTE* sub) {
+    if (count>7 || at<first || at-first>=count)
+        throw std::runtime_error("Out-of-range P-W retry");
+    BYTE audio[AUDIO_SECTOR_SIZE]{};
+    return ReadSector(at,audio,sub);
+}
+std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(DWORD first,DWORD count,PregapRead form,
+    PregapReadStats& stats) {
+    if (form!=PregapRead::RawPW || stats.trace.requested<first || stats.trace.requested>=first+count)
+        throw std::runtime_error("Unexpected diagnostic Q read");
+    BYTE audio[AUDIO_SECTOR_SIZE]{};
+    BurnFidelity::PW pw{};
+    if (ReadSector(stats.trace.requested,audio,pw.data())) {
+        stats.trace.present=true;
+        stats.trace.bytes=BurnFidelity::Extract(pw);
+    }
+    return {};
 }
 
 void ScsiDrive::SetSpeed(int speed, int) { m_currentSpeed = speed == 0 ? CD_SPEED_MAX : static_cast<WORD>(speed * CD_SPEED_1X); }
@@ -46,6 +92,16 @@ bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* audio) {
 }
 bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* sub) {
     ++rawReads;
+    if (mode==Mode::BadQ) return false;
+    if (scripted) {
+        const auto q=scripted(lba,++attempts[lba]);
+        if (!q) return false;
+        BurnFidelity::PW pw{};
+        BurnFidelity::Overlay(pw,*q);
+        if (mutatePW) mutatePW(lba,attempts.at(lba),pw);
+        std::copy(pw.begin(),pw.end(),sub);
+        return true;
+    }
     if (mode == Mode::SecureCapture) {
         if (lba == 12 && ++targetReads != fullReadAttempt) return false;
         std::memset(audio, 0x33, AUDIO_SECTOR_SIZE);
@@ -62,6 +118,9 @@ bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* sub) {
     if (mode == Mode::EmptyRaw) return true;
     BYTE q[12] = { 0x01, 0x01, 0x01 };
     DWORD frame = lba + 150;
+    q[3]=BinToBcd(BYTE(lba/4500));
+    q[4]=BinToBcd(BYTE(lba/75%60));
+    q[5]=BinToBcd(BYTE(lba%75));
     q[7] = BinToBcd(static_cast<BYTE>(frame / 4500));
     q[8] = BinToBcd(static_cast<BYTE>((frame / 75) % 60));
     q[9] = BinToBcd(static_cast<BYTE>(frame % 75));
@@ -76,6 +135,7 @@ bool ScsiDrive::ReadSectorWithC2(DWORD lba, BYTE*, BYTE*, int& c2) {
     boundaryReads.push_back(lba); c2 = 0; return mode != Mode::NoAudio;
 }
 bool ScsiDrive::ReadSectorQSingle(DWORD, int& track, int& index) {
+    ++formatted;
     if (mode == Mode::CancelQProbe) { g_interrupt.SetInterrupted(true); return false; }
     track=1; index=1;
     return mode == Mode::FormattedOnly || mode == Mode::Good;
@@ -142,7 +202,367 @@ bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt
     return ok && result.byteRecoveredSectors == 1 && disc.badSectors.empty();
 }
 
-int RunMenuDiagnosticTests() {
+namespace {
+int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"18: "<<label<<'\n';
+        if (!ok) ++failures;
+    };
+    using BurnFidelity::PW;
+    const auto path=logRoot/L"original.sub";
+    auto source=[&](DWORD count, const std::function<void(DWORD,PW&)>& change={}) {
+        std::ofstream file(path,std::ios::binary|std::ios::trunc);
+        for (DWORD at=0;at<count;++at) {
+            PW pw{};
+            BurnFidelity::Overlay(pw,Position(at));
+            if (change) change(at,pw);
+            file.write(reinterpret_cast<const char*>(pw.data()),pw.size());
+        }
+        if (!file) throw std::runtime_error("Could not prepare test SUB");
+    };
+    auto bytes=[&] {
+        std::ifstream file(path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file),{});
+    };
+    auto begin=[] {
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned){return Position(at);};
+    };
+    bool ok=false;
+    std::string text;
+    SubchannelBurnResult r;
+    auto scan=[&](bool full=true,bool compare=true) {
+        text=Capture([&]{
+            ok=drive.VerifySubchannelBurnStatus(sample,r,4,full,compare ? path.wstring() : L"");
+        });
+    };
+    auto has=[&](const char* value){return text.find(value)!=std::string::npos;};
+    sample.rawSectors={{1,2,3}};
+    const auto saved=sample.rawSectors;
+    source(1000);
+    begin();
+    scan(false);
+    check(ok && !r.verified && r.totalSampled==r.planned && r.compared==r.totalSampled &&
+        r.planned<1000 && r.planned>=500 && attempts.count(0) && attempts.count(999) &&
+        !attempts.count(13) && has("SAMPLED MATCH"),"quick windows include endpoints and cannot verify the whole disc");
+    begin();
+    scripted=[](DWORD at,unsigned){
+        auto q=Position(at);
+        if (at==6 || at==12) q[11]^=3;
+        return q;
+    };
+    scan(false);
+    check(!ok && r.multiBit==1 && r.unresolved==1 && !attempts.count(13) && !r.verified,
+        "holes cannot supply neighboring votes or cause retries outside a quick window");
+    begin();
+    scan();
+    check(ok && r.fullScan && r.verified && r.pMatches==1000 && r.qMatches==1000 &&
+        r.rwMatches==1000 && r.compared==1000 && has("VERIFIED - every original P-W"),
+        "only complete first-read P, Q and R-W matches verify the source");
+
+    // A matched pair can be CRC-valid and at the right LBA but still
+    // identify the wrong track, elapsed clock or index. Later speeds win.
+    for (int scenario=0;scenario<3;++scenario) {
+        begin();
+        scripted=[=](DWORD at,unsigned n) {
+            auto q=Position(at);
+            if (at==100 && n<=3) {
+                if (scenario==0) q[1]=2;
+                if (scenario==1) q[5]=0x26;
+                if (scenario==2) q[2]=0x99;
+                SubchannelFillCRC(q.data());
+            }
+            return q;
+        };
+        scan();
+        check(ok && r.totalSampled==1000 && r.affected==1 && r.recovered==1 &&
+            !r.unresolved && attempts[100]==5 && r.qMatches==999 && has("MISMATCH"),
+            scenario==0 ? "wrong-track pair cannot end the search for a valid later pair" :
+            scenario==1 ? "wrong elapsed time cannot end the search for a valid later pair" :
+            "an isolated higher index cannot advance the clock or win a retry pair");
+    }
+    begin();
+    scripted=[](DWORD at,unsigned) {return Position(at,at==100 ? 99 : 1);};
+    scan(true,false);
+    check(!ok && r.totalSampled==1000 && r.affected==1 && r.unresolved==1 &&
+        attempts[100]==5 && attempts[101]==1 && !has("Aborted after") &&
+        has("Peak error burst: 1 sectors starting at LBA 100"),
+        "one persistent INDEX 99 outlier never creates a 200-sector abort");
+    begin();
+    scripted=[](DWORD at,unsigned) {return Position(at,at>=100 ? 99 : 1);};
+    scan(true,false);
+    check(ok && r.validMsfTiming==1000 && !r.affected && has("[OK] CLEAN"),
+        "a sustained higher index is a legitimate transition");
+    begin();
+    scripted=[](DWORD at,unsigned n) {return Position(at==100 && n<3 ? 101 : at);};
+    mutatePW=[](DWORD at,unsigned n,PW& pw) {
+        if (at==100 && n<3) {
+            for (auto& symbol:pw) symbol|=0x80;
+            pw[0]|=9; pw[1]|=6;
+        }
+    };
+    scan();
+    check(ok && r.recovered==1 && r.pChannelCorrect==1000 && !r.rwDataPresent &&
+        !r.cdgPacketsFound && r.pMatches==999 && r.rwMatches==999 && r.qMatches==999 &&
+        !r.verified && has("MISMATCH"),
+        "displaced repeat cannot confirm P or CD+G and its original mismatch remains visible");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (at==100 && n==1) q[11]^=1;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned n,PW& pw) {
+        if (at==100 && n>=2) {
+            for (auto& symbol:pw) symbol|=0x80;
+            pw[0]|=9; pw[1]|=6;
+        }
+    };
+    scan();
+    check(ok && r.recovered==1 && r.rwDataPresent==1 && r.cdgPacketsFound==1 &&
+        r.pChannelCorrect==999 && r.pMatches==1000 && r.rwMatches==1000 &&
+        r.qMatches==999 && !r.verified && has("R-W content was observed"),
+        "corrected Q pair contributes P and R-W while fidelity uses the first raw read");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (at==100 && n==1) q[11]^=1;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned n,PW& pw) {
+        if (at==100 && n==3) pw[33]|=0x81;
+    };
+    scan(true,false);
+    check(!ok && r.recovered==1 && r.unstableP==1 && r.unstableRW==1 && !r.rwDataPresent &&
+        !has("No R-W activity"),"conflicting P and R-W on matching Q retries remain unconfirmed");
+    begin();
+    scripted=[](DWORD at,unsigned) {
+        auto q=Position(at);
+        if (at==100) q[11]^=3;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned,PW& pw) {
+        if (at==100) pw[8]|=1;
+    };
+    scan();
+    check(ok && r.multiBit==1 && r.rwDataPresent==1 && r.qMatches==999 &&
+        r.rwMatches==999 && !r.verified,"CRC-only inference uses repeated original payloads for R-W");
+    auto metadata=[](DWORD at) {
+        Packet q{};
+        EncodeMCN(q.data(),"0075677229726",BYTE(at%75));
+        return q;
+    };
+    begin();
+    scripted=[&](DWORD at,unsigned){return metadata(at);};
+    source(1000,[&](DWORD at,PW& pw){BurnFidelity::Overlay(pw,metadata(at));});
+    scan();
+    check(!ok && !r.verified && !r.validMsfTiming && r.metadata==1000 &&
+        r.tracksMissingPositions==1 && r.qMatches==1000 && has("INCOMPLETE") &&
+        !has("[OK] CLEAN") && has("UNCONFIRMED"),
+        "an exact source match with only MCN metadata cannot verify Q timing");
+    scan(false);
+    check(!ok && r.tracksMissingPositions==1 && !has("SAMPLED MATCH") && !has("CLEAN"),
+        "quick scans also require program clocks");
+    begin();
+    auto extra=sample.tracks.front();
+    extra.trackNumber=2;
+    extra.startLBA=extra.pregapLBA=500;
+    sample.tracks.front().endLBA=499;
+    sample.tracks.push_back(extra);
+    scripted=[&](DWORD at,unsigned) {
+        if (at<500) return Position(at);
+        if (at!=500) return metadata(at);
+        Packet q{};
+        BuildPositionQ(q.data(),0,2,1,0,0,0,0,8,50);
+        return q;
+    };
+    scan(true,false);
+    check(!ok && r.validMsfTiming==501 && r.tracksMissingPositions==1 &&
+        has("Track 2 has insufficient") && !has("[OK] CLEAN"),
+        "a well-covered track cannot supply a different track's missing second clock");
+    sample.tracks.pop_back();
+    sample.tracks.front().endLBA=999;
+    source(1000);
+    sample.tracks.front().endLBA=69;
+    sample.leadOutLBA=70;
+    source(70);
+    const auto original=bytes();
+    begin();
+    scripted=[](DWORD at,unsigned n){
+        auto q=Position(at);
+        if (at==12 || (at==27 && n==1)) q[11]^=1;
+        if (at==40 || at==69) q[11]^=3;
+        return q;
+    };
+    scan();
+    check(ok && r.invalidQCrc==4 && r.recovered==1 && r.singleBit==1 && r.multiBit==2 &&
+        r.unresolved==0 && !r.verified && r.qMatches==66 && r.pMatches==70 && r.rwMatches==70 &&
+        has("RECOVERABLE") && has("MISMATCH") && tocReads==1,
+        "rereads and inferred CRCs never overwrite original Q differences, including the last sector");
+    check(bytes()==original && sample.rawSectors==saved,"burn check leaves the supplied SUB and captured image unchanged");
+    const auto mark=text.find("Subchannel log: ");
+    std::string detail;
+    if (mark!=std::string::npos) {
+        const auto first=mark+std::strlen("Subchannel log: ");
+        const auto name=text.substr(first,text.find('\n',first)-first);
+        std::ifstream file(std::filesystem::path(std::u8string(name.begin(),name.end())));
+        detail.assign(std::istreambuf_iterator<char>(file),{});
+    }
+    check(detail.find("LBA 40 | original SUB mismatch: Q")!=std::string::npos &&
+        detail.find("LBA 40 original Q=")!=std::string::npos &&
+        detail.find("LBA 40 result: multi-bit CRC reconstructable")!=std::string::npos &&
+        detail.find("Q match: 66 / 70")!=std::string::npos,
+        "per-LBA burn log separates original mismatches from analysis");
+    begin();
+    mutatePW=[](DWORD at,unsigned,PW& pw){
+        if (at==7) pw[55]^=0x80;
+        if (at==9) pw[3]^=1;
+    };
+    scan();
+    check(ok && !r.verified && r.pMatches==69 && r.qMatches==70 && r.rwMatches==69 &&
+        r.pChannelCorrect==69 && r.rwDataPresent==1 && r.subchannelBurned && has("MISMATCH"),
+        "independent masks expose even a single repeated R-W bit and a P difference");
+    begin();
+    mutatePW=[](DWORD at,unsigned n,PW& pw){
+        if (at==14 && n==2) pw[8]^=0x80;
+        if (at==15 && n==2) pw[3]^=1;
+    };
+    scan();
+    check(!ok && r.unstableP==1 && r.unstableRW==1 && !r.rwDataPresent &&
+        !r.verified && r.compared==70 && has("UNCONFIRMED"),
+        "contradictory P or R-W reads block a verified grade even with a matching first read");
+    begin();
+    mutatePW=[](DWORD at,unsigned n,PW& pw){
+        if (at<10 || at>14) return;
+        pw[24]|=9;
+        if (at==10) return; // command alone
+        pw[25]|=at==11 ? 63 : 6;
+        pw[30]|=at==12 ? 18 : 3;
+        pw[31]|=at==13 ? 50 : 4;
+        if (at==14 && n==2) pw[32]^=1;
+    };
+    scan(true,false);
+    check(!ok && r.rwDataPresent==4 && r.unstableRW==1 && !r.cdgPacketsFound && !r.referenceLoaded,
+        "CD+G requires repeated symbols, a known instruction and in-range tile coordinates");
+    begin();
+    mutatePW=[](DWORD at,unsigned,PW& pw){
+        if (at!=15) return;
+        pw[72]|=9; pw[73]|=38; pw[78]|=17; pw[79]|=49;
+        pw[0]|=9; pw[1]|=20; pw[5]|=6; // invalid scroll offset
+    };
+    scan(true,false);
+    check(ok && r.rwDataPresent==1 && r.cdgPacketsFound==1 && !r.verified &&
+        has("structure detected") && has("NOT COMPARED"),"aligned repeated CD+G tiles are identified without claiming parity verification");
+    begin();
+    scripted=[](DWORD at,unsigned){
+        auto q=Position(at);
+        if (at==8) EncodeMCN(q.data(),"0075677229726",BYTE(at));
+        if (at==14) q[9]=0x15;
+        if (at==19) q[5]=0x20;
+        SubchannelFillCRC(q.data());
+        return q;
+    };
+    scan();
+    check(!ok && r.validQCrc==70 && r.metadata==1 && r.timingErrors==2 &&
+        r.remainingTimingErrors==2 && r.unresolved==2 && !r.verified,
+        "forward-moving but displaced absolute or elapsed clocks fail even with perfect CRCs");
+    begin();
+    scripted=[](DWORD at,unsigned)->std::optional<Packet>{
+        if (at==30 && attempts.at(at)==1) return {};
+        return Position(at);
+    };
+    scan();
+    check(!ok && r.readFailures==1 && r.recovered==1 && r.compared==69 && !r.verified && has("INCOMPLETE"),
+        "Q recovery cannot fill a hole in P-W comparison coverage");
+    begin();
+    scripted=[](DWORD at,unsigned n)->std::optional<Packet> {
+        if (at==5 && n==1) return {};
+        auto q=Position(at);
+        if (at==40) { q[0]^=0x20; SubchannelFillCRC(q.data()); }
+        return q;
+    };
+    scan();
+    check(!ok && !r.verified && r.qMatches==68 && r.invalidQCrc==0 && has("INCOMPLETE - MISMATCH"),
+        "partial coverage preserves known differences even for CRC-valid Q control changes");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (at==34 && n!=2) q[11]^=1;
+        return q;
+    };
+    scan();
+    check(!ok && r.qCrcValidPercent>98 && r.unresolved==1 && !r.verified && has("UNRESOLVED"),
+        "a lone valid reread and over 98 percent valid CRCs cannot conceal an unresolved packet");
+    begin();
+    scripted=[](DWORD at,unsigned n){
+        auto q=Position(at);
+        if (at==15) {
+            q[11]^=1;
+            if (n==2) g_interrupt.SetInterrupted(true);
+        }
+        return q;
+    };
+    scan();
+    check(!ok && !r.verified && !r.complete && has("INCOMPLETE") && !has("RECOVERABLE"),
+        "cancellation during Q rereads cannot publish a final match");
+    begin();
+    source(69);
+    scan();
+    check(!ok && !r.referenceLoaded && !r.verified && !rawReads && has("6720 bytes"),
+        "short SUB rejected before drive reads");
+    begin();
+    source(71);
+    scan();
+    check(!ok && !r.referenceLoaded && !rawReads,"oversized SUB rejected before drive reads");
+    begin();
+    source(70);
+    sample.leadOutLBA=71;
+    scan();
+    check(!ok && !r.referenceLoaded && !rawReads,"unmapped lead-out cannot be compared by guessing source offsets");
+    sample.leadOutLBA=70;
+    TrackInfo second=sample.tracks.front();
+    sample.tracks.front().endLBA=9;
+    second.trackNumber=2;
+    second.startLBA=25;
+    second.pregapLBA=10;
+    second.qIndexes=QTrackIndexes{10,25};
+    sample.tracks.push_back(second);
+    begin();
+    scripted=[](DWORD at,unsigned) {
+        auto q=Position(at);
+        if (at>=10) BuildPositionQ(q.data(),0,2,at<25 ? 0 : at<40 ? 1 : 99,0,0,
+            BYTE(at<25 ? 25-at : at-25),0,2,BYTE(at));
+        if (at==10 || at==24 || at==55) q[11]^=3;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned,PW& pw){
+        if (at>=10 && at<25) for (auto& b:pw) b|=0x80;
+    };
+    scan(true,false);
+    check(ok && r.pChannelCorrect==70 && r.multiBit==3 && !r.unresolved && !r.verified,
+        "full burn scan shares pregap edge and INDEX 99 inference with the integrity scan");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (at>=10) BuildPositionQ(q.data(),0,2,at<25 ? 0 : 1,0,0,
+            BYTE(at==16 && n<=4 ? 8 : at<25 ? 25-at : at-25),0,2,BYTE(at));
+        return q;
+    };
+    scan(true,false);
+    check(ok && r.recovered==1 && !r.unresolved && attempts[16]==6 && !r.remainingTimingErrors,
+        "a matching pair with the wrong countdown convention does not end pregap recovery");
+    begin();
+    sample.tracks[1].isAudio=false;
+    scan();
+    check(!ok && !r.referenceLoaded && !rawReads,"mixed data and audio cannot produce false whole-SUB verification");
+    Reset(Mode::Good);
+    return failures;
+}
+}
+
+int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
+    logRoot=folder/L"menu17";
     int failures=0;
     auto check=[&](bool ok,const char* label) { std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << '\n'; if(!ok) ++failures; };
     OpticalDrive drive;
@@ -179,11 +599,183 @@ int RunMenuDiagnosticTests() {
     check(!ok && errors==200 && text.find("INCOMPLETE")!=std::string::npos,
         "17: the 200-error early abort cannot return successful completion");
     Reset(Mode::Good);
-    Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
-    check(ok && errors==0, "17: full integrity coverage still completes");
+    text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
+    check(ok && errors==0 && text.find("[OK] CLEAN")!=std::string::npos, "17: full integrity coverage still completes");
+    Reset(Mode::Good);
+    scripted=[](DWORD at,unsigned) {
+        Packet q{};
+        EncodeISRC(q.data(),"USABC2600001",BYTE(at%75));
+        return q;
+    };
+    text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
+    check(!ok && !errors && text.find("INCOMPLETE")!=std::string::npos && text.find("[OK] CLEAN")==std::string::npos,
+        "17: valid metadata alone cannot supply program timing");
+    Reset(Mode::Good);
+    scripted=[](DWORD at,unsigned n) {return Position(at,at==100 && n<=3 ? 99 : 1);};
+    text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
+    check(ok && errors==1 && attempts[100]==5 && text.find("RECOVERABLE")!=std::string::npos,
+        "17: index outliers and wrong-index retry pairs cannot poison later positions");
     Reset(Mode::CancelControl);
     Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
     check(!ok, "17: cancellation during the late Q-control check reaches the caller");
+    {
+        DiscInfo sample=disc;
+        sample.tracks[0].endLBA=69;
+        sample.leadOutLBA=70;
+        sample.pregapMode=PregapMode::Skip;
+        sample.selectedSession=2;
+        sample.rawSectors={{1,2,3}};
+        const auto original=sample.rawSectors;
+        auto scan=[&] {
+            text=Capture([&]{ok=drive.VerifySubchannelIntegrity(sample,errors,4);});
+        };
+        auto has=[&](const char* s){return text.find(s)!=std::string::npos;};
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned attempt)->std::optional<Packet> {
+            if (at==20 && attempt==1) return {};
+            auto q=Position(at,at<30 ? 1 : at<50 ? 2 : 99);
+            if (at==8) EncodeMCN(q.data(),"0075677229726",BYTE(at));
+            if (at==22) EncodeISRC(q.data(),"USABC2600001",BYTE(at));
+            if (at==12 || (at==17 && attempt==1)) q[11]^=1;
+            if (at==0 || at==40 || at==60) q[11]^=3;
+            return q;
+        };
+        scan();
+        check(ok && errors==6 && has("Initial CRC errors: 5") && has("Raw read failures: 1") &&
+            has("Valid MCN/ISRC packets: 2") && has("RECOVERABLE") && has("Unresolved sectors: 0"),
+            "17: preserve raw counts and separate metadata from position clocks");
+        check(has("Single-bit CRC reconstructable: 1") && has("Multi-bit CRC reconstructable: 3") &&
+            has("Recovered by matching rereads: 2") && attempts[17]==3 && attempts[40]==5,
+            "17: distinguish matching rereads from inference at INDEX 01 start and INDEX 02/99 interiors");
+        check(sample.rawSectors==original && sample.selectedSession==2 && sample.pregapMode==PregapMode::Skip &&
+            !sample.tracks[0].qIndexes && formatted==0,"17: scan leaves image, selection and physical boundaries untouched");
+        const auto logMark=text.find("Subchannel log: ");
+        std::string detail;
+        if (logMark!=std::string::npos) {
+            const size_t begin=logMark+std::strlen("Subchannel log: ");
+            const auto file=text.substr(begin,text.find('\n',begin)-begin);
+            std::ifstream log(std::filesystem::path(std::u8string(file.begin(),file.end())));
+            std::ostringstream data;
+            data<<log.rdbuf();
+            detail=data.str();
+        }
+        check(detail.find("LBA 40 original Q=")!=std::string::npos && detail.find(" stored=")!=std::string::npos &&
+            detail.find(" calculated=")!=std::string::npos && detail.find("Pass 4 requested 1x")!=std::string::npos &&
+            detail.find("LBA 40 result: multi-bit CRC reconstructable")!=std::string::npos &&
+            detail.find("LBA 20 original | raw read failed")!=std::string::npos,
+            "17: diagnostic log retains original bytes, CRCs, retry outcomes and per-LBA decisions");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned attempt) {
+            return Position(at,at==9 && attempt==1 ? 99 : 1);
+        };
+        scan();
+        check(ok && errors==1 && has("RECOVERABLE") && attempts[9]==4 && attempts[10]==2 &&
+            has("Index progression errors: 0 / 0"),
+            "17: a disputed first packet cannot advance the index clock for later reads");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned) {
+            auto q=Position(at);
+            if (at==14) { EncodeMCN(q.data(),"0075677229726",BYTE(at)); q[11]^=3; }
+            if (at==17) EncodeISRC(q.data(),"USABC2600001",BYTE(at+1));
+            return q;
+        };
+        scan();
+        check(ok && errors==2 && has("Initial CRC errors: 1") && has("Absolute time errors: 1 / 1") &&
+            has("Unresolved sectors: 2") && has("Multi-bit CRC reconstructable: 0"),
+            "17: a damaged catalog and a displaced ISRC cannot be inferred from position clocks");
+        Reset(Mode::FormattedOnly);
+        scan();
+        check(ok && errors==70 && has("UNRESOLVED") && has("Raw read failures: 70") && !formatted,
+            "17: formatted-only support cannot supply raw evidence");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned attempt)->std::optional<Packet> {
+            auto q=Position(at,at<30 ? 1 : 2);
+            if (at==30 || (at==50 && attempt!=2)) q[10]^=0x81;
+            if (at==5) {
+                q[0]=BYTE(((attempt%4)<<4)|1);
+                SubchannelFillCRC(q.data());
+            }
+            return q;
+        };
+        scan();
+        check(ok && errors==3 && attempts[5]==6 && has("Boundary read disagreements: 1") &&
+            has("Unresolved sectors: 3") && has("UNRESOLVED"),
+            "17: unstable control, a subindex transition and a lone good retry stay unresolved");
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned) {
+            auto q=Position(at,at==35 ? 1 : at>=30 ? 2 : 1);
+            if (at==8) q[9]=0x09;
+            if (at==11) q[5]=0x10;
+            if (at==14) q[1]=2;
+            if (at==16) q[2]=0x1a;
+            if (at==18) q[2]=0;
+            SubchannelFillCRC(q.data());
+            return q;
+        };
+        scan();
+        check(ok && errors==6 && has("Unresolved sectors: 6") && has("Absolute time errors: 1 / 1") &&
+            has("Elapsed time errors: 1 / 1") && has("Track mismatches: 1 / 1") &&
+            has("Index progression errors: 2 / 2") && has("Track boundary errors: 2 / 2"),
+            "17: matching CRCs never waive address, elapsed, track, BCD, progression or boundary checks");
+        for (BYTE end : {BYTE{70},BYTE{71}}) {
+            Reset(Mode::Good);
+            leadOut=end;
+            scripted=[](DWORD at,unsigned) {
+                auto q=Position(at);
+                if (at==69) q[11]^=3;
+                return q;
+            };
+            scan();
+            check(ok && errors==1 && tocReads==1 && (end==70 ? has("RECOVERABLE") : has("UNRESOLVED")),
+                "17: final INDEX 01 inference needs a matching fresh lead-out");
+        }
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned attempt) {
+            auto q=Position(at);
+            if (at==15) {
+                q[11]^=1;
+                if (attempt==2) g_interrupt.SetInterrupted(true);
+            }
+            return q;
+        };
+        scan();
+        check(!ok && errors==1 && has("INCOMPLETE") && !has("RECOVERABLE") && !has("CLEAN"),
+            "17: cancellation during retries suppresses the final grade");
+        TrackInfo second=sample.tracks[0];
+        second.trackNumber=2;
+        second.pregapLBA=10;
+        second.startLBA=25;
+        second.qIndexes=QTrackIndexes{10,25};
+        sample.tracks[0].endLBA=9;
+        sample.tracks.push_back(second);
+        sample.tracks[1].qIndexes=QTrackIndexes{12,26};
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned) {
+            auto q=Position(at);
+            if (at>=12) BuildPositionQ(q.data(),0,2,at<26 ? 0 : 1,0,0,
+                BYTE(at<26 ? 26-at : at-26),0,2,BYTE(at));
+            return q;
+        };
+        scan();
+        check(ok && !errors && has("[OK] CLEAN") && sample.tracks[1].startLBA==25 &&
+            sample.tracks[1].pregapLBA==10 && sample.tracks[1].qIndexes->index01LBA==26,
+            "17: shifted physical Q boundaries take precedence without moving the TOC");
+        sample.tracks[1].qIndexes=QTrackIndexes{10,25};
+        for (bool damagedClock : {false,true}) {
+            Reset(Mode::Good);
+            scripted=[=](DWORD at,unsigned) {
+                auto q=Position(at);
+                if (at>=10) BuildPositionQ(q.data(),0,2,at<25 ? 0 : 1,0,0,
+                    BYTE(at==15 && damagedClock ? 8 : at<25 ? 25-at : at-25),0,2,BYTE(at));
+                if (at==10 || at==24) q[11]^=3;
+                return q;
+            };
+            scan();
+            check(ok && (damagedClock ? has("Pregap countdown errors: 1 / 1") && has("UNRESOLVED") :
+                errors==2 && has("Multi-bit CRC reconstructable: 2") && has("RECOVERABLE")),
+                "17: check both pregap edges against the physical countdown even with rip pregaps disabled");
+        }
+    }
     for (Mode scenario : {Mode::NoRaw,Mode::EmptyRaw,Mode::FormattedOnly,Mode::HalfRaw,Mode::BadCrc}) {
         Reset(scenario); SubchannelBurnResult result;
         text=Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,result,4);});
@@ -207,6 +799,7 @@ int RunMenuDiagnosticTests() {
     Reset(Mode::CancelQProbe);
     Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4);});
     check(!ok && !burn.complete, "18: cancelling the formatted fallback never publishes a completed result");
+    failures+=RunBurnChecks(drive,disc);
     for (Mode scenario : {Mode::FailSeeks,Mode::PartialSeeks,Mode::OriginFail,Mode::Good}) {
         Reset(scenario); std::vector<SeekTimeResult> seeks;
         text=Capture([&]{ok=drive.RunSeekTimeAnalysis(disc,seeks);});

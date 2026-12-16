@@ -2,6 +2,7 @@
 // ScsiDrive.Read.cpp - SCSI sector reading and C2 handling
 // ============================================================================
 #include "ScsiDrive.h"
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <cstdio>
@@ -216,6 +217,18 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 		}
 		m_lastReadSenseKey = sk; m_lastReadASC = asc; m_lastReadASCQ = ascq;
 	}
+}
+
+// A focused reread must preserve P and R-W from the same slot as the Q vote.
+bool ScsiDrive::ReadRawPWAt(DWORD first, DWORD count, DWORD at, BYTE* subchannel) {
+	if (!subchannel || !count || count > 7 || first > MAXDWORD - (count - 1) ||
+		at < first || at - first >= count) return false;
+	const DWORD bytes = count * RAW_SECTOR_SIZE;
+	std::vector<BYTE> buffer(bytes);
+	if (!ReadCdAudio(first, count, 0x01, buffer.data(), bytes)) return false;
+	const auto* slot = buffer.data() + (at - first) * RAW_SECTOR_SIZE;
+	std::copy_n(slot + AUDIO_SECTOR_SIZE, SUBCHANNEL_SIZE, subchannel);
+	return true;
 }
 
 // ── ReadSector ──────────────────────────────────────────────────────────

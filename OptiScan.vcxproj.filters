@@ -41,6 +41,8 @@
     <ClInclude Include="WriteFromCueWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="CopyWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="CopyQRecovery.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="QRecoveryRead.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SubchannelBurnCheck.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Drive.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveOffsetDatabase.h"><Filter>Header Files</Filter></ClInclude>
@@ -137,6 +139,8 @@
     <ClCompile Include="OpticalDrive_TOCScan.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_Utilities.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_Verification.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SubchannelIntegrity.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SubchannelBurnCheck.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteAudioSectors.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc_CDText.cpp"><Filter>Source Files</Filter></ClCompile>

@@ -31,7 +31,7 @@ int RunCopyQRecoveryTests(const std::wstring& checkpointPath);
 int RunWriteRetryTests();
 int RunScanQualityTests();
 int RunDiscRotTests();
-int RunMenuDiagnosticTests();
+int RunMenuDiagnosticTests(const std::filesystem::path& folder);
 bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt);
 int RunBalanceAssessmentTests();
 int RunHardwareSweepTests();
@@ -2390,7 +2390,7 @@ int main() {
     failures += RunWriteRetryTests();
     failures += RunScanQualityTests();
     failures += RunDiscRotTests();
-    failures += RunMenuDiagnosticTests();
+    failures += RunMenuDiagnosticTests(temp);
     failures += RunBalanceAssessmentTests();
     failures += RunHardwareSweepTests();
     failures += RunSpeedReportTests();

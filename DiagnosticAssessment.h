@@ -10,32 +10,6 @@ inline bool IntegrityComplete(bool aborted, bool cancelled, DWORD scanned, DWORD
     return !aborted && !cancelled && expected > 0 && scanned == expected;
 }
 
-inline void AssessSubchannel(SubchannelBurnResult& result) {
-    result.subchannelBurned = false;
-    result.complete = false;
-    const int successful = result.totalSampled - result.readFailures;
-    const int crcTested = result.validQCrc + result.invalidQCrc;
-    result.qCrcValidPercent = crcTested > 0 ? result.validQCrc * 100.0 / crcTested : 0.0;
-    if (successful <= 0 || crcTested == 0) {
-        result.verdict = result.formattedQVerified
-            ? "INCOMPLETE - Formatted Q timing was readable, but raw P-W and R-W content remain unverified."
-            : "INCONCLUSIVE - No usable raw subchannel measurements. Optional R-W content is unknown.";
-        return;
-    }
-    if (result.readFailures > 0 || result.emptySubchannel > 0 || result.qCrcValidPercent < 90.0) {
-        result.verdict = "INCOMPLETE - Raw subchannel coverage or Q CRC validity was insufficient. "
-            "Read failures and zero-filled responses do not establish absent R-W content.";
-        return;
-    }
-    result.complete = true;
-    const int nonEmpty = successful - result.emptySubchannel;
-    result.subchannelBurned = nonEmpty > 0 && result.rwDataPresent * 100.0 / nonEmpty >= 25.0;
-    result.verdict = result.subchannelBurned
-        ? "R-W content observed in sampled sectors; preserve raw subchannels when extracting."
-        : "No substantial R-W content observed in the sampled program-area sectors. "
-          "This is a sampling result, not proof that the entire disc has no optional content.";
-}
-
 inline int ContinuousScore(double ratio, std::initializer_list<std::pair<double, int>> points) {
     const std::vector<std::pair<double,int>> bp(points);
     if (ratio <= bp.front().first) return bp.front().second;

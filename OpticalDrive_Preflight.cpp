@@ -1,6 +1,7 @@
 ﻿#define NOMINMAX
 #include "OpticalDrive.h"
 #include "CopyQRecovery.h"
+#include "QRecoveryRead.h"
 #include "BurnFidelity.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
@@ -35,33 +36,11 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         if (report.reads && report.reads % 256 == 0)
             std::cout << "Q CRC | " << report.reads << " rereads | " << report.recovered.size()
                 << " recovered | checking LBA " << t.lba << '\n';
-        // Change command boundaries across passes. Inspect the requested slot
-        // even when the packet is catalog/ISRC rather than a position.
-        if (t.audio && (pass == 1 || pass == 2)) {
-            const DWORD radius = pass == 1 ? 1 : 3;
-            const DWORD first = t.lba - std::min(radius, t.lba - t.first);
-            const DWORD last = t.lba + std::min(radius, t.last - t.lba);
-            ScsiDrive::PregapReadStats stats;
-            stats.trace.requested = t.lba;
-            drive.ReadPregapQBlock(first, last - first + 1, ScsiDrive::PregapRead::RawPW, stats);
-            if (!stats.trace.present) return {};
-            return stats.trace.bytes;
-        }
-        std::array<BYTE, AUDIO_SECTOR_SIZE> discard{};
-        BurnFidelity::PW pw{};
-        const bool ok = t.audio ? drive.ReadSector(t.lba, discard.data(), pw.data())
-            : drive.ReadDataSectorWithSubchannel(t.lba, discard.data(), pw.data());
-        if (!ok) return {};
-        return BurnFidelity::Extract(pw);
+        return ReadRaw(drive, t, pass);
     };
     const auto leadOut = [&]() -> std::optional<DWORD> {
-        // Request only the lead-out descriptor, in absolute sector addresses.
-        BYTE cdb[10] = {0x43, 0, 0, 0, 0, 0, 0xaa, 0, 12, 0};
-        std::array<BYTE,12> toc{};
-        DWORD transferred = 0;
-        if (stopped() || !drive.SendSCSIWithSense(cdb, 10, toc.data(), 12,
-            nullptr, nullptr, nullptr, true, 10, &transferred) || transferred != toc.size()) return {};
-        return DecodeLeadOut(toc, disc.tracks.back().trackNumber);
+        if (stopped()) return {};
+        return ReadDiscEnd(drive, disc.tracks.back().trackNumber);
     };
     const auto status = Check(disc, report, read, stopped, checkpoint, leadOut);
     if (status == Status::CheckpointError) {
