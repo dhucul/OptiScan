@@ -6,9 +6,39 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.48 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.53 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.48-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.53-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.53**
+
+- [Q-channel recovery](#automatic-q-channel-recovery) now covers the first and last sectors of audio tracks at INDEX 01. OptiScan checks elapsed time, index order and nearby track boundaries before reconstructing a CRC.
+- Copy Disc and Recovery Rip require a fresh lead-out reading for the final sector of the disc. If new evidence contradicts a repair on resume, OptiScan restores the original Q packet.
+- Archival and Playback check reconstructed positions before burning. The preservation manifest retains the original packets, and **Raw P-W as saved** remains available with confirmation.
+
+**New in 3.52**
+
+- [Q-channel recovery](#automatic-q-channel-recovery) can now reconstruct a damaged CRC on the first or last sector of an audio pregap. The scan must confirm both Q boundaries, and two intact countdown positions must agree within six sectors on the available side.
+- Copy Disc and Recovery Rip check the previous track’s elapsed time and the running clock after INDEX 01. If new evidence contradicts either boundary on resume, OptiScan restores the original packet in the image and checkpoint.
+- The preservation manifest keeps the original Q packets and confirmed boundary addresses. Archival and playback checks now account for a valid catalog number or ISRC at the start of the pregap.
+
+**New in 3.51**
+
+- [Q-channel recovery](#automatic-q-channel-recovery) now covers audio pregaps (INDEX 00). Repeated reads and intact neighbors must agree, and the entire countdown must consistently end at zero or one. The manifest preserves the original packets.
+- Copy Disc and Recovery Rip use confirmed Q boundaries when they differ from the TOC. On resume, a conflicting countdown restores the original packet and leaves the error unresolved.
+- Archival and playback modes check the full countdown before applying proposed corrections to a pregap containing a reconstructed CRC. **Raw P-W as saved** remains available with confirmation.
+
+**New in 3.50**
+
+- [Q-channel recovery](#automatic-q-channel-recovery) can now reconstruct a multi-bit CRC when repeated reads and intact neighboring positions agree. The copy summary identifies inferred repairs separately, and the manifest keeps the original packets.
+- A single conflicting valid position reread or an impossible track start blocks reconstruction. Recovery Rip rechecks earlier repairs on resume and restores the original packet if the evidence changes.
+- Archival and playback burns check proposed corrections against inferred positions. Raw P-W as saved remains available with confirmation.
+
+**New in 3.49**
+
+- [Q-channel recovery](#automatic-q-channel-recovery) now checks neighboring sectors when rereads repeatedly return the same invalid packet. OptiScan repairs a single CRC bit only when intact positions on both sides agree. Probable errors stay unchanged.
+- Copy Disc and Recovery Rip save the original Q packets in the manifest and publish the image, reports and manifest together. A failed publication rolls back the file set.
+- Recovery Rip checks resumed sectors against the checkpoint. The burn verifier uses the manifest to exclude previously repaired packets from the evidence for further repairs.
 
 **New in 3.48**
 
@@ -574,7 +604,33 @@ With subchannel extraction enabled, **Copy Disc** (including Burst and Secure) a
 
 Two separate rereads must return the same CRC-valid Q packet. Position packets must identify the requested disc address. Catalog and ISRC packets must decode correctly and carry the expected frame within the second. Recovery replaces only Q bits and preserves the original audio, data, P and R–W channels.
 
-If agreement is missing, OptiScan retains the original Q bytes and warns before saving. The final copy summary shows the number of packets checked, errors found, recoveries, unresolved errors and rereads. It lists up to 12 unresolved LBAs. The read log or recovery report and the manifest’s `q_crc` section list recovered and unresolved disc LBAs. Recovery Rip saves each confirmed Q repair to the checkpoint before reporting it. It keeps the resume files when Q errors remain, so a later pass can recover other packets without losing earlier repairs. An AccurateRip match verifies audio independently of these checks. Existing SUB files require a fresh copy from the disc to obtain new readings.
+If no valid pair is found, OptiScan checks for a damaged CRC on audio track positions (INDEX 01 through 99) and pregap countdowns (INDEX 00). At least three rereads must reproduce the entire original invalid packet, and no successful reread may disagree. OptiScan looks up to six sectors in each direction for intact positions on the same track and index. The positions must agree with the control flags, disc addresses and running track clock. Normally at least one intact position is required on each side. A single conflicting, CRC-valid position reread at the correct address can veto a repair. Only intact positions can support one. Data tracks, catalog numbers and ISRC packets still require matching valid rereads.
+
+For INDEX 01, the elapsed time must place the track start at or after LBA zero and within 150 frames of the TOC start. For INDEX 00, absolute time must advance while the countdown decreases toward the established INDEX 01. The last pregap frame can read either 00:00:01 or 00:00:00. All valid positions in the pregap must agree on the same convention. A distant reading can rule out a repair, but only the six nearest sectors on each side can supply evidence for it.
+
+Confirmed Q boundaries determine the search range for INDEX 00 and 01, even when the transition differs from the TOC. If the scan reports a TOC/Q mismatch without confirming the Q transition, OptiScan leaves the pregap error unresolved. CRC recovery never changes the discovered pregap or TOC. Frozen, conflicting or ambiguous countdowns stay unresolved.
+
+**INDEX 02 through 99** use the elapsed clock that began at INDEX 01. OptiScan requires an intact INDEX 01 position and checks elapsed time and index order across the track. It also requires at least one intact position with the same index, track and control flags within six sectors on each side. For example, if the previous sector is INDEX 02 and the next is INDEX 03, either index could have the expected elapsed time. OptiScan leaves that position unresolved unless two valid rereads agree. An earlier program index inside the captured pregap contradicts the track start and blocks reconstruction. Recovery Rip and both validated burn modes repeat these checks. Archival and Playback also compare the elapsed clock against any recorded INDEX 01 address, even on gapless tracks.
+
+**First and last audio track sectors (INDEX 01)** can use two intact positions within six sectors on the available side. The elapsed time must equal the physical sector address minus the confirmed INDEX 01 address. OptiScan checks elapsed times and index order across the entire track. An index that jumps back from 02 to 01 or a clock that resets mid-track rules out the repair. For a first sector after a pregap, OptiScan checks the preceding track for evidence that the countdown began earlier. For a last sector before another track, at least two intact positions must confirm the next track’s running clock within the first seven sectors, even across a pregap. Conflicting evidence on resume restores the original packet. If the Q transition differs from the TOC split, the Q transition determines which track owns the sector. A missing transition, a data track or a conflicting clock can prevent reconstruction.
+
+For the **last sector of the disc**, the drive must return a fresh lead-out address matching both the TOC and the end of the track. OptiScan repeats this check on resume. If the drive cannot confirm the address, matching valid rereads can still recover the packet. Archival and Playback cannot apply a single-bit repair to an unresolved final position during burning. **Raw P-W as saved** remains available with confirmation.
+
+**First and last pregap sectors** can use two intact countdown positions within six sectors on the available side. This requires an independently confirmed Q INDEX 00 and INDEX 01 pair from the scan. A TOC start and a measured pregap length alone are insufficient. The preceding sector, when captured in the same session, must show the previous track in a program index for a first-sector repair. The sector after the last frame must show the same track at INDEX 01 with an elapsed time of zero for a last-sector repair. For either edge, OptiScan checks the previous track’s clock against its start and looks for at least two intact elapsed positions from INDEX 01 through the next six sectors. A contradictory reading at either boundary can revoke an earlier repair on resume. These outside positions verify the transition and never count as countdown votes. A repaired packet cannot supply either kind of evidence.
+
+When all ten payload bytes match the expected position, OptiScan recalculates the two CRC bytes. It reports a one-bit difference as a **single-bit CRC repair** and larger differences as **multi-bit CRC reconstructions (inferred)**. The original Q payload, audio and all other subchannels stay unchanged. A reconstructed checksum reflects the captured payload. It cannot prove which bits were originally recorded. Missing support or conflicting readings leave the packet unchanged and unresolved.
+
+The final copy summary counts each recovery once. It separates confirmed rereads, single-bit and multi-bit repairs in INDEX 01 through 99, and pregap reconstructions in INDEX 00. The preservation manifest stores every original failed 12-byte Q packet, including the original CRC, as 24 hexadecimal digits keyed by physical LBA in `q_crc.original_q_hex`. The `crc_only_repaired_lbas` list includes both types of CRC repair within `recovered_lbas`. The `inferred_multi_bit_crc_lbas` list identifies the multi-bit subset. Earlier reconstructions appear separately in `checkpoint_inferred_multi_bit_crc_lbas` after a resume. The manifest lists pregap reconstructions in `pregap_crc_reconstructed_lbas` and `checkpoint_pregap_crc_reconstructed_lbas`. The `subindex_crc_reconstructed_lbas` list includes INDEX 02 through 99 CRC repairs from the current copy and revalidated checkpoints. The `program_edges` entries identify inferred audio track endpoints by physical LBA, track number and INDEX 01 address. A nonzero `lead_out_lba` records a separately confirmed disc end. These entries include revalidated checkpoint repairs. The summary counts endpoint repairs within the CRC totals.
+
+Recovery Rip saves distinct, address-checked position rereads in the checkpoint. If a later pair agrees, an earlier conflicting position can still rule out reconstruction elsewhere after a restart. Historical reads never count toward a fresh pair. The checkpoint stores up to four distinct observations per sector and flags overflow so incomplete evidence cannot authorize a repair.
+
+Recovery Rip checks each resumed sector against its checkpoint. After rereading damaged sectors it rechecks earlier CRC repairs against the updated neighbors and the full countdown for each affected pregap. If the evidence no longer supports a repair, OptiScan restores the original packet in both the image and checkpoint and reports it as unresolved.
+
+The archival and playback burn checks use the manifest to exclude previously recovered packets from repair votes. The manifest records disputed positions and rejected subindex reconstructions in `q_crc.reconstruction_veto_lbas`. Neither mode applies a writer correction to a listed sector or changes the index number to make a CRC pass. For inferred edge repairs they compare the saved SUB transitions with the scan addresses recorded in the track’s `q_index00_lba` and `q_index01_lba` fields. If an intact MCN or ISRC obscures the beginning of a pregap, the first visible position can be later than the confirmed boundary. Metadata never supplies a timing vote. Before applying any proposed write-time repairs, both modes check the resulting positions around inferred CRCs and the full countdown of each pregap containing a reconstruction. A conflicting correction blocks these modes. **Raw P-W as saved** remains available with confirmation.
+
+The summary lists up to 12 unresolved LBAs. The read log or recovery report and the manifest’s `q_crc` section list recovered and unresolved disc LBAs. Recovery Rip saves each Q repair and its original packet to the checkpoint before reporting it. It keeps the resume files when Q errors remain, so a later pass can recover other packets without losing earlier repairs. An AccurateRip match verifies audio independently of these checks. Existing SUB files require a fresh copy from the disc to obtain new readings.
+
+Copy Disc and Recovery Rip verify the image in a private staging directory. They publish the image, reports and manifest together. If a file cannot be published, OptiScan rolls back the set to protect the previous copy and its original Q packets.
 
 ### Saving a raw image with errors
 

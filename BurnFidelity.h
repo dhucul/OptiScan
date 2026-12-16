@@ -1,5 +1,7 @@
 #pragma once
 #include "PregapCrc.h"
+#include "CDStructures.h"
+#include "CopyQRecovery.h"
 #include "Recording.h"
 #include <functional>
 #include <string>
@@ -12,6 +14,66 @@ constexpr DWORD LeadIn = 5 * 60 * 75; // IMAPI WriteMedia starts at 95:00:00
 constexpr DWORD Program = LeadIn + 150;
 constexpr DWORD LeadOut = 90 * 75;
 constexpr DWORD Stride = AUDIO_SECTOR_SIZE + SUBCHANNEL_SIZE;
+constexpr int QWindowRadius = 6;
+bool PlausibleStart(DWORD at, int elapsed, DWORD toc);
+// For a running INDEX 00 clock, LBA + remaining frames is constant
+// throughout the gap. Distant positions can veto but never supply local votes.
+struct PregapCountdown {
+    std::optional<int64_t> zeroAt;
+    bool conflicting = false;
+    void Observe(DWORD at, int remaining);
+    bool Fits(DWORD at, int remaining, DWORD index01) const;
+};
+// Both packets have already passed the address and BCD checks.
+bool PositionAgrees(const Q& center, const Q& neighbor, int delta);
+// Only confirmed endpoints can use two intact votes on one side.
+constexpr int RequiredPositionVotes(DWORD at, DWORD first, DWORD last, int direction) {
+    if (at == first) return direction > 0 ? 2 : 0;
+    if (at == last) return direction < 0 ? 2 : 0;
+    return 1;
+}
+// A one-sided countdown needs independent program clocks. Every known
+// position can veto the repair. Only intact captures can confirm it.
+struct PregapEdgeClocks {
+    const Q& center;
+    DWORD edge, start;
+    std::optional<DWORD> previousStart;
+    bool previousAdjacent = false, directStart = false;
+    unsigned elapsed = 0;
+    bool Observe(DWORD at, const Q& q, bool intact);
+
+    template<class Visit>
+    bool Check(bool leading, DWORD last, Visit visit) {
+        if (previousStart) {
+            if (*previousStart >= edge) return false;
+            for (DWORD step = 1; step <= QWindowRadius && step <= edge - *previousStart; ++step)
+                if (!visit(edge - step)) return false;
+            if (leading && !previousAdjacent) return false;
+        }
+        if (!leading && !visit(edge)) return false;
+        if (start > last) return false;
+        for (DWORD step = 0; step <= QWindowRadius && step <= last - start; ++step)
+            if (!visit(start + step)) return false;
+        return elapsed >= 2 && (leading || directStart);
+    }
+};
+
+struct ProgramSpan {
+    int number;
+    DWORD edge, start, end; // Q INDEX 00, INDEX 01, exclusive program end
+    const PregapCountdown* countdown;
+};
+using ObservePosition = std::function<bool(const Q&, bool intact)>;
+using VisitPosition = std::function<bool(DWORD, const ObservePosition&)>;
+// One instance per physical track and validation pass. Cache only the
+// full clock/index check. Each candidate needs its own intact neighbors.
+struct SubindexEvidence {
+    bool Agrees(const Q& center, DWORD at, const ProgramSpan& track, const VisitPosition& visit);
+private:
+    std::optional<bool> consistent;
+};
+bool ProgramEdgeAgrees(const Q& center, DWORD at, const ProgramSpan& track,
+    const ProgramSpan* adjacent, const VisitPosition& visit);
 
 struct Track {
     int number;
@@ -43,7 +105,10 @@ struct Image {
     bool playbackPlanned = false; // also usable when raw metadata placement fails
     bool partial = false; // independently checked boundaries only, never authorizes raw
     std::string reason;
-    bool Load(const std::wstring& file, const std::function<bool()>& stopped);
+    bool Load(const std::wstring& file, const std::function<bool()>& stopped,
+        std::vector<bool> repairedSlots = {}, std::vector<bool> inferredSlots = {},
+        std::vector<QTrackIndexes> confirmedGaps = {},
+        std::vector<CopyQRecovery::ProgramEdge> programEdges = {}, std::vector<bool> vetoedSlots = {});
     bool Analyze(const std::function<bool()>& stopped);
     Track Expected(const Track& source, bool rawWritten = true) const;
     std::string Changes() const;
@@ -51,6 +116,9 @@ struct Image {
     ULONGLONG Bytes() const { return ULONGLONG(Program + sectors + LeadOut) * Stride; }
 private:
     bool loadedAsSaved = false, approved = false;
+    std::vector<bool> priorRepairs, priorInferences, priorVetoes;
+    std::vector<QTrackIndexes> confirmedPregaps; // manifest boundaries in SUB coordinates
+    std::vector<CopyQRecovery::ProgramEdge> priorProgramEdges;
     bool LayoutFits() const;
     bool PrepareAsSaved(const std::function<bool()>& stopped);
     bool ValidateRaw(const std::function<bool()>& stopped);

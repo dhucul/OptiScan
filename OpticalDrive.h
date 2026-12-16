@@ -16,6 +16,7 @@ struct PioneerCdCheckSummary;
 namespace WriteDiscInternal { class SourceReview; }
 namespace CopyQRecovery { struct Report; }
 class RecoveryCheckpoint;
+class ArtifactTransaction;
 
 class OpticalDrive {
 public:
@@ -120,6 +121,8 @@ public:
 
 	// Output
 	bool SaveToFile(const DiscInfo& disc, const std::wstring& basePath);
+    bool StageImage(const DiscInfo& disc, const std::wstring& basePath,
+        ArtifactTransaction& transaction);
 	bool SaveBlerLog(const BlerResult& result, const std::wstring& filename);
 	void PrintBlerGraph(const BlerResult& result, int width = 60, int height = 10);
 	bool SaveReadLog(const DiscInfo& disc, const std::wstring& filename,

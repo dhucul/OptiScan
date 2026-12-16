@@ -5,6 +5,7 @@
 
 #include "CDStructures.h"
 #include "RecoveryTypes.h"
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -19,6 +20,8 @@ enum class CheckpointSectorStatus : uint8_t {
 	Unrecovered = 5
 };
 
+enum class CheckpointQRepair : uint8_t { None, Reread, CrcOnly };
+
 struct RecoveryCheckpointEntry {
 	DWORD lba = 0;
 	int track = 0;
@@ -29,6 +32,12 @@ struct RecoveryCheckpointEntry {
 	int maxJitterSamples = 0;
 	int c2FlaggedBytes = 0;
 	bool subchannelValid = false;
+	CheckpointQRepair qRepair = CheckpointQRepair::None;
+	std::array<BYTE, 12> originalQ{};
+    // Historical reads can contradict an inference but cannot form a fresh pair.
+    static constexpr size_t MaxQVotes = 4;
+    std::vector<std::array<BYTE, 12>> qVotes;
+    bool qOverflow = false;
 };
 
 class RecoveryCheckpoint {
@@ -47,6 +56,13 @@ public:
 	int LoadedSectorCount() const;
 
 	bool HasSector(size_t index) const;
+    const RecoveryCheckpointEntry* QEvidenceAt(size_t index) const {
+        return HasSector(index) && !m_entries[index].qVotes.empty() ? &m_entries[index] : nullptr;
+    }
+    const RecoveryCheckpointEntry* QRepairAt(size_t index) const {
+        return HasSector(index) && m_entries[index].qRepair != CheckpointQRepair::None
+            ? &m_entries[index] : nullptr;
+    }
 	bool ReadSector(size_t index, std::vector<BYTE>& data,
 		RecoveryCheckpointEntry& entry) const;
 	bool WriteSector(size_t index, const std::vector<BYTE>& data,

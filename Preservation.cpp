@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include "Preservation.h"
 #include "CopyQRecovery.h"
+#include "ArtifactTransaction.h"
 #include "AccurateRip.h"
 #include "Constants.h"
 #include <windows.h>
@@ -641,8 +642,13 @@ bool WritePreservationManifest(const DiscInfo& disc,
 			<< ", \"start_lba\": " << track.startLBA
 			<< ", \"end_lba\": " << track.endLBA
 			<< ", \"pregap_lba\": " << track.pregapLBA
-			<< ", \"session\": " << track.session
-			<< ", \"type\": \"" << (track.isAudio ? "audio" :
+			<< ", \"session\": " << track.session;
+		// Preserve the scan's independent anchors, including TOC/Q offsets.
+		if (track.qIndexes) {
+			out << ", \"q_index00_lba\": " << track.qIndexes->index00LBA
+				<< ", \"q_index01_lba\": " << track.qIndexes->index01LBA;
+		}
+		out << ", \"type\": \"" << (track.isAudio ? "audio" :
 				(track.mode == 2 ? "mode2" : "mode1")) << "\"}";
 		out << (i + 1 == disc.tracks.size() ? "\n" : ",\n");
 	}
@@ -663,7 +669,40 @@ bool WritePreservationManifest(const DiscInfo& disc,
         writeNumbers(q->recovered);
         out << ", \"unresolved_lbas\": ";
         writeNumbers(q->unresolved);
-        out << "},\n";
+        out << ", \"reconstruction_veto_lbas\": ";
+        writeNumbers(q->vetoed);
+        out << ", \"crc_only_repaired_lbas\": ";
+        writeNumbers(q->crcOnly);
+        out << ", \"inferred_multi_bit_crc_lbas\": ";
+        writeNumbers(q->multiBit);
+        out << ", \"pregap_crc_reconstructed_lbas\": ";
+        writeNumbers(q->pregap);
+        out << ", \"checkpoint_recovered_lbas\": ";
+        writeNumbers(q->resumed);
+        out << ", \"checkpoint_crc_only_lbas\": ";
+        writeNumbers(q->resumedCrcOnly);
+        out << ", \"checkpoint_inferred_multi_bit_crc_lbas\": ";
+        writeNumbers(q->resumedMultiBit);
+        out << ", \"checkpoint_pregap_crc_reconstructed_lbas\": ";
+        writeNumbers(q->resumedPregap);
+        out << ", \"subindex_crc_reconstructed_lbas\": ";
+        writeNumbers(q->subindexes);
+        out << ", \"program_edges\": [";
+        for (size_t i = 0; i < q->programEdges.size(); ++i) {
+            const auto& edge = q->programEdges[i];
+            if (i) out << ", ";
+            out << "{\"lba\":" << edge.lba << ",\"track\":" << edge.track
+                << ",\"index01_lba\":" << edge.start << ",\"lead_out_lba\":" << edge.leadOut << '}';
+        }
+        out << "], \"original_q_hex\": {";
+        bool first = true;
+        for (const auto& original : q->originals) {
+            if (!first) out << ',';
+            first = false;
+            out << '"' << original.lba << "\":\""
+                << Hex(original.packet.data(), original.packet.size()) << '"';
+        }
+        out << "}},\n";
     }
 	// Keep scan warnings separate from AccurateRip and extraction results.
 	if (disc.subchannelWarnings) {
@@ -743,4 +782,16 @@ bool WritePreservationManifest(const DiscInfo& disc,
 	out << "  ]\n}\n";
 	out.close();
 	return out.good();
+}
+
+bool PublishPreservationSet(ArtifactTransaction& transaction, const DiscInfo& disc,
+    const PreservationManifestContext& context, const std::wstring& manifestPath) {
+    const auto staged = transaction.StageNamed(manifestPath);
+    if (staged.empty() || !WritePreservationManifest(disc, context, staged.wstring()) ||
+        !transaction.Commit()) return false;
+    std::cout << "\n=== Files Created ===\n";
+    const auto folder = std::filesystem::path(manifestPath).parent_path();
+    for (const auto& artifact : context.artifacts)
+        std::wcout << (folder / std::filesystem::path(artifact).filename()).wstring() << L"\n";
+    return true;
 }

@@ -54,7 +54,16 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         if (!ok) return {};
         return BurnFidelity::Extract(pw);
     };
-    const auto status = Check(disc, report, read, stopped, checkpoint);
+    const auto leadOut = [&]() -> std::optional<DWORD> {
+        // Request only the lead-out descriptor, in absolute sector addresses.
+        BYTE cdb[10] = {0x43, 0, 0, 0, 0, 0, 0xaa, 0, 12, 0};
+        std::array<BYTE,12> toc{};
+        DWORD transferred = 0;
+        if (stopped() || !drive.SendSCSIWithSense(cdb, 10, toc.data(), 12,
+            nullptr, nullptr, nullptr, true, 10, &transferred) || transferred != toc.size()) return {};
+        return DecodeLeadOut(toc, disc.tracks.back().trackNumber);
+    };
+    const auto status = Check(disc, report, read, stopped, checkpoint, leadOut);
     if (status == Status::CheckpointError) {
         Console::Error("Could not save a confirmed Q repair to the recovery checkpoint.\n");
         return false;

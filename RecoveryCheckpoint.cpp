@@ -35,7 +35,7 @@ struct DiskEntry {
 	uint8_t isAudio;
 	uint8_t status;
 	uint8_t subchannelValid;
-	uint8_t reserved;
+	uint8_t qRepair; // formerly reserved (zero in pre-repair v3 files)
 	int32_t passesUsed;
 	int32_t confirmedBytes;
 	int32_t maxJitterSamples;
@@ -53,6 +53,20 @@ std::streamoff EntryOffset(size_t index) {
 		static_cast<std::streamoff>(index * sizeof(DiskEntry));
 }
 
+// Optional original Q packets follow the fixed v3 entry table. Old entries
+// keep their offsets and CRC. A repair's entry CRC also covers its original.
+std::streamoff OriginalOffset(size_t total, size_t index) {
+    return EntryOffset(total) + static_cast<std::streamoff>(index * 12);
+}
+
+// Keep the v3 entry and original-packet offsets unchanged. The low two
+// bits hold the repair method. Extension bits describe a sparse block
+// of CRC-protected observations following the original-packet table.
+constexpr uint8_t MethodMask = 3, VoteMask = 0x1c, Overflow = 0x20;
+std::streamoff VoteOffset(size_t total, size_t index) {
+    return OriginalOffset(total, total + index * RecoveryCheckpointEntry::MaxQVotes);
+}
+
 std::streamoff DataOffset(size_t index) {
 	return static_cast<std::streamoff>(index * RAW_SECTOR_SIZE);
 }
@@ -64,6 +78,8 @@ DiskEntry ToDisk(const RecoveryCheckpointEntry& entry) {
 	disk.isAudio = entry.isAudio ? 1 : 0;
 	disk.status = static_cast<uint8_t>(entry.status);
 	disk.subchannelValid = entry.subchannelValid ? 1 : 0;
+	disk.qRepair = static_cast<uint8_t>(entry.qRepair) |
+        uint8_t(entry.qVotes.size() << 2) | (entry.qOverflow ? Overflow : 0);
 	disk.passesUsed = entry.passesUsed;
 	disk.confirmedBytes = entry.confirmedBytes;
 	disk.maxJitterSamples = entry.maxJitterSamples;
@@ -80,6 +96,8 @@ RecoveryCheckpointEntry FromDisk(const DiskEntry& disk) {
 		? static_cast<CheckpointSectorStatus>(disk.status)
 		: CheckpointSectorStatus::Empty;
 	entry.subchannelValid = disk.subchannelValid != 0;
+	entry.qRepair = static_cast<CheckpointQRepair>(disk.qRepair & MethodMask);
+    entry.qOverflow = (disk.qRepair & Overflow) != 0;
 	entry.passesUsed = disk.passesUsed;
 	entry.confirmedBytes = disk.confirmedBytes;
 	entry.maxJitterSamples = disk.maxJitterSamples;
@@ -92,9 +110,13 @@ uint32_t HeaderCrc(const DiskHeader& header) {
 		offsetof(DiskHeader, headerCrc32));
 }
 
-uint32_t EntryCrc(const DiskEntry& entry) {
-	return PreservationCRC32(reinterpret_cast<const BYTE*>(&entry),
-		offsetof(DiskEntry, entryCrc32));
+uint32_t EntryCrc(const DiskEntry& disk, const RecoveryCheckpointEntry& entry) {
+    auto crc = PreservationCRC32(reinterpret_cast<const BYTE*>(&disk), offsetof(DiskEntry, entryCrc32));
+    if (entry.qRepair != CheckpointQRepair::None)
+        crc = PreservationCRC32(entry.originalQ.data(), entry.originalQ.size(), crc);
+    for (const auto& vote : entry.qVotes)
+        crc = PreservationCRC32(vote.data(), vote.size(), crc);
+    return crc;
 }
 
 bool EntryFieldsValid(const DiskEntry& entry) {
@@ -231,8 +253,28 @@ bool RecoveryCheckpoint::LoadExisting(const DiscInfo& disc, DWORD totalSectors,
 			break;
 		}
 		auto entry = FromDisk(disk);
-		if (disk.entryCrc32 != EntryCrc(disk) || !EntryFieldsValid(disk))
-			continue;
+        const size_t votes = (disk.qRepair & VoteMask) >> 2;
+        if (!EntryFieldsValid(disk) || entry.qRepair > CheckpointQRepair::CrcOnly ||
+            (disk.qRepair & ~(MethodMask | VoteMask | Overflow)) ||
+            votes > entry.MaxQVotes || (entry.qOverflow && votes != entry.MaxQVotes)) continue;
+        if (disk.qRepair) {
+            if (!m_includeSubchannel) continue;
+            if (entry.qRepair != CheckpointQRepair::None) {
+                m_state.seekg(OriginalOffset(totalSectors, i));
+                m_state.read(reinterpret_cast<char*>(entry.originalQ.data()), entry.originalQ.size());
+            }
+            if (votes) {
+                entry.qVotes.resize(votes);
+                m_state.seekg(VoteOffset(totalSectors, i));
+                for (auto& vote : entry.qVotes)
+                    m_state.read(reinterpret_cast<char*>(vote.data()), vote.size());
+            }
+            const bool complete = m_state.good();
+            m_state.clear();
+            m_state.seekg(EntryOffset(i + 1));
+            if (!complete) continue;
+        }
+        if (disk.entryCrc32 != EntryCrc(disk, entry)) continue;
 		if (entry.status != CheckpointSectorStatus::Empty &&
 			partialBytes >= DataOffset(i) + RAW_SECTOR_SIZE) {
 			std::array<BYTE, RAW_SECTOR_SIZE> storage{};
@@ -314,7 +356,8 @@ bool RecoveryCheckpoint::ReadSector(size_t index, std::vector<BYTE>& data,
 
 bool RecoveryCheckpoint::WriteSector(size_t index, const std::vector<BYTE>& data,
 	const RecoveryCheckpointEntry& entry) {
-	if (!m_open || index >= m_entries.size() || data.size() < AUDIO_SECTOR_SIZE)
+	if (!m_open || index >= m_entries.size() || data.size() < AUDIO_SECTOR_SIZE ||
+        entry.qVotes.size() > entry.MaxQVotes || (entry.qOverflow && entry.qVotes.size() != entry.MaxQVotes))
 		return false;
 
 	std::array<BYTE, RAW_SECTOR_SIZE> storage{};
@@ -326,8 +369,19 @@ bool RecoveryCheckpoint::WriteSector(size_t index, const std::vector<BYTE>& data
 
 	DiskEntry disk = ToDisk(entry);
 	disk.payloadCrc32 = PreservationCRC32(storage.data(), storage.size());
-	disk.entryCrc32 = EntryCrc(disk);
+	disk.entryCrc32 = EntryCrc(disk, entry);
 	m_state.clear();
+    if (!entry.qVotes.empty()) {
+        m_state.seekp(VoteOffset(m_totalSectors, index));
+        for (const auto& vote : entry.qVotes)
+            m_state.write(reinterpret_cast<const char*>(vote.data()), vote.size());
+        if (!m_state) return false;
+    }
+    if (entry.qRepair != CheckpointQRepair::None) {
+        m_state.seekp(OriginalOffset(m_totalSectors, index));
+        m_state.write(reinterpret_cast<const char*>(entry.originalQ.data()), entry.originalQ.size());
+        if (!m_state) return false;
+    }
 	m_state.seekp(EntryOffset(index));
 	m_state.write(reinterpret_cast<const char*>(&disk), sizeof(disk));
 	if (!m_state) return false;

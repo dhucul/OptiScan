@@ -103,7 +103,7 @@ bool IsGeneratedCompanion(const std::filesystem::path& path) {
 
 bool StageCueSheet(ArtifactTransaction& transaction, const DiscInfo& disc,
 	const std::filesystem::path& primary, const std::string& header, bool binary) {
-	std::ofstream cue(transaction.Stage(primary));
+	std::ofstream cue(transaction.StageNamed(primary));
 	if (!cue) return false;
 	cue << header;
 	WriteCueTracks(cue, disc, binary);
@@ -124,6 +124,11 @@ bool StageCueSheet(ArtifactTransaction& transaction, const DiscInfo& disc,
 
 bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 	ArtifactTransaction transaction{std::filesystem::path(base)};
+    return StageImage(disc, base, transaction) && transaction.Commit();
+}
+
+bool OpticalDrive::StageImage(const DiscInfo& disc, const std::wstring& base,
+    ArtifactTransaction& transaction) {
 	// Calculate and display original disc IDs for verification
 	uint32_t originalDiscID1 = AccurateRip::CalculateDiscID1(disc);
 	uint32_t originalDiscID2 = AccurateRip::CalculateDiscID2(disc);
@@ -138,16 +143,15 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 		<< std::setw(8) << originalCDDB << std::dec << std::setfill(' ') << "\n";
 	std::cout << "These IDs are saved in the .cue file for reference.\n\n";
 
-	std::ofstream img(transaction.Stage(base + L".bin"), std::ios::binary);
+	std::ofstream img(transaction.StageNamed(base + L".bin"), std::ios::binary);
 	if (!img) return false;
 
 	std::ofstream sub;
 	if (disc.includeSubchannel) {
-		sub.open(transaction.Stage(base + L".sub"), std::ios::binary);
+		sub.open(transaction.StageNamed(base + L".sub"), std::ios::binary);
 		if (!sub) return false;
 	}
 
-	std::vector<std::wstring> pregapFiles;
 
 	size_t sectorIdx = 0;
 	for (size_t i = 0; i < disc.tracks.size(); i++) {
@@ -166,13 +170,13 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 		else if (disc.pregapMode == PregapMode::Separate && t.pregapLBA < t.startLBA) {
 			std::wstring pregapPath = base + L"_track" +
 				std::to_wstring(t.trackNumber) + L"_pregap.bin";
-			std::ofstream pregapFile(transaction.Stage(pregapPath), std::ios::binary);
+			std::ofstream pregapFile(transaction.StageNamed(pregapPath), std::ios::binary);
 			if (!pregapFile) return false;
 			std::wstring pregapSubPath = base + L"_track" +
 				std::to_wstring(t.trackNumber) + L"_pregap.sub";
 			std::ofstream pregapSub;
 			if (disc.includeSubchannel) {
-				pregapSub.open(transaction.Stage(pregapSubPath), std::ios::binary);
+				pregapSub.open(transaction.StageNamed(pregapSubPath), std::ios::binary);
 				if (!pregapSub) return false;
 			}
 
@@ -192,11 +196,9 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 			}
 			pregapFile.close();
 			if (!pregapFile.good()) return false;
-			pregapFiles.push_back(pregapPath);
 			if (disc.includeSubchannel) {
 				pregapSub.close();
 				if (!pregapSub.good()) return false;
-				pregapFiles.push_back(pregapSubPath);
 			}
 			start = t.startLBA;
 			if (t.endLBA < t.startLBA) continue;
@@ -262,16 +264,6 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 	img.close();
 	if (!img.good()) return false;
 	if (sub.is_open()) { sub.close(); if (!sub.good()) return false; }
-	if (!transaction.Commit()) return false;
-	std::cout << "\n=== Files Created ===\n";
-	std::wcout << L"  " << base << L".bin\n";
-	if (disc.includeSubchannel) std::wcout << L"  " << base << L".sub\n";
-	std::wcout << L"  " << base << L".cue\n";
-
-	for (const auto& pf : pregapFiles) {
-		std::wcout << L"  " << pf << L"\n";
-	}
-
 	return true;
 }
 

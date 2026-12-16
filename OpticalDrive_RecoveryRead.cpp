@@ -784,6 +784,15 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 
 		if (checkpoint.IsOpen()) {
 			RecoveryCheckpointEntry entry;
+            if (const auto* prior = checkpoint.QEvidenceAt(pr.index); prior && prior->lba == pr.lba) {
+                entry.qVotes = prior->qVotes;
+                entry.qOverflow = prior->qOverflow;
+            }
+            // MergeSubchannel keeps an already confirmed Q during P/R-W or PCM rescue.
+            if (const auto* prior = checkpoint.QRepairAt(pr.index); prior && prior->lba == pr.lba) {
+                entry.qRepair = prior->qRepair;
+                entry.originalQ = prior->originalQ;
+            }
 			entry.lba = pr.lba;
 			entry.track = pr.track;
 			entry.isAudio = pr.isAudio;

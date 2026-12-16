@@ -95,3 +95,6 @@ std::vector<std::wstring> CollectPreservationArtifacts(
 	const std::wstring& basePath, const DiscInfo& disc);
 bool WritePreservationManifest(const DiscInfo& disc,
 	const PreservationManifestContext& context, const std::wstring& filename);
+class ArtifactTransaction;
+bool PublishPreservationSet(ArtifactTransaction& transaction, const DiscInfo& disc,
+    const PreservationManifestContext& context, const std::wstring& manifestPath);

@@ -9,6 +9,7 @@
 #include "MenuHelpers.h"
 #include "PioneerVendor.h"
 #include "Preservation.h"
+#include "ArtifactTransaction.h"
 #include "CopyQRecovery.h"
 #include "ImageSource.h"
 #include "BurnSource.h"
@@ -598,37 +599,39 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	Console::Info("Saving files...\n");
-	if (!copier.SaveToFile(disc, path)) {
+    ArtifactTransaction publication{std::filesystem::path(path)};
+    if (!copier.StageImage(disc, path, publication)) {
 		Console::Error("Failed to save!\n");
 		return false;
 	}
 
 	std::vector<DWORD> mismatched;
-	if (!copier.VerifyWrittenArtifacts(path, disc, mismatched)) {
+    const auto stagedBase = publication.NamedPath(path).wstring();
+    if (!copier.VerifyWrittenArtifacts(stagedBase, disc, mismatched)) {
 		Console::Error("Written image artifacts did not match in-memory disc data.\n");
 		return false;
 	}
 
 	std::vector<std::wstring> artifacts =
-		CollectPreservationArtifacts(path, disc);
-	std::wstring logPath = path + L".log";
-	if (copier.SaveReadLog(disc, logPath, &qReport)) {
-		Console::Success("Log saved to: ");
-		std::wcout << logPath << L"\n";
-		artifacts.push_back(logPath);
-	}
+		CollectPreservationArtifacts(stagedBase, disc);
+    const auto logPath = path + L".log";
+    if (copier.SaveReadLog(disc, publication.NamedPath(logPath).wstring(), &qReport)) {
+        const auto staged = publication.StageNamed(logPath);
+        if (staged.empty()) return false;
+        artifacts.push_back(staged.wstring());
+    }
 
-	if (secureConfig.mode != SecureRipMode::Disabled && secureConfig.mode != SecureRipMode::Burst) {
-		std::wstring secureLogPath = path + L"_secure.log";
-		if (copier.SaveSecureRipLog(secureResult, secureLogPath, disc.pregapDiagnostics)) {
-			Console::Success("Secure rip log saved to: ");
-			std::wcout << secureLogPath << L"\n";
-			artifacts.push_back(secureLogPath);
-		}
-	}
+    if (secureConfig.mode != SecureRipMode::Disabled && secureConfig.mode != SecureRipMode::Burst) {
+        const auto secureLogPath = path + L"_secure.log";
+        if (copier.SaveSecureRipLog(secureResult, publication.NamedPath(secureLogPath).wstring(), disc.pregapDiagnostics)) {
+            const auto staged = publication.StageNamed(secureLogPath);
+            if (staged.empty()) return false;
+            artifacts.push_back(staged.wstring());
+        }
+    }
 
 	if (hasDataTracks) {
-		std::wstring validationPath = path + L"_data_validation.txt";
+		const auto validationPath = publication.StageNamed(path + L"_data_validation.txt").wstring();
 		if (!WriteDataValidationReport(dataValidation, validationPath)) {
 			Console::Error("Failed to save raw data-track validation report.\n");
 			return false;
@@ -665,8 +668,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		break;
 	}
 	std::wstring manifestPath = path + L".manifest.json";
-	if (!WritePreservationManifest(disc, manifest, manifestPath)) {
-		Console::Error("Failed to create preservation manifest.\n");
+	if (!PublishPreservationSet(publication, disc, manifest, manifestPath)) {
+		Console::Error("Failed to publish the image and preservation manifest.\n");
 		return false;
 	}
 	Console::Success("Preservation manifest saved to: ");

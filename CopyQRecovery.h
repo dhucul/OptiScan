@@ -8,9 +8,27 @@ class ScsiDrive;
 class RecoveryCheckpoint;
 
 namespace CopyQRecovery {
+// Physical addresses of inferred INDEX 01 endpoints. A nonzero lead-out
+// comes from a separate drive query, never from the size of the image.
+struct ProgramEdge {
+    DWORD lba, start;
+    int track;
+    DWORD leadOut = 0;
+};
 struct Report {
     size_t checked = 0, reads = 0;
+    // CRC-only repairs are a subset of recoveries. Multi-bit reconstructions
+    // are a subset of CRC-only repairs, tracked separately for each pass.
     std::vector<DWORD> recovered, unresolved;
+    std::vector<DWORD> crcOnly, multiBit, resumed, resumedCrcOnly, resumedMultiBit;
+    // INDEX 00 reconstructions are included in the corresponding CRC totals.
+    std::vector<DWORD> pregap, resumedPregap;
+    struct Original { DWORD lba; PregapCrc::Packet packet; };
+    std::vector<Original> originals;
+    std::vector<ProgramEdge> programEdges; // includes revalidated checkpoint entries
+    std::vector<DWORD> subindexes; // INDEX 02..99, including revalidated checkpoint repairs
+    // Disputed packets must not be silently corrected by the writer.
+    std::vector<DWORD> vetoed;
     void PrintSummary(std::ostream& out) const;
     void Write(std::ostream& out) const;
 };
@@ -22,10 +40,12 @@ struct Target {
 };
 using Read = std::function<std::optional<PregapCrc::Packet>(const Target&, unsigned pass)>;
 using Stop = std::function<bool()>;
+using ReadLeadOut = std::function<std::optional<DWORD>()>;
+std::optional<DWORD> DecodeLeadOut(const std::array<BYTE,12>& toc, int lastTrack);
 enum class Status { Complete, Cancelled, InvalidLayout, CheckpointError };
 
 Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& stopped,
-    RecoveryCheckpoint* checkpoint = nullptr);
+    RecoveryCheckpoint* checkpoint = nullptr, const ReadLeadOut& leadOut = {});
 int RetrySpeed(WORD initialKBps, unsigned pass, int maxSpeed = 0);
 bool Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
     RecoveryCheckpoint* checkpoint = nullptr);

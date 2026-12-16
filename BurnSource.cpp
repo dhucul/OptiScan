@@ -3,6 +3,7 @@
 #include "WriteDiscInternal.h"
 #include "Preservation.h"
 #include "ImageSource.h"
+#include <algorithm>
 #include <filesystem>
 #include <roapi.h>
 #include <fstream>
@@ -41,11 +42,113 @@ bool Declared(const fs::path& cue, const fs::path& expected, bool& declared) {
     return !in.bad() && !in.fail();
 }
 
+struct RepairHistory {
+    std::vector<bool> repaired, inferred, vetoed;
+    std::vector<QTrackIndexes> confirmedGaps;
+    std::vector<CopyQRecovery::ProgramEdge> programEdges;
+};
+
+// The manifest records physical LBAs. The main SUB packs only the selected
+// tracks, and excludes pregaps that were skipped or written separately.
+bool ReadRepairHistory(const winrt::Windows::Data::Json::JsonObject& root, RepairHistory& slots) {
+    // A scan can supply INDEX 01 even if the copy repaired no packets.
+    const auto history = root.HasKey(L"q_crc") ? root.GetNamedObject(L"q_crc") :
+        winrt::Windows::Data::Json::JsonObject{};
+    enum class Mark { Repaired, Inferred, Vetoed };
+    std::vector<std::pair<DWORD, Mark>> repaired;
+    const auto collect = [&](const wchar_t* name, Mark mark) {
+        if (!history.HasKey(name)) return true;
+        for (const auto& value : history.GetNamedArray(name)) {
+            const auto lba = value.GetNumber();
+            if (!(lba >= 0 && lba <= MAXDWORD) || lba != DWORD(lba)) return false;
+            repaired.emplace_back(DWORD(lba), mark);
+        }
+        return true;
+    };
+    for (auto name : {L"recovered_lbas", L"checkpoint_recovered_lbas",
+                      L"crc_only_repaired_lbas", L"checkpoint_crc_only_lbas"})
+        if (!collect(name, Mark::Repaired)) return false;
+    for (auto name : {L"inferred_multi_bit_crc_lbas", L"checkpoint_inferred_multi_bit_crc_lbas",
+                      L"pregap_crc_reconstructed_lbas", L"checkpoint_pregap_crc_reconstructed_lbas",
+                      L"subindex_crc_reconstructed_lbas"})
+        if (!collect(name, Mark::Inferred)) return false;
+    if (!collect(L"reconstruction_veto_lbas", Mark::Vetoed)) return false;
+    std::vector<CopyQRecovery::ProgramEdge> edges;
+    if (history.HasKey(L"program_edges")) {
+        for (const auto& value : history.GetNamedArray(L"program_edges")) {
+            const auto record = value.GetObject();
+            const auto at = record.GetNamedNumber(L"lba");
+            const auto start = record.GetNamedNumber(L"index01_lba");
+            const auto number = record.GetNamedNumber(L"track");
+            const auto lead = record.GetNamedNumber(L"lead_out_lba");
+            if (edges.size() >= 198 || !(start >= 0 && start <= at && at < MAXDWORD &&
+                number >= 1 && number <= 99 && (lead == 0 || lead == at + 1)) ||
+                DWORD(at) != at || DWORD(start) != start || int(number) != number ||
+                (!edges.empty() && edges.back().lba >= at)) return false;
+            edges.push_back({DWORD(at), DWORD(start), int(number), DWORD(lead)});
+            repaired.emplace_back(DWORD(at), Mark::Inferred);
+        }
+    }
+    if (!root.HasKey(L"tracks")) return repaired.empty();
+    std::sort(repaired.begin(), repaired.end());
+    const auto settings = root.GetNamedObject(L"read_settings");
+    const auto session = settings.GetNamedNumber(L"selected_session");
+    const bool include = settings.GetNamedNumber(L"pregap_mode") == int(PregapMode::Include);
+    for (const auto& value : root.GetNamedArray(L"tracks")) {
+        const auto track = value.GetObject();
+        if (session > 0 && track.GetNamedNumber(L"session") != session) continue;
+        const auto first = track.GetNamedNumber(include ? L"pregap_lba" : L"start_lba");
+        const auto last = track.GetNamedNumber(L"end_lba");
+        if (!(first >= 0 && last >= first && last <= MAXDWORD) ||
+            first != DWORD(first) || last != DWORD(last)) return false;
+        const auto offset = slots.repaired.size();
+        const auto count = size_t(last - first) + 1;
+        if (count > 443100 - offset) return false;
+        // Keep a known start even for a gapless track or an omitted
+        // pregap. Only a fully captured gap can prove a countdown edge.
+        QTrackIndexes gap{MAXDWORD, MAXDWORD};
+        if (track.HasKey(L"q_index01_lba")) {
+            const auto start = track.GetNamedNumber(L"q_index01_lba");
+            if (!(start >= 0 && start <= MAXDWORD) || start != DWORD(start)) return false;
+            if (first <= start && start <= last)
+                gap.index01LBA = DWORD(offset + start - first);
+            else
+                gap.index01LBA = MAXDWORD - 1; // known start outside the captured extent
+            if (track.HasKey(L"q_index00_lba")) {
+                const auto edge = track.GetNamedNumber(L"q_index00_lba");
+                if (first <= edge && edge < start && start <= last && edge == DWORD(edge))
+                    gap.index00LBA = DWORD(offset + edge - first);
+            }
+        }
+        slots.confirmedGaps.push_back(gap);
+        for (const auto& edge : edges) {
+            if (edge.lba < first || edge.lba > last) continue;
+            const DWORD at = DWORD(offset + edge.lba - first);
+            const DWORD elapsed = edge.lba - edge.start;
+            if (elapsed > at) return false;
+            slots.programEdges.push_back({at, at - elapsed, edge.track, edge.leadOut ? at + 1 : 0});
+        }
+        slots.repaired.resize(offset + count);
+        slots.inferred.resize(offset + count);
+        slots.vetoed.resize(offset + count);
+        auto pos = std::lower_bound(repaired.begin(), repaired.end(), std::pair{DWORD(first), Mark::Repaired});
+        for (; pos != repaired.end() && pos->first <= DWORD(last); ++pos) {
+            const auto index = offset + pos->first - DWORD(first);
+            if (pos->second == Mark::Vetoed) slots.vetoed[index] = true;
+            else slots.repaired[index] = true;
+            if (pos->second == Mark::Inferred) slots.inferred[index] = true;
+        }
+    }
+    return repaired.empty() || !slots.repaired.empty();
+}
+
 bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& paths,
-    bool& incompletePW) {
+    bool& incompletePW, RepairHistory& repairedSlots) {
     std::ifstream file(manifest, std::ios::binary | std::ios::ate);
     const auto length = file.tellg();
-    if (length <= 0 || length > 16 * 1024 * 1024) return false;
+    // A full-length capture can carry a 24-digit original Q and several
+    // LBA lists for each of up to 443,100 sectors, including resume history.
+    if (length <= 0 || length > 32 * 1024 * 1024) return false;
     std::string data(size_t(length), '\0');
     if (!file.seekg(0).read(data.data(), length)) return false;
     using namespace winrt::Windows::Data::Json;
@@ -70,6 +173,7 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
     if (root.HasKey(L"recovery") && root.GetNamedValue(L"recovery").ValueType() != JsonValueType::Null)
         incompletePW = incompletePW || missing(root.GetNamedObject(L"recovery"));
 
+    if (!ReadRepairHistory(root, repairedSlots)) return false;
     const auto entries = root.GetNamedArray(L"artifacts");
     for (const auto& path : paths) {
         const auto name = path.filename().wstring();
@@ -89,7 +193,7 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
 }
 
 bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& paths,
-    bool& incompletePW) {
+    bool& incompletePW, RepairHistory& repairedSlots) {
     // Use the Windows JSON parser so escaped names and nested records don't
     // get mistaken for another artifact's digest. Balance only our own init.
     const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
@@ -99,7 +203,7 @@ bool ManifestMatches(const fs::path& manifest, const std::array<fs::path, 3>& pa
         ~Apartment() { if (owned) RoUninitialize(); }
     } apartment{SUCCEEDED(hr)};
     try {
-        return CheckArtifacts(manifest, paths, incompletePW);
+        return CheckArtifacts(manifest, paths, incompletePW, repairedSlots);
     } catch (const winrt::hresult_error&) {
         return false;
     }
@@ -123,8 +227,15 @@ BurnSource::~BurnSource() {
 }
 
 BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring& cue,
-    const std::wstring& sub, std::string& reason) {
+    const std::wstring& sub, std::string& reason, std::vector<bool>* repairedSlots,
+    std::vector<bool>* inferredSlots, std::vector<QTrackIndexes>* confirmedGaps,
+    std::vector<CopyQRecovery::ProgramEdge>* programEdges, std::vector<bool>* vetoedSlots) {
     reason.clear();
+    if (repairedSlots) repairedSlots->clear();
+    if (inferredSlots) inferredSlots->clear();
+    if (confirmedGaps) confirmedGaps->clear();
+    if (programEdges) programEdges->clear();
+    if (vetoedSlots) vetoedSlots->clear();
     auto lock = [&](size_t i, const fs::path& path) {
         files[i] = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -152,9 +263,15 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
         const auto manifest = fs::path(bin).replace_extension(L".manifest.json");
         const bool present = fs::exists(manifest, ec);
         bool incompletePW = false;
+        RepairHistory history;
         if (ec || (present && (!lock(3, manifest) ||
-            !ManifestMatches(manifest, {sub, cue, bin}, incompletePW))))
+            !ManifestMatches(manifest, {sub, cue, bin}, incompletePW, history))))
             return reject("image files do not match the preservation manifest");
+        if (repairedSlots) *repairedSlots = std::move(history.repaired);
+        if (inferredSlots) *inferredSlots = std::move(history.inferred);
+        if (confirmedGaps) *confirmedGaps = std::move(history.confirmedGaps);
+        if (programEdges) *programEdges = std::move(history.programEdges);
+        if (vetoedSlots) *vetoedSlots = std::move(history.vetoed);
         if (incompletePW) {
             reason = IncompletePW;
             return State::Incomplete;
@@ -174,12 +291,16 @@ BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const s
     image.mode = mode;
     image.sectors = sectors;
     for (const auto& t : tracks) image.tracks.emplace_back(t.trackNumber, t.startLBA, CueEdge(t));
-    const auto state = source.Check(bin, cue, sub, image.reason);
+    RepairHistory history;
+    const auto state = source.Check(bin, cue, sub, image.reason, &history.repaired, &history.inferred,
+        &history.confirmedGaps, &history.programEdges, &history.vetoed);
     // Incomplete still means a declared, hash-matched source. A missing,
     // mismatched or corrupt file association is never eligible for an override.
     if (state == BurnSource::State::Associated ||
         (state == BurnSource::State::Incomplete && mode == BurnMode::RawAsSaved)) {
-        if (image.Load(sub, stopped) && state == BurnSource::State::Incomplete)
+        if (image.Load(sub, stopped, std::move(history.repaired), std::move(history.inferred),
+            std::move(history.confirmedGaps), std::move(history.programEdges), std::move(history.vetoed)) &&
+            state == BurnSource::State::Incomplete)
             image.reason = std::string(BurnSource::IncompletePW) + " " + image.reason;
     }
     return image;

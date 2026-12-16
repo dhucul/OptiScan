@@ -30,6 +30,31 @@ static int Frames(const BYTE* p) {
     return BcdToBin(p[0]) * 4500 + BcdToBin(p[1]) * 75 + BcdToBin(p[2]);
 }
 
+bool PlausibleStart(DWORD at, int elapsed, DWORD toc) {
+    // Allow the same two-second TOC/Q discrepancy as the raw layout check.
+    const auto start = int64_t(at) - elapsed;
+    return elapsed >= 0 && start >= 0 && std::abs(start - toc) <= 150;
+}
+
+void PregapCountdown::Observe(DWORD at, int remaining) {
+    const auto zero = int64_t(at) + remaining;
+    if (remaining < 0 || (zeroAt && *zeroAt != zero)) conflicting = true;
+    else zeroAt = zero;
+}
+
+bool PregapCountdown::Fits(DWORD at, int remaining, DWORD index01) const {
+    if (conflicting || !zeroAt || at >= index01 || remaining < 0 ||
+        int64_t(at) + remaining != *zeroAt) return false;
+    // Either the last INDEX 00 frame or INDEX 01 itself is clock zero.
+    return *zeroAt == index01 || *zeroAt + 1 == index01;
+}
+
+bool PositionAgrees(const Q& center, const Q& neighbor, int delta) {
+    if ((neighbor[0] & 15) != 1) return true; // Metadata has no position clock.
+    return !memcmp(center.data(), neighbor.data(), 3) &&
+        Frames(neighbor.data() + 3) == Frames(center.data() + 3) + (center[2] == 0 ? -delta : delta);
+}
+
 static void Time(BYTE* p, DWORD frames) {
     p[0] = BinToBcd(BYTE(frames / 4500));
     p[1] = BinToBcd(BYTE(frames / 75 % 60));
@@ -38,7 +63,8 @@ static void Time(BYTE* p, DWORD frames) {
 
 // Require a unique single-bit solution across the entire packet, CRC included.
 // Independent intact packets must agree; a corrected record never vouches for another.
-static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at) {
+static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at,
+    const std::vector<bool>& priorRepairs) {
     auto q = Extract(sub[at]);
     std::optional<Q> candidate;
     for (int i = 0; i < 96; ++i) {
@@ -60,6 +86,7 @@ static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at) {
     for (int delta = -radius; delta <= radius; ++delta) {
         const int pos = int(at) + delta;
         if (!delta || pos < 0 || size_t(pos) >= sub.size()) continue;
+        if (size_t(pos) < priorRepairs.size() && priorRepairs[pos]) continue;
         const auto other = Extract(sub[pos]);
         if (!Valid(other)) continue;
         if (adr == 1) {
@@ -73,10 +100,24 @@ static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at) {
     return {};
 }
 
-bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped) {
+bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped,
+    std::vector<bool> repairedSlots, std::vector<bool> inferredSlots,
+    std::vector<QTrackIndexes> confirmedGaps, std::vector<CopyQRecovery::ProgramEdge> programEdges,
+    std::vector<bool> vetoedSlots) {
+    priorVetoes = std::move(vetoedSlots);
+    priorProgramEdges = std::move(programEdges);
+    confirmedPregaps = std::move(confirmedGaps);
+    priorRepairs = std::move(repairedSlots);
+    priorInferences = std::move(inferredSlots);
     approved = loadedAsSaved = ready = partial = playbackPlanned = false;
     reason = "missing or mis-sized SUB";
     if (file.empty() || !sectors || sectors > 443100) return false;
+    if ((!priorVetoes.empty() && priorVetoes.size() != sectors) ||
+        (!priorRepairs.empty() && priorRepairs.size() != sectors) ||
+        (!priorInferences.empty() && priorInferences.size() != sectors)) {
+        reason = "manifest Q history does not match the image layout";
+        return false;
+    }
     std::ifstream in(file, std::ios::binary | std::ios::ate);
     const auto bytes = std::streamoff(sectors) * SUBCHANNEL_SIZE;
     if (!in || in.tellg() != bytes) return false;
@@ -112,6 +153,187 @@ static bool AudioPositionAt(const Q& q, DWORD at) {
         q[2] <= 0x99 && (q[2] & 15) <= 9;
 }
 
+// Walk every available position, including contrary rereads, in physical
+// order. Missing packets cannot prove an index. Different votes for the
+// same address must never let an impossible index change slip through.
+template<class Observe>
+static bool ProgramClocksAgree(const ProgramSpan& track, const VisitPosition& visit,
+    DWORD endpoint, Observe observe) {
+    BYTE index = 1;
+    const BYTE number = BinToBcd(BYTE(track.number));
+    for (DWORD pos = track.start; pos < track.end; ++pos) {
+        if (pos == endpoint) {
+            if (index != 1) return false;
+            continue;
+        }
+        BYTE observed = 0;
+        if (!visit(pos, [&](const Q& q, bool intact) {
+            if ((q[0] & 15) != 1) return true;
+            if (!AudioPositionAt(q, pos) || q[1] != number || q[2] < index ||
+                (observed && observed != q[2]) || (pos == track.start && q[2] != 1) ||
+                DWORD(Frames(q.data()+3)) != pos - track.start) return false;
+            observed = q[2];
+            return observe(pos, q, intact);
+        })) return false;
+        if (observed) index = observed;
+    }
+    return true;
+}
+
+bool SubindexEvidence::Agrees(const Q& center, DWORD at, const ProgramSpan& track,
+    const VisitPosition& visit) {
+    if (at <= track.start || at >= track.end || at + 1 == track.end ||
+        !Valid(center) || !AudioPositionAt(center, at) || center[2] < 2 ||
+        center[1] != BinToBcd(BYTE(track.number)) ||
+        DWORD(Frames(center.data()+3)) != at - track.start) return false;
+
+    // The elapsed clock starts at INDEX 01, not at each subindex. Check
+    // this once per track, independently of how many packets need repair.
+    if (!consistent.has_value()) {
+        bool anchored = false;
+        consistent = ProgramClocksAgree(track, visit, MAXDWORD, [&](DWORD, const Q& q, bool intact) {
+            if (intact && q[2] == 1) anchored = true;
+            return true;
+        }) && anchored;
+    }
+    if (!*consistent) return false;
+
+    // A clock cannot locate a subindex transition. Require intact positions
+    // bracketing the candidate in the same index, even near a track end.
+    for (int direction : {-1, 1}) {
+        bool supported = false;
+        for (int step = 1; step <= QWindowRadius; ++step) {
+            const int delta = direction * step;
+            const auto pos = int64_t(at) + delta;
+            if (pos < track.start || pos >= track.end) break;
+            if (!visit(DWORD(pos), [&](const Q& q, bool intact) {
+                if ((q[0] & 15) != 1) return true;
+                if (q[2] != center[2])
+                    return direction < 0 ? q[2] < center[2] : q[2] > center[2];
+                if (!PositionAgrees(center, q, delta)) return false;
+                if (intact) supported = true;
+                return true;
+            })) return false;
+        }
+        if (!supported) return false;
+    }
+    return true;
+}
+
+// Validate an endpoint with positions from the same physical track. Rereads,
+// earlier repairs and proposed writer fixes may contradict but never vote.
+bool ProgramEdgeAgrees(const Q& center, DWORD at, const ProgramSpan& track,
+    const ProgramSpan* adjacent, const VisitPosition& visit) {
+    const bool leading = at == track.start;
+    if (track.edge > track.start || track.start >= track.end || track.end - track.start < 3 ||
+        (!leading && at != track.end - 1) || !Valid(center) || !AudioPositionAt(center, at) ||
+        center[1] != BinToBcd(BYTE(track.number)) || center[2] != 1 ||
+        DWORD(Frames(center.data()+3)) != at - track.start) return false;
+
+    unsigned startVotes = 0, localVotes = 0;
+    if (!ProgramClocksAgree(track, visit, at, [&](DWORD pos, const Q& q, bool intact) {
+        const bool nearStart = pos - track.start <= QWindowRadius;
+        const bool local = (leading ? pos - at : at - pos) <= QWindowRadius;
+        if ((nearStart || local) && q[2] == 1) {
+            if (q[0] != center[0]) return false;
+            if (intact && nearStart) ++startVotes;
+            if (intact && local) ++localVotes;
+        }
+        return true;
+    }) || startVotes < 2 || localVotes < 2) return false;
+
+    // A disc start or independently verified lead-out has no outside packet.
+    if (leading && !at) return track.number == 1;
+    if (!leading && !adjacent) return true;
+    const bool ownGap = leading && track.edge < track.start;
+    if (!ownGap && !adjacent) return false;
+    // A countdown may be internally consistent even when it starts early.
+    // Check the preceding program on the far side of this track's pregap.
+    if (ownGap && track.edge) {
+        if (!adjacent || adjacent->number + 1 != track.number ||
+            adjacent->end != track.edge || adjacent->start >= track.edge) return false;
+        for (DWORD step = 1; step <= QWindowRadius && step <= track.edge - adjacent->start; ++step) {
+            const DWORD pos = track.edge - step;
+            if (!visit(pos, [&](const Q& q, bool) {
+                if ((q[0] & 15) != 1) return true;
+                return AudioPositionAt(q, pos) && q[1] == BinToBcd(BYTE(adjacent->number)) &&
+                    q[2] && DWORD(Frames(q.data()+3)) == pos - adjacent->start;
+            })) return false;
+        }
+    }
+    const auto& outside = ownGap ? track : *adjacent;
+    const bool gap = ownGap || (!leading && outside.edge < outside.start);
+    const DWORD boundary = leading ? at - 1 : at + 1;
+    const DWORD first = gap ? outside.edge : outside.start;
+    const DWORD end = gap ? outside.start : outside.end;
+    if (boundary < first || boundary >= end ||
+        (!ownGap && outside.number != track.number + (leading ? -1 : 1))) return false;
+    if (leading || gap) {
+        bool direct = false;
+        for (DWORD step = 0; step < QWindowRadius; ++step) {
+            if (step >= (leading ? boundary - first + 1 : end - boundary)) break;
+            const DWORD pos = leading ? boundary - step : boundary + step;
+            if (!visit(pos, [&](const Q& q, bool intact) {
+                if ((q[0] & 15) != 1) return true;
+                if (!AudioPositionAt(q, pos) || q[1] != BinToBcd(BYTE(outside.number))) return false;
+                const int relative = Frames(q.data()+3);
+                if (gap) {
+                    if (q[2] != 0 || (ownGap && q[0] != center[0]) ||
+                        !outside.countdown->Fits(pos, relative, outside.start)) return false;
+                } else if (!q[2] || DWORD(relative) != pos - outside.start) return false;
+                if (!step && intact) direct = true;
+                return true;
+            })) return false;
+        }
+        if (!direct || leading) return direct;
+    }
+
+    // Require a running clock on the following track. Only a preceding
+    // countdown can supply the direct transition when metadata hides INDEX 01.
+    unsigned elapsed = 0;
+    BYTE nextIndex = 1;
+    for (DWORD pos = outside.start; pos < outside.end && pos - outside.start <= QWindowRadius; ++pos) {
+        BYTE observed = 0;
+        if (!visit(pos, [&](const Q& q, bool intact) {
+            if ((q[0] & 15) != 1) return true;
+            if (!AudioPositionAt(q, pos) || q[1] != BinToBcd(BYTE(outside.number)) ||
+                q[2] < nextIndex || (observed && observed != q[2]) ||
+                (pos == outside.start && q[2] != 1) ||
+                DWORD(Frames(q.data()+3)) != pos - outside.start) return false;
+            observed = q[2];
+            if (intact) ++elapsed;
+            return true;
+        })) return false;
+        if (!gap && pos == outside.start && !elapsed) return false;
+        if (observed) nextIndex = observed;
+    }
+    return elapsed >= 2;
+}
+
+bool PregapEdgeClocks::Observe(DWORD at, const Q& q, bool intact) {
+    if (!Valid(q)) return false;
+    if ((q[0] & 15) != 1)
+        return q[9] == BinToBcd(BYTE(at % 75)) && PregapCrc::DecodeQMetadata(q).has_value();
+    if (!AudioPositionAt(q, at)) return false;
+    const int relative = Frames(q.data() + 3);
+    if (at < edge) {
+        if (!previousStart || at < *previousStart || !q[2] ||
+            BcdToBin(q[1]) + 1 != BcdToBin(center[1]) || DWORD(relative) != at - *previousStart)
+            return false;
+        if (intact && at + 1 == edge) previousAdjacent = true;
+        return true;
+    }
+    if (q[1] != center[1]) return false;
+    if (at == edge) return q[2] == 0; // Full countdown is checked separately.
+    if (at < start || !q[2] || DWORD(relative) != at - start) return false;
+    if (at == start && (q[2] != 1 || q[0] != center[0])) return false;
+    if (intact) {
+        if (at == start) directStart = true;
+        ++elapsed;
+    }
+    return true;
+}
+
 // Read-only salvage. Never publish a tentative repair to the recording stream.
 // Accept a local INDEX 01 only with a running elapsed clock. Walk backwards
 // to an adjacent track transition to establish INDEX 00 independently.
@@ -123,7 +345,7 @@ void Image::RecoverReferences(const std::function<bool()>& stopped) {
         if (!Valid(q)) {
             // As-saved recording sends the original bytes, even for repairable CRCs.
             if (mode == BurnMode::RawAsSaved) return {};
-            auto fixed = Correct(sub, at);
+            auto fixed = Correct(sub, at, priorRepairs);
             if (!fixed) return {};
             q = *fixed;
         }
@@ -255,18 +477,35 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
         t.edge = t.index01 = MAXDWORD;
     }
     std::vector<std::pair<DWORD, Q>> fixes;
+    std::vector<PregapCountdown> countdowns(layout.size());
     int current = 0, index = -1;
     DWORD previous = MAXDWORD;
     for (DWORD i = 0; i < sectors; ++i) {
         if ((i % 1024) == 0 && stopped()) return false;
         auto q = Extract(sub[i]);
+        if (!priorVetoes.empty() && priorVetoes[i]) {
+            reason = "copy rejected Q reconstruction at LBA " + std::to_string(i);
+            return false;
+        }
         if (!Valid(q)) {
-            const auto fix = Correct(sub, i);
+            const auto fix = Correct(sub, i, priorRepairs);
             if (!fix || fixes.size() >= sectors / 50 + 1) {
                 reason = "unconfirmed Q damage at LBA " + std::to_string(i);
                 return false;
             }
+            // Classify both sides before accepting a proposed fix. A CRC
+            // match cannot establish which index owns a transition.
+            if ((q[0] & 15) == 1 && q[2] != (*fix)[2]) {
+                reason = "unconfirmed Q index change at LBA " + std::to_string(i);
+                return false;
+            }
             q = *fix;
+            // The saved stream cannot independently establish a lead-out.
+            // Only an already validated capture can carry that evidence.
+            if (i + 1 == sectors && (q[0] & 15) == 1) {
+                reason = "unconfirmed lead-out for final Q repair at LBA " + std::to_string(i);
+                return false;
+            }
             fixes.emplace_back(i, q);
         }
         const int adr = q[0] & 15;
@@ -290,12 +529,15 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
             t.exactEdge = i == 0 || (previous != MAXDWORD && previous + 1 == i);
         }
         if (idx < index) return false;
+        // Include proposed corrections, without changing the loaded SUB.
+        // Only gaps containing an inferred packet require this extra check.
+        if (idx == 0) countdowns[number - 1].Observe(i, relative);
         if (idx == 1 && index != 1) {
-            if (relative > int(i)) return false;
+            if (!PlausibleStart(i, relative, t.toc)) return false;
             t.index01 = i - relative;
             if (index == -1) t.edge = t.index01;
             // Align the SUB to this particular CUE, but keep small, real TOC/Q differences.
-            if (std::abs(int(t.index01) - int(t.toc)) > 150 || t.index01 < t.edge ||
+            if (t.index01 < t.edge ||
                 (previous != MAXDWORD && t.index01 <= previous)) return false;
         }
         t.lastPosition = i;
@@ -304,6 +546,178 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
     }
     if (previous == MAXDWORD || sectors - previous > 4) return false;
     for (const auto& t : layout) if (t.index01 == MAXDWORD) return false;
+    // INDEX 00 may begin under a catalog or ISRC record. Keep firstPosition
+    // as the first observed clock. Only intact metadata can explain the
+    // interval between a confirmed scan edge and that first clock.
+    if (confirmedPregaps.size() == layout.size()) {
+        const auto needsCheck = [&](DWORD at) {
+            if (!priorInferences.empty() && priorInferences[at]) return true;
+            const auto fix = std::lower_bound(fixes.begin(), fixes.end(), at,
+                [](const auto& entry, DWORD pos) { return entry.first < pos; });
+            return fix != fixes.end() && fix->first == at && (fix->second[0] & 15) == 1 &&
+                fix->second[2] == 1;
+        };
+        for (size_t i = 0; i < layout.size(); ++i) {
+            const auto& gap = confirmedPregaps[i];
+            if (gap.index00LBA >= gap.index01LBA || gap.index01LBA >= sectors) continue;
+            auto& t = layout[i];
+            // Program endpoints on either side also depend on this gap.
+            // Test both scanned and observed addresses so a shift cannot
+            // turn a conflicting transition into an ordinary interior slot.
+            if (!needsCheck(gap.index00LBA) && !needsCheck(gap.index01LBA - 1) &&
+                !needsCheck(gap.index01LBA) && !(gap.index00LBA && needsCheck(gap.index00LBA - 1)) &&
+                !needsCheck(t.index01) && !(t.edge && needsCheck(t.edge - 1))) continue;
+            reason = "unconfirmed boundary for inferred CRC on track " + std::to_string(t.number);
+            if (gap.index01LBA != t.index01 || gap.index00LBA > t.edge) return false;
+            if (gap.index00LBA == t.edge) continue;
+            for (DWORD pos = gap.index00LBA; pos < t.edge; ++pos) {
+                if ((pos % 1024) == 0 && stopped()) return false;
+                const auto meta = Extract(sub[pos]);
+                if ((!priorRepairs.empty() && priorRepairs[pos]) ||
+                    (!priorInferences.empty() && priorInferences[pos]) ||
+                    !Valid(meta) || meta[9] != BinToBcd(BYTE(pos % 75)) ||
+                    !PregapCrc::DecodeQMetadata(meta)) return false;
+            }
+            t.edge = gap.index00LBA;
+        }
+    }
+    // Inspect the proposed stream without letting a staged fix vote.
+    auto readPosition = [&](DWORD pos, Q& packet, bool& intact) {
+        packet = Extract(sub[pos]);
+        intact = Valid(packet);
+        if (!intact) {
+            const auto fix = std::lower_bound(fixes.begin(), fixes.end(), pos,
+                [](const auto& entry, DWORD slot) { return entry.first < slot; });
+            if (fix == fixes.end() || fix->first != pos) return false;
+            packet = fix->second;
+        }
+        intact = intact && (priorRepairs.empty() || !priorRepairs[pos]) &&
+            (priorInferences.empty() || !priorInferences[pos]);
+        return true;
+    };
+    auto programSpan = [&](size_t i) {
+        const auto& t = layout[i];
+        return ProgramSpan{t.number, t.edge, t.index01,
+            i + 1 == layout.size() ? sectors : layout[i+1].edge, &countdowns[i]};
+    };
+    const auto visit = [&](DWORD pos, const ObservePosition& observe) {
+        Q packet;
+        bool intact;
+        if (pos >= sectors || (!(pos % 1024) && stopped()) || !readPosition(pos, packet, intact)) return false;
+        if ((packet[0] & 15) != 1 && !PregapCrc::DecodeQMetadata(packet)) return false;
+        return observe(packet, intact);
+    };
+    auto checkProgram = [&](DWORD at, const Q& q, int number) {
+        const auto span = programSpan(number - 1);
+        std::optional<ProgramSpan> adjacent;
+        if (at == span.start) {
+            if (number > 1) adjacent = programSpan(number - 2);
+        } else if (number < int(layout.size())) adjacent = programSpan(number);
+        return ProgramEdgeAgrees(q, at, span, adjacent ? &*adjacent : nullptr, visit);
+    };
+    std::vector<SubindexEvidence> subindexes(layout.size());
+    auto checkSubindex = [&](DWORD at, const Q& q, int number) {
+        reason = "unconfirmed Q subindex at LBA " + std::to_string(at);
+        const auto span = programSpan(number - 1);
+        if (!confirmedPregaps.empty()) {
+            if (confirmedPregaps.size() != layout.size()) return false;
+            const auto start = confirmedPregaps[number - 1].index01LBA;
+            if (start != MAXDWORD && start != span.start) return false;
+        }
+        return subindexes[number - 1].Agrees(q, at, span, visit);
+    };
+    // An in-memory single-bit correction must pass the same transition and
+    // program checks as an inferred endpoint loaded from the manifest.
+    for (const auto& [at, q] : fixes) {
+        if ((q[0] & 15) != 1 || !q[2]) continue;
+        const int number = BcdToBin(q[1]);
+        if (q[2] > 1) {
+            if (!checkSubindex(at, q, number)) return false;
+            continue;
+        }
+        const auto span = programSpan(number - 1);
+        if (at != span.start && at + 1 != span.end) continue;
+        if (!checkProgram(at, q, number)) {
+            reason = "unconfirmed audio track endpoint at LBA " + std::to_string(at);
+            return false;
+        }
+    }
+    // Verify the final clock around every inferred checksum before committing
+    // any writer repair. Proposed fixes may contradict but never support it.
+    for (DWORD at = 0; at < priorInferences.size(); ++at) {
+        if ((at % 1024) == 0 && stopped()) return false;
+        if (!priorInferences[at]) continue;
+        const auto q = Extract(sub[at]);
+        const int number = BcdToBin(q[1]);
+        if (!Valid(q) || !AudioPositionAt(q, at) ||
+            number < 1 || number > int(layout.size())) return false;
+        const auto& track = layout[number - 1];
+        const bool pregap = q[2] == 0;
+        const DWORD first = pregap ? track.edge : track.index01;
+        const DWORD end = pregap ? track.index01 :
+            (number == int(layout.size()) ? sectors : layout[number].edge);
+        if (at < first || at >= end) return false;
+        const auto saved = std::lower_bound(priorProgramEdges.begin(), priorProgramEdges.end(), at,
+            [](const auto& entry, DWORD pos) { return entry.lba < pos; });
+        if (saved != priorProgramEdges.end() && saved->lba == at) {
+            reason = "unconfirmed audio track endpoint at LBA " + std::to_string(at);
+            if (q[2] != 1 || number != saved->track || first != saved->start ||
+                (at != first && at + 1 != end)) return false;
+            const bool final = at + 1 == end && number == int(layout.size());
+            if (saved->leadOut != (final ? sectors : 0)) return false;
+            if (!checkProgram(at, q, number)) return false;
+            continue;
+        }
+        if (q[2] > 1) {
+            if (!checkSubindex(at, q, number)) return false;
+            continue;
+        }
+        if (at == first || at + 1 == end) {
+            // An inferred edge cannot prove its own position. Require the
+            // independently scanned pair as well as the saved transition.
+            reason = "unconfirmed boundary for inferred CRC at LBA " + std::to_string(at);
+            if (!pregap || end - first < 3 || confirmedPregaps.size() != layout.size()) return false;
+            const auto& gap = confirmedPregaps[number - 1];
+            if (gap.index00LBA != first || gap.index01LBA != end) return false;
+            PregapEdgeClocks clocks{q, first, end, {}};
+            if (number > 1) clocks.previousStart = layout[number - 2].index01;
+            else if (first) return false;
+            const DWORD last = number == int(layout.size()) ? sectors - 1 : layout[number].edge - 1;
+            if (!clocks.Check(at == first, last, [&](DWORD pos) {
+                Q packet;
+                bool intact;
+                return readPosition(pos, packet, intact) && clocks.Observe(pos, packet, intact);
+            })) return false;
+        }
+        const int clock = Frames(q.data() + 3);
+        if (pregap) {
+            if (!countdowns[number - 1].Fits(at, clock, track.index01)) {
+                reason = "inconsistent pregap countdown contradicts inferred CRC at LBA " + std::to_string(at);
+                return false;
+            }
+        } else if (clock != int(at - track.index01)) return false;
+        for (int direction : {-1, 1}) {
+            int votes = 0;
+            for (int step = 1; step <= QWindowRadius; ++step) {
+                const int delta = direction * step;
+                const int pos = int(at) + delta;
+                if (pos < int(first) || pos >= int(end)) break;
+                Q other;
+                bool intact;
+                if (!readPosition(DWORD(pos), other, intact)) return false;
+                if (!PositionAgrees(q, other, delta)) {
+                    reason = "conflicting Q position at LBA " + std::to_string(pos) +
+                        " contradicts inferred CRC at LBA " + std::to_string(at);
+                    return false;
+                }
+                if (intact && (other[0] & 15) == 1) ++votes;
+            }
+            if (votes < RequiredPositionVotes(at, first, end - 1, direction)) {
+                reason = "insufficient evidence for inferred CRC at LBA " + std::to_string(at);
+                return false;
+            }
+        }
+    }
     for (const auto& [at, packet] : fixes) Overlay(sub[at], packet);
     repaired = unsigned(fixes.size());
     tracks.swap(layout);

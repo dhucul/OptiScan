@@ -6,6 +6,7 @@
 #include "Progress.h"
 #include "MenuHelpers.h"
 #include "Preservation.h"
+#include "ArtifactTransaction.h"
 #include "CopyQRecovery.h"
 #include "RecoveryCheckpoint.h"
 #include <windows.h>
@@ -168,32 +169,30 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		AnalyzePreservationWriteOffset(disc);
 
 	Console::Info("Saving files...\n");
-	if (!copier.SaveToFile(disc, path)) {
+    ArtifactTransaction publication{std::filesystem::path(path)};
+    if (!copier.StageImage(disc, path, publication)) {
 		Console::Error("Failed to save!\n");
 		return false;
 	}
 
 	std::vector<DWORD> mismatched;
-	if (!copier.VerifyWrittenArtifacts(path, disc, mismatched)) {
+    const auto stagedBase = publication.NamedPath(path).wstring();
+    if (!copier.VerifyWrittenArtifacts(stagedBase, disc, mismatched)) {
 		Console::Error("Written recovery artifacts did not match in-memory data.\n");
 		return false;
 	}
 
-	std::wstring reportPath = path + L"_recovery.txt";
-	if (copier.SaveRecoveryReport(result, reportPath, &qReport)) {
-		Console::Success("Recovery report saved to: ");
-		std::wcout << reportPath << L"\n";
-	}
-	else {
+    const auto reportPath = publication.StageNamed(path + L"_recovery.txt").wstring();
+    if (!copier.SaveRecoveryReport(result, reportPath, &qReport)) {
 		Console::Error("Failed to save the recovery report.\n");
 		return false;
 	}
 
 	std::vector<std::wstring> artifacts =
-		CollectPreservationArtifacts(path, disc);
+		CollectPreservationArtifacts(stagedBase, disc);
 	artifacts.push_back(reportPath);
 	if (hasDataTracks) {
-		std::wstring validationPath = path + L"_data_validation.txt";
+		const auto validationPath = publication.StageNamed(path + L"_data_validation.txt").wstring();
 		if (!WriteDataValidationReport(dataValidation, validationPath)) {
 			Console::Error("Failed to save raw data-track validation report.\n");
 			return false;
@@ -210,8 +209,8 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	manifest.dataValidation = hasDataTracks ? &dataValidation : nullptr;
 	manifest.writeOffset = &preservationOffset;
 	std::wstring manifestPath = path + L".manifest.json";
-	if (!WritePreservationManifest(disc, manifest, manifestPath)) {
-		Console::Error("Failed to create preservation manifest.\n");
+	if (!PublishPreservationSet(publication, disc, manifest, manifestPath)) {
+		Console::Error("Failed to publish the image and preservation manifest.\n");
 		return false;
 	}
 	Console::Success("Preservation manifest saved to: ");

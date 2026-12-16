@@ -51,6 +51,22 @@ public:
         entries.push_back(entry);
         return entry.staged;
     }
+    // Keep the final filenames together in a private directory so image
+    // verification, relative CUE references and manifest hashes agree.
+    std::filesystem::path NamedPath(const std::filesystem::path& target) const {
+        if (directory.empty() || !target.has_filename()) return {};
+        return directory / L"image" / target.filename();
+    }
+    std::filesystem::path StageNamed(const std::filesystem::path& target) {
+        const auto staged = NamedPath(target);
+        if (staged.empty()) return {};
+        std::error_code ec;
+        std::filesystem::create_directory(staged.parent_path(), ec);
+        if (ec) return {};
+        const auto index = std::to_wstring(entries.size());
+        entries.push_back({target, staged, directory / (L"old-" + index)});
+        return staged;
+    }
     // A retired artifact stays in the backup set until the entire commit
     // succeeds. Recheck the moved file before allowing it to be discarded.
     bool StageRemoval(const std::filesystem::path& target, BackupCheck check) {
