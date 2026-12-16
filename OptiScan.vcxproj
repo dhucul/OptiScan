@@ -154,6 +154,10 @@
     <ClInclude Include="ScanResults.h" />
     <ClInclude Include="DiagnosticAssessment.h" />
     <ClInclude Include="DiscBalanceAssessment.h" />
+    <ClInclude Include="DiagnosticHistory.h" />
+    <ClInclude Include="DiagnosticEvidence.h" />
+    <ClInclude Include="DiscFollowUp.h" />
+    <ClInclude Include="BalanceMeasurements.h" />
     <ClInclude Include="HardwareSweep.h" />
     <ClInclude Include="ScanTelemetry.h" />
     <ClInclude Include="QualityScanPreparation.h" />
@@ -260,6 +264,7 @@
     <ClCompile Include="ScsiDrive.Capabilities.cpp" />
     <ClCompile Include="ScsiDrive.Chipset.cpp" />
     <ClCompile Include="ScanQualityRating.cpp" />
+    <ClCompile Include="DiagnosticHistory.cpp" />
     <ClCompile Include="ScsiDrive.Core.cpp" />
     <ClCompile Include="ScsiDrive.HideCDR.cpp" />
     <ClCompile Include="ScsiDrive.LiteOnFeTe.cpp" />

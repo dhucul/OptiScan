@@ -124,6 +124,10 @@ int RunBalanceAssessmentTests() {
         std::all_of(speedRepeats.timingPenalty.begin(),speedRepeats.timingPenalty.end(),[](int p){return p==0;}) &&
         std::all_of(speedRepeats.primaryCompared.begin(),speedRepeats.primaryCompared.end(),[](bool b){return b;}),
         "26: equivalent same-speed repeats do not invent extra steps or higher recommendations");
+    check(speedRepeats.suggestedRow==5 && speedRepeats.testedRequest==40 &&
+        speedRepeats.suggestedActualSpeed==16 && speedRepeats.StableRow(speedRepeats.suggestedRow,false) &&
+        !speedRepeats.StableRow(speedRepeats.suggestedRow,true),
+        "26: repeated clamped speeds retain the selected original row for stability checks");
     for(auto& r:rows) r.actualSpeed=16;
     check(!assess(rows).available, "26: repeated requests at one actual speed stay unmeasured");
     rows=clean();
@@ -132,6 +136,14 @@ int RunBalanceAssessmentTests() {
     auto lowerThanRequest=assess(rows);
     check(lowerThanRequest.available && lowerThanRequest.suggestedSpeed==8,
         "26: requesting 40x but measuring 8x cannot produce a 40x recommendation");
+    rows.back().actualSpeed=20;rows.back().readTimeMs=8;
+    std::swap(rows[2],rows[5]);
+    const auto clampedRow=assess(rows);
+    std::ostringstream cappedReport;
+    Diagnostics::PrintBalanceRipRecommendation(cappedReport,clampedRow);
+    check(clampedRow.recommendationAvailable && clampedRow.suggestedRow==2 && clampedRow.suggestedSpeed==20 &&
+        clampedRow.testedRequest==40 && cappedReport.str().find("Tested request 40x ran at ~20x")!=std::string::npos,
+        "26: a measured speed outside the request grid keeps its own row through sorting and filtering");
     rows=clean();
     rows[1].validReads=0;rows[1].readTimeMs=0;
     auto readFailure=assess(rows);

@@ -83,6 +83,10 @@
     <ClInclude Include="ScanResults.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticAssessment.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscBalanceAssessment.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DiagnosticHistory.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DiscFollowUp.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BalanceMeasurements.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="QualityScanPreparation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScanTelemetry.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="HardwareSweep.h"><Filter>Header Files</Filter></ClInclude>
@@ -189,6 +193,7 @@
     <ClCompile Include="ScsiDrive.Capabilities.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.Chipset.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScanQualityRating.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="DiagnosticHistory.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.Core.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.HideCDR.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.LiteOnFeTe.cpp"><Filter>Source Files</Filter></ClCompile>

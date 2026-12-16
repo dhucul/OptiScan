@@ -315,7 +315,8 @@ public:
 		DWORD totalSectors, int speed);
 
 	// Disc balance / wobble detection
-	bool CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport = nullptr);
+	bool CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport = nullptr,
+        Diagnostics::History* history = nullptr);
 
 private:
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,

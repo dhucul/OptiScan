@@ -192,9 +192,10 @@ void PrintHelpMenu() {
 		"Professional-grade disc quality analysis with C1/C2 breakdown." });
 
 	PrintEntry({ "10. Disc Rot Detection",
-		"Checks read reliability and heuristic degradation patterns; cause unconfirmed.\n"
-		"   Checks for characteristic edge deterioration and oxidation patterns.",
-		"Evaluating older discs or checking storage conditions." });
+		"Checks audio readability, C2 where available, and sampled raw Q.\n"
+		"   Rechecks suspect sectors and neighbors at multiple speed settings.\n"
+		"   Saves a sector map and compares compatible scans. Cause remains unknown.",
+		"Investigating repeat read problems and prioritizing verified backups." });
 
 	PrintEntry({ "11. Generate Surface Map",
 		"Creates a visual representation of the entire disc surface quality.\n"
@@ -334,15 +335,10 @@ void PrintHelpMenu() {
 		"Identifying drive hardware for compatibility or capability research." });
 
 	PrintEntry({ "26. Disc Balance Check",
-		"Detects disc wobble or eccentricity by reading sample sectors at increasing\n"
-		"   speeds (4x through 40x) and measuring how C2 errors change.\n"
-		"\n"
-		"   A well-balanced disc maintains low error rates across all speeds.\n"
-		"   An unbalanced disc vibrates at high RPM, causing a sharp spike in\n"
-		"   C2 errors and read failures above a certain speed threshold.\n"
-		"\n"
-		"   Reports a 0-100 balance score and recommends a safe rip speed.",
-		"Diagnosing vibration/wobble issues or choosing optimal rip speed for warped/unbalanced discs." });
+		"Compares timing, audio bytes and read errors at 4x through 40x.\n"
+		"   Rechecks flagged sectors and outer audio at multiple settings.\n"
+		"   Reports confidence and suggests a rip setting when supported.",
+		"Checking speed-dependent read stability and comparing earlier scans." });
 
 	// ═════════════════════════════════════════════════════════════════════
 	//  Utility

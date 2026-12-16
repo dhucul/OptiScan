@@ -267,6 +267,9 @@ public:
 
 	// ── Drive capabilities ───────────────────────────────────────
 	bool CheckC2Support();
+    C2Mode ActiveC2Mode() const {
+        return m_c2Functional ? m_c2Mode : C2Mode::NotSupported;
+    }
 	bool GetDriveInfo(std::string& vendor, std::string& model);
 	bool DetectCapabilities(DriveCapabilities& caps);
 	bool GetModePage2A(std::vector<BYTE>& pageData);

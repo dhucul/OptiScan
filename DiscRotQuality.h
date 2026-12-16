@@ -33,7 +33,7 @@ inline void RecordQualityEvidence(const QCheckResult& scan, bool complete, DiscR
 }
 
 inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
-    return result.totalReadFailures > 0 || result.verificationReadFailures > 0 || result.consistencyReadFailures > 0 ||
+    return result.targetFailures > 0 || result.totalReadFailures > 0 || result.verificationReadFailures > 0 || result.consistencyReadFailures > 0 ||
         result.qualityCUCount > 0 ||
         HasPioneerCdCheckLoss(result);
 }
@@ -41,7 +41,7 @@ inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
 // Completeness is independent of observed errors and of display strings.
 // Derive it from current evidence so refinalizing cannot retain a stale state.
 inline bool HasLimitedReadConfidence(const DiscRotAnalysis& result) {
-    return result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
+    return result.c2Unavailable || result.followUpLimited || result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
         (result.pioneerDrive && !result.pioneerCdCheckRun);
 }
 
@@ -88,14 +88,14 @@ inline void Finalize(DiscRotAnalysis& result) {
         result.recommendation = "Back up immediately using secure extraction and independent verification. "
             "Failed reads or uncorrectable errors were observed; the physical cause is unconfirmed.";
     }
-    else if (result.phase1C2Sectors > 0 || result.qualityC2Count > 0 ||
+    else if (result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.qualityC2Count > 0 ||
         result.maxC2InSingleSector > 0) {
         atLeast("MODERATE");
         result.readabilityStatus = "C2 ACTIVITY OBSERVED";
         result.recommendation = "Back up promptly and verify the extraction independently. "
             "C2 activity was observed even if subsequent reads matched; chemical rot is not established.";
     }
-    else if (result.inconsistentSectors > 0) {
+    else if (result.inconsistentSectors > 0 || result.targetMismatches > 0) {
         atLeast("LOW");
         result.readabilityStatus = "INCONSISTENT READS OBSERVED";
         result.recommendation = "Back up promptly using secure extraction and independent verification. "
@@ -116,6 +116,10 @@ inline void Finalize(DiscRotAnalysis& result) {
         else
             result.recommendation = "No degradation pattern was detected in measured data. This does not establish a healthy disc or predict remaining life.";
     }
+    if (result.c2Unavailable)
+        result.recommendation += " READ CD C2 unavailable. Audio-only coverage cannot exclude C2 activity.";
+    if (result.followUpLimited)
+        result.recommendation += " Cache eviction or distinct confirmation speeds could not be established.";
     if (result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0)
         result.recommendation += " Independent rereads were not established for all samples; matching cached data cannot prove consistency.";
     if (result.pioneerDrive && !result.pioneerCdCheckRun)
@@ -130,10 +134,24 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << prefix << "Phase 1 primary reads still failed after retry: " << result.totalReadFailures << '\n'
         << prefix << "Phase 1 initial failures recovered on retry: " << result.recoveredReadFailures << '\n'
         << prefix << "Phase 1 failed C2 verification reads: " << result.verificationReadFailures << '\n'
-        << prefix << "Phase 1 sectors with observed C2: " << result.phase1C2Sectors << '\n'
+        << prefix << "Phase 1 sectors with observed C2: "
+        << (result.c2Unavailable ? "NOT MEASURED (audio-only mode)" : std::to_string(result.phase1C2Sectors)) << '\n'
         << prefix << "Reread samples with failed reads: " << result.consistencyReadFailures << '\n'
         << prefix << "Reread samples without established cache eviction: " << result.consistencyUnverifiedSamples
         << " / " << result.totalRereadTests << '\n';
+    out << prefix << "Follow-up sectors including neighbors: " << result.targeted
+        << " | persistent " << result.persistent << " | not reproduced " << result.transient
+        << " | indeterminate " << result.indeterminate << '\n'
+        << prefix << "Recurring issues by sector (may overlap): audio disagreement " << result.recurringAudio
+        << " | read failures " << result.recurringFailures << " | C2 "
+        << (result.c2Unavailable ? "NOT MEASURED" : std::to_string(result.recurringC2)) << '\n'
+        << prefix << "Independent audio consensus: " << result.confirmedAudio << " / " << result.targeted
+        << " | differing audio " << result.targetMismatches << " | read failures " << result.targetFailures << '\n'
+        << prefix << "Follow-up C2-positive sectors: " << (result.c2Unavailable ? "NOT MEASURED" : std::to_string(result.targetC2)) << '\n'
+        << prefix << "Follow-up requested/reported speeds: " << (result.followUpSpeeds.empty() ? "not needed" : result.followUpSpeeds) << '\n'
+        << prefix << "Sampled raw Q CRC/address anomalies: " << result.rawQErrors << " / " << result.rawQChecked
+        << " | unavailable " << result.rawQMissing << " | coincident audio/C2 issues " << result.correlatedQ << '\n'
+        << prefix << "Q observations are diagnostic only and never increase the preservation risk.\n";
     if (result.qualityCountersRecorded) {
         out << prefix << "Phase 0 method: " << result.qualityScanMethod
             << (result.qualityScanComplete ? " (complete)" : " (partial; positive error evidence retained)") << '\n';

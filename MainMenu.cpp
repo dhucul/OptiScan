@@ -422,16 +422,13 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			int speed = copier.SelectScanSpeed();
 			DiscRotAnalysis result;
 			if (copier.RunDiscRotScan(disc, result, speed)) {
-				std::wstring logPath = workDir + L"\\discrot_report.txt";
-				if (copier.SaveDiscRotLog(result, logPath)) {
-					Console::Success("Disc rot report saved to: ");
-					std::wcout << logPath << L"\n";
-				}
-				else {
-					Console::Warning("Disc rot scan completed, but its report could not be saved.\n");
-					Console::Info("Requested path: ");
-					std::wcout << logPath << L"\n";
-				}
+                std::filesystem::path path;
+                std::string comparison;
+                if (Diagnostics::SaveDiagnostic(workDir,false,result.history,
+                    [&](const auto& file){return copier.SaveDiscRotLog(result,file.wstring());},path,comparison)) {
+                    std::cout<<comparison;
+                    std::wcout<<L"Disc rot report saved to: "<<path.wstring()<<L"\n";
+                } else Console::Warning("Disc rot scan completed, but its report could not be saved.\n");
 			}
 			else {
 				Console::Error("Disc rot scan failed.\n");
@@ -941,22 +938,27 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			int balanceScore = 0;
 			Console::Info("\nRunning disc balance check...\n");
 			std::string balanceReport;
-			if (copier.CheckDiscBalance(disc, balanceScore, &balanceReport)) {
-                Console::Success("Disc balance check complete.\n");
-                const auto logPath=std::filesystem::path(workDir)/L"disc_balance_report.txt";
-                std::ofstream log(logPath,std::ios::binary);
-                log << balanceReport;log.flush();
-                if (log.good()) {
-                    Console::Success("Disc Balance report saved to: ");
-                    std::wcout << logPath.wstring() << "\n";
-                } else Console::Warning("Disc Balance completed, but its report could not be saved.\n");
-			}
-			else {
-				Console::Error("Disc balance check incomplete or cancelled; no valid balance score is available.\n");
-				dispatchStatus = 1;
-			}
-			break;
-		}
+            Diagnostics::History history;
+            const bool scored=copier.CheckDiscBalance(disc,balanceScore,&balanceReport,&history);
+            if (!scored) {
+                Console::Warning("Balance check incomplete or cancelled. No valid score is available.\n");
+                dispatchStatus=1;
+            }
+            if (!balanceReport.empty() && !g_interrupt.IsInterrupted()) {
+                std::filesystem::path path;
+                std::string comparison;
+                if (Diagnostics::SaveDiagnostic(workDir,true,history,[&](const auto& file) {
+                        std::ofstream out(file,std::ios::binary);
+                        out<<balanceReport;
+                        out.close();
+                        return bool(out);
+                    },path,comparison)) {
+                    std::cout<<comparison;
+                    std::wcout<<L"Disc balance report saved to: "<<path.wstring()<<L"\n";
+                } else Console::Warning("Could not save the disc balance report.\n");
+            }
+            break;
+        }
 
 			   // ════════════════════════════════════════════════════════════
 			   //  Utility

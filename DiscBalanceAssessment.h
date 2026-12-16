@@ -72,14 +72,26 @@ struct BalanceAssessment {
     bool stabilityAvailable = false;
     bool haveFullScore = false;
     bool recommendationAvailable = false;
+    const char* recommendationLimitation = nullptr;
     int score = 0, fullScore = 0;
     int errorScore = 0, fullErrorScore = 0;
     int jitterScore = 0, stabilityScore = 0, scalingScore = 0;
     int suggestedSpeed = 0, suggestedActualSpeed = 0, maximumMeasuredSpeed = 0, primaryMaximumSpeed = 0;
+    int suggestedRow = -1, testedRequest = 0;
     int firstC2WarningSpeed = 0;
     int firstInsufficientReadSpeed = 0;
     std::vector<bool> compared, primaryCompared, speedFellBack, eccFellBack;
     std::vector<int> previousRow, timingPenalty;
+
+    bool StableRow(size_t row,bool problematic) const {
+        return compared[row] && !problematic && !speedFellBack[row] &&
+            !eccFellBack[row] && !timingPenalty[row];
+    }
+    void WithholdRecommendation() {
+        recommendationAvailable=false;
+        suggestedSpeed=suggestedActualSpeed=testedRequest=0;
+        suggestedRow=-1;
+    }
 };
 
 // This is the production balance policy, shared with regression tests. Unknown
@@ -576,12 +588,16 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     result.suggestedSpeed = safeSpeed;
     result.suggestedActualSpeed = safeSpeedIdx>=0 ? speeds[safeSpeedIdx] : 0;
     result.recommendationAvailable = safeSpeed > 0;
+    if (result.recommendationAvailable) {
+        // Preserve the original input row through filtering and speed sorting.
+        result.suggestedRow=static_cast<int>(rows[safeSpeedIdx]);
+        result.testedRequest=input[result.suggestedRow].requestedSpeed;
+    }
     // Positive uncorrectable observations survive partial/unrated passes.
     // Keep the mechanical score, but do not recommend an extraction speed.
     if (readEvidence.HasUncorrectable() || readEvidence.failedReads>0 || readEvidence.startupC2Total>0 ||
         readEvidence.readCdC2Total>0 || readEvidence.unratedTargetC2Total>0) {
-        result.recommendationAvailable = false;
-        result.suggestedSpeed = result.suggestedActualSpeed = 0;
+        result.WithholdRecommendation();
     }
     for (size_t i=0; i<rows.size(); ++i) {
         result.primaryCompared[rows[i]] = i <= static_cast<size_t>(errorCeilingIdx);
@@ -607,6 +623,8 @@ inline std::string BalanceExtractionGuidance(const BalanceAssessment& assessment
         return "Caution - startup C2 observed; independent confirmation needed";
     if (assessment.firstInsufficientReadSpeed>0)
         return "Caution - insufficient readable samples at ~"+std::to_string(assessment.firstInsufficientReadSpeed)+"x";
+    if (assessment.recommendationLimitation)
+        return "Caution - use secure extraction and verify independently";
     return assessment.score>=75 ? "No additional warning from mechanical score; verify the rip"
         : "Caution - use the suggested setting and verify the rip";
 }
@@ -652,10 +670,16 @@ inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessm
             <<"  Use secure extraction and independently verify the recovered audio.\n";
         out.flags(flags);return;
     }
-    if (assessment.recommendationAvailable)
+    if (assessment.recommendationAvailable && assessment.testedRequest>assessment.suggestedSpeed)
+        out<<"  Suggested rip setting: request at most "<<assessment.suggestedSpeed
+            <<"x. Tested request "<<assessment.testedRequest<<"x ran at ~"
+            <<assessment.suggestedActualSpeed<<"x. Verify the readback when ripping.\n";
+    else if (assessment.recommendationAvailable)
         out<<"  Suggested rip setting: request "<<assessment.suggestedSpeed
             <<"x (drive-reported speed ~"<<assessment.suggestedActualSpeed<<"x).\n"
             <<"  Lower requested settings may run at the same drive speed.\n";
+    else if (assessment.recommendationLimitation)
+        out<<"  Suggested rip setting: NOT ESTABLISHED - "<<assessment.recommendationLimitation<<".\n";
     else if (assessment.firstInsufficientReadSpeed>0)
         out<<"  Suggested rip setting: NOT ESTABLISHED - no usable measured speed below the read-coverage limit.\n";
     else out<<"  Suggested rip setting: NOT ESTABLISHED - no lower measured speed passed the C2 warning limit.\n";

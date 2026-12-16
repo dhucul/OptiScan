@@ -20,8 +20,9 @@ struct DriveState {
     bool failEviction=false, recheckC2=false, recheckCU=false;
     bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false;
     int cdPolls=0, cdCheckErrors=9;
-    bool balance=false, failBalanceRepeats=false, failBalanceRetest=false;
-    int balanceReads=0;
+    bool rot=false, noC2=false, balance=false, failBalanceRepeats=false, failBalanceRetest=false;
+    int balanceReads=0, probes=0;
+    bool lostC2=false, floorDrive=false;
 } state;
 [[noreturn]] void Unexpected() {throw std::runtime_error("Unexpected hardware command in Q-Check test");}
 }
@@ -38,38 +39,56 @@ bool ScsiDrive::GetModePage2A(std::vector<BYTE>& page) {
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {
     if(state.active)Unexpected();return !state.failEviction;
 }
+bool ScsiDrive::ReadSector(DWORD,BYTE*,BYTE*) {
+    if (!state.rot || state.active) Unexpected();
+    return false;
+}
 bool ScsiDrive::ReadSectorAudioOnly(DWORD,BYTE* audio) {
     if (state.active) Unexpected();
     std::memset(audio,0,AUDIO_SECTOR_SIZE);return true;
 }
 bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& c2,BYTE*,
     const C2ReadOptions&,BYTE*,BYTE*,BYTE*,int*,int*) {
-    c2=0;return ReadSectorAudioOnly(lba,audio);
+    c2=state.floorDrive && lba==771 ? 2 : 0;return ReadSectorAudioOnly(lba,audio);
 }
 bool ScsiDrive::ReadSectorWithC2(DWORD lba,BYTE* audio,BYTE*,int& c2) {
     if (!state.balance) Unexpected();
     const int attempt=state.balanceReads++;
-    const bool failed=attempt<900 ? state.failBalanceRepeats && attempt%3==0 : state.failBalanceRetest;
+    const bool failed=attempt<900 ? state.failBalanceRepeats && attempt%3==0 : state.failBalanceRetest && attempt<930;
     c2=failed ? 999 : 0; // A failed transfer's buffer is deliberately invalid.
     Sleep(1);
     return !failed && ReadSectorAudioOnly(lba,audio);
 }
-bool ScsiDrive::CheckC2Support() {return true;}
-bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {caps.bufferSizeKB=1;return true;}
+bool ScsiDrive::CheckC2Support() {
+    ++state.probes;
+    m_c2Mode=state.noC2 ? C2Mode::NotSupported : C2Mode::ErrorPointers;
+    return !state.noC2;
+}
+bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
+    caps.bufferSizeKB=1;
+    if (state.lostC2 || state.floorDrive) {
+        caps.activeCDReadProbesPerformed=true;
+        caps.supportsC2ErrorReporting=state.floorDrive;
+        m_c2Mode=state.floorDrive ? C2Mode::PlextorD8 : C2Mode::NotSupported;
+        caps.supportedReadSpeeds={10*CD_SPEED_1X,10*CD_SPEED_1X,16*CD_SPEED_1X,24*CD_SPEED_1X};
+    }
+    return true;
+}
 bool ScsiDrive::SpinDown() {return true;}
 bool OpticalDrive::DetectDriveCapabilities(DriveCapabilities& caps) {return m_drive.DetectCapabilities(caps);}
 bool OpticalDrive::DefeatDriveCache(DWORD,DWORD) {return true;}
 DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {return disc.leadOutLBA;}
 bool ScsiDrive::SupportsQCheck() {return false;}
 bool ScsiDrive::SupportsPioneerScan() {return state.pioneer;}
-bool ScsiDrive::SupportsLiteOnScan() {m_liteonScanMethod=LiteOnScanMethod::MeasuredIntervals;return !state.balance;}
+bool ScsiDrive::SupportsLiteOnScan() {m_liteonScanMethod=LiteOnScanMethod::MeasuredIntervals;return !state.balance && !state.noC2 && !state.floorDrive;}
 void ScsiDrive::SetSpeed(int multiplier,int) {
     if (!IsOpen()) return;
     if (state.active) Unexpected();
+    if (state.floorDrive && multiplier>0) multiplier=(std::max)(10,multiplier);
     m_currentSpeed=multiplier<=0 ? CD_SPEED_MAX : static_cast<WORD>(multiplier*CD_SPEED_1X);
 }
 bool ScsiDrive::GetActualSpeed(WORD& read,WORD& write) {
-    if (state.balance) {read=m_currentSpeed;write=0;return true;}
+    if (state.balance || (state.rot && !state.active)) {read=m_currentSpeed;write=0;return true;}
     if (!IsOpen() || !state.active) Unexpected();
     ++state.readbacks;read=10*CD_SPEED_1X;write=0;
     if (state.pass==state.cancelPass && state.readbacks==state.cancelReadback) g_interrupt.SetInterrupted(true);
@@ -262,6 +281,7 @@ int main() {
         OpticalDrive drive;drive.Open(L'D');
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
+        state.rot=true;
         try {success=drive.RunDiscRotScan(disc,rot,10);}
         catch (...) {std::cout.rdbuf(original);throw;}
         std::cout.rdbuf(original);output=log.str();return success;
@@ -284,6 +304,18 @@ int main() {
         savedLog(rot).find("remaining coverage unknown")!=std::string::npos,
         "10: fresh partial zero observations clear earlier loss but remain incomplete");
 
+    state={};state.noC2=true;
+    check(runRot(rot) && rot.c2Unavailable && rot.totalRereadTests>0 && rot.rawQMissing>0 &&
+        !rot.rawQErrors && DiscRot::HasLimitedReadConfidence(rot),
+        "10: drives without C2 still run audio consistency checks with limited confidence");
+
+    disc.leadOutLBA=1500;disc.tracks.front().endLBA=1499;
+    state={};state.floorDrive=true;
+    check(runRot(rot) && !state.probes && rot.persistent==1 && rot.recurringC2==1 &&
+        !rot.followUpLimited && rot.history.method.find("Plextor D8 C2")!=std::string::npos &&
+        rot.followUpSpeeds.find("10x/10x 16x/16x 24x/24x")!=std::string::npos &&
+        savedLog(rot).find("Recurring issues by sector")!=std::string::npos,
+        "10: production confirmation steps above the drive floor and keeps the detected D8 transport");
     auto runBalance=[&](std::string& report) {
         OpticalDrive drive;drive.Open(L'D');int score=0;
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
@@ -293,8 +325,12 @@ int main() {
         std::cout.rdbuf(original);output=log.str();return success;
     };
     std::string balanceReport;
+    state={};state.balance=true;state.lostC2=true;
+    check(!runBalance(balanceReport) && state.balanceReads==0 && !state.probes &&
+        output.find("requires READ CD C2")!=std::string::npos,
+        "26: a negative capability probe prevents stale C2 attempts on a drive without vendor scanning");
     state={};state.balance=true;state.failBalanceRepeats=true;
-    check(runBalance(balanceReport) && state.balanceReads==910 &&
+    check(runBalance(balanceReport) && state.balanceReads>930 && state.probes==1 &&
         balanceReport.find("Failed read attempts: 300")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: NOT ESTABLISHED - failed read attempts")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: request")==std::string::npos,
@@ -303,8 +339,13 @@ int main() {
         output.find("Failed read attempts: 300")!=std::string::npos,
         "26: failed-transfer C2 buffers are excluded while failure counts reach both reports");
     state={};state.balance=true;state.failBalanceRetest=true;
-    check(runBalance(balanceReport) && balanceReport.find("Failed read attempts: 10")!=std::string::npos &&
+    check(runBalance(balanceReport) && balanceReport.find("Failed read attempts: 30")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: NOT ESTABLISHED - failed read attempts")!=std::string::npos,
         "26: final timing re-test failures also survive a successful initial sweep");
+    state={};state.balance=true;state.failEviction=true;
+    check(!runBalance(balanceReport) && state.balanceReads==900 &&
+        balanceReport.find("balance score unavailable")!=std::string::npos &&
+        balanceReport.find("Cache eviction unconfirmed: 900")!=std::string::npos,
+        "26: failed cache preparation preserves evidence and withholds a balance grade");
     return failures==0?0:1;
 }

@@ -7,6 +7,7 @@
 #include "AnalysisTypes.h"
 #include "ScanQualityRating.h"
 #include "ScanTelemetry.h"
+#include "DiagnosticHistory.h"
 #include "QualityScanPreparation.h"
 #include <windows.h>
 #include <vector>
@@ -525,6 +526,13 @@ struct BlerResult {
 // Output of the disc rot detection scan.  Combines zone statistics, error
 // cluster data, and heuristic indicators for various rot patterns.
 struct DiscRotAnalysis {
+    Diagnostics::History history;
+    bool c2Unavailable=false, followUpLimited=false;
+    int targeted=0, persistent=0, transient=0, indeterminate=0;
+    int recurringAudio=0, recurringFailures=0, recurringC2=0;
+    int confirmedAudio=0, targetMismatches=0, targetFailures=0, targetC2=0;
+    int rawQChecked=0, rawQErrors=0, rawQMissing=0, correlatedQ=0;
+    std::string sectorMap, followUpSpeeds;
 	std::string discIdentity;
 	int qualityRequestedSpeed = 0;
 	Diagnostics::HardwareSpeedEvidence qualitySpeed;

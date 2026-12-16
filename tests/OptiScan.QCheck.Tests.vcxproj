@@ -25,6 +25,7 @@
   <ItemGroup>
     <ClCompile Include="QCheckWorkflowTests.cpp" />
     <ClCompile Include="..\OpticalDrive_QCheck.cpp" />
+    <ClCompile Include="..\BurnFidelity.cpp" />
     <ClCompile Include="..\OpticalDrive_DiscRot.cpp" />
     <ClCompile Include="..\OpticalDrive_DiscBalance.cpp" />
     <ClCompile Include="..\ScanQualityRating.cpp" />

@@ -18,6 +18,7 @@ struct Phase1SectorResult {
     bool recoveredReadFailure = false;
     bool verificationReadFailure = false;
     bool transientC2 = false;
+    bool differingAudio = false;
     int c2Errors = 0;
 
     bool HasUnrecoveredFailure() const { return !readable || verificationReadFailure; }
@@ -51,6 +52,7 @@ Phase1SectorResult ReadPhase1Sector(DWORD lba, bool pioneer,
         int verifyC2 = 0;
         const bool verified = readC2(lba, verify.data(), verifyC2);
         if (stop()) return result;
+        result.differingAudio = verified && audio != verify;
         if (!verified) result.verificationReadFailure = true;
         else if (verifyC2 == 0 && cacheCleared && audio == verify) {
             result.c2Errors = 0;

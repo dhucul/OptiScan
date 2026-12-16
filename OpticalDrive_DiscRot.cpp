@@ -5,6 +5,7 @@
 #include "ConsoleGraph.h"
 #include "QualityScanSession.h"
 #include "DiscRotQuality.h"
+#include "DiscFollowUp.h"
 #include "DiscRotReadConsistency.h"
 #include "ConsoleFormat.h"
 #include "PioneerVendor.h"
@@ -81,10 +82,11 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	DriveCapabilities cacheCaps;
 	DetectDriveCapabilities(cacheCaps);
 
-	if (!m_drive.CheckC2Support()) {
-		std::cout << "ERROR: C2 error detection required but not supported.\n";
-		return false;
-	}
+    if (!m_drive.IsOpen()) return false;
+    const auto mode=Diagnostics::DiagnosticC2Mode(m_drive,cacheCaps);
+    const bool hasC2=mode!=C2Mode::NotSupported;
+    if (!m_drive.IsOpen()) return false;
+    if (!hasC2) std::cout<<"LIMITED - no READ CD C2 support. Checking audio readability and consistency.\n";
 
 	DWORD firstLBA = 0, lastLBA = 0;
 	DWORD totalSectors = 0;
@@ -92,6 +94,10 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	for (const auto& t : disc.tracks) {
 		if (t.isAudio) {
 			DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
+            if (t.endLBA<start || t.endLBA>=449850 || (totalSectors && start<=lastLBA)) {
+                Console::Warning("Invalid or overlapping audio extent. Scan incomplete.\n");
+                return false;
+            }
 			if (totalSectors == 0) firstLBA = start;
 			lastLBA = t.endLBA;
 			audioRanges.emplace_back(start, t.endLBA);
@@ -116,7 +122,10 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	result.qualityRequestedSpeed = scanSpeed;
 	ScopedDriveSpeed restoreSpeed(m_drive);
 	std::vector<DWORD> errorLBAs;
-	std::vector<DWORD> inconsistentLBAs;
+	result.c2Unavailable=!hasC2;
+    auto& history=result.history;
+    history.layout=result.discIdentity;
+    Diagnostics::HardwareSpeedEvidence primarySpeed,sampleSpeed;
 
 	// ── Phase 0 (optional): C1 quality scan for early degradation ────
 	// C1 errors are correctable — they reveal disc stress BEFORE C2
@@ -374,12 +383,12 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 				return false;
 			}
 			std::cout << "  C1 quality scan could not start; continuing with "
-				"the independent C2 and consistency phases.\n";
+				"the independent audio checks.\n";
 		}
 	}
 	else {
 		std::cout << "  (C1 scan not available - drive lacks quality scan support)\n";
-		std::cout << "  (Disc rot detection limited to C2 errors only)\n\n";
+		std::cout << "  (Continuing with the available read checks)\n\n";
 	}
 
 	// ── Phase 0b: Pioneer uncorrectable cross-check (CD Check 0xE6) ───
@@ -404,16 +413,21 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 		std::cout << "\n";
 	}
 
-	std::cout << "Phase 1: C2 error distribution scan...\n";
+    std::cout<<(hasC2 ? "Phase 1: C2 error distribution scan...\n" : "Phase 1: audio readability scan...\n");
 	m_drive.SetSpeed(scanSpeed);
 
 	ProgressIndicator progress(40);
-	progress.SetLabel("  C2 Scan");
+	progress.SetLabel(hasC2 ? "  C2 Scan" : "  Audio Scan");
 	progress.SetCdSpeedUnits(true);
 	progress.Start();
 
 	ScsiDrive::C2ReadOptions c2Opts;
 	c2Opts.countBytes = true;
+    auto read=[&](DWORD at,BYTE* bytes,int& c2) {
+        c2=0;
+        return hasC2 ? m_drive.ReadSectorWithC2Ex(at,bytes,nullptr,c2,nullptr,c2Opts)
+                     : m_drive.ReadSectorAudioOnly(at,bytes);
+    };
 
 	DWORD scannedSectors = 0;
 	int maxC2InSector = 0;
@@ -421,7 +435,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	std::vector<int> discRotC2PerSecond(c2BucketCount, 0);
 	std::vector<int> discRotReadFailuresPerSecond(c2BucketCount, 0);
 	int pioneerTransientC2 = 0;
-	if (isPioneerDrive) {
+	if (hasC2 && isPioneerDrive) {
 		std::cout << "  [Pioneer] C2-positive sectors will be verified with a second read.\n";
 	}
 	for (const auto& t : disc.tracks) {
@@ -436,12 +450,14 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 
 			size_t secIdx = std::min<size_t>(
 				static_cast<size_t>(scannedSectors / 75), discRotC2PerSecond.size() - 1);
-			const auto sector = DiscRot::ReadPhase1Sector(lba, isPioneerDrive,
-				[&](DWORD address, BYTE* audio, int& c2) {
-					return m_drive.ReadSectorWithC2Ex(address, audio, nullptr, c2, nullptr, c2Opts);
-				}, evictAudioCache, cancelled);
+            const auto sector=DiscRot::ReadPhase1Sector(lba,isPioneerDrive,read,evictAudioCache,cancelled);
 			if (sector.cancelled || cancelled()) { progress.Finish(false); return false; }
 			DiscRot::RecordPhase1Evidence(sector, result);
+            if (scannedSectors%4500==0) Diagnostics::CaptureScanSpeed(m_drive,primarySpeed);
+            if (sector.observedC2) history.sites[lba]|=Diagnostics::C2;
+            if (sector.HasUnrecoveredFailure()) history.sites[lba]|=Diagnostics::Failure;
+            if (sector.recoveredReadFailure) history.sites[lba]|=Diagnostics::Recovered;
+            if (sector.differingAudio) history.sites[lba]|=Diagnostics::Different;
 			if (sector.transientC2) ++pioneerTransientC2;
 			if (sector.HasUnrecoveredFailure()) ++discRotReadFailuresPerSecond[secIdx];
 			const bool hasError = sector.HasUnrecoveredFailure() || sector.c2Errors > 0;
@@ -468,6 +484,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 			<< " on verification read.\n";
 	}
 
+    Diagnostics::CaptureScanSpeed(m_drive,primarySpeed);
 	std::sort(errorLBAs.begin(), errorLBAs.end());
 	DetectErrorClusters(errorLBAs, result.clusters, scanSpeed);
 	result.maxC2InSingleSector = maxC2InSector;
@@ -546,12 +563,18 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 			const bool readable = TestReadConsistency(lba, 3, inconsistent,
 				audioRanges, cacheCaps.bufferSizeKB, cacheCleared);
 			if (cancelled()) { progress.Finish(false); return false; }
-			if (!readable) ++result.consistencyReadFailures;
+            if (samplesChecked%64==0) Diagnostics::CaptureScanSpeed(m_drive,sampleSpeed);
+            history.sites[lba]|=Diagnostics::Sampled;
+            if (!readable) {
+                ++result.consistencyReadFailures;
+                history.sites[lba]|=Diagnostics::SampleFailure;
+            }
+            if (inconsistent>0) history.sites[lba]|=Diagnostics::Different;
+            DiscRot::CheckQ(m_drive,lba,result);
 			if (!cacheCleared) ++result.consistencyUnverifiedSamples;
 			samplesChecked++;
 			if (!readable || inconsistent > 0) {
 				inconsistentSamples++;
-				inconsistentLBAs.push_back(lba);
 			}
 
 			progress.Update(samplesChecked, expectedSamples);
@@ -564,7 +587,34 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	result.inconsistencyRate = samplesChecked > 0
 		? static_cast<double>(inconsistentSamples) / samplesChecked * 100.0 : 0;
 
+    Diagnostics::CaptureScanSpeed(m_drive,sampleSpeed);
+    if (cancelled()) return false;
+    const auto targets=DiscRot::Targets(result,audioRanges);
+    if (!targets.empty()) {
+        std::cout<<"\nPhase 3: confirming "<<targets.size()<<" suspect and neighboring sectors in three passes.\n";
+        progress.SetLabel("  Confirmation");
+        progress.Start();
+    }
+    const bool confirmed=DiscRot::FollowUp(m_drive,disc,result,audioRanges,targets,
+        Diagnostics::FollowUpSpeeds(scanSpeed,cacheCaps.supportedReadSpeeds),read,
+        evictAudioCache,cancelled,[&](size_t done){progress.Update(int(done),int(targets.size()*3));});
+    if (!targets.empty()) progress.Finish(confirmed);
+    if (!confirmed) return false;
+    history.method=Diagnostics::ReadMethod(mode)+" / "+result.qualityScanMethod+
+        " / buffer KiB "+std::to_string(cacheCaps.bufferSizeKB);
+    history.speeds="request "+std::to_string(scanSpeed)+" (0=max), primary "+std::to_string(primarySpeed.ActualSpeed())+
+        "x, adaptive "+std::to_string(sampleSpeed.ActualSpeed())+"x (0=unconfirmed)";
+    if (result.qualityCountersRecorded)
+        history.speeds+=", vendor "+std::to_string(result.qualitySpeed.ActualSpeed())+"x";
+    history.comparable=primarySpeed.ActualSpeed()>0 && sampleSpeed.ActualSpeed()>0 &&
+        (!result.qualityCountersRecorded || (result.qualityScanComplete && result.qualitySpeed.ActualSpeed()>0)) &&
+        scannedSectors==totalSectors && samplesChecked==expectedSamples && !result.consistencyUnverifiedSamples;
+    m_drive.SetSpeed(scanSpeed);
+    Diagnostics::Identify(history,m_drive,cacheCaps,audioRanges,cancelled);
+    if (cancelled()) return false;
+
 	AnalyzeErrorPatterns(errorLBAs, result);
+    history.clusters=int(result.clusters.size());
 
 	// ── Factor C1 data into rot assessment ───────────────────────────
 	if (hasC1) {
@@ -649,6 +699,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 		Console::DrawBarGraph(c2Buckets, peakDiscRotC2, graphOptions,
 			static_cast<DWORD>(discRotC2PerSecond.size()));
 	}
+    else if (!hasC2) std::cout<<"\n  C2 graph unavailable in audio-only mode.\n";
 	else if (isPioneerDrive) {
 		Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG, Console::Theme::YellowB);
 		std::cout << "\n  Disc Rot C2 graph omitted: Pioneer returned a zero-only READ CD C2 series;\n"
@@ -1096,6 +1147,7 @@ bool OpticalDrive::SaveDiscRotLog(const DiscRotAnalysis& analysis, const std::ws
         fprintf(f,",");if(sample.measuredSectors>0) fprintf(f,"%lu",sample.measuredSectors);
         fprintf(f,",%llu,%s\n",static_cast<unsigned long long>(sample.elapsedMs),analysis.qualityStartup.Contains(sample.lba)?"Startup":"Main");
     }
+    fputs(analysis.sectorMap.c_str(),f);
     const bool written=ferror(f)==0;
     return fclose(f)==0 && written;
 }

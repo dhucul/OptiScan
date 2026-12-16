@@ -445,11 +445,20 @@ This scan combines read evidence with a heuristic preservation-risk assessment. 
 **Phase 0 — Optional vendor quality scan**
 Records C1 observations and, where supported, C2/CU counts. Pioneer E22 remains a separate diagnostic; it is not treated as C2/CU. Positive Plextor/LiteOn C2/CU observations remain in the final report even when the quality scan later fails or subsequent reads are clean. Partial scans do not establish clean coverage. A separate Pioneer CD Check measures uncorrectable errors when supported.
 
-**Phase 1 — C2 error distribution**
+**Phase 1 — Readability and C2 distribution**
+
+If the drive lacks READ CD C2, the diagnostic continues with audio reads, marks C2 unavailable and limits its confidence.
+
 Reads the audio tracks and classifies sectors into thirds of the scanned LBA span: inner (0–33%), middle (33–66%) and outer (66–100%). These are logical positions within recorded audio, not calibrated physical radial thirds. Failed sector reads are counted separately from C2 observations. Positive C2 observations remain warning evidence even when a Pioneer verification read succeeds.
 
 **Phase 2 — Adaptive read consistency**
 Reads each sampled sector three times. Sampling varies from every 200th sector in low-error zones to every 20th sector in higher-error zones. Before comparisons, the scan reads more unique audio bytes elsewhere than the drive's reported buffer capacity, avoiding the target and non-audio gaps. Accurate Stream does not exempt a drive from this cache-eviction step. This can substantially increase scan time. Unknown buffer capacity, insufficient audio to evict the buffer, or failed eviction reads leave reread confidence explicitly limited; cached matches cannot establish consistency. The method depends on the drive accurately reporting its buffer capacity.
+
+**Phase 3 — Targeted confirmation**
+
+The scan revisits each affected audio sector, including recovered reads, differing audio, C2 observations and vendor C2/CU intervals, with up to two neighbors on each side. Three passes begin at the drive’s lowest honored speed and use the next distinct reported settings when available. Without a speed table the scan tries higher requests and checks the readbacks. At least two distinct readbacks are required to classify a recurring fault. Two byte-identical reads after cache preparation establish agreement. A dissenting read stays in the report. Recurring audio disagreement, C2 activity and read failures are counted separately. A sector with several recurring symptoms contributes once to the persistent total. If cache preparation or speed differentiation fails, the report withholds a persistence verdict. A transient result means the warning did not recur during confirmation.
+
+When the drive supplies raw subchannels, sampled Q packets are checked for CRC and address anomalies. The log identifies Q and audio issues at the same address. Q alone never raises preservation risk. Both diagnostics leave the disc and source packets unchanged.
 
 Four heuristic indicators describe observed distributions:
 
@@ -470,7 +479,7 @@ Read evidence then applies minimum warnings independently of these patterns:
 - Initial reads that succeed on retry remain recorded separately, with at least a **LOW** warning and a comprehensive score capped at 89; recovery is not classified as uncorrectable data loss.
 - Missing reread confidence or unavailable Pioneer CU remains an independent limitation even when C2 activity, differing rereads or recovered failures are also observed. The comprehensive grade stays **INCOMPLETE** unless a confirmed failure takes precedence as **F**; incomplete measurements cap the score at 79. **NONE** means no qualifying pattern was observed, not that the disc is healthy.
 
-**Output:** The console and saved text report (`discrot_report.txt`) include read evidence, vendor measurement status, cache-eviction limitations, zone rates, clusters, heuristic indicators, preservation risk and a recommendation. The same failure evidence reaches the comprehensive assessment.
+The saved report includes an LBA map with track, region, original issue, three follow-up outcomes, audio agreement and raw Q status. The console summarizes recurring, unconfirmed and non-reproduced faults. The same failure evidence reaches the comprehensive assessment.
 
 **When to use:** To investigate suspected deterioration or read problems and prioritize verified backups. Compare repeat measurements under consistent conditions and inspect visible damage separately.
 
@@ -482,7 +491,7 @@ Read evidence then applies minimum warnings independently of these patterns:
 |---|---|---|---|
 | **Question** | Are there uncorrectable errors? | What is the error rate over time? | What read problems and spatial patterns are observed? |
 | **C1 reporting** | No | Yes (auto-detected per drive) | Yes, when vendor quality scanning is available |
-| **Read passes** | 1–3 (configurable) | 1 | Full disc + adaptive multi-pass sampling |
+| **Read passes** | 1–3 (configurable) | 1 | Full audio pass + adaptive and targeted rereads |
 | **Spatial analysis** | No | Zone distribution (inner/middle/outer) | Yes — three-zone classification of the scanned LBA span |
 | **Read consistency** | Not tested | Not tested | Multi-pass re-read detects instability |
 | **Pattern analysis** | None | Per-second bucketing, per-track totals, error clustering | Edge concentration, spatial gradient, small scattered clusters |
@@ -499,7 +508,9 @@ Read evidence then applies minimum warnings independently of these patterns:
 
 **Question answered:** *"How does this disc/drive combination read at different speed settings, and which tested setting is suggested for extraction?"*
 
-OptiScan requests six read speeds (4×, 8×, 16×, 24×, 32×, 40×), records the drive's reported speed and compares four related measurements. Timing variation or a plateau can reflect drive limits, command overhead or read difficulty; this test does not determine the physical cause or diagnose wobble.
+OptiScan requests 4×, 8×, 16×, 24×, 32× and 40×. It polls the reported speed throughout each pass and reads up to 50 fixed audio addresses three times per setting. Timing requires both a successful read beyond the reported buffer capacity elsewhere and a consistent approach from 150 sectors away. These checks depend on accurate drive reporting and can substantially increase scan time. A grade requires sufficient prepared samples at distinct reported speeds.
+
+Two matching, independently prepared reads establish the audio reference for each address. An isolated first-read mismatch stays visible without making later agreeing reads appear faulty. The scan compares audio bytes within and across settings, summarizes inner, middle and outer samples, and retests up to ten baseline addresses using the same best-of-three measurement. The median timing change requires five matched pairs at the same reported speed. Additional checks at 4×, 16× and 40× cover flagged addresses, their immediate neighbors and outer audio. A separate highest stable primary speed describes the fixed samples. Conflicting bytes, failed reads, incomplete preparation or unstable confirmation can prevent a rip recommendation. When a drive caps a speed request, the program checks the stability of the original measurement and reports both the tested request and the readback. Timing alone cannot establish physical wobble.
 
 | Metric | What it measures |
 |---|---|
@@ -1333,7 +1344,9 @@ Q-Check, Disc Balance and Disc Rot's hardware-quality phase record drive-reporte
 
 Quality workflows retain valid early C1/C2/CU observations even when duration is unknown, reject invalid/overlapping positions, and ignore duplicate observations. Q-Check and Disc Rot no longer infer in-pass speed from the requested setting. These changes make the measurement rules consistent; they do not guarantee identical counts from independent reads or establish the physical cause of differing counts.
 
-Reports include a disc-layout key to help avoid comparing an older log from another disc. The working folder receives `qcheck_scan.csv`, `discrot_report.txt`, and `disc_balance_report.txt`. Balance and Disc Rot save per-position raw hardware counts and elapsed milliseconds, and Q-Check includes elapsed milliseconds per sample. Files are replaced by later successful reports with the same name. Compare matching disc layouts, scan methods, reported speeds and sampled positions; full-disc averages and short-window averages are different measurements.
+Q-Check writes `qcheck_scan.csv` in the working folder. Disc Rot and Disc Balance write separate UTC-stamped text reports under `DiagnosticHistory` there. Each includes hardware samples when available. Balance reports can retain limited measurements even when a score is unavailable.
+
+The latest compatible report supplies the baseline. Matching requires the disc layout, a fingerprint from repeated reads at twelve audio positions, drive model and firmware (plus serial when available), method, speed settings, reported speeds and coverage. Reports distinguish MMC ErrorPointers, MMC ErrorBlock, Plextor D8 and audio-only reads. Older reports with an unspecified C2 method cannot establish a baseline for these measurements. Missing or inconsistent identification prevents automatic comparison. Matching audio can identify identical pressings, so keep separate working folders for separate physical copies. The report counts new, recurring and absent primary issues. Sampled metrics compare shared positions, and repeated faults require matching confirmation conditions. Changes over time cannot identify chemical deterioration.
 
 Balance's rip advice distinguishes the **requested setting** from the **observed drive speed** (for example, request **8x**, drive reports **10x**). A C2 warning takes precedence over reassuring mechanical-score wording for extraction advice. Positive LiteOn CU counts or valid Pioneer CD Check uncorrectable observations suppress speed recommendations and override playback/extraction advice, including when a pass was partial. The mechanical score remains separate.
 
