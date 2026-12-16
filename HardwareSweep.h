@@ -1,5 +1,6 @@
 #pragma once
 #include "DiscRotReadConsistency.h"
+#include "BalanceCache.h"
 #include "QualityScanSession.h"
 #include "ScanResults.h"
 #include <optional>
@@ -14,10 +15,11 @@ inline constexpr int kHardwareSweepSamples = 15;
 // Align targets and the continuous ten-second lead-in to the same 75-sector
 // grid as Q-Check/Disc Rot, anchored at the first audio LBA. Never cross a gap.
 inline std::optional<std::pair<DWORD,DWORD>> HardwareSweepRange(
-    const DiscRot::AudioRanges& ranges, DWORD preferredStart) {
+    const DiscRot::AudioRanges& ranges, DWORD preferredStart, std::optional<int> bufferKB=std::nullopt) {
     constexpr std::uint64_t sectors=kHardwareSweepSamples*kQualityIntervalSectors;
     std::optional<std::pair<DWORD,DWORD>> best;
     std::uint64_t origin=UINT64_MAX,bestDistance=UINT64_MAX;
+    bool bestLocal=false;
     for(const auto& range:ranges) if(range.second>=range.first) origin=(std::min)(origin,std::uint64_t{range.first});
     if(origin==UINT64_MAX)return best;
     for(const auto& range:ranges) {
@@ -28,14 +30,37 @@ inline std::optional<std::pair<DWORD,DWORD>> HardwareSweepRange(
         const auto last=origin+((maximum-origin)/75)*75;
         if(first>last)continue;
         const auto wanted=std::clamp(std::uint64_t{preferredStart},first,last);
-        const auto target=origin+((wanted-origin)/75)*75;
-        const auto distance=target>preferredStart ? target-preferredStart : preferredStart-target;
-        if(!best || distance<bestDistance) {
-            best={{static_cast<DWORD>(target),static_cast<DWORD>(target+sectors-1)}};
-            bestDistance=distance;
+        const auto preferred=origin+((wanted-origin)/75)*75;
+        // With a fixed-length window, usable space is constant in the
+        // interior and greatest at an edge where one guard is clipped.
+        for (const auto target:{preferred,first,last}) {
+            const auto distance=target>preferredStart ? target-preferredStart : preferredStart-target;
+            if(bestLocal && distance>=bestDistance) continue;
+            const DWORD end=static_cast<DWORD>(target+sectors-1);
+            bool local=true;
+            if(bufferKB) {
+                const auto plan=PlanBalanceCache(static_cast<DWORD>(target-kQualityStartupSectors),end,ranges,*bufferKB);
+                if(!plan) continue;
+                local=plan.local;
+            }
+            if(!best || (local && !bestLocal) || (local==bestLocal && distance<bestDistance)) {
+                best={{static_cast<DWORD>(target),end}};
+                bestDistance=distance;
+                bestLocal=local;
+            }
+            if(local && target==preferred) break;
         }
     }
     return best;
+}
+
+// Compare the full spread in kB/s. Rounded multipliers are for display.
+inline bool BalanceSpeedsMatch(const HardwareSpeedEvidence& a,const HardwareSpeedEvidence& b) {
+    if(!a.Stable() || !b.Stable()) return false;
+    auto combined=a;
+    combined.Record(true,b.minimumKB);
+    combined.Record(true,b.maximumKB);
+    return combined.Stable();
 }
 
 struct HardwareSweepSample {
@@ -50,6 +75,11 @@ struct HardwareSweepPass {
     QCheckCoverage coverage;
     bool cacheCleared = false, cuMeasured = true;
     HardwareSpeedEvidence speed;
+    std::optional<HardwareSpeedEvidence> timingReadbacks;
+    bool MatchesTiming(int timingSpeed) const {
+        return timingSpeed>0 && (timingReadbacks ? BalanceSpeedsMatch(speed,*timingReadbacks) :
+            ActualSpeed()==timingSpeed);
+    }
     ScanThroughput throughput, targetThroughput;
     QualityStartupSummary startup;
     DWORD targetFirst=0,targetLast=0;
@@ -71,7 +101,8 @@ struct HardwareSweepPass {
 template<class Evict, class Start, class Poll, class Stop, class ReadSpeed, class Cancelled, class Now>
 HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     Start start, Poll poll, Stop stop, ReadSpeed readSpeed, Cancelled cancelled, Now nowMs,
-    std::function<void(const HardwareSweepPass&)> progressUpdate = {}, DWORD startupSectors=0, bool cuMeasured=true) {
+    std::function<void(const HardwareSweepPass&)> progressUpdate = {}, DWORD startupSectors=0, bool cuMeasured=true,
+    int limitX=0) {
     HardwareSweepPass result;
     result.targetFirst=first;result.targetLast=last;result.cuMeasured=cuMeasured;
     if(last<first || std::uint64_t{last}-first+1!=kHardwareSweepSamples*kQualityIntervalSectors ||
@@ -93,15 +124,25 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         result.limitation = result.cleanupFailed ? "scan cleanup failed" : "scan could not start";
         return result;
     }
-    auto captureSpeed = [&] { WORD kb=0; const bool ok=readSpeed(kb); result.speed.Record(ok,kb); };
+    bool failed=false;
+    auto captureSpeed = [&] {
+        WORD kb=0;
+        const bool ok=readSpeed(kb);
+        result.speed.Record(ok,kb);
+        if (limitX && (result.speed.missing || result.speed.maximumKB>limitX*CD_SPEED_1X)) {
+            failed=true;
+            result.limitation=result.speed.missing ? "hardware speed unavailable" : "hardware speed exceeds the selected mode limit";
+        }
+    };
     DWORD progress=DWORD(-1);
     QualitySampleSequence sequence(scanFirst,last);
     result.throughput.Begin(nowMs());
     auto lastProgress = nowMs();
     auto previousObservationMs=result.throughput.startMs;
-    bool failed=false;
     if (!cancelled()) captureSpeed();
-    while (result.observations.size() < plannedSamples) {
+    // Keep the counters from the poll that exposed the violation. Do not
+    // issue another poll and always close the vendor session below.
+    while (!failed && result.observations.size() < plannedSamples) {
         if (cancelled()) { result.cancelled=true; break; }
         HardwareSweepSample sample;
         if (!poll(sample)) { failed=true; result.limitation="hardware poll failed"; break; }
@@ -179,7 +220,7 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
     if (pass.coverage.requested)
         out<<indent<<"Hardware coverage: "<<pass.coverage.Describe()<<'\n';
     if (!pass.Qualified()) out<<indent<<"NOT RATED - "<<pass.limitation<<'\n';
-    else if (pass.ActualSpeed()!=timingSpeed)
+    else if (!pass.MatchesTiming(timingSpeed))
         out<<indent<<"Excluded from speed comparison: hardware and timing phases ran at different/unverified speeds.\n";
     if(pass.startup.plannedSectors>0) {
         PrintQualityStartup(out,pass.startup,secondStage,pass.cuMeasured,false,indent);
@@ -283,7 +324,7 @@ inline void PrintHardwareSweepSummary(std::ostream& out,
                 : "NOT RATED - "+pass.limitation;
             notes[reason].push_back(row.requestedSpeed);
         }
-        else if (!row.timingCompared || pass.ActualSpeed()!=row.timingSpeed)
+        else if (!row.timingCompared || !pass.MatchesTiming(row.timingSpeed))
             notes["Excluded from speed comparison: timing coverage or speed does not match."].push_back(row.requestedSpeed);
         if (row.variationFlag)
             notes["Measurement variation flagged; cause unconfirmed."].push_back(row.requestedSpeed);
@@ -395,7 +436,7 @@ inline void PrintHardwareSweepGroups(std::ostream& out,
             if (!row.timingCompared)
                 out<<"      Excluded from speed comparison: timing speed or coverage unverified.\n";
             PrintHardwareSweepEvidence(out,row.pass,row.requestedSpeed,row.timingSpeed,secondStage,"      ");
-            if (row.timingCompared && row.pass.Qualified() && row.pass.ActualSpeed()==row.timingSpeed) {
+            if (row.timingCompared && row.pass.Qualified() && row.pass.MatchesTiming(row.timingSpeed)) {
                 if (row.variationFlag) out<<"      Measurement variation flagged; cause unconfirmed.\n";
                 else if (!row.primaryCompared) out<<"      Wider verified range only.\n";
             }

@@ -941,11 +941,18 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 			   // ── 24. Disc balance check ────────────────────────────────
 		case 24: {
+            bool modeOk=false;
+            const int choice=GetMenuChoice("Disc Balance Check",
+                "1. Gentle (recommended) - 24 addresses, request up to 32x, stop after two consistent reads\n"
+                "2. Full - 50 addresses, request up to 40x, three reads per address",
+                1,2,1,&modeOk);
+            if (!modeOk) {dispatchStatus=2;break;}
 			int balanceScore = 0;
 			Console::Info("\nRunning disc balance check...\n");
 			std::string balanceReport;
             Diagnostics::History history;
-            const bool scored=copier.CheckDiscBalance(disc,balanceScore,&balanceReport,&history);
+            const bool scored=copier.CheckDiscBalance(disc,balanceScore,&balanceReport,&history,
+                choice==1 ? BalanceMode::Gentle : BalanceMode::Full);
             if (!scored) {
                 Console::Warning("Balance check incomplete or cancelled. No valid score is available.\n");
                 dispatchStatus=1;

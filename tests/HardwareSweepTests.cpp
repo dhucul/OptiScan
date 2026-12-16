@@ -202,6 +202,15 @@ int RunHardwareSweepTests() {
     }
     auto matching=Diagnostics::AssessBalance(rows,50,25,true,false);
     check(matching.usingHwEcc, "Qualified hardware counts can contribute when timing and hardware speeds match");
+    auto settledRows=rows;
+    settledRows[1].actualSpeed=31;
+    settledRows[1].requestedSpeed=settledRows[1].hardwareActualSpeed=32;
+    settledRows[1].hardwareMatchesTiming=true;
+    settledRows[1].secondStageRate=1;
+    const auto settledWarning=Diagnostics::AssessBalance(settledRows,50,25,true,false);
+    check(settledWarning.usingHwEcc && settledWarning.firstC2WarningSpeed==32 &&
+        settledWarning.suggestedActualSpeed<31,
+        "26: a hardware C2 warning at 32x also blocks its matching timing row rounded to 31x");
     rows[1].hardwareActualSpeed=8;
     auto mismatch=Diagnostics::AssessBalance(rows,50,25,true,false);
     check(!mismatch.usingHwEcc,

@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../ScsiDrive.h"
+#include "../InterruptHandler.h"
 #include "../ScsiFieldPointer.h"
 #include "../ScanQualityRating.h"
 #include "../ScanResults.h"
@@ -11,6 +12,12 @@
 
 // These transport doubles never open a drive or issue DeviceIoControl.
 struct FakeDrive {
+    std::vector<int> speedCommands;
+    DWORD bytes10=0,bytes6=0,formLBA=MAXDWORD;
+    int c1Checks=0;
+    std::string vendor="PIONEER";
+    std::vector<DWORD> probeAddresses;
+    bool cancelProbe=false, shortC2=false, errorBlockOnly=false;
     bool oldSupported=true, failRead=false, failInit=false, failPoll=false, failStop=false;
     bool blankResponse=false, zeroCounters=false, stuckPosition=false;
     bool distinctCounterBytes=false;
@@ -25,7 +32,19 @@ struct FakeDrive {
     std::vector<std::pair<unsigned,unsigned>> reads;
 };
 static std::map<const ScsiDrive*,FakeDrive> fake;
+bool ScsiDrive::Open(wchar_t) {
+    m_handle=reinterpret_cast<HANDLE>(1);
+    m_balanceRestoreMax=false;
+    return true;
+}
+bool ScsiDrive::TrySetSpeedAndVerify(int speed,int,WORD*,WORD*) {
+    fake[this].speedCommands.push_back(speed);
+    return true;
+}
+void ScsiDrive::EnsureCddaReadForm(DWORD lba) {fake[this].formLBA=lba;}
+bool ScsiDrive::ProbeC1BlockErrors() {++fake[this].c1Checks;return true;}
 void ScsiDrive::Close() {
+    m_handle=INVALID_HANDLE_VALUE;
     LiteOnScanStop();
     m_liteonScanActive=false;
     m_liteonScanMethod=LiteOnScanMethod::Unknown;
@@ -33,7 +52,7 @@ void ScsiDrive::Close() {
 }
 bool ScsiDrive::SeekToLBA(DWORD lba) { fake[this].position=lba; return true; }
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
-    vendor="PIONEER";model="BDR-S13U";return true;
+    vendor=fake[this].vendor;model="BDR-S13U";return true;
 }
 bool ScsiDrive::ReadCdAudio(DWORD lba,DWORD count,BYTE,BYTE*,DWORD) {
     fake[this].reads.push_back({lba,count});
@@ -55,6 +74,25 @@ bool ScsiDrive::SendSCSIWithSense(void* raw,BYTE,void* data,DWORD size,
     auto& state=fake[this];
     const auto* cdb=static_cast<BYTE*>(raw);
     auto* out=static_cast<BYTE*>(data);
+    if(cdb[0]==0x5A || cdb[0]==0x1A) {
+        const bool ten=cdb[0]==0x5A;
+        const DWORD n=ten ? state.bytes10 : state.bytes6;
+        if (!transferredBytes || !n) return false;
+        *transferredBytes=n;
+        const DWORD offset=ten ? 8 : 4;
+        out[ten ? 1 : 0]=static_cast<BYTE>(offset+16-(ten ? 2 : 1));
+        out[offset]=0x2A;out[offset+1]=14;
+        out[offset+14]=0x06;
+        if (n>=offset+16) out[offset+15]=0xE4;
+        return true;
+    }
+    if(cdb[0]==0xD8 || cdb[0]==SCSI_READ_CD) {
+        state.probeAddresses.push_back((DWORD(cdb[2])<<24)|(DWORD(cdb[3])<<16)|(DWORD(cdb[4])<<8)|cdb[5]);
+        if (state.cancelProbe) g_interrupt.SetInterrupted(true);
+        if (!transferredBytes) throw std::runtime_error("Unvalidated C2 probe");
+        *transferredBytes=state.shortC2 ? size-1 : size;
+        return !state.errorBlockOnly || ((cdb[9]&6)==2 && size==AUDIO_SECTOR_SIZE+C2_POINTER_BYTES);
+    }
     if(cdb[0]==0x3B && cdb[2]==0xE1 && size==32) {
         state.pioneerStarts.push_back(((unsigned(out[4])<<16)|(unsigned(out[5])<<8)|out[6])-0x6000);
         if(!transferredBytes)throw std::runtime_error("Unchecked Pioneer request");
@@ -116,6 +154,63 @@ int main() {
     auto check=[&](bool ok,const char* label) {
         std::cout<<(ok?"[PASS] ":"[FAIL] ")<<label<<"\n"; if(!ok) ++failed;
     };
+    ScsiDrive refresh;
+    auto& commands=fake[&refresh].speedCommands;
+    {
+        ScopedBalanceRefresh guard(refresh,24);
+        refresh.Open(L'D');
+        refresh.SetSpeed(4);refresh.SetSpeed(8);refresh.SetSpeed(0);refresh.SetSpeed(4);refresh.SetSpeed(0);
+        check(commands==std::vector<int>{4,8,4,4,4} && refresh.BalanceRestorePending(),
+            "26: TOC and hidden-track resets keep 4x through metadata, preserving explicit pregap settings");
+    }
+    check(commands==std::vector<int>{4,8,4,4,4,0} && !refresh.BalanceRestorePending(),
+        "26: exiting preparation or cancelling at the prompt restores maximum exactly once");
+    commands.clear();
+    {ScopedBalanceRefresh guard(refresh,24);}
+    check(commands.empty(),"26: batch reuse without a TOC refresh does not change speed");
+    {ScopedBalanceRefresh guard(refresh,24);refresh.SetSpeed(0);refresh.Close();refresh.Open(L'G');}
+    check(commands==std::vector<int>{4},"26: a deferred reset never transfers to another handle");
+    commands.clear();
+    {ScopedBalanceRefresh guard(refresh,7);refresh.SetSpeed(0);}
+    check(commands==std::vector<int>{0},"Other menu operations keep their existing maximum-speed resets");
+    ScsiDrive info;
+    WORD read=0,write=0;
+    auto& telemetry=fake[&info];
+    telemetry.bytes10=23;
+    check(!info.GetActualSpeed(read,write),"MODE SENSE(10) rejects a missing low speed byte despite a complete declared length");
+    telemetry.bytes6=19;
+    check(!info.GetActualSpeed(read,write),"MODE SENSE(6) also rejects a truncated speed field");
+    telemetry.bytes6=20;
+    check(info.GetActualSpeed(read,write) && read==1764,"Complete six-byte-command response can recover a short MODE SENSE(10)");
+    telemetry.bytes6=0;telemetry.bytes10=24;
+    check(info.GetActualSpeed(read,write) && read==1764,"Complete MODE SENSE(10) retains both speed bytes");
+    telemetry.bytes10=513;telemetry.bytes6=256;
+    check(!info.GetActualSpeed(read,write),"Impossible transferred lengths never confirm the current speed");
+    ScsiDrive compact;
+    auto& probe=fake[&compact];
+    check(compact.CheckBalanceC2Support(0x012345) && compact.ActiveC2Mode()==C2Mode::ErrorPointers &&
+        probe.formLBA==0x012345 && probe.probeAddresses==std::vector<DWORD>{0x012345} && !probe.c1Checks,
+        "26: Pioneer MMC C2 uses the audio LBA and omits the three-zone C1 probe");
+    probe.vendor="PLEXTOR";probe.probeAddresses.clear();
+    check(compact.CheckBalanceC2Support(4567) && compact.ActiveC2Mode()==C2Mode::PlextorD8 &&
+        probe.probeAddresses==std::vector<DWORD>{4567} && !probe.c1Checks,
+        "26: Plextor D8 uses the supplied audio LBA");
+    probe.vendor="PIONEER";
+    check(compact.CheckBalanceC2Support(4567) && !compact.SupportsC1BlockErrors() && !probe.c1Checks,
+        "26: a previous D8 mode cannot establish MMC counter reliability");
+    probe.probeAddresses.clear();probe.errorBlockOnly=true;
+    check(compact.CheckBalanceC2Support(4567) && compact.ActiveC2Mode()==C2Mode::ErrorBlock &&
+        probe.probeAddresses==std::vector<DWORD>{4567,4567,4567} && !probe.c1Checks,
+        "26: MMC fallback reads only the same audio address with the 294-byte layout");
+    probe.errorBlockOnly=false;probe.shortC2=true;
+    check(!compact.CheckBalanceC2Support(123) && compact.ActiveC2Mode()==C2Mode::NotSupported,
+        "26: short C2 replies cannot establish a usable transport");
+    probe.shortC2=false;probe.cancelProbe=true;probe.probeAddresses.clear();
+    check(!compact.CheckBalanceC2Support(987) && probe.probeAddresses==std::vector<DWORD>{987},
+        "26: cancellation during C2 discovery prevents further probing");
+    g_interrupt.SetInterrupted(false);probe.cancelProbe=false;probe.probeAddresses.clear();
+    check(compact.CheckC2Support() && probe.c1Checks==1 && probe.probeAddresses==std::vector<DWORD>{0},
+        "Standard capability discovery retains its original C1 characterization");
     ScsiDrive measured;
     check(measured.SupportsLiteOnScan() && measured.LiteOnScanMeasuresCu() &&
         fake[&measured].newCommands==0,

@@ -25,6 +25,10 @@ private:
 	uint64_t m_openSession = 0;
 	wchar_t m_driveLetter = 0;   // remembered on Open() so Reopen() can re-target
 	WORD m_currentSpeed = CD_SPEED_MAX;
+	friend class ScopedBalanceRefresh;
+	bool m_balanceRefresh = false;
+	bool m_balanceRestoreMax = false;
+	bool CheckC2SupportAt(DWORD audioLBA, bool balance);
 	C2Mode m_c2Mode = C2Mode::NotSupported;
 	bool m_c1BlockErrorsAvailable = false;     // True if bytes 294-295 contain valid C1 data
 	int m_maxRetries = 5;
@@ -132,6 +136,9 @@ public:
 
 	// ── Speed control ────────────────────────────────────────
 	void SetSpeed(int multiplier, int writeMultiplier = -1);
+	// Command status only. Disc Balance verifies the read speed independently
+	// because a read-only drive may not report a matching write speed.
+	bool RequestSpeed(int multiplier, int writeMultiplier = -1);
 
 	// Non-breaking helper: attempts set + best-effort verify using MODE SENSE 2Ah.
 	// Returns true when command was accepted and (for explicit speed requests) verification matched.
@@ -269,10 +276,15 @@ public:
 
 	// ── Drive capabilities ───────────────────────────────────────
 	bool CheckC2Support();
+	bool CheckBalanceC2Support(DWORD audioLBA) { return CheckC2SupportAt(audioLBA, true); }
+	bool BalanceRestorePending() const { return m_balanceRestoreMax; }
     C2Mode ActiveC2Mode() const {
         return m_c2Functional ? m_c2Mode : C2Mode::NotSupported;
     }
 	bool GetDriveInfo(std::string& vendor, std::string& model);
+	// Device identity, advertised features and buffer size only. No speed
+	// commands or active media probes.
+	bool ReadDriveMetadata(DriveCapabilities& caps);
 	bool DetectCapabilities(DriveCapabilities& caps);
 	bool GetModePage2A(std::vector<BYTE>& pageData);
 	bool TestOverread(bool leadIn);
@@ -453,6 +465,28 @@ private:
 	bool ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex);
 	bool ProbeC1BlockErrors();
 	bool ProbeC2Liveness();
+};
+
+// The GUI may open or replace the drive during a prescan. Only defer a
+// maximum-speed reset actually requested for the current handle. The scope
+// also covers cancellation at the mode prompt and failed TOC refreshes.
+class ScopedBalanceRefresh {
+    ScsiDrive& drive;
+    const bool active;
+public:
+    ScopedBalanceRefresh(ScsiDrive& d, int operation)
+        : drive(d), active(operation == 24 && !d.m_balanceRefresh) { // Dispatcher ID for button 26.
+        if (active) drive.m_balanceRefresh = true;
+    }
+    ~ScopedBalanceRefresh() {
+        if (!active) return;
+        drive.m_balanceRefresh = false;
+        const bool restore = drive.m_balanceRestoreMax;
+        drive.m_balanceRestoreMax = false;
+        if (restore && drive.IsOpen()) drive.SetSpeed(0);
+    }
+    ScopedBalanceRefresh(const ScopedBalanceRefresh&) = delete;
+    ScopedBalanceRefresh& operator=(const ScopedBalanceRefresh&) = delete;
 };
 
 // Restores the exact read-speed setting that was active on entry. SetSpeed()

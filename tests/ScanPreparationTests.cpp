@@ -25,8 +25,18 @@ int RunScanPreparationTests() {
     check(upper && upper->second<=MAXDWORD && upper->first>=MAXDWORD-3000+750,
         "Alignment arithmetic stays bounded near the maximum sector address");
 
+    const auto local=Diagnostics::HardwareSweepRange({{0,10000},{30000,31874}},23905,512);
+    check(local && local->first==8850 && local->second==9974,
+        "26: prefer an aligned window with local cache space over a nearer window with none");
+    check(!Diagnostics::HardwareSweepRange({{0,1874}},750,512) &&
+        Diagnostics::HardwareSweepRange({{0,1874},{2200,2500}},750,512).has_value(),
+        "26: an exact-fit scan window needs safe discard audio elsewhere");
+    auto edgeWindow=Diagnostics::HardwareSweepRange({{0,2174}},900,512);
+    check(edgeWindow && (edgeWindow->first==750 || edgeWindow->first==1050),
+        "26: move a centered window to an aligned edge when both guards would consume the remaining audio");
+
     struct RunState {int starts=0,stops=0,polls=0;bool active=false;std::uint64_t clock=0;};
-    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false,int shortAt=-1) {
+    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false,int shortAt=-1,int spikeAt=-1) {
         return Diagnostics::MeasureHardwareSweep(1500,2624,
             [&]{if(state.active)throw std::runtime_error("Eviction during scan");return true;},
             [&](DWORD first,DWORD last){++state.starts;state.active=true;return first==750 && last==2624;},
@@ -41,8 +51,8 @@ int RunScanPreparationTests() {
                 return true;
             },
             [&]{++state.stops;state.active=false;return true;},
-            [&](WORD& speed){if(!state.active)throw std::runtime_error("Readback outside scan");speed=16*CD_SPEED_1X;return true;},
-            []{return false;},[&]{return state.clock+=100;},{},750);
+            [&](WORD& speed){if(!state.active)throw std::runtime_error("Readback outside scan");speed=static_cast<WORD>((state.polls==spikeAt ? 33 : 16)*CD_SPEED_1X);return true;},
+            []{return false;},[&]{return state.clock+=100;},{},750,true,32);
     };
     bool invalidStarted=false;
     auto invalid=Diagnostics::MeasureHardwareSweep(1500,2699,[]{return true;},
@@ -66,6 +76,10 @@ int RunScanPreparationTests() {
         output.str().find("Total C1 observed: 30")!=std::string::npos &&
         output.str().find("C2 observed total: 1")!=std::string::npos,
         "The report shows both startup observations and the target's independent totals");
+    state={};auto spike=run(state,-1,-1,false,false,-1,2);
+    check(!spike.Qualified() && !spike.complete && state.polls==2 && state.stops==1 && !state.active &&
+        spike.startup.cu==3 && spike.startup.secondStage==18 && spike.limitation.find("exceeds")!=std::string::npos,
+        "26: a mid-session speed spike preserves CU and C2 from the last poll and stops exactly once");
     state={};auto partial=run(state,-1,5);
     check(!partial.complete && !partial.Qualified() && partial.startup.secondStage==18 &&
         partial.startup.cu==3 && partial.intervals.empty() && state.stops==1,

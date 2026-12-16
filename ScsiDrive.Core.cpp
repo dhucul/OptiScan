@@ -150,6 +150,7 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_c2Mode = C2Mode::NotSupported;
 		m_c1BlockErrorsAvailable = false;
 		m_currentSpeed = CD_SPEED_MAX;
+		m_balanceRestoreMax = false;
 		// Apply the per-firmware C2/subchannel layout before any menu workflow
 		// can issue a combined raw read. This keeps rip and scan paths aligned
 		// even when Drive Capabilities is not the first operation this session.
@@ -260,13 +261,7 @@ bool ScsiDrive::SendSCSIWithDetails(void* cdb, BYTE cdbLength, void* buffer, DWO
     return accepted;
 }
 
-void ScsiDrive::SetSpeed(int multiplier, int writeMultiplier) {
-	// Preserve legacy behavior: best-effort, no return value.
-	(void)TrySetSpeedAndVerify(multiplier, writeMultiplier, nullptr, nullptr);
-}
-
-bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
-	WORD* outActualRead, WORD* outActualWrite) {
+bool ScsiDrive::RequestSpeed(int multiplier, int writeMultiplier) {
 	m_currentSpeed = multiplier <= 0 ? CD_SPEED_MAX : static_cast<WORD>(multiplier * CD_SPEED_1X);
 
 	// If no explicit write speed given, mirror the read speed
@@ -305,9 +300,12 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 		DebugSpeedMessage(dbg);
 	}
 
-	if (!sent) {
-		return false;
-	}
+	return sent;
+}
+
+bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
+	WORD* outActualRead, WORD* outActualWrite) {
+	if (!RequestSpeed(multiplier, writeMultiplier)) return false;
 
 	// For "max" requests, command success is considered success. Only read
 	// back the actual speed when a caller wants it (out-pointer supplied), so
@@ -372,28 +370,6 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 	}
 
 	return verified;
-}
-
-bool ScsiDrive::GetActualSpeed(WORD& readSpeed, WORD& writeSpeed) {
-	std::vector<BYTE> page;
-	if (!GetModePage2A(page) || page.size() < 16)
-		return false;
-
-	readSpeed = (page[14] << 8) | page[15];   // Legacy current read speed (kB/s)
-
-	// Page 2Ah has two layouts in the field:
-	//   legacy (20h-byte page): Current Write Speed at bytes 20-21
-	//   MMC-3+ extended page:   Current Write Speed at bytes 28-29
-	// Bytes 18-19 are Maximum Write Speed in the legacy layout and must never
-	// be presented as the speed the drive selected.
-	if (page.size() >= 30)
-		writeSpeed = (page[28] << 8) | page[29];
-	else if (page.size() >= 22)
-		writeSpeed = (page[20] << 8) | page[21];
-	else
-		writeSpeed = 0;
-
-	return true;
 }
 
 int ScsiDrive::GetLowestHonoredSpeed(bool apply) {

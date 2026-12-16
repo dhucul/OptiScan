@@ -803,6 +803,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         // `choice` is the displayed button number; map it to
                                         // the stable op id the dispatcher expects.
                                         const int batchOpId = ButtonToMenuChoice(choice - 1);
+                                        ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), batchOpId);
                                         bool freshlyScanned = false;
                                         if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
                                             const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
@@ -955,6 +956,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // treating that as a non-fresh open caused the same drive to be
                                     // announced once here and once again below.
                                     const bool readTocOnOpen = needsAudioDisc;
+                                    ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), choice);
                                     if (EnsureDriveOpen(hWndCopy, &freshlyScanned, needsAudioDisc, readTocOnOpen)) {
                                         // Bail if cancellation was requested (Cancel button or
                                         // window close) during the drive-open + TOC/pregap scan,

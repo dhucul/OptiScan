@@ -42,6 +42,11 @@ struct BalanceSpeedSample {
     int hardwareSamples = 0;
     int hardwareActualSpeed = 0;
     bool hardwareVerified = false;
+    std::optional<bool> hardwareMatchesTiming;
+    bool MatchingHardware() const {
+        return hardwareVerified && hardwareActualSpeed>0 && actualSpeed>0 &&
+            hardwareMatchesTiming.value_or(hardwareActualSpeed==actualSpeed);
+    }
 };
 
 struct BalanceReadEvidence {
@@ -119,12 +124,16 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     // Absolute, independently verified C2 warnings do not require a relative
     // C1 baseline or usable timing at the same request. They retain their own
     // hardware-phase speed. Pioneer E22 remains diagnostic-only.
+    int c2Limit=0;
     if (!hasPioneerHwC1) {
         for (const auto& r : input) {
             if (!r.hardwareVerified || r.hardwareActualSpeed <= 0 || r.hardwareSamples <= 0 ||
                 !std::isfinite(r.secondStageRate) || r.secondStageRate <= 0.5) continue;
             if (result.firstC2WarningSpeed == 0 || r.hardwareActualSpeed < result.firstC2WarningSpeed)
                 result.firstC2WarningSpeed = r.hardwareActualSpeed;
+            // A 32x warning must also block its matching 31x timing row.
+            const int limit=r.MatchingHardware() ? (std::min)(r.hardwareActualSpeed,r.actualSpeed) : r.hardwareActualSpeed;
+            if (!c2Limit || limit<c2Limit) c2Limit=limit;
         }
     }
     std::vector<size_t> rows;
@@ -155,7 +164,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
         result.compared[i]=true;
         speeds.push_back(r.actualSpeed);
         validReadSamplesPerSpeed.push_back(r.validReads);
-        const bool hwUsable=r.hardwareVerified && r.hardwareActualSpeed==r.actualSpeed &&
+        const bool hwUsable=r.MatchingHardware() &&
             r.hardwareSamples>0 && std::isfinite(r.c1Rate) && std::isfinite(r.secondStageRate);
         hwSamplesPerSpeed.push_back(hwUsable ? r.hardwareSamples : 0);
         avgReadTimeMs.push_back(r.readTimeMs);
@@ -532,7 +541,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	// Walk up from baseline; stop at the first speed with a regression,
 	// plateau, fallback, or significant error/stability increase.
 	auto blocksRecommendation = [&](int speed) {
-		return (result.firstC2WarningSpeed > 0 && speed >= result.firstC2WarningSpeed) ||
+		return (c2Limit > 0 && speed >= c2Limit) ||
 			(result.firstInsufficientReadSpeed > 0 && speed >= result.firstInsufficientReadSpeed);
 	};
 	int safeSpeedIdx = blocksRecommendation(speeds[baselineIdx]) ? -1 : baselineIdx;

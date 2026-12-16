@@ -86,6 +86,7 @@
     <ClInclude Include="DiagnosticHistory.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscFollowUp.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BalanceCache.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceMeasurements.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="MultiPassVerification.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="QualityScanPreparation.h"><Filter>Header Files</Filter></ClInclude>
@@ -201,6 +202,7 @@
     <ClCompile Include="ScsiDrive.LiteOnFeTe.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.LiteOnJitter.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.LiteOnScan.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="ScsiDrive.Probes.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.Offset.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.PioneerScan.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ScsiDrive.PlextorFeatures.cpp"><Filter>Source Files</Filter></ClCompile>

@@ -4,8 +4,55 @@
 #include <chrono>
 
 namespace Diagnostics {
+inline std::optional<double> Drift(std::vector<double> ratios,const HardwareSpeedEvidence& baseline,
+                                   const HardwareSpeedEvidence& actual) {
+    if (!BalanceSpeedsMatch(baseline,actual) || ratios.size()<5) return {};
+    std::sort(ratios.begin(),ratios.end());
+    return (ratios[(ratios.size()-1)/2]+ratios[ratios.size()/2])/2;
+}
+
+// A successful command can still select a different speed. Keep every
+// readback, including missing ones, so later values cannot hide a change.
+struct BalanceSpeedCheck {
+    explicit BalanceSpeedCheck(int limit) : limitX(limit) {}
+    int limitX;
+    int requested=0;
+    bool accepted=false;
+    HardwareSpeedEvidence evidence;
+    bool OverLimit() const {return evidence.maximumKB>limitX*CD_SPEED_1X;}
+    int Actual() const {return accepted && !OverLimit() ? evidence.ActualSpeed() : 0;}
+    template<class Drive,class Stop>
+    bool Begin(Drive& drive,int setting,Stop stop) {
+        requested=setting;
+        evidence={};
+        accepted=!stop() && drive.RequestSpeed(setting);
+        if (!accepted) return false;
+        for (int i=0;i<2;++i) {
+            Sleep(i==0 ? 200 : 80);
+            if (stop()) return false;
+            CaptureScanSpeed(drive,evidence);
+            if (OverLimit()) return false;
+        }
+        return !stop() && Actual()>0;
+    }
+    std::string Description() const {
+        std::ostringstream out;
+        out<<requested<<"x requested, ";
+        if (!accepted) return out.str()+"speed command failed";
+        out<<"command accepted, ";
+        if (OverLimit()) out<<"peak "<<evidence.maximumKB<<" kB/s exceeds the selected mode limit of "<<limitX<<"x";
+        else if (Actual()) out<<"~"<<Actual()<<"x reported"<<(Actual()==requested ? " (matched)" : " (clamped)");
+        else if (evidence.missing || evidence.readbacks<2 || evidence.Stable()) out<<"missing or invalid speed readback";
+        else out<<"speed changed by more than 5%";
+        if (evidence.readbacks) out<<" ["<<evidence.minimumKB<<"-"<<evidence.maximumKB<<" kB/s, "
+            <<evidence.readbacks<<" readings]";
+        return out.str();
+    }
+};
+
 struct BalancePoint {
     BalanceReadRepeats raw,timed;
+    bool stoppedAfterPair=false;
     bool different=false;
     bool Unstable() const {return timed.successfulReads>=2 && timed.bestMs>0.001 && timed.worstMs>3*timed.bestMs;}
     unsigned Flags() const {
@@ -16,16 +63,17 @@ struct BalancePoint {
         if (Unstable()) flags|=Timing;
         return flags;
     }
-    bool FullyTimed() const {return timed.successfulReads==3;}
+    bool FullyTimed() const {return timed.successfulReads==(stoppedAfterPair ? 2 : 3);}
 };
 
 struct BalanceMeasurements {
     struct RegionStats {int points=0, unstable=0, incomplete=0;};
     std::map<DWORD,PCM> references;
     std::array<RegionStats,3> zones{};
-    std::map<DWORD,double> baseline;
     std::set<DWORD> suspects;
     int evictionFailures=0, approachFailures=0, comparisons=0, differences=0;
+    int unavailable=0, alternativePreparations=0;
+    bool PreparationLimited() const {return unavailable || evictionFailures || approachFailures;}
     int extraFailures=0, extraPositive=0;
     long long extraC2=0;
     bool confirmedSpeeds=false, extraProblems=false;
@@ -46,8 +94,9 @@ struct BalanceMeasurements {
 
     // An unsuccessful preparation cannot contribute timing or a matching
     // audio vote. Always retain failures, differing bytes and C2 evidence.
-    template<class Drive,class Evict,class Stop,class Progress>
-    BalancePoint Measure(Drive& drive,DWORD at,const Ranges& ranges,bool c2,Evict evict,Stop stopped,Progress progress) {
+    template<class Clock=std::chrono::steady_clock,class Drive,class Evict,class Stop,class Progress>
+    BalancePoint Measure(Drive& drive,DWORD at,const Ranges& ranges,bool c2,Evict evict,Stop stopped,Progress progress,
+                         bool gentle=false) {
         BalancePoint point;
         const auto position=Approach(at,ranges);
         PCM bytes{},firstRaw{};
@@ -62,10 +111,10 @@ struct BalanceMeasurements {
             if (!positioned) ++approachFailures;
             if (stopped()) break;
             int rawC2=0;
-            const auto start=std::chrono::steady_clock::now();
+            const auto start=Clock::now();
             const bool ok=c2 ? drive.ReadSectorWithC2(at,bytes.data(),nullptr,rawC2)
                              : drive.ReadSectorAudioOnly(at,bytes.data());
-            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             point.raw.Record(ok,ms,rawC2);
             if (cleared && positioned) point.timed.Record(ok,ms,rawC2);
             if (ok) {
@@ -82,6 +131,11 @@ struct BalanceMeasurements {
                 }
             }
             progress();
+            if (gentle && repeat==1 && point.timed.successfulReads==2 && !point.different &&
+                !point.raw.c2Total && point.timed.bestMs>0.001 && !point.Unstable()) {
+                point.stoppedAfterPair=true;
+                break;
+            }
         }
         // One read cannot establish a cross-speed reference. A 2:1 split
         // retains one dissent, regardless of which value arrived first.
@@ -104,8 +158,7 @@ struct BalanceMeasurements {
             ++zone.points;
             if (!p.FullyTimed()) ++zone.incomplete;
             if (faults) {++zone.unstable;suspects.insert(at);}
-            h.sites[at]|=p.Flags();
-            if (x==4 && p.FullyTimed()) baseline[at]=p.timed.bestMs;
+            if(p.raw.successfulReads || p.raw.failedReads) h.sites[at]|=p.Flags();
         } else {
             extraFailures+=p.raw.failedReads;
             extraC2+=p.raw.c2Total;
@@ -137,7 +190,9 @@ struct BalanceMeasurements {
     void Summary(std::ostream& out,bool limited) const {
         out<<"\n--- Measurement confidence: "<<(limited ? "LIMITED" : "HIGH")<<" ---\n"
            <<"Cache eviction unconfirmed: "<<evictionFailures<<" attempts | Head positioning failed: "
-           <<approachFailures<<"\nIndependent audio comparisons: ";
+           <<approachFailures<<"\nSkipped addresses (no safe preparation): "<<unavailable
+           <<" | Preparations using other audio ranges: "<<alternativePreparations
+           <<"\nIndependent audio comparisons: ";
         if (comparisons) out<<comparisons-differences<<" / "<<comparisons<<" matched ("
             <<std::fixed<<std::setprecision(2)<<100.0*(comparisons-differences)/comparisons<<"%)";
         else out<<"unmeasured";

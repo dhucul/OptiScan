@@ -976,7 +976,7 @@ bool OpticalDrive::RunStandalonePioneerCdCheck(const DiscInfo& disc,
 
 bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 	PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary,
-	const char* progressLabel) {
+	const char* progressLabel, const std::function<bool()>& speedAllowed) {
 	summary = {};
 	summary.mode = mode;
 
@@ -1023,7 +1023,9 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 	// BLER, C2, Disc Rot, and Disc Balance. Nested uses are reference-safe.
 	DriveDoorLockGuard doorLock(m_drive);
 	PioneerPureReadOffGuard pureReadOff(m_drive, true);
-	PioneerPerformanceModeGuard performanceMode(m_drive, true);
+	// Disc Balance owns its speed. The normal Performance preset also
+	// requests maximum read speed, even for a Quick inspection.
+	PioneerPerformanceModeGuard performanceMode(m_drive, !speedAllowed);
 	PioneerCdInspectionGuard inspectionMode(m_drive, true);
 	summary.inspectionModeActive = inspectionMode.inspectionModeActive();
 	if (!summary.inspectionModeActive) {
@@ -1266,6 +1268,12 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 				summary.failureReason = "cancelled";
 				break;
 			}
+			if (speedAllowed && !speedAllowed()) {
+				summary.cancelled = interrupted();
+				summary.failureReason = summary.cancelled ? "cancelled" : "speed unavailable or outside the balance limit";
+				progress.Finish(false);
+				return false;
+			}
 			physicalParametersValid =
 				pv.GetCdPhysicalTrackParameters(endLBA + kInnerOffset,
 					linearVelocity, trackPitch) &&
@@ -1352,6 +1360,10 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 					summary.cancelled = true;
 					break;
 				}
+				if (speedAllowed && !speedAllowed()) {
+					summary.failureReason = "speed unavailable or outside the balance limit";
+					break;
+				}
 				// The geometry query can leave the pickup far from the first
 				// sample. SEEK takes a disc LBA, unlike the vendor start command.
 				// Some drives reject SEEK but still support CD Check.
@@ -1425,6 +1437,12 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 				if (cleanupFailed) {
 					problem += problem.empty() ? "stop failed" : ", stop failed";
 					sampleValid = false;
+				}
+				if (sampleValid && sampleIndex + 1 == sampleFrames.size() && speedAllowed && !speedAllowed()) {
+					summary.cancelled = interrupted();
+					summary.failureReason = "speed unavailable or outside the balance limit";
+					sampleValid = false;
+					break;
 				}
 				if (sampleValid) break;
 				attempts << "\n    Attempt " << measurementAttempt + 1 << ": " << problem;

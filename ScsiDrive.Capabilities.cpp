@@ -7,137 +7,6 @@
 #include <algorithm>
 #include <cctype>
 
-namespace {
-std::string ToUpperAscii(std::string value) {
-	std::transform(value.begin(), value.end(), value.begin(),
-		[](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-	return value;
-}
-}
-
-bool ScsiDrive::CheckC2Support() {
-	std::string vendor, model;
-	GetDriveInfo(vendor, model);
-
-	char dbg[256];
-	snprintf(dbg, sizeof(dbg), "CheckC2Support: vendor='%s' model='%s'\n", vendor.c_str(), model.c_str());
-	OutputDebugStringA(dbg);
-
-	const std::string vendorUpper = ToUpperAscii(vendor);
-	const std::string modelUpper = ToUpperAscii(model);
-
-	// HL-DT-ST/LG slim USB GP-series drives accept MMC READ CD with C2
-	// requested, but some firmware returns a non-audio status/padding pattern
-	// in the 296-byte C2 area for every clean sector.  That makes OptiScan
-	// report a whole disc as C2-damaged while audio-only rippers like
-	// cdparanoia complete cleanly.  Treat MMC C2 as unavailable on this family
-	// and let secure/paranoid reads rely on reread consensus instead.
-	if (vendorUpper.find("HL-DT-ST") != std::string::npos &&
-		modelUpper.find("DVDRAM GP") != std::string::npos) {
-		m_c2Mode = C2Mode::NotSupported;
-		m_c1BlockErrorsAvailable = false;
-		m_c2Functional = false;
-		OutputDebugStringA("CheckC2Support: HL-DT-ST DVDRAM GP-series reports unreliable MMC C2; disabling C2.\n");
-		return false;
-	}
-
-	// Try Plextor D8 vendor command — works on genuine Plextor drives and
-	// many Lite-On drives that share the same chipset/firmware (rebrands).
-	// QPXTools uses the same approach: probe D8 on both vendors.
-	if (vendorUpper.find("PLEXTOR") != std::string::npos ||
-		vendorUpper.find("LITE-ON") != std::string::npos ||
-		vendorUpper.find("LITEON") != std::string::npos) {
-		BYTE cdb[12] = { 0xD8, 0, 0, 0, 0, 0, 0, 0, 1, 0x02, 0, 0 };
-		std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
-		BYTE sk = 0, a = 0, aq = 0;
-		bool ok = SendSCSIWithSense(cdb, 12, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-
-		snprintf(dbg, sizeof(dbg), "CheckC2Support: D8 probe ok=%d sk=0x%02X asc=0x%02X ascq=0x%02X\n",
-			ok, sk, a, aq);
-		OutputDebugStringA(dbg);
-
-		if (ok || sk == 0x01) {
-			m_c2Mode = C2Mode::PlextorD8;
-			m_c1BlockErrorsAvailable = true;
-			OutputDebugStringA("CheckC2Support: PlextorD8 mode, C1 available\n");
-			return true;
-		}
-
-		OutputDebugStringA("CheckC2Support: D8 rejected, falling through to standard MMC\n");
-	}
-	else {
-		OutputDebugStringA("CheckC2Support: Not a Plextor/LiteOn vendor, skipping D8\n");
-	}
-
-	// Discover the accepted CD-DA read form at a normal sector before the C2
-	// probe, so drives that reject the CD-DA-typed 0x04 form (e.g. Pioneer BD
-	// burners) are probed with the form they actually accept (sector type 0x00)
-	// rather than being mis-reported as having no C2 support.
-	EnsureCddaReadForm(0);
-
-	// C2 + block error bits (byte 9 bits 2:1 = 10b -> 0xFC)
-	// MMC spec: ErrorPointers returns 296 bytes — 294 C2 pointers + C1/C2
-	// block error counts in bytes 294-295.  The drive accepted the 296-byte
-	// layout, so bytes 294-295 are structurally present.  A short probe
-	// cannot distinguish "drive doesn't populate the field" from "disc is
-	// pristine and C1 genuinely = 0".  Enable C1 collection and let the
-	// full scan (200k+ sectors) validate — if the drive reports C1, we will
-	// see it over a full disc.
-	BYTE cdb1[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1, static_cast<BYTE>(m_cddaMainChannelFlags | 0x04), 0x00, 0 };
-	std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
-	BYTE sk = 0, a = 0, aq = 0;
-	bool ok = SendSCSIWithSense(cdb1, 12, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-	if (!ok && sk != 0x01 && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-		cdb1[9] = 0x10 | 0x04;
-		ok = SendSCSIWithSense(cdb1, 12, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-		if (ok || sk == 0x01) {
-			m_cddaMainChannelFlags = 0x10;
-			m_cddaReadFormProbed = true;
-			OutputDebugStringA("CheckC2Support: 0xF8+C2 rejected; using 0x10+C2.\n");
-		}
-	}
-
-	snprintf(dbg, sizeof(dbg), "CheckC2Support: ErrorPointers probe ok=%d sk=0x%02X\n", ok, sk);
-	OutputDebugStringA(dbg);
-
-	if (ok || sk == 0x01) {
-		m_c2Mode = C2Mode::ErrorPointers;
-		// ErrorPointers defines bytes 294-295 as C1/C2 block error counts,
-		// but many drives (especially MediaTek-based) accept the 296-byte
-		// layout without populating these fields.  Use heuristic probe;
-		// for reliable C1 data, use Q-Check (0xE9/0xEB) instead.
-		m_c1BlockErrorsAvailable = ProbeC1BlockErrors();
-		snprintf(dbg, sizeof(dbg), "CheckC2Support: ErrorPointers mode, C1=%d\n",
-			m_c1BlockErrorsAvailable);
-		OutputDebugStringA(dbg);
-		return true;
-	}
-
-	// C2 error block (byte 9 bits 2:1 = 01b -> 0xFA)
-	BYTE cdb2[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1, static_cast<BYTE>(m_cddaMainChannelFlags | 0x02), 0x00, 0 };
-	ok = SendSCSIWithSense(cdb2, 12, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-	if (!ok && sk != 0x01 && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-		cdb2[9] = 0x10 | 0x02;
-		ok = SendSCSIWithSense(cdb2, 12, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-		if (ok || sk == 0x01) {
-			m_cddaMainChannelFlags = 0x10;
-			m_cddaReadFormProbed = true;
-			OutputDebugStringA("CheckC2Support: 0xF8+C2 block rejected; using 0x10+C2.\n");
-		}
-	}
-	if (ok || sk == 0x01) {
-		m_c2Mode = C2Mode::ErrorBlock;
-		m_c1BlockErrorsAvailable = false;  // ErrorBlock has different layout
-		OutputDebugStringA("CheckC2Support: ErrorBlock mode, C1 not available\n");
-		return true;
-	}
-
-	m_c2Mode = C2Mode::NotSupported;
-	m_c1BlockErrorsAvailable = false;
-	OutputDebugStringA("CheckC2Support: No C2 mode supported\n");
-	return false;
-}
-
 bool ScsiDrive::GetDriveInfo(std::string& vendor, std::string& model) {
 	BYTE cdb[6] = { 0x12, 0, 0, 0, 96, 0 };
 	std::vector<BYTE> buffer(96, 0);
@@ -148,55 +17,6 @@ bool ScsiDrive::GetDriveInfo(std::string& vendor, std::string& model) {
 	while (!vendor.empty() && vendor.back() == ' ') vendor.pop_back();
 	while (!model.empty() && model.back() == ' ') model.pop_back();
 	return true;
-}
-
-bool ScsiDrive::GetModePage2A(std::vector<BYTE>& pageData) {
-	pageData.clear();
-
-	// Return a normalized vector that starts at page byte 0. Remembering which
-	// MODE SENSE form succeeded is essential: guessing from response byte 0
-	// fails when a valid MODE SENSE(10) response is longer than 255 bytes.
-	{
-		static constexpr size_t BUFFER_SIZE = 512;
-		std::vector<BYTE> response(BUFFER_SIZE, 0);
-		BYTE cdb[10] = { 0x5A, 0x08, 0x2A, 0, 0, 0, 0,
-			static_cast<BYTE>(BUFFER_SIZE >> 8), static_cast<BYTE>(BUFFER_SIZE), 0 };
-		if (SendSCSI(cdb, 10, response.data(), static_cast<DWORD>(response.size()))) {
-			const size_t declared = static_cast<size_t>(
-				DriveCapabilityParsing::ReadBE16(response.data())) + 2;
-			const size_t available = (std::min)(response.size(), declared);
-			const size_t pageOffset = 8 + DriveCapabilityParsing::ReadBE16(response.data() + 6);
-			if (pageOffset + 2 <= available
-				&& (response[pageOffset] & 0x3F) == 0x2A) {
-				const size_t pageBytes = static_cast<size_t>(response[pageOffset + 1]) + 2;
-				if (pageOffset + pageBytes <= available) {
-					pageData.assign(response.begin() + pageOffset,
-						response.begin() + pageOffset + pageBytes);
-					return true;
-				}
-			}
-		}
-	}
-
-	// Legacy fallback for drives that implement MODE SENSE(6) only.
-	{
-		static constexpr size_t BUFFER_SIZE = 255;
-		std::vector<BYTE> response(BUFFER_SIZE, 0);
-		BYTE cdb[6] = { 0x1A, 0x08, 0x2A, 0, static_cast<BYTE>(BUFFER_SIZE), 0 };
-		if (!SendSCSI(cdb, 6, response.data(), static_cast<DWORD>(response.size())))
-			return false;
-		const size_t declared = static_cast<size_t>(response[0]) + 1;
-		const size_t available = (std::min)(response.size(), declared);
-		const size_t pageOffset = 4 + response[3];
-		if (pageOffset + 2 > available || (response[pageOffset] & 0x3F) != 0x2A)
-			return false;
-		const size_t pageBytes = static_cast<size_t>(response[pageOffset + 1]) + 2;
-		if (pageOffset + pageBytes > available)
-			return false;
-		pageData.assign(response.begin() + pageOffset,
-			response.begin() + pageOffset + pageBytes);
-		return true;
-	}
 }
 
 bool ScsiDrive::TestOverread(bool leadIn) {
@@ -244,7 +64,7 @@ bool ScsiDrive::TestOverread(bool leadIn) {
 	return SendSCSI(cdb, 12, audio, AUDIO_SECTOR_SIZE);
 }
 
-bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
+bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	caps = DriveCapabilities{};
 
 	// Single INQUIRY call for vendor, model, and firmware revision
@@ -410,6 +230,34 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 				descriptor.data(), descriptor.size(), feature, caps);
 	}
 
+	// ── Buffer size fallback: READ BUFFER CAPACITY (0x5C) ────────────
+	// Mode Page 2A byte 12-13 is the usual source, but some drives (and some
+	// USB bridge chipsets) report zero there. Ask the drive directly with
+	// READ BUFFER CAPACITY(10): the 12-byte parameter data carries the total
+	// buffer length in bytes at offset 4-7. Convert to KB and sanity-clamp to
+	// a plausible optical-drive cache range so a garbage response can't skew
+	// the accuracy grade. This is the Pioneer opcode chart's section-6 command.
+	if (caps.bufferSizeKB == 0) {
+		BYTE rbcCdb[10] = { 0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0 };
+		BYTE rbc[12] = {};
+		if (SendSCSI(rbcCdb, 10, rbc, sizeof(rbc))) {
+			DWORD totalBytes = (static_cast<DWORD>(rbc[4]) << 24)
+				| (static_cast<DWORD>(rbc[5]) << 16)
+				| (static_cast<DWORD>(rbc[6]) << 8)
+				|  static_cast<DWORD>(rbc[7]);
+			DWORD kb = totalBytes / 1024;
+			// Real optical-drive buffers are ~64 KB .. 128 MB.
+			if (kb >= 64 && kb <= 128u * 1024u)
+				caps.bufferSizeKB = static_cast<int>(kb);
+		}
+	}
+
+	return true;
+}
+
+bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
+	if (!ReadDriveMetadata(caps)) return false;
+
 	// ────────────────────────────────────────────────────────────────
 	// GET PERFORMANCE - query supported speeds (Type 0x03)
 	// ────────────────────────────────────────────────────────────────
@@ -503,28 +351,6 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 		caps.maxWriteSpeedKB = (std::max)(caps.maxWriteSpeedKB,
 			caps.supportedWriteSpeeds.back());
 
-	// ── Buffer size fallback: READ BUFFER CAPACITY (0x5C) ────────────
-	// Mode Page 2A byte 12-13 is the usual source, but some drives (and some
-	// USB bridge chipsets) report zero there. Ask the drive directly with
-	// READ BUFFER CAPACITY(10): the 12-byte parameter data carries the total
-	// buffer length in bytes at offset 4-7. Convert to KB and sanity-clamp to
-	// a plausible optical-drive cache range so a garbage response can't skew
-	// the accuracy grade. This is the Pioneer opcode chart's section-6 command.
-	if (caps.bufferSizeKB == 0) {
-		BYTE rbcCdb[10] = { 0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0 };
-		BYTE rbc[12] = {};
-		if (SendSCSI(rbcCdb, 10, rbc, sizeof(rbc))) {
-			DWORD totalBytes = (static_cast<DWORD>(rbc[4]) << 24)
-				| (static_cast<DWORD>(rbc[5]) << 16)
-				| (static_cast<DWORD>(rbc[6]) << 8)
-				|  static_cast<DWORD>(rbc[7]);
-			DWORD kb = totalBytes / 1024;
-			// Real optical-drive buffers are ~64 KB .. 128 MB.
-			if (kb >= 64 && kb <= 128u * 1024u)
-				caps.bufferSizeKB = static_cast<int>(kb);
-		}
-	}
-
 	DWORD ret = 0;
 	const bool storageReady = m_handle != INVALID_HANDLE_VALUE
 		&& DeviceIoControl(m_handle, IOCTL_STORAGE_CHECK_VERIFY,
@@ -587,10 +413,6 @@ bool ScsiDrive::IsPioneer() {
 	std::string vendor, model;
 	if (!GetDriveInfo(vendor, model)) return false;
 	return vendor.find("PIONEER") != std::string::npos;
-}
-
-bool ScsiDrive::SupportsC1BlockErrors() const {
-	return m_c1BlockErrorsAvailable;
 }
 
 bool ScsiDrive::ProbeC1BlockErrors() {

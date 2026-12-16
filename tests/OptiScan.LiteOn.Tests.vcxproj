@@ -25,6 +25,7 @@
   <ItemGroup>
     <ClCompile Include="LiteOnScanTests.cpp" />
     <ClCompile Include="..\ScsiDrive.LiteOnScan.cpp" />
+    <ClCompile Include="..\ScsiDrive.Probes.cpp" />
     <ClCompile Include="..\ScsiDrive.PioneerScan.cpp" />
     <ClCompile Include="..\ScanQualityRating.cpp" />
   </ItemGroup>

@@ -61,14 +61,15 @@ inline DWORD SectorCount(const Ranges& ranges) {
     for (const auto& [lo,hi]:ranges) total+=hi-lo+1;
     return total;
 }
-inline std::vector<DWORD> BalanceGrid(const Ranges& ranges) {
+inline std::vector<DWORD> BalanceGrid(const Ranges& ranges,DWORD count=50) {
     const DWORD n=SectorCount(ranges);
     std::set<DWORD> grid;
-    if (n<=50) {
+    if (count<2) return {};
+    if (n<=count) {
         for (DWORD i=0;i<n;++i) grid.insert(AudioAt(ranges,i));
     } else {
-        for (int i=0;i<50;++i) {
-            const double t=i/49.0;
+        for (DWORD i=0;i<count;++i) {
+            const double t=double(i)/(count-1);
             grid.insert(AudioAt(ranges,DWORD((1.5*t-0.5*t*t)*(n-1))));
         }
     }
@@ -144,11 +145,6 @@ struct Vote {
     bool Consensus() const {return independent && (firstVotes>=2 || secondVotes>=2);}
 };
 
-inline std::optional<double> Drift(std::vector<double> ratios,int baseline,int actual) {
-    if (baseline<=0 || actual!=baseline || ratios.size()<5) return {};
-    std::sort(ratios.begin(),ratios.end());
-    return (ratios[(ratios.size()-1)/2]+ratios[ratios.size()/2])/2;
-}
 // The menu starts at the lowest honored speed. Prefer the next two
 // distinct reported settings. Every pass still requires fresh readbacks.
 inline std::array<int,3> FollowUpSpeeds(int requested,const std::vector<int>& reportedKB) {

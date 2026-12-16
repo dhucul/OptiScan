@@ -157,6 +157,7 @@
     <ClInclude Include="DiagnosticHistory.h" />
     <ClInclude Include="DiagnosticEvidence.h" />
     <ClInclude Include="DiscFollowUp.h" />
+    <ClInclude Include="BalanceCache.h" />
     <ClInclude Include="BalanceMeasurements.h" />
     <ClInclude Include="MultiPassVerification.h" />
     <ClInclude Include="HardwareSweep.h" />
@@ -272,6 +273,7 @@
     <ClCompile Include="ScsiDrive.LiteOnFeTe.cpp" />
     <ClCompile Include="ScsiDrive.LiteOnJitter.cpp" />
     <ClCompile Include="ScsiDrive.LiteOnScan.cpp" />
+    <ClCompile Include="ScsiDrive.Probes.cpp" />
     <ClCompile Include="ScsiDrive.Offset.cpp" />
     <ClCompile Include="ScsiDrive.PioneerScan.cpp" />
     <ClCompile Include="ScsiDrive.PlextorFeatures.cpp" />

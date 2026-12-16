@@ -12,6 +12,7 @@
 #include <string>
 
 enum class PioneerCdCheckScanMode;
+enum class BalanceMode { Gentle, Full };
 struct PioneerCdCheckSummary;
 namespace WriteDiscInternal { class SourceReview; }
 namespace CopyQRecovery { struct Report; }
@@ -107,7 +108,7 @@ public:
 	// mirrors the Pioneer utility's 0.05 mm radial sampling mode.
 	bool RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary,
-		const char* progressLabel = "  CD Check");
+		const char* progressLabel = "  CD Check", const std::function<bool()>& speedAllowed = {});
 	void PrintQCheckReport(const QCheckResult& result);
 	bool SaveQCheckLog(const QCheckResult& result, const std::wstring& filename);
 	bool RunJitterScan(const DiscInfo& disc, JitterResult& result, int scanSpeed = 8);
@@ -319,7 +320,7 @@ public:
 
 	// Disc balance / wobble detection
 	bool CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport = nullptr,
-        Diagnostics::History* history = nullptr);
+        Diagnostics::History* history = nullptr, BalanceMode scanMode = BalanceMode::Gentle);
 
 private:
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,

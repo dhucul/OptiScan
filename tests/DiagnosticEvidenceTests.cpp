@@ -10,6 +10,10 @@
 
 namespace {
 using namespace Diagnostics;
+struct ReadClock {
+    static inline int tick=0;
+    static std::chrono::milliseconds now() {return std::chrono::milliseconds(++tick*20);}
+};
 struct Simulated {
     int speed=0;
     bool noSpeed=false;
@@ -61,6 +65,72 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         "26: preposition within the same contiguous audio extent or withhold timing");
     auto stop=[] {return false;};
     auto clear=[](DWORD){return true;};
+    const Ranges plextor{{0,299109}};
+    const auto gentleGrid=BalanceGrid(plextor,24);
+    check(gentleGrid.size()==24 && gentleGrid.front()==0 && gentleGrid.back()==299109 &&
+        std::is_sorted(gentleGrid.begin(),gentleGrid.end()),"26: Gentle sweeps from inner to outer audio in order");
+    bool local=true;
+    for (DWORD at:gentleGrid) {
+        std::set<DWORD> discarded;
+        const bool ok=PrepareBalanceCache(at,at,plextor,512,[&](DWORD first,DWORD count,BYTE*) {
+            if (!count || count>24) return false;
+            for (DWORD i=first;i<first+count;++i) {
+                const auto distance=i>at ? i-at : at-i;
+                if (i>299109 || distance<=225 || distance>448 || !discarded.insert(i).second) return false;
+            }
+            return true;
+        },stop);
+        local&=ok && discarded.size()==223;
+    }
+    check(local,"26: every 512 KiB preparation reads 223 unique nearby sectors without returning to the hub");
+    int blocks=0;
+    auto countBlocks=[&](DWORD,DWORD,BYTE*) {++blocks;return true;};
+    check(!PrepareBalanceCache(1000,1000,ranges,0,countBlocks,stop) &&
+        !PrepareBalanceCache(499,1000,ranges,1,countBlocks,stop) &&
+        !PrepareBalanceCache(1000,1000,ranges,4096,countBlocks,stop) && !blocks,
+        "26: unknown capacity, intervening data and insufficient local audio cannot qualify a read");
+    check(!PrepareBalanceCache(250000,250000,plextor,512,countBlocks,[&]{return blocks==2;}) && blocks==2 &&
+        !PrepareBalanceCache(250000,250000,plextor,512,[](DWORD,DWORD,BYTE*){return false;},stop),
+        "26: cancelled and failed local reads cannot establish independent preparations");
+    std::set<DWORD> shortExtent;
+    check(PrepareBalanceCache(1300,1300,ranges,384,[&](DWORD first,DWORD n,BYTE*) {
+        for(DWORD at=first;at<first+n;++at) {
+            if(at<1000 || at>1499 || (at>=1075 && at<=1375) || !shortExtent.insert(at).second) return false;
+        }
+        return true;
+    },stop) && shortExtent.size()==168,"26: split discard reads protect the approach sector even on short audio extents");
+    const Ranges fragmented{{0,499},{2000,2299},{2400,2799},{6000,6799}};
+    const auto nearby=PlanBalanceCache(2080,2080,fragmented,512);
+    check(nearby && !nearby.local && nearby.runs.size()==1 && nearby.runs[0].start==2400 &&
+        nearby.runs[0].count==223,"26: short regions use the nearest sufficient alternative audio extent");
+    std::set<DWORD> scattered;
+    const Ranges narrow{{0,129},{1000,1299},{1302,1451}};
+    check(PrepareBalanceCache(1299,1299,narrow,512,[&](DWORD a,DWORD n,BYTE*) {
+        for(DWORD at=a;at<a+n;++at)
+            if(!InAudio(narrow,at) || (at>=1074 && at<=1374) || !scattered.insert(at).second) return false;
+        return true;
+    },stop) && scattered.size()==223,"26: split alternative reads stay outside guards across data gaps");
+    check(!PlanBalanceCache(1020,1020,{{0,999},{1010,1040}},512) &&
+        !PlanBalanceCache(0,0,{{0,299}},512),"26: skip positions with no approach or insufficient total cache space");
+    DWORD consumed=0;
+    check(PrepareBalanceCache(223575,225449,plextor,512,[&](DWORD first,DWORD n,BYTE*) {
+        consumed+=n;
+        return first>=223127 && first+n<=223350;
+    },stop) && consumed==223,"26: local hardware preparation protects both startup and target");
+    Simulated quiet;
+    quiet.dissent=0;
+    BalanceMeasurements adaptive;
+    auto pair=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{},true);
+    check(pair.FullyTimed() && pair.raw.successfulReads==2 && adaptive.references.count(200) &&
+        adaptive.comparisons==1,"26: Gentle completes a clean pair with two independent votes");
+    quiet.dissent=4;
+    auto issue=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{},true);
+    check(issue.different && issue.raw.c2Total==7 && issue.raw.successfulReads==3,
+        "26: disagreement and C2 retain all three reads in Gentle mode");
+    int attempts=0;
+    auto partialPair=adaptive.Measure<ReadClock>(quiet,300,ranges,true,[&](DWORD){return ++attempts!=1;},stop,[]{},true);
+    check(!partialPair.FullyTimed() && partialPair.raw.successfulReads==3 && partialPair.timed.successfulReads==2,
+        "26: a failed preparation cannot trigger a gentle early exit");
     Simulated d;
     BalanceMeasurements m;
     auto p=m.Measure(d,200,ranges,true,clear,stop,[]{});
@@ -78,8 +148,25 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     auto failed=m.Measure(d,450,ranges,true,clear,stop,[]{});
     check(!failed.timed.successfulReads && m.approachFailures==3,"26: failed prepositioning excludes the timing");
     d.approach=true;
-    check(!Drift({1,1,1,1},4,4) && !Drift({1,1,1,1,1},4,8) &&
-        Drift({1,1,1,1,500},4,4)==1,"26: drift needs paired samples and matching readbacks and resists outliers");
+    auto speedPair=[](WORD kb) {
+        HardwareSpeedEvidence s;
+        s.Record(true,kb);s.Record(true,kb);
+        return s;
+    };
+    const auto four=speedPair(4*CD_SPEED_1X), eight=speedPair(8*CD_SPEED_1X);
+    check(!Drift({1,1,1,1},four,four) && !Drift({1,1,1,1,1},four,eight) &&
+        Drift({1,1,1,1,500},four,four)==1,"26: drift needs paired samples and matching readbacks and resists outliers");
+    auto settling=speedPair(32*CD_SPEED_1X);
+    for(int i=0;i<24;++i) settling.Record(true,31*CD_SPEED_1X);
+    check(settling.ActualSpeed()==31 && Drift({1,1,1,1,1},settling,speedPair(32*CD_SPEED_1X))==1 &&
+        !Drift({1,1,1,1,1},settling,speedPair(30*CD_SPEED_1X)),
+        "26: drift uses the combined 5% range even across rounded speed boundaries");
+    auto missingReading=four;
+    missingReading.Record(false,0);
+    check(BalanceSpeedsMatch(speedPair(1000),speedPair(1050)) &&
+        !BalanceSpeedsMatch(speedPair(1000),speedPair(1051)) &&
+        !BalanceSpeedsMatch(speedPair(680),speedPair(730)) && !BalanceSpeedsMatch(four,missingReading),
+        "26: accept the exact 5% boundary but reject missing and out-of-tolerance same-rounded speeds");
     auto high=d;
     high.speed=40;
     auto changed=m.Measure(high,200,ranges,true,clear,stop,[]{});

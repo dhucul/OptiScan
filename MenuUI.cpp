@@ -333,7 +333,8 @@ void PrintHelpMenu() {
 		"Identifying drive hardware for compatibility or capability research." });
 
 	PrintEntry({ "26. Disc Balance Check",
-		"Compares timing, audio bytes and read errors at 4x through 40x.\n"
+		"Gentle (default) stops above 32x. Full stops above 40x.\n"
+		"   Uses nearby cache reads and skips duplicate reported speeds.\n"
 		"   Rechecks flagged sectors and outer audio at multiple settings.\n"
 		"   Reports confidence and suggests a rip setting when supported.",
 		"Checking speed-dependent read stability and comparing earlier scans." });
