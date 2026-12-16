@@ -15,6 +15,7 @@
 #pragma once
 
 #include <windows.h>
+#include "ScsiFieldPointer.h"
 #include <cstdint>
 #include <string>
 
@@ -173,6 +174,10 @@ struct PioneerCdCheckResult {
     uint16_t tePeak = 0;            // r[60..61]
     uint16_t teIntegrationMax = 0;  // r[62..63]
     bool teDataValid = false;       // TE fields are valid only when neither is 0xFFFF
+    // Keep transport evidence even when no measurement could be decoded.
+    ScsiCommandSense sense;
+    DWORD transferred=0;
+    bool commandAccepted=false;
 };
 
 enum class PioneerCdCheckScanMode {
@@ -194,6 +199,8 @@ enum class PioneerCdCheckGrade {
 struct PioneerCdCheckSummary {
     PioneerCdCheckScanMode mode = PioneerCdCheckScanMode::Full;
     bool protocolStarted = false;
+    bool startRejected = false;
+    bool resultRejected = false;
     bool inspectionModeActive = false;
     bool completed = false;
     bool reliable = false;
@@ -211,6 +218,9 @@ struct PioneerCdCheckSummary {
     PioneerCdCheckResult lastValid{};
     PioneerCdCheckResult worstSample{};
     std::string failureReason;
+    bool NativeUnavailable() const {
+        return (startRejected || resultRejected) && !cancelled && !completed && !validSamples;
+    }
 };
 
 PioneerCdCheckGrade GradePioneerCdCheckSample(const PioneerCdCheckResult& result);
@@ -276,11 +286,11 @@ public:
     // 2=finish/restore. Uses WRITE BUFFER 0xE1 command 0x91/0x60.
     bool SetCdInspectionMode(BYTE mode);
     bool CdCheckStart(uint32_t startLBA, uint32_t unitSize);
-    bool CdCheckStop();
+    bool CdCheckStop(uint32_t startAddress, uint32_t unitSize);
     bool CdCheckRead(PioneerCdCheckResult& result);
     // Same as CdCheckStart but returns SCSI sense bytes for diagnostics.
     bool CdCheckStartWithSense(uint32_t startLBA, uint32_t unitSize,
-        BYTE& senseKey, BYTE& asc, BYTE& ascq);
+        ScsiCommandSense& sense);
     // Reads the physical CD parameters used by the Pioneer utility to place
     // Quick-mode samples every 0.05 mm of radius.
     bool GetCdPhysicalTrackParameters(uint32_t leadoutInnerAddress,
@@ -341,6 +351,8 @@ private:
     int m_isPioneerCached = -1;  // -1 unknown, 0 no, 1 yes
 
     // Common helpers
+    bool CdCheckControl(uint32_t startAddress, uint32_t unitSize, bool stop,
+        ScsiCommandSense& sense);
     bool ReadBuffer(BYTE bufId, uint32_t offset, BYTE* dst, DWORD length, BYTE mode = 2);
     bool WriteBuffer(BYTE bufId, uint32_t offset, const BYTE* src, DWORD length, BYTE mode = 1);
     bool WriteFeatureCommand(BYTE cmdId, BYTE arg2, BYTE arg3 = 0, BYTE arg4 = 0,

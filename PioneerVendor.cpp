@@ -783,11 +783,8 @@ bool PioneerVendor::RunBusPowerCheck(uint32_t& reading) {
 }
 
 // ── CD Check ────────────────────────────────────────────────────────────────
-// The capability-flag gate is intentionally omitted: byte 44 of the 0xF4 block
-// disagrees with reality on some Pioneer firmwares (e.g. BDR-S13U reports the
-// flag as 0 even though the 0xE6+0x300000 protocol is implemented). The drive
-// is the authoritative oracle — it will reject the SCSI command with a sense
-// error if the feature is genuinely unsupported.
+// Capability byte 44 is advisory. Do not infer support from a model name
+// or a successful BLER scan, which uses a separate command.
 bool PioneerVendor::SetCdInspectionMode(BYTE mode) {
     if (!IsPioneerDrive() || mode > 2) return false;
 
@@ -800,19 +797,31 @@ bool PioneerVendor::SetCdInspectionMode(BYTE mode) {
 }
 
 bool PioneerVendor::CdCheckStart(uint32_t startLBA, uint32_t unitSize) {
-    BYTE sk = 0, asc = 0, ascq = 0;
-    return CdCheckStartWithSense(startLBA, unitSize, sk, asc, ascq);
+    ScsiCommandSense sense;
+    return CdCheckStartWithSense(startLBA, unitSize, sense);
 }
 
 bool PioneerVendor::CdCheckStartWithSense(uint32_t startLBA, uint32_t unitSize,
-    BYTE& senseKey, BYTE& asc, BYTE& ascq) {
-    senseKey = asc = ascq = 0;
+    ScsiCommandSense& sense) {
+    return CdCheckControl(startLBA, unitSize, false, sense);
+}
+
+bool PioneerVendor::CdCheckStop(uint32_t startAddress, uint32_t unitSize) {
+    ScsiCommandSense sense;
+    return CdCheckControl(startAddress, unitSize, true, sense);
+}
+
+// Pioneer's StartStopErrorRateMeasure keeps the same inner address and
+// unit size on stop. Only the stop byte changes.
+bool PioneerVendor::CdCheckControl(uint32_t startAddress, uint32_t unitSize, bool stop,
+    ScsiCommandSense& sense) {
+    sense = {};
     if (!IsPioneerDrive()) return false;
     BYTE payload[32] = {};
     payload[0] = 0xFF;
     payload[1] = 0x02;
-    payload[2] = 0;     // start
-    StoreBE32(&payload[3], startLBA);
+    payload[2] = stop ? 1 : 0;
+    StoreBE32(&payload[3], startAddress);
     StoreBE32(&payload[11], unitSize);
     BYTE cdb[10] = {};
     cdb[0] = 0x3B;
@@ -820,23 +829,8 @@ bool PioneerVendor::CdCheckStartWithSense(uint32_t startLBA, uint32_t unitSize,
     cdb[2] = PioneerBufId::Utility;
     StoreBE24(&cdb[3], 0x300000);
     StoreBE24(&cdb[6], sizeof(payload));
-    return m_drive.SendSCSIWithSense(cdb, 10, payload, sizeof(payload),
-        &senseKey, &asc, &ascq, /*dataIn=*/false);
-}
-
-bool PioneerVendor::CdCheckStop() {
-    if (!IsPioneerDrive()) return false;
-    BYTE payload[32] = {};
-    payload[0] = 0xFF;
-    payload[1] = 0x02;
-    payload[2] = 1;     // stop
-    BYTE cdb[10] = {};
-    cdb[0] = 0x3B;
-    cdb[1] = 0x02;
-    cdb[2] = PioneerBufId::Utility;
-    StoreBE24(&cdb[3], 0x300000);
-    StoreBE24(&cdb[6], sizeof(payload));
-    return m_drive.SendSCSI(cdb, 10, payload, sizeof(payload), /*dataIn=*/false);
+    return m_drive.SendSCSIWithDetails(cdb, 10, payload, sizeof(payload), sense,
+        /*dataIn=*/false, 60, nullptr) && !sense.Deferred();
 }
 
 bool PioneerVendor::CdCheckRead(PioneerCdCheckResult& result) {
@@ -849,7 +843,11 @@ bool PioneerVendor::CdCheckRead(PioneerCdCheckResult& result) {
     cdb[2] = PioneerBufId::Utility;
     StoreBE24(&cdb[3], 0x300000);
     StoreBE24(&cdb[6], sizeof(buf));
-    if (!m_drive.SendSCSI(cdb, 10, buf, sizeof(buf), /*dataIn=*/true)) return false;
+    result.commandAccepted = m_drive.SendSCSIWithDetails(cdb, 10, buf, sizeof(buf),
+        result.sense, /*dataIn=*/true, 60, &result.transferred) && !result.sense.Deferred();
+    // A short transfer leaves zeroes in the TE fields at the end of the
+    // buffer. They must never be interpreted as a successful measurement.
+    if (!result.commandAccepted || result.transferred != sizeof(buf)) return false;
 
     result.valid = true;
     result.c1Uncorrectable = LoadBE16(buf + 4);

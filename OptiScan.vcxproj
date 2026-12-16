@@ -168,6 +168,7 @@
     <ClInclude Include="PregapCrc.h" />
     <ClInclude Include="PregapBudget.h" />
     <ClInclude Include="ScsiDrive.h" />
+    <ClInclude Include="ScsiFieldPointer.h" />
     <ClInclude Include="ScsiTypes.h" />
     <ClInclude Include="SecureRipTypes.h" />
     <ClInclude Include="targetver.h" />

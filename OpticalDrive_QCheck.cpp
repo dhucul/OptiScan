@@ -893,9 +893,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	// the same audio range so the report can give a true data-loss answer.
 	//
 	// E22 and E32 are distinct decoder outcomes: zero E22 does not prove zero
-	// E32/CU. Always attempt the cross-check. Modern firmware such as BDR-S13U
-	// rejects the unsupported start command immediately, in which case CU stays
-	// explicitly unmeasured rather than being inferred clean.
+	// E32/CU. Keep CU unmeasured if the separate CD Check is unavailable.
 	if (usePioneer && !InterruptHandler::Instance().IsInterrupted()) {
 		RunPioneerCdCheckCrosscheck(disc, result);
 		if (HasPioneerCdCheckLoss(result)) {
@@ -930,6 +928,17 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 // measurement. The shared engine below also serves the standalone utility and
 // Disc Balance, keeping inspection-state, retries, cleanup and validity aligned.
 // ============================================================================
+bool OpticalDrive::RunStandalonePioneerCdCheck(const DiscInfo& disc,
+	PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary) {
+	const bool measured = RunPioneerCdCheckMeasurement(disc, mode, summary);
+	// Only menu 30 needs directions. Menu 7 already runs the hardware scan.
+	if (summary.NativeUnavailable() && !InterruptHandler::Instance().IsInterrupted()) {
+		std::cout << "  Use menu item 7 (Quality Scan) for Pioneer C1/BLER and E22 measurements.\n"
+			<< "  Those counters cannot provide a CD Check grade or uncorrectable-byte count.\n";
+	}
+	return measured;
+}
+
 bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 	PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary,
 	const char* progressLabel) {
@@ -992,26 +1001,71 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 			InterruptHandler::Instance().CheckEscapeKey();
 	};
 
-	BYTE lastSenseKey = 0, lastAsc = 0, lastAscq = 0;
+	ScsiCommandSense startSense;
+	bool cleanupFailed = false;
+	auto commandError = [](const char* stage, const ScsiCommandSense& sense) {
+		std::ostringstream message;
+		message << stage;
+		if (sense.key == 0xFF) return message.str() + " transport failure (no SCSI sense)";
+		if (!sense.hasCodes) return message.str() + " failed (incomplete SCSI sense)";
+		message << (sense.Deferred() ? " deferred error from a prior command (sense " : " rejected (sense ")
+			<< std::uppercase << std::hex << std::setfill('0') << std::setw(2) << int(sense.key) << '/'
+			<< std::setw(2) << int(sense.asc) << '/' << std::setw(2) << int(sense.ascq) << ')';
+		if (sense.Rejected()) {
+			message << (sense.asc == 0x24 ? " - invalid field in command (CDB)" : " - unsupported command opcode")
+				<< " (" << sense.field.DescribeCdCheck() << ')';
+		}
+		return message.str();
+	};
+	auto readError = [&](const PioneerCdCheckResult& reading) {
+		return reading.commandAccepted
+			? "short result (" + std::to_string(reading.transferred) + "/64 bytes)"
+			: commandError("result read", reading.sense);
+	};
+	auto stopMeasurement = [&](DWORD frameAddress) {
+		cleanupFailed = !pv.CdCheckStop(frameAddress + kFrameToInner, kUnitSectors);
+		return !cleanupFailed;
+	};
 	auto startMeasurement = [&](DWORD frameAddress) {
-		for (int attempt = 0; attempt < kCommandRetries; ++attempt) {
+		// Quick mode retries the entire start/read/stop sequence. Never
+		// stack more starts on top of a potentially accepted command.
+		const int starts = mode == PioneerCdCheckScanMode::Quick ? 1 : kCommandRetries;
+		for (int attempt = 0; attempt < starts; ++attempt) {
 			if (interrupted()) return false;
-			if (pv.CdCheckStartWithSense(frameAddress + kFrameToInner,
-				kUnitSectors, lastSenseKey, lastAsc, lastAscq)) {
+			if (pv.CdCheckStartWithSense(frameAddress + kFrameToInner, kUnitSectors, startSense)) {
 				summary.protocolStarted = true;
 				return true;
 			}
-			if (attempt + 1 < kCommandRetries)
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			summary.startRejected = startSense.Rejected();
+			if (summary.startRejected) return false;
+			// A current NOT READY response did not start a measurement.
+			// A deferred error or transport failure leaves that uncertain.
+			const bool notReady = startSense.Current() && startSense.key == 2;
+			if (!notReady && !stopMeasurement(frameAddress)) return false;
+			if (attempt + 1 < starts) {
+				if (interrupted()) return false;
+				if (startSense.BecomingReady()) {
+					if (!m_drive.WaitForDriveReady(3)) return false;
+				} else {
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				}
+			}
 		}
 		return false;
 	};
 
 	auto readMeasurement = [&](PioneerCdCheckResult& reading) {
 		for (int attempt = 0; attempt < kCommandRetries; ++attempt) {
+			if (interrupted()) return false;
 			if (pv.CdCheckRead(reading)) return true;
+			if (reading.sense.Rejected()) {
+				// The start succeeded. The caller must still stop this window.
+				summary.resultRejected = true;
+				return false;
+			}
 			if (attempt + 1 < kCommandRetries)
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				std::this_thread::sleep_for(std::chrono::milliseconds(
+					mode == PioneerCdCheckScanMode::Quick ? 20 : 100));
 		}
 		return false;
 	};
@@ -1071,21 +1125,15 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 			const DWORD rangeSectors = range.endLBA - range.startLBA + 1;
 
 			if (!startMeasurement(rangeStartFrame)) {
-				// A transport failure can be ambiguous about whether the device accepted
-				// the command, so issue the idempotent stop before leaving the lifecycle.
-				pv.CdCheckStop();
 				allRangesCompleted = false;
 				if (interrupted()) {
 					summary.cancelled = true;
 					summary.failureReason = "cancelled";
 				}
 				else {
-					std::ostringstream reason;
-					reason << "start rejected (sense " << std::hex << std::uppercase
-						<< static_cast<int>(lastSenseKey) << "/"
-						<< static_cast<int>(lastAsc) << "/"
-						<< static_cast<int>(lastAscq) << ")";
-					summary.failureReason = reason.str();
+					summary.failureReason = commandError("start", startSense)
+						+ " at LBA " + std::to_string(range.startLBA);
+					if (cleanupFailed) summary.failureReason += ", stop failed";
 				}
 				break;
 			}
@@ -1104,7 +1152,8 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 
 				PioneerCdCheckResult reading;
 				if (!readMeasurement(reading)) {
-					summary.failureReason = "communication failed while reading results";
+					summary.cancelled = interrupted();
+					summary.failureReason = summary.cancelled ? "cancelled" : readError(reading);
 					break;
 				}
 
@@ -1153,7 +1202,10 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 					break;
 				}
 			}
-			pv.CdCheckStop();
+			if (!stopMeasurement(rangeStartFrame)) {
+				rangeCompleted = false;
+				summary.failureReason += summary.failureReason.empty() ? "stop failed" : ", stop failed";
+			}
 			if (!rangeCompleted) {
 				allRangesCompleted = false;
 				if (summary.failureReason.empty())
@@ -1166,7 +1218,6 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		summary.completed = allRangesCompleted && !summary.cancelled &&
 			!summary.sawInvalidMeasurement &&
 			summary.validSamples >= summary.plannedSamples;
-		progress.Finish(summary.completed);
 	}
 	else {
 		// The utility's CD table has a dynamic coefficient at index 5:
@@ -1175,6 +1226,11 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		double linearVelocity = 0.0, trackPitch = 0.0;
 		bool physicalParametersValid = false;
 		for (int attempt = 0; attempt < kCommandRetries; ++attempt) {
+			if (interrupted()) {
+				summary.cancelled = true;
+				summary.failureReason = "cancelled";
+				break;
+			}
 			physicalParametersValid =
 				pv.GetCdPhysicalTrackParameters(endLBA + kInnerOffset,
 					linearVelocity, trackPitch) &&
@@ -1241,7 +1297,7 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		summary.plannedSamples = static_cast<int>(sampleFrames.size());
 
 		for (size_t sampleIndex = 0; sampleIndex < sampleFrames.size() &&
-			!summary.sawInvalidMeasurement; ++sampleIndex) {
+			!summary.cancelled && !summary.sawInvalidMeasurement; ++sampleIndex) {
 			if (interrupted()) {
 				summary.cancelled = true;
 				summary.failureReason = "cancelled";
@@ -1249,52 +1305,108 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 			}
 
 			const DWORD targetFrame = sampleFrames[sampleIndex];
+			const DWORD expectedEnd = targetFrame + kUnitSectors - 1;
+			const DWORD targetLBA = targetFrame - kFrameOffset;
 			bool sampleValid = false;
+			bool becomingReady = false;
+			std::ostringstream attempts;
 			for (int measurementAttempt = 0;
 				measurementAttempt < kCommandRetries && !sampleValid;
 				++measurementAttempt) {
-				if (!startMeasurement(targetFrame)) {
-					pv.CdCheckStop();
-					if (interrupted()) {
-						summary.cancelled = true;
-						summary.failureReason = "cancelled";
-						break;
-					}
-					continue;
+				if (interrupted()) {
+					summary.cancelled = true;
+					break;
 				}
-
-				constexpr int kQuickPollMs = 100;
-				constexpr int kQuickPollLimit = 50; // 5 s for a 38-sector window
-				for (int poll = 0; poll < kQuickPollLimit; ++poll) {
+				// The geometry query can leave the pickup far from the first
+				// sample. SEEK takes a disc LBA, unlike the vendor start command.
+				// Some drives reject SEEK but still support CD Check.
+				if (sampleIndex == 0 || measurementAttempt > 0) {
+					if (becomingReady) {
+						const bool ready = m_drive.WaitForDriveReady(3);
+						if (interrupted()) { summary.cancelled = true; break; }
+						if (!ready) {
+							summary.failureReason = "drive did not become ready";
+							break;
+						}
+						becomingReady = false;
+					}
+					if (!sampleIndex && !measurementAttempt)
+						std::cout << "\n  Positioning for first CD Check sample at LBA "
+							<< targetLBA << "...\n" << std::flush;
+					if (!m_drive.SeekToLBA(targetLBA) && m_drive.LastSeekFoundNoMedium()) {
+						summary.failureReason = "no disc present during positioning";
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(150));
 					if (interrupted()) {
 						summary.cancelled = true;
 						break;
 					}
-					std::this_thread::sleep_for(
-						std::chrono::milliseconds(kQuickPollMs));
+				}
+				std::string problem;
+				const bool started = startMeasurement(targetFrame);
+				if (!started) {
+					becomingReady = startSense.BecomingReady();
+					problem = commandError("start", startSense);
+				}
+				else {
+					// At 8x a 38-sector window lasts about 63 ms. Read promptly
+					// instead of sleeping 100 ms before the very first poll.
+					const auto deadline = std::chrono::steady_clock::now() +
+						std::chrono::seconds(sampleIndex == 0 && !measurementAttempt ? 10 : 5);
 					PioneerCdCheckResult reading;
-					if (!readMeasurement(reading))
-						break;
-					// The Pioneer utility advances to the next radial sample only after
-					// both the error counters and the TE fields are valid. Accepting the
-					// error fields early can miss a TE-based Grade D result.
-					if (reading.dataValid && reading.teDataValid &&
-						reading.endAddress >= targetFrame) {
-						recordMeasurement(reading);
-						summary.lastFrame = std::max(summary.lastFrame,
-							static_cast<uint32_t>(reading.endAddress));
-						sampleValid = true;
-						break;
+					do {
+						if (!readMeasurement(reading)) {
+							becomingReady = reading.sense.BecomingReady();
+							problem = readError(reading);
+							break;
+						}
+						// Quick requests a complete 38-sector window. An early
+						// endpoint can be a stale or still-in-progress result.
+						if (reading.valid && reading.dataValid && reading.teDataValid &&
+							reading.endAddress == expectedEnd) {
+							recordMeasurement(reading);
+							summary.lastFrame = std::max(summary.lastFrame, reading.endAddress);
+							sampleValid = true;
+							break;
+						}
+						if (interrupted()) break;
+						if (reading.endAddress > expectedEnd &&
+							reading.endAddress != 0xFFFFFFFFu && reading.dataValid && reading.teDataValid)
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					} while (std::chrono::steady_clock::now() < deadline);
+					if (!sampleValid && problem.empty()) {
+						std::ostringstream details;
+						details << "expected end frame " << expectedEnd
+							<< ", got " << reading.endAddress
+							<< ", counters " << (reading.dataValid ? "valid" : "unavailable")
+							<< ", tracking error " << (reading.teDataValid ? "valid" : "unavailable");
+						problem = details.str();
 					}
 				}
-				pv.CdCheckStop();
-				if (summary.cancelled) break;
+				if (started) stopMeasurement(targetFrame);
+				if (interrupted()) { summary.cancelled = true; break; }
+				if (cleanupFailed) {
+					problem += problem.empty() ? "stop failed" : ", stop failed";
+					sampleValid = false;
+				}
+				if (sampleValid) break;
+				attempts << "\n    Attempt " << measurementAttempt + 1 << ": " << problem;
+				if (summary.startRejected || summary.resultRejected || cleanupFailed) break;
 			}
 
-			if (summary.cancelled) break;
+			if (summary.cancelled) {
+				summary.failureReason = "cancelled";
+				break;
+			}
 			if (!sampleValid) {
-				summary.sawInvalidMeasurement = true;
-				summary.failureReason = "a radial sample failed after three attempts";
+				summary.sawInvalidMeasurement = !summary.startRejected && !summary.resultRejected;
+				std::ostringstream reason;
+				reason << "radial sample " << sampleIndex + 1 << "/" << summary.plannedSamples
+					<< " at LBA " << targetLBA << " (" << summary.validSamples << " valid)";
+				if (!summary.failureReason.empty()) reason << ": " << summary.failureReason;
+				summary.failureReason = reason.str() + attempts.str();
 				break;
 			}
 			progress.Update(static_cast<int>(sampleIndex + 1),
@@ -1302,9 +1414,17 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		}
 		summary.completed = !summary.cancelled && !summary.sawInvalidMeasurement &&
 			summary.validSamples == summary.plannedSamples;
-		progress.Finish(summary.completed);
 	}
 
+	const bool unavailable = summary.NativeUnavailable();
+	progress.Finish(summary.completed, -1, unavailable ? "CD Check unavailable - UNMEASURED" : nullptr);
+	if (unavailable) {
+		std::cout << "  " << summary.failureReason << "\n"
+			<< "  The drive rejected the Pioneer CD Check (0xE6) "
+			<< (summary.resultRejected ? "result read" : "start command") << " before any valid measurement.\n"
+			<< "  Disc quality and uncorrectable error counts are unknown.\n";
+		return false;
+	}
 	summary.reliable = summary.completed && summary.validSamples > 0 &&
 		!summary.sawInvalidMeasurement && !summary.cancelled;
 	if (!summary.reliable) {

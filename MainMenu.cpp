@@ -60,7 +60,7 @@ PioneerMenuReadPolicy GetPioneerMenuReadPolicy(int operation) {
 bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
     PioneerVendor pioneer(copier.GetDriveRef());
     if (!pioneer.IsPioneerDrive()) {
-        Console::Warning("Pioneer CD Check requires a Pioneer drive.\n");
+        Console::Warning("Pioneer CD Check requires a Pioneer drive. Try menu item 7 (Quality Scan) for supported hardware scans.\n");
         return false;
     }
 
@@ -70,7 +70,7 @@ bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
         char message[160];
         std::snprintf(message, sizeof(message),
             "Pioneer CD Check support flag (0xF4 byte 44) reads 0x%02X. "
-            "Trying the command because some firmware reports this flag incorrectly.\n",
+            "The drive does not advertise CD Check. OptiScan will try the native command.\n",
             capabilities.raw[44]);
         Console::Warning(message);
     }
@@ -91,8 +91,7 @@ bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
     Console::Info("PureRead is temporarily disabled so errors remain visible.\n");
 
     PioneerCdCheckSummary summary;
-    copier.RunPioneerCdCheckMeasurement(disc, mode, summary, "  CD Check");
-    if (!summary.completed || summary.validSamples == 0)
+    if (!copier.RunStandalonePioneerCdCheck(disc, mode, summary))
         return false;
 
     const PioneerCdCheckGrade grade = summary.sawInvalidMeasurement

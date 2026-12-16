@@ -97,6 +97,7 @@
     <ClInclude Include="PregapCrc.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="PregapBudget.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiDrive.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="ScsiFieldPointer.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SecureRipTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="targetver.h"><Filter>Header Files</Filter></ClInclude>

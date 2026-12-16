@@ -2,6 +2,7 @@
 // ScsiDrive.Core.cpp - Core SCSI drive communication
 // ============================================================================
 #include "ScsiDrive.h"
+#include "ScsiFieldPointer.h"
 #include "DriveCapabilityParsing.h"
 #include "WorkflowChecks.h"
 #include <chrono>
@@ -188,12 +189,21 @@ bool ScsiDrive::SendSCSI(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSi
 
 bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
 	BYTE* senseKey, BYTE* asc, BYTE* ascq, bool dataIn, DWORD timeoutSec, DWORD* transferredBytes) {
+	ScsiCommandSense details;
+	const bool accepted = SendSCSIWithDetails(cdb, cdbLength, buffer, bufferSize, details,
+		dataIn, timeoutSec, transferredBytes);
+	if (senseKey) *senseKey = details.key;
+	if (asc) *asc = details.asc;
+	if (ascq) *ascq = details.ascq;
+	return accepted;
+}
+
+bool ScsiDrive::SendSCSIWithDetails(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
+	ScsiCommandSense& details, bool dataIn, DWORD timeoutSec, DWORD* transferredBytes) {
+	details = {};
 	if (transferredBytes) *transferredBytes = 0;
 	if (m_handle == INVALID_HANDLE_VALUE || !cdb || cdbLength == 0 ||
         cdbLength > sizeof(SCSI_PASS_THROUGH_DIRECT::Cdb) || (!buffer && bufferSize != 0)) {
-        if (senseKey) *senseKey = 0xFF;
-        if (asc) *asc = 0;
-        if (ascq) *ascq = 0;
         return false;
 	}
 
@@ -235,38 +245,17 @@ bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE cdbLength, void* buffer, DWORD
 		// A transport failure has no valid SCSI sense data.  Preserve that
 		// distinction explicitly so callers cannot mistake the zeroed sense
 		// buffer for NO SENSE / RECOVERED ERROR and report the command as accepted.
-		if (senseKey) *senseKey = 0xFF;
-		if (asc) *asc = 0;
-		if (ascq) *ascq = 0;
 		return false;
 	}
-    BYTE key = 0, code = 0, qualifier = 0;
-    bool accepted = sptd->ScsiStatus == 0;
-    if (bytesReturned < sizeof(*sptd)) {
-        accepted = false;
-        key = 0xFF;
-    } else if (!accepted) {
-        key = 0xFF;
+    if (bytesReturned < sizeof(*sptd)) return false;
+    if (sptd->ScsiStatus == 0) {
+        details.key = 0;
+    } else if (sptd->ScsiStatus == 0x02) {
         const size_t available = (std::min<size_t>)(sptd->SenseInfoLength,
             (std::min<size_t>)(SENSE_SIZE, bytesReturned - sizeof(*sptd)));
-        if (sptd->ScsiStatus == 0x02 && available >= 8) {
-            const auto response = sense[0] & 0x7F;
-            if (response == 0x70 || response == 0x71) {
-                key = sense[2] & 0x0F;
-                const size_t valid = (std::min<size_t>)(available, 8u + sense[7]);
-                if (valid > 12) code = sense[12];
-                if (valid > 13) qualifier = sense[13];
-            } else if (response == 0x72 || response == 0x73) {
-                key = sense[1] & 0x0F;
-                code = sense[2];
-                qualifier = sense[3];
-            }
-            accepted = key <= 1;
-        }
+        details = ScsiCommandSense::Decode(sense, available);
     }
-    if (senseKey) *senseKey = key;
-    if (asc) *asc = code;
-    if (ascq) *ascq = qualifier;
+    const bool accepted = details.key <= 1;
     if (accepted && transferredBytes) *transferredBytes = sptd->DataTransferLength;
     return accepted;
 }

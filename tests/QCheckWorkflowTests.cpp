@@ -12,7 +12,16 @@
 #include <type_traits>
 
 namespace {
+enum class Radial { Off, Good, Warming, StartRejected, OpcodeRejected, LaterRejected, Ambiguous, ReadRejected, ShortRead,
+    DelayedTE, Overlap, Missed, LateFailure, StopFailure, Cancel, Early, LateByOne, NeverReady,
+    DeferredStart, DeferredRead, DeferredReady, ReadFieldRejected, LaterReadRejected };
 struct DriveState {
+    Radial radial=Radial::Off;
+    int cdStarts=0,cdStops=0,cdSeeks=0,cdReady=0;
+    bool cdPending=false;
+    int cdReads=0;
+    int pioneerProbes=0;
+    DWORD cdFrame=0,cdLBA=0;
     int pass=0, polls=0, readbacks=0, stops=0, closes=0, vendorCommandsAfterClose=0;
     int cancelPass=0, cancelReadback=0, failStopPass=0;
     DWORD sectors=150;
@@ -32,7 +41,17 @@ bool ScsiDrive::Open(wchar_t) {m_handle=reinterpret_cast<HANDLE>(1);return true;
 void ScsiDrive::Close() {if(IsOpen())++state.closes;m_handle=INVALID_HANDLE_VALUE;state.active=false;}
 bool ScsiDrive::PreventMediumRemoval(bool) {return true;}
 bool ScsiDrive::GetMediaStatus(DriveHealthCheck& info) {info.mediaPresent=info.mediaReady=true;return true;}
-bool ScsiDrive::WaitForDriveReady(int) {return true;}
+bool ScsiDrive::WaitForDriveReady(int) {
+    if (state.cdPending) Unexpected();
+    ++state.cdReady;
+    return state.radial!=Radial::NeverReady;
+}
+bool ScsiDrive::SeekToLBA(DWORD at) {
+    if (state.radial==Radial::Off || state.cdPending) Unexpected();
+    ++state.cdSeeks;
+    state.cdLBA=at;
+    return true;
+}
 bool ScsiDrive::GetModePage2A(std::vector<BYTE>& page) {
     if(state.active)Unexpected();page.assign(16,0);page[0]=0x2A;page[1]=14;page[12]=2;return true;
 }
@@ -79,7 +98,7 @@ bool OpticalDrive::DetectDriveCapabilities(DriveCapabilities& caps) {return m_dr
 bool OpticalDrive::DefeatDriveCache(DWORD,DWORD) {return true;}
 DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {return disc.leadOutLBA;}
 bool ScsiDrive::SupportsQCheck() {return false;}
-bool ScsiDrive::SupportsPioneerScan() {return state.pioneer;}
+bool ScsiDrive::SupportsPioneerScan() {++state.pioneerProbes;return state.pioneer;}
 bool ScsiDrive::SupportsLiteOnScan() {m_liteonScanMethod=LiteOnScanMethod::MeasuredIntervals;return !state.balance && !state.noC2 && !state.floorDrive;}
 void ScsiDrive::SetSpeed(int multiplier,int) {
     if (!IsOpen()) return;
@@ -129,10 +148,78 @@ PioneerPerformanceModeGuard::PioneerPerformanceModeGuard(ScsiDrive& drive,bool a
 PioneerPerformanceModeGuard::~PioneerPerformanceModeGuard()=default;
 PioneerCdInspectionGuard::PioneerCdInspectionGuard(ScsiDrive& drive,bool active):m_pioneer(drive) {if(active && !state.pioneer)Unexpected();}
 PioneerCdInspectionGuard::~PioneerCdInspectionGuard()=default;
-bool PioneerVendor::CdCheckStartWithSense(uint32_t,uint32_t,BYTE&,BYTE&,BYTE&) {
-    state.cdPolls=0;return !state.cdCheckUnsupported;
+static ScsiCommandSense FixedSense(BYTE response,BYTE key,BYTE asc,BYTE ascq=0) {
+    BYTE raw[18]={response,0,key,0,0,0,0,10,0,0,0,0,asc,ascq};
+    return ScsiCommandSense::Decode(raw,sizeof raw);
+}
+bool PioneerVendor::CdCheckStartWithSense(uint32_t address,uint32_t unit,ScsiCommandSense& sense) {
+    sense={};
+    if (state.radial!=Radial::Off) {
+        if (state.cdPending || unit!=38) Unexpected();
+        ++state.cdStarts;
+        state.cdFrame=address-0x6000;
+        state.cdPolls=0;
+        if ((state.radial==Radial::Warming || state.radial==Radial::NeverReady) && state.cdStarts==1) {
+            sense=FixedSense(0x70,2,4,1);return false;
+        }
+        if (state.radial==Radial::StartRejected || (state.radial==Radial::LaterRejected && state.cdStarts>1))
+            {sense=FixedSense(0x70,5,0x24);return false;}
+        if (state.radial==Radial::OpcodeRejected) {sense=FixedSense(0x70,5,0x20);return false;}
+        // A deferred error or missing response leaves the start ambiguous.
+        state.cdPending=true;
+        if (state.radial==Radial::DeferredStart) {sense=FixedSense(0x71,5,0x24);return false;}
+        if (state.radial==Radial::DeferredReady && state.cdStarts==1) {
+            sense=FixedSense(0x71,2,4,1);return false;
+        }
+        if (state.radial==Radial::Ambiguous) return false;
+        return true;
+    }
+    state.cdPolls=0;
+    if (state.cdCheckUnsupported) {sense=FixedSense(0x70,5,0x24);return false;}
+    return true;
 }
 bool PioneerVendor::CdCheckRead(PioneerCdCheckResult& reading) {
+    if (state.radial!=Radial::Off) {
+        if (!state.cdPending) Unexpected();
+        reading={};
+        ++state.cdPolls;
+        ++state.cdReads;
+        if (state.radial==Radial::ReadRejected || (state.radial==Radial::LaterReadRejected && state.cdReads>1)) {
+            reading.sense=FixedSense(0x70,5,0x20);return false;
+        }
+        if (state.radial==Radial::ReadFieldRejected || (state.radial==Radial::DeferredRead && state.cdReads==1)) {
+            BYTE raw[]={0x72,5,0x24,0,0,0,0,8,2,6,0,0,0xc0,0,3,0};
+            if (state.radial==Radial::DeferredRead) raw[0]=0x73;
+            reading.sense=ScsiCommandSense::Decode(raw,sizeof raw);
+            return false;
+        }
+        reading.commandAccepted=true;
+        if (state.radial==Radial::ShortRead) {reading.transferred=32;return false;}
+        reading.transferred=64;
+        reading.valid=reading.dataValid=reading.teDataValid=true;
+        reading.endAddress=state.cdFrame+37;
+        if (state.radial==Radial::Early) {
+            if (state.cdPolls==1) reading.endAddress=state.cdFrame;
+            else if (state.cdPolls==2) --reading.endAddress;
+            else reading.c2Uncorrectable=7;
+        }
+        if (state.radial==Radial::LateByOne) ++reading.endAddress;
+        if (state.radial==Radial::LaterReadRejected) reading.c2Uncorrectable=9;
+        if (state.radial==Radial::Overlap && state.cdStarts==2) {
+            if (state.cdPolls==1) --reading.endAddress; // stale first window
+            else reading.c2Uncorrectable=3;
+        }
+        if (state.radial==Radial::DelayedTE) {
+            reading.teDataValid=state.cdPolls>1;
+            if (reading.teDataValid) reading.c2Uncorrectable=7;
+        }
+        if (state.radial==Radial::Missed ||
+            (state.radial==Radial::LateFailure && state.cdStarts>1)) reading.endAddress+=38;
+        if ((state.radial==Radial::LateFailure || state.radial==Radial::LaterRejected) &&
+            state.cdStarts==1) reading.c2Uncorrectable=9;
+        if (state.radial==Radial::Cancel) g_interrupt.SetInterrupted(true);
+        return true;
+    }
     if (state.cdPolls>0 && !state.cdCheckComplete) return false;
     reading.valid=reading.dataValid=reading.teDataValid=true;
     reading.endAddress=(std::min)(150+38*++state.cdPolls-1,150+static_cast<int>(state.sectors)-1);
@@ -140,8 +227,16 @@ bool PioneerVendor::CdCheckRead(PioneerCdCheckResult& reading) {
     if (state.cancelCdCheck) g_interrupt.SetInterrupted(true);
     return true;
 }
-bool PioneerVendor::CdCheckStop() {return true;}
-bool PioneerVendor::GetCdPhysicalTrackParameters(uint32_t,double&,double&) {Unexpected();}
+bool PioneerVendor::CdCheckStop(uint32_t address,uint32_t unit) {
+    if (state.radial!=Radial::Off && (!state.cdPending || address!=state.cdFrame+0x6000 || unit!=38)) Unexpected();
+    state.cdPending=false;
+    ++state.cdStops;
+    return state.radial!=Radial::StopFailure;
+}
+bool PioneerVendor::GetCdPhysicalTrackParameters(uint32_t,double& velocity,double& pitch) {
+    if (state.radial==Radial::Off) Unexpected();
+    velocity=1.2;pitch=1.6;return true;
+}
 PioneerCdCheckGrade GradePioneerCdCheckSample(const PioneerCdCheckResult& sample) {
     return sample.c2Uncorrectable>0 ? PioneerCdCheckGrade::D : PioneerCdCheckGrade::A;
 }
@@ -177,6 +272,147 @@ int main() {
         return contents.str();
     };
     QCheckResult result;std::string output;
+    // BDR-S13U 1.05, E6 CD Check start. The fixed-format SKSV bit is clear.
+    BYTE fixed[22]={0x70,0,5,0,0,0,0,14,0,0,0,0,0x24};
+    check(ScsiCommandSense::Decode(fixed,sizeof fixed).Rejected() &&
+        !ScsiCommandSense::Decode(fixed,13).Rejected(),
+        "A truncated fixed sense reply cannot supply a missing zero ASCQ");
+    check(FixedSense(0xf0,5,0x24).Rejected() && !FixedSense(0xf1,5,0x24).Rejected() &&
+        FixedSense(0xf1,5,0x24).Deferred() && !FixedSense(0x70,5,0x24,1).Rejected(),
+        "Only a current exact opcode or command-field rejection proves native unavailability");
+    check(ScsiFieldPointer::Decode(fixed,sizeof fixed).byte==-1,
+        "BDR-S13U 05/24/00 without a valid field pointer never implicates byte zero");
+    fixed[15]=0xcd;fixed[17]=3;
+    check(ScsiFieldPointer::Decode(fixed,sizeof fixed).DescribeCdCheck()=="CDB byte 3, bit 5 (buffer offset)" &&
+        ScsiFieldPointer::Decode(fixed,17).byte==-1,
+        "Pioneer fixed-format command byte and bit decoding requires a complete field pointer");
+    fixed[7]=7;
+    check(ScsiFieldPointer::Decode(fixed,sizeof fixed).byte==-1,
+        "A truncated declared sense length cannot expose stale field information");
+    BYTE desc[]={0x72,5,0x26,0,0,0,0,12,0,2,0,0,2,6,0,0,0x80,0,11,0};
+    check(ScsiFieldPointer::Decode(desc,sizeof desc).DescribeCdCheck()=="parameter byte 11 (unit size)" &&
+        ScsiFieldPointer::Decode(desc,sizeof desc-1).byte==-1,
+        "Descriptor sense distinguishes outgoing parameters from command fields");
+    PioneerCdCheckSummary quick;
+    auto runQuick=[&](Radial scenario,DWORD length=38,PioneerCdCheckScanMode scan=PioneerCdCheckScanMode::Quick) {
+        state={};state.pioneer=true;state.radial=scenario;g_interrupt.SetInterrupted(false);
+        DiscInfo audio=disc;
+        audio.tracks[0].startLBA=45;
+        audio.tracks[0].endLBA=45+length-1;
+        audio.leadOutLBA=45+length;
+        OpticalDrive drive;drive.Open(L'D');
+        std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
+        bool success=false;
+        try {success=drive.RunStandalonePioneerCdCheck(audio,scan,quick);}
+        catch (...) {std::cout.rdbuf(original);throw;}
+        std::cout.rdbuf(original);output=log.str();return success;
+    };
+    auto directsToMenu7=[&] {return output.find("menu item 7 (Quality Scan)")!=std::string::npos;};
+    auto nativeOnly=[] {return !state.pioneerProbes && !state.pass;};
+    check(runQuick(Radial::Good) && quick.reliable && quick.validSamples==1 &&
+        state.cdLBA==45 && state.cdFrame==195 && state.cdStarts==1 && state.cdStops==1,
+        "Pioneer Quick positions by LBA and requests the corresponding vendor frame");
+    check(nativeOnly() && !directsToMenu7(),"30: successful Quick CD Check stays native without redirection");
+    check(runQuick(Radial::Good,38,PioneerCdCheckScanMode::Full) && quick.reliable &&
+        nativeOnly() && !directsToMenu7(),"30: successful Full CD Check stays native without redirection");
+    check(runQuick(Radial::Warming) && state.cdStarts==2 && state.cdReady==1 &&
+        state.cdSeeks==2 && state.cdStops==1 && quick.validSamples==1,
+        "Pioneer Quick waits and repositions without stopping an unstarted window");
+    check(runQuick(Radial::Warming,38,PioneerCdCheckScanMode::Full) &&
+        state.cdStarts==2 && state.cdReady==1 && state.cdStops==1 && quick.reliable,
+        "Pioneer Full waits for the drive before retrying a not-ready start");
+    for (auto scan:{PioneerCdCheckScanMode::Quick,PioneerCdCheckScanMode::Full}) {
+        check(!runQuick(Radial::NeverReady,38,scan) && state.cdStarts==1 && state.cdReady==1 &&
+            !state.cdStops && !state.cdReads && !directsToMenu7() && nativeOnly(),
+            "A failed readiness wait prevents further measurement commands");
+        check(!runQuick(Radial::DeferredStart,38,scan) && state.cdStarts==3 && state.cdStops==3 &&
+            !quick.startRejected && !directsToMenu7() && !quick.reliable &&
+            output.find("deferred error from a prior command")!=std::string::npos,
+            "Deferred fixed sense cannot skip cleanup or classify a current start as unsupported");
+        check(runQuick(Radial::DeferredReady,38,scan) && state.cdStarts==2 && state.cdStops==2 &&
+            !state.cdReady && nativeOnly(),
+            "Deferred NOT READY still cleans up an ambiguous start before retry");
+        check(runQuick(Radial::DeferredRead,38,scan) && state.cdReads==2 && state.cdStops==1 &&
+            !quick.resultRejected && !directsToMenu7() && quick.validSamples==1,
+            "Deferred descriptor sense does not suppress a valid result retry");
+    }
+    check(runQuick(Radial::Early) && state.cdReads==3 && quick.lastFrame==232 &&
+        quick.worstC2Bytes==7 && quick.validSamples==1,
+        "Quick ignores start and penultimate frames until the inclusive 38-sector endpoint");
+    check(!runQuick(Radial::LateByOne) && !quick.validSamples && state.cdStops==3 &&
+        output.find("expected end frame 232, got 233")!=std::string::npos && !directsToMenu7(),
+        "Quick rejects a window displaced by a single late frame");
+    check(runQuick(Radial::DelayedTE) && state.cdPolls==2 && quick.worstC2Bytes==7,
+        "Pioneer Quick waits for tracking data even when early counters look clean");
+    check(runQuick(Radial::Overlap,39) && quick.validSamples==2 && state.cdPolls==2 &&
+        quick.worstC2Bytes==3,"Pioneer Quick ignores stale counters from an overlapping final window");
+    check(!runQuick(Radial::StartRejected) && state.cdStarts==1 && !state.cdStops &&
+        !quick.protocolStarted && !quick.sawInvalidMeasurement && !quick.validSamples &&
+        output.find("sample 1/1 at LBA 45")!=std::string::npos &&
+        output.find("start rejected (sense 05/24/00)")!=std::string::npos &&
+        output.find("drive supplied no field pointer")!=std::string::npos &&
+        output.find("CD Check unavailable - UNMEASURED")!=std::string::npos &&
+        output.find("stop failed")==std::string::npos,
+        "Pioneer Quick 05/24/00 leaves quality unknown without a spurious stop or retry");
+    check(quick.NativeUnavailable() && nativeOnly() && directsToMenu7() &&
+        output.find("C1/BLER and E22")!=std::string::npos,
+        "30: unsupported Quick directs users to menu 7 without probing or running E1");
+    check(!runQuick(Radial::StartRejected,38,PioneerCdCheckScanMode::Full) &&
+        state.cdStarts==1 && !state.cdStops && !quick.validSamples && !quick.reliable &&
+        output.find("05/24/00")!=std::string::npos && output.find("UNMEASURED")!=std::string::npos,
+        "Pioneer Full handles BDR-S13U command-field rejection like Quick");
+    check(quick.NativeUnavailable() && nativeOnly() && directsToMenu7() &&
+        output.find("uncorrectable-byte count")!=std::string::npos,
+        "30: unsupported Full explains menu 7 limitations without probing or running E1");
+    check(!runQuick(Radial::OpcodeRejected) && state.cdStarts==1 && !state.cdStops &&
+        nativeOnly() && directsToMenu7() &&
+        output.find("unsupported command opcode")!=std::string::npos,
+        "Pioneer unsupported start opcode cannot generate a failed cleanup");
+    check(!runQuick(Radial::Ambiguous) && state.cdStarts==3 && state.cdStops==3 &&
+        nativeOnly() && !directsToMenu7() &&
+        output.find("transport failure")!=std::string::npos && output.find("CD Check unavailable")==std::string::npos,
+        "Ambiguous Pioneer transport failures still require paired cleanup before retry");
+    check(!runQuick(Radial::LaterRejected,100) && state.cdStarts==2 && state.cdStops==1 &&
+        nativeOnly() && !directsToMenu7() &&
+        quick.validSamples==1 && quick.worstC2Bytes==9 && !quick.reliable &&
+        output.find("Retained 9")!=std::string::npos && output.find("before any valid measurement")==std::string::npos,
+        "Rejection on a later sample preserves earlier positive Pioneer evidence");
+    check(!runQuick(Radial::StopFailure,38,PioneerCdCheckScanMode::Full) &&
+        state.cdStops==1 && !quick.reliable && quick.validSamples==1 &&
+        output.find("stop failed")!=std::string::npos,
+        "Pioneer Full cannot certify a clean result after a failed stop");
+    for (auto scan:{PioneerCdCheckScanMode::Quick,PioneerCdCheckScanMode::Full}) {
+        check(!runQuick(Radial::ReadRejected,38,scan) && quick.protocolStarted && quick.resultRejected &&
+            !quick.startRejected && quick.NativeUnavailable() && !quick.validSamples && !quick.reliable &&
+            state.cdStarts==1 && state.cdReads==1 && state.cdStops==1 && nativeOnly() && directsToMenu7() &&
+            output.find("result read rejected (sense 05/20/00)")!=std::string::npos,
+            "Unsupported result opcode stops the active window once and directs menu 30 to menu 7");
+        check(!runQuick(Radial::ReadFieldRejected,38,scan) && state.cdReads==1 && state.cdStops==1 &&
+            nativeOnly() && directsToMenu7() && output.find("05/24/00")!=std::string::npos &&
+            output.find("CDB byte 3 (buffer offset)")!=std::string::npos,
+            "Current result rejection preserves descriptor field details after stop");
+        check(!runQuick(Radial::LaterReadRejected,100,scan) && quick.validSamples==1 &&
+            quick.worstC2Bytes==9 && quick.resultRejected && !quick.NativeUnavailable() &&
+            state.cdReads==2 && state.cdStops==state.cdStarts && nativeOnly() && !directsToMenu7() &&
+            output.find("Retained 9")!=std::string::npos,
+            "A later rejected result preserves earlier errors and reports partial coverage");
+    }
+    check(!runQuick(Radial::ShortRead) && !quick.reliable &&
+        output.find("short result (32/64 bytes)")!=std::string::npos,
+        "Pioneer Quick cannot grade truncated results as clean");
+    check(!runQuick(Radial::Missed) && !quick.validSamples &&
+        output.find("expected end frame 232, got 270")!=std::string::npos,
+        "Pioneer Quick rejects counters from past the target window");
+    check(!runQuick(Radial::LateFailure,100) && quick.validSamples==1 && quick.worstC2Bytes==9 &&
+        output.find("sample 2/2 at LBA 107")!=std::string::npos,
+        "Pioneer Quick retains partial uncorrectable evidence on a later missed sample");
+    check(!runQuick(Radial::StopFailure) && state.cdStarts==1 && !quick.reliable &&
+        output.find("stop failed")!=std::string::npos,
+        "Pioneer Quick never starts another window after failed cleanup");
+    check(!runQuick(Radial::Cancel) && quick.cancelled && !quick.reliable &&
+        nativeOnly() && !directsToMenu7() &&
+        state.cdStops==1 && state.cdStarts==1 && quick.failureReason=="cancelled",
+        "Pioneer Quick cancellation stops the active measurement without another start");
     state={};g_interrupt.SetInterrupted(false);
     check(run(result,output) && result.totalC1==8 && output.find("CD QUALITY SCAN REPORT")!=std::string::npos,
         "The production Q-Check workflow still completes and reports a normal pass");
@@ -276,6 +512,10 @@ int main() {
     check(run(result,output) && !result.pioneerCdCheckRun && !result.pioneerCdCheckPartial &&
         result.pioneerCdCheckC2Bytes==0 && !HasPioneerCdCheckLoss(result),
         "7: unsupported CD Check does not reuse positive evidence from an earlier run");
+    check(state.pioneerProbes==1 && state.pass==1 && result.totalC1==8 && !result.cuMeasured &&
+        output.find("05/24/00")!=std::string::npos && !directsToMenu7() &&
+        savedLog(result).find("NO - Pioneer vendor scan reports C1/E22 only")!=std::string::npos,
+        "7: E1 still runs once and reports its measurements without pointing back to menu 7");
 
     auto runRot=[&](DiscRotAnalysis& rot) {
         OpticalDrive drive;drive.Open(L'D');

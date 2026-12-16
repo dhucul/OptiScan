@@ -100,6 +100,8 @@ public:
 	// have run at the drive's 48x floor.
 	bool RunBlerScan(const DiscInfo& disc, BlerResult& result, int scanSpeed);
 	bool RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int scanSpeed);
+	bool RunStandalonePioneerCdCheck(const DiscInfo& disc,
+		PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary);
 	// Shared Pioneer CD Check engine used by the standalone utility and all
 	// Pioneer quality workflows. Full scans every measurement window; Quick
 	// mirrors the Pioneer utility's 0.05 mm radial sampling mode.

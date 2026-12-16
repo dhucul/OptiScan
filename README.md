@@ -331,6 +331,8 @@ This scan uses **vendor-specific hardware commands** to put the drive into a ded
 
 On a Pioneer backend, Q-Check also invokes the separate CD Check protocol over the full audio range when firmware supports it. BLER, C2, and Disc Rot use that same shared path through their Pioneer fallback. The engine disables PureRead temporarily, enters the utility's prepare/inspect state, retries transient commands three times, always stops measurement and restores inspection mode, and accepts a clean zero only after the requested range completed with valid data. Unsupported, partial, cancelled, stalled, and invalid scans remain explicitly **unmeasured**.
 
+**Menu 30** runs native Pioneer CD Check only. Quick mode accepts a sample only at the last frame of its 38-sector window. If the drive rejects the start or result command before any valid measurement, OptiScan shows the SCSI sense code and any field pointer the drive supplies, then directs you to **menu 7 (Quality Scan)**. A later rejection leaves earlier measurements visible with incomplete coverage. On supported Pioneer drives, menu 7 uses E1 to measure C1/BLER and E22. Those counters cannot provide the native A–D grade, tracking error or uncorrectable-byte count.
+
 Three command sets are supported:
 
 | Drive type | Command set | Detection |

@@ -373,9 +373,9 @@ void PrintHelpMenu() {
 		"   tracking-error measurements. PureRead is temporarily disabled so it\n"
 		"   cannot hide raw errors, and the previous setting is restored afterward.\n"
 		"\n"
-		"   Firmware support varies. Capability byte 44 is advisory because some\n"
-		"   drives report it incorrectly; OptiScan probes the command and leaves\n"
-		"   unsupported or incomplete measurements explicitly unmeasured.",
+		"   If the drive rejects CD Check commands, use menu item 7 (Quality\n"
+		"   Scan) for Pioneer C1/BLER and E22 measurements. Tracking error,\n"
+		"   uncorrectable bytes and the Pioneer A-D grade remain unavailable.",
 		"Authoritative quality assessment of an audio CD on Pioneer drives." });
 
 	PrintEntry({ "31. Jitter / Beta Scan (LiteOn)",

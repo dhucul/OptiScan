@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 
+struct ScsiCommandSense;
 class ScsiDrive {
 private:
 	HANDLE m_handle = INVALID_HANDLE_VALUE;
@@ -357,6 +358,8 @@ public:
 	bool SendSCSIWithSense(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
 		BYTE* senseKey, BYTE* asc, BYTE* ascq, bool dataIn = true,
 		DWORD timeoutSec = 60, DWORD* transferredBytes = nullptr);
+	bool SendSCSIWithDetails(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
+		ScsiCommandSense& details, bool dataIn, DWORD timeoutSec, DWORD* transferredBytes);
 	bool SeekToLBA(DWORD lba);
 	// True when the last SeekToLBA() failed because the tray holds no disc.
 	// Lets callers say "no disc" instead of the useless "could not seek".
