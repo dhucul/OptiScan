@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../ScsiDrive.h"
+#include "../ScsiFieldPointer.h"
 #include "../ScanQualityRating.h"
 #include "../ScanResults.h"
 #include "../QualityScanSession.h"
@@ -14,6 +15,11 @@ struct FakeDrive {
     bool blankResponse=false, zeroCounters=false, stuckPosition=false;
     bool distinctCounterBytes=false;
     DWORD oldResponseBytes=256, newResponseBytes=16;
+    std::deque<DWORD> pioneerReplies;
+    std::deque<DWORD> pioneerWrites;
+    ScsiCommandSense failure;
+    bool pioneerOverflow=false;
+    std::vector<unsigned> pioneerStarts;
     unsigned position=0, oldStops=0, newCommands=0;
     std::deque<unsigned> positions;
     std::vector<std::pair<unsigned,unsigned>> reads;
@@ -26,9 +32,21 @@ void ScsiDrive::Close() {
     m_liteonScanProbed=-1;
 }
 bool ScsiDrive::SeekToLBA(DWORD lba) { fake[this].position=lba; return true; }
+bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
+    vendor="PIONEER";model="BDR-S13U";return true;
+}
 bool ScsiDrive::ReadCdAudio(DWORD lba,DWORD count,BYTE,BYTE*,DWORD) {
     fake[this].reads.push_back({lba,count});
     return !fake[this].failRead;
+}
+bool ScsiDrive::SendSCSIWithDetails(void* raw,BYTE length,void* data,DWORD size,
+    ScsiCommandSense& sense,bool input,DWORD timeout,DWORD* transferred) {
+    sense={};
+    if (!SendSCSIWithSense(raw,length,data,size,nullptr,nullptr,nullptr,input,timeout,transferred)) {
+        sense=fake[this].failure;
+        return false;
+    }
+    return true;
 }
 bool ScsiDrive::SendSCSIWithSense(void* raw,BYTE,void* data,DWORD size,
     BYTE* sk,BYTE* asc,BYTE* ascq,bool,DWORD,DWORD* transferredBytes) {
@@ -37,6 +55,23 @@ bool ScsiDrive::SendSCSIWithSense(void* raw,BYTE,void* data,DWORD size,
     auto& state=fake[this];
     const auto* cdb=static_cast<BYTE*>(raw);
     auto* out=static_cast<BYTE*>(data);
+    if(cdb[0]==0x3B && cdb[2]==0xE1 && size==32) {
+        state.pioneerStarts.push_back(((unsigned(out[4])<<16)|(unsigned(out[5])<<8)|out[6])-0x6000);
+        if(!transferredBytes)throw std::runtime_error("Unchecked Pioneer request");
+        *transferredBytes=state.pioneerWrites.empty()?size:state.pioneerWrites.front();
+        if(!state.pioneerWrites.empty())state.pioneerWrites.pop_front();
+        return true;
+    }
+    if(cdb[0]==0x3C && cdb[2]==0xE1 && size==32) {
+        if(state.pioneerReplies.empty()) throw std::runtime_error("Unexpected Pioneer read");
+        const DWORD bytes=state.pioneerReplies.front();
+        state.pioneerReplies.pop_front();
+        if(bytes==MAXDWORD)return false;
+        if(transferredBytes)*transferredBytes=bytes;
+        if(bytes>=7)out[6]=2;
+        if(bytes>=15){out[13]=state.pioneerOverflow?2:0;out[14]=7;}
+        return true;
+    }
     if(out) std::fill_n(out,size,BYTE(0));
     if(cdb[0]==0xDF) {
         if(cdb[1]==0xA3 && cdb[2]==1) {
@@ -293,15 +328,15 @@ int main() {
     }
     coverageProof.recheckStartupCacheCleared=true;
     check(HasCompleteQCheckCoverage(coverageProof.c2RecheckSamples,0,300) &&
-        ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::Intermittent,
-        "A fully read zero-error range supplies the coverage required for a clean recheck");
+        ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::RecheckCountersUnverified,
+        "Full coverage and fresh reads cannot validate an entirely silent decoder");
     measured.LiteOnScanStop();
     coverageProof.c2RecheckSamples[1].measuredSectors=0;
     check(ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::RecheckIncomplete,
         "One unverified interval is enough to withhold a clean recheck");
     coverageProof.c2RecheckTotal=2;
-    check(ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::Reproducible,
-        "Positive C2 evidence survives incomplete coverage");
+    check(ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::LocationUnknown,
+        "Positive C2 evidence survives incomplete coverage without inventing an overlap");
     coverageProof.c2RecheckTotalCU=1;
     check(ClassifyQCheckC2Stability(coverageProof)==QCheckC2Stability::Unrecoverable,
         "Positive CU evidence survives incomplete coverage");
@@ -330,6 +365,73 @@ int main() {
     check(!failedCleanup.SupportsLiteOnScan() && fake[&failedCleanup].newCommands==0 &&
         !failedCleanup.LiteOnScanStart(0,74),
         "Failed probe cleanup closes the session and prevents unsafe protocol fallback");
-    std::cout<<(failed?"LiteOn tests failed.\n":"All LiteOn transport tests passed.\n");
+    ScsiDrive pioneer;
+    ScsiDrive lateProbe;
+    auto& later=fake[&lateProbe];
+    later.pioneerReplies={14,14,32};
+    check(lateProbe.SupportsPioneerScan({{50,124},{900,1124}}) &&
+        later.pioneerStarts==std::vector<unsigned>{50,50,975},
+        "Pioneer confirms support in another audio region when the first window is damaged");
+    ScsiDrive temporary;
+    auto& fault=fake[&temporary];
+    fault.pioneerReplies={14,MAXDWORD,32};
+    check(!temporary.SupportsPioneerScan() && temporary.SupportsPioneerScan() &&
+        fault.pioneerStarts.size()==3,
+        "A transport failure during a malformed probe retry does not disable future E1 scans");
+    ScsiDrive deferred;
+    auto& oldError=fake[&deferred];
+    oldError.failure.response=0x71;oldError.failure.key=5;oldError.failure.asc=0x20;oldError.failure.hasCodes=true;
+    oldError.pioneerReplies={MAXDWORD,32};
+    check(!deferred.SupportsPioneerScan() && deferred.SupportsPioneerScan(),
+        "Deferred sense cannot permanently reject the current E1 probe");
+    ScsiDrive rejected;
+    auto& unsupported=fake[&rejected];
+    unsupported.failure=oldError.failure;unsupported.failure.response=0x72;
+    unsupported.pioneerReplies={MAXDWORD,32};
+    check(!rejected.SupportsPioneerScan({{0,999}}) && !rejected.SupportsPioneerScan() &&
+        unsupported.pioneerStarts.size()==1,
+        "A definitive current unsupported opcode stops further Pioneer probes");
+    ScsiDrive request;
+    auto& writes=fake[&request];
+    writes.pioneerWrites={14,32,31,0};writes.pioneerReplies={32};
+    check(request.PioneerScanStart(150,299) &&
+        request.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) &&
+        valid && !done && lba==150 && sectors==75 && c1==7 &&
+        writes.pioneerStarts==std::vector<unsigned>{150,150} && writes.pioneerReplies.empty(),
+        "Short E1 requests retry at the same address without reading stale counters");
+    check(request.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) && !valid &&
+        done && sectors==0 && lba==225 && writes.pioneerStarts.size()==4 && !c1 && !c2,
+        "Two short Pioneer requests create a gap without consuming a response");
+    request.PioneerScanStop();
+    ScsiDrive boundedProbe;
+    check(boundedProbe.SupportsLiteOnScan(200,239) && !fake[&boundedProbe].reads.empty() &&
+        std::all_of(fake[&boundedProbe].reads.begin(),fake[&boundedProbe].reads.end(),
+            [](auto read){return read.first>=200 && read.first+read.second<=240;}),
+        "The MediaTek capability probe stays inside the first audio extent");
+    auto& e1=fake[&pioneer];
+    e1.pioneerReplies={0,14,14,32};
+    check(!pioneer.SupportsPioneerScan() && pioneer.SupportsPioneerScan(),
+        "A truncated Pioneer probe cannot establish support or permanently disable the drive");
+    e1.pioneerStarts.clear();
+    e1.pioneerReplies={14,32,0,14,32};
+    check(pioneer.PioneerScanStart(0,158) &&
+        pioneer.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) &&
+        valid && !done && lba==0 && sectors==75 && c1==7 && c2==2 && cu==0 &&
+        e1.pioneerStarts==std::vector<unsigned>{0,0},
+        "Pioneer retries the same E1 interval after a truncated C1 field");
+    check(pioneer.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) &&
+        !valid && !done && lba==75 && sectors==0 && c1==0 && c2==0,
+        "Two truncated E1 replies leave a gap without admitting partial E22 or a clean sample");
+    check(pioneer.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) &&
+        valid && done && lba==150 && sectors==9 && e1.pioneerReplies.empty() &&
+        e1.pioneerStarts==std::vector<unsigned>{0,0,75,75,150},
+        "Pioneer keeps the final short interval at its actual LBA after a missing sample");
+    pioneer.PioneerScanStop();
+    e1.pioneerReplies={32,32};e1.pioneerOverflow=true;
+    check(pioneer.PioneerScanStart(90,100) && pioneer.PioneerScanPoll(c1,c2,cu,lba,done,&valid,&sectors) &&
+        !valid && done && sectors==0 && e1.pioneerReplies.empty(),
+        "Pioneer rejects repeated out-of-range counters even on the last interval");
+    pioneer.PioneerScanStop();
+    std::cout<<(failed?"Transport tests failed.\n":"All LiteOn and Pioneer transport tests passed.\n");
     return failed?1:0;
 }

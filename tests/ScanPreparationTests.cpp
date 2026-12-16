@@ -26,7 +26,7 @@ int RunScanPreparationTests() {
         "Alignment arithmetic stays bounded near the maximum sector address");
 
     struct RunState {int starts=0,stops=0,polls=0;bool active=false;std::uint64_t clock=0;};
-    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false) {
+    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false,int shortAt=-1) {
         return Diagnostics::MeasureHardwareSweep(1500,2624,
             [&]{if(state.active)throw std::runtime_error("Eviction during scan");return true;},
             [&](DWORD first,DWORD last){++state.starts;state.active=true;return first==750 && last==2624;},
@@ -34,6 +34,7 @@ int RunScanPreparationTests() {
                 const int i=state.polls++;
                 if(i==failAt)return false;
                 sample.lba=750+i*75;sample.sectors=i==unknownAt?0:75;sample.done=i==24;
+                if(i==shortAt)sample.sectors=74;
                 sample.c1=zeroAll?0:(i<10?(i==1?40:1):(zeroTarget?0:2));
                 sample.secondStage=zeroAll?0:(i==1?18:(i==24&&!zeroTarget?1:0));
                 sample.cu=zeroAll?0:(i==1?3:0);
@@ -70,12 +71,20 @@ int RunScanPreparationTests() {
         partial.startup.cu==3 && partial.intervals.empty() && state.stops==1,
         "Failure during startup retains positive errors and cannot produce a clean target measurement");
     state={};auto unknown=run(state,1);
-    check(unknown.complete && !unknown.Qualified() && !unknown.startup.Complete() &&
+    check(unknown.acquisitionFinished && !unknown.complete && !unknown.Qualified() && !unknown.startup.Complete() &&
         unknown.startup.secondStage==18 && unknown.c1.total==30,
         "Unknown startup duration prevents qualification while retaining target and startup counts");
     state={};auto targetZero=run(state,-1,-1,true);
     check(targetZero.Qualified() && targetZero.c1.total==0 && targetZero.startup.HasActivity(),
         "Verified activity earlier in the same fresh pass supports an observed zero target without deleting startup warnings");
+    for(int index:{0,10,17,24}) {
+        state={};auto shortPass=run(state,-1,-1,false,false,index);
+        const auto missed=750+index*75+74;
+        check(shortPass.acquisitionFinished && shortPass.observations.size()==25 && !shortPass.complete && !shortPass.Qualified() &&
+            shortPass.coverage.covered==1874 && shortPass.coverage.gaps==1 && shortPass.coverage.gapStart==missed &&
+            shortPass.coverage.gapEnd==missed && shortPass.secondStageTotal==1 && shortPass.startup.cu==3,
+            "Balance rejects a one-sector gap even with every expected poll and retains startup and target evidence");
+    }
     state={};auto allZero=run(state,-1,-1,true,true);
     check(allZero.complete && !allZero.Qualified(),
         "A wholly zero startup and target still leave decoder activity unverified");
@@ -92,6 +101,17 @@ int RunScanPreparationTests() {
     DiscRotAnalysis rot;DiscRot::RecordQualityEvidence(full,true,rot);
     check(rot.qualityStartup.c1==9 && rot.qualityC2Count==1 && rot.c1.total==9 && rot.c1.RateAvailable(),
         "Disc Rot preserves the same full-pass and startup evidence as Q-Check");
+    auto offsetScan=full;offsetScan.graphStartLba=100;
+    offsetScan.samples.front().lba=100;offsetScan.samples.back().lba=175;
+    DiscRot::RecordQualityEvidence(offsetScan,true,rot);
+    check(rot.qualityScanComplete && rot.c1.RateAvailable(),
+        "Disc Rot confirms contiguous coverage from a nonzero audio origin");
+    offsetScan.samples.front().measuredSectors=74;
+    DiscRot::RecordQualityEvidence(offsetScan,true,rot);
+    check(!rot.qualityScanComplete && !rot.c1.RateAvailable() && rot.qualityC2Count==1 &&
+        rot.qualityCoverage.gapStart==174 && rot.qualityCoverage.gapEnd==174 &&
+        !HasCompleteQCheckCoverage(offsetScan.samples,100,150),
+        "Q-Check and Disc Rot both reject a one-sector internal gap and retain the observed C2");
     full.totalSectors=750;
     DiscRot::RecordQualityEvidence(full,false,rot);
     check(rot.c1.total==9 && rot.c1.rawPeakCount==5 && rot.c1.measuredSectors==150 &&
@@ -110,6 +130,7 @@ int RunScanPreparationTests() {
     DiscRot::RecordQualityEvidence(unknownFull,false,rot);
     check(rot.c1.total==9 && !rot.c1.timingKnown && !rot.c1.RateAvailable() && rot.qualityC2Count==1,
         "Unknown duration in a partial Disc Rot phase preserves C1 and C2 without inventing coverage");
+    full.totalSectors=150; // Restore the complete two-window fixture after the 750-sector partial pass.
     auto zeroFull=full;zeroFull.totalC1=zeroFull.totalC2=0;
     zeroFull.samples={{0,0,0,0,0,75},{75,0,0,0,0,75}};
     DiscRot::RecordQualityEvidence(zeroFull,true,rot);

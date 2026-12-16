@@ -36,6 +36,39 @@ bool IsPioneerScanMethod(const std::string& method) {
 	return method.find("Pioneer") != std::string::npos;
 }
 
+bool PrimaryCoverageComplete(const QCheckResult& result) {
+	return AudioScanCoverage(result).Complete();
+}
+
+const char* E22Assessment(const QCheckResult& result) {
+	if (!PrimaryCoverageComplete(result)) return "incomplete measurement coverage";
+	if (result.c1Unverified) return "counter reporting unverified";
+	return PioneerE22RatingDescription(result.pioneerE22Rating);
+}
+
+// Unknown-duration polls retain their counters but cannot fill a hole.
+// Report the first unverified range even when a tiny gap rounds to 100.00%.
+void PrintQCheckCoverage(std::ostream& out, const QCheckResult& result, const char* prefix) {
+	out << prefix << "Primary coverage: " << AudioScanCoverage(result).Describe() << "\n";
+	if (result.c2RecheckAttempted)
+		out << prefix << "Verification coverage: " << AudioScanCoverage(result,true).Describe() << "\n";
+}
+
+const char* C2StabilityText(QCheckC2Stability stability, const QCheckResult& result) {
+	switch (stability) {
+	case QCheckC2Stability::Intermittent: return "INTERMITTENT READ INSTABILITY";
+	case QCheckC2Stability::Unrecoverable: return "UNRECOVERABLE ACTIVITY ON VERIFICATION PASS";
+	case QCheckC2Stability::Reproducible: return "REPRODUCIBLE C2 ACTIVITY IN OVERLAPPING WINDOWS";
+	case QCheckC2Stability::DifferentWindows: return "C2 ON BOTH PASSES IN DIFFERENT WINDOWS";
+	case QCheckC2Stability::LocationUnknown: return "C2 ON BOTH PASSES, LOCATION MATCH UNVERIFIED";
+	case QCheckC2Stability::RecheckCountersUnverified: return "C2 ACTIVITY OBSERVED; RECHECK COUNTERS UNVERIFIED";
+	case QCheckC2Stability::RecheckIncomplete: return "C2 ACTIVITY OBSERVED; RECHECK INCOMPLETE";
+	case QCheckC2Stability::RecheckUnverified: return "C2 ACTIVITY OBSERVED; RECHECK FRESHNESS UNVERIFIED";
+	default: return result.c1Unverified ? "COUNTER REPORTING UNVERIFIED" :
+		PrimaryCoverageComplete(result) ? "NO C2 ACTIVITY OBSERVED" : "NO C2 REPORTED IN AVAILABLE SAMPLES";
+	}
+}
+
 // Shared observed C1 bands and separate Pioneer E22 diagnostics.
 
 void RecalculateQCheckTotals(QCheckResult& result) {
@@ -177,6 +210,12 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	// Try Plextor Q-Check first (classic PX-708A through PX-760A drives),
 	// then Pioneer vendor scan (0x3B/0x3C), then fall back to the
 	// LiteOn/MediaTek vendor commands.
+	result.audioRanges=Diagnostics::QualityAudioRanges(disc);
+	const auto& scanAudio=result.audioRanges;
+	if (scanAudio.empty()) {
+		std::cout << "No usable audio ranges.\n";
+		return false;
+	}
 	bool usePlextor = m_drive.SupportsQCheck();
 	PioneerVendor pioneerProbe(m_drive);
 	PioneerPureReadOffGuard pioneerPureReadGuard(m_drive, pioneerProbe.IsPioneerDrive());
@@ -185,9 +224,9 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	bool useLiteOn = false;
 
 	if (!usePlextor) {
-		usePioneer = m_drive.SupportsPioneerScan();
-		if (!usePioneer)
-			useLiteOn = m_drive.SupportsLiteOnScan();
+		usePioneer = m_drive.SupportsPioneerScan(scanAudio);
+		if (!usePioneer && !pioneerProbe.IsPioneerDrive())
+			useLiteOn = m_drive.SupportsLiteOnScan(scanAudio.front().first,scanAudio.front().second);
 	}
 
 	// Neither scan backend is available, so report the hardware limitation
@@ -220,24 +259,8 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	// (to include the hidden pre-gap) and from pregapLBA for other tracks.
 	// Data tracks are skipped — the error-measurement mode only works on
 	// audio sectors (the drive expects Red Book framing).
-	DWORD firstLBA = 0, lastLBA = 0;
-	bool first = true;
-	for (const auto& t : disc.tracks) {
-		if (t.isAudio) {
-			DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-			if (first) { firstLBA = start; first = false; }
-			lastLBA = t.endLBA;
-		}
-	}
-
-	if (first) {
-		std::cout << "No audio tracks found.\n";
-		return false;
-	}
-
-	// Pre-calculate disc statistics for progress display and ETA.
-	// 75 sectors = 1 second of CD audio (44100 Hz × 2 ch × 16-bit / 2352 bytes).
-	result.totalSectors = lastLBA - firstLBA + 1;
+	const DWORD firstLBA=scanAudio.front().first, lastLBA=scanAudio.back().second;
+	for (auto [first,last] : scanAudio) result.totalSectors+=last-first+1;
 	result.graphStartLba = firstLBA;
 	result.graphSectors = std::uint64_t{lastLBA} - firstLBA + 1;
 	result.totalSeconds = (result.totalSectors + 74) / 75;
@@ -264,9 +287,8 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 			std::cout << "Requested scan speed: " << scanSpeed << "x\n";
 	}
 
-    const auto scanAudio=Diagnostics::QualityAudioRanges(disc);
     const int scanBufferKB=Diagnostics::QualityScanBufferKB(m_drive);
-    result.startup.Reset(firstLBA,(std::min)(Diagnostics::kQualityStartupSectors,result.totalSectors));
+    result.startup.Reset(firstLBA,(std::min)(Diagnostics::kQualityStartupSectors,scanAudio.front().second-firstLBA+1));
     result.startupCacheCleared=Diagnostics::PrepareQualityScanCache(m_drive,scanAudio,
         firstLBA,firstLBA+result.startup.plannedSectors-1,scanBufferKB,scanCancelled);
     if(scanCancelled())return false;
@@ -277,9 +299,11 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 		return usePlextor ? m_drive.PlextorQCheckStop()
 			: usePioneer ? m_drive.PioneerScanStop() : m_drive.LiteOnScanStop();
 	});
-	bool started = usePlextor ? m_drive.PlextorQCheckStart(firstLBA, lastLBA)
-		: usePioneer ? m_drive.PioneerScanStart(firstLBA, lastLBA)
-		: m_drive.LiteOnScanStart(firstLBA, lastLBA);
+	auto startRange = [&](DWORD first,DWORD last) {
+		return usePlextor ? m_drive.PlextorQCheckStart(first,last)
+			: usePioneer ? m_drive.PioneerScanStart(first,last) : m_drive.LiteOnScanStart(first,last);
+	};
+	bool started = startRange(firstLBA,scanAudio.front().second);
 
 	if (!started) {
 		primarySession.StopOrClose([&] {m_drive.Close();});
@@ -306,7 +330,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	// poll returns one time-slice of aggregated error statistics.
 	result.throughput.Begin(Diagnostics::ScanNowMs());
 	if (!Diagnostics::CaptureScanSpeedChecked(m_drive,result.speed,scanCancelled)) return cancelPrimaryScan();
-	Diagnostics::QualitySampleSequence primarySequence(firstLBA,lastLBA);
+	Diagnostics::QualityRangeCursor primary(scanAudio);
 	bool scanDone = false;
 	DWORD lastReportedLBA = DWORD(-1);   // Tracks duplicate reports from the same position
 
@@ -321,7 +345,15 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	constexpr auto QCHECK_STALL_TIMEOUT = std::chrono::seconds(30);
 	constexpr auto QCHECK_TOTAL_TIMEOUT = std::chrono::minutes(90);
 
-	while (!scanDone) {
+	while (!scanDone || primary.More()) {
+		if (scanDone) {
+			if (!primary.Advance(primarySession,m_drive,startRange,scanCancelled)) {
+				stopPrimaryScan();
+				std::cout << "\nQuality scan stopped between audio ranges.\n";
+				return false;
+			}
+			scanDone=false;
+		}
 		// ── Check for user cancellation ──────────────────────
 		// Stop the hardware scan gracefully before returning so the drive
 		// doesn't continue spinning in measurement mode indefinitely.
@@ -368,17 +400,9 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 				if (!result.samples.empty()) {
 					std::cout << " after " << result.samples.size()
 						<< " sample(s)";
-					if (lastReportedLBA != DWORD(-1)) {
-						const double coverage = result.totalSectors > 0 &&
-							lastReportedLBA >= firstLBA
-							? std::min(100.0,
-								static_cast<double>(lastReportedLBA - firstLBA + 1) *
-								100.0 / result.totalSectors)
-							: 0.0;
-						std::cout << " at LBA " << lastReportedLBA << " ("
-							<< std::fixed << std::setprecision(1) << coverage
-							<< "% coverage)";
-					}
+					if (lastReportedLBA != DWORD(-1))
+						std::cout << ", last sample at LBA " << lastReportedLBA;
+					std::cout << ", coverage " << AudioScanCoverage(result).Describe();
 					std::cout << "; partial data will not be rated";
 				}
 				std::cout << ".\n";
@@ -413,13 +437,13 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
         // Legacy Plextor has no sample-valid flag for its empty startup response.
         if (usePlextor && measuredSectors==0 && currentLBA==0 && c1==0 && c2==0 && cu==0 && !scanDone)
             continue;
-        const auto decision=primarySequence.Observe(currentLBA,measuredSectors,c1,c2,cu,sampleValid);
+        const auto decision=primary.sequence.Observe(currentLBA,measuredSectors,c1,c2,cu,sampleValid);
         if (decision==Diagnostics::QualitySampleDecision::Invalid) {
             stopPrimaryScan();
             std::cout << "\nERROR: Invalid quality sample range, order or counter; pass incomplete.\n";
             return false;
         }
-        if (decision==Diagnostics::QualitySampleDecision::Ignore) { if(scanDone) break;continue; }
+        if (decision==Diagnostics::QualitySampleDecision::Ignore) continue;
         lastReportedLBA=currentLBA;
         result.throughput.Observe(measuredSectors,Diagnostics::ScanNowMs());
 
@@ -471,7 +495,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 		// don't have a fixed sector width.
 		double pct = 0.0;
 		if (currentLBA >= firstLBA && result.totalSectors > 0) {
-			pct = static_cast<double>(currentLBA - firstLBA) * 100.0 / result.totalSectors;
+			pct = static_cast<double>(primary.Progress(currentLBA,measuredSectors)) * 100.0 / result.totalSectors;
 			if (pct > 100.0) pct = 100.0;
 		}
 
@@ -615,9 +639,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
             result.recheckThroughput.Finish(Diagnostics::ScanNowMs());
             return recheckSession.StopOrClose([&] {m_drive.Close();});
         };
-		bool recheckStarted = usePlextor
-			? m_drive.PlextorQCheckStart(firstLBA, lastLBA)
-			: m_drive.LiteOnScanStart(firstLBA, lastLBA);
+		bool recheckStarted = startRange(firstLBA,scanAudio.front().second);
 
 		if (recheckStarted) {
 			bool recheckDone = false;
@@ -625,7 +647,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 			bool recheckCancelled = false;
 			result.recheckThroughput.Begin(Diagnostics::ScanNowMs());
 			recheckCancelled = !Diagnostics::CaptureScanSpeedChecked(m_drive,result.recheckSpeed,scanCancelled);
-			Diagnostics::QualitySampleSequence recheckSequence(firstLBA,lastLBA);
+			Diagnostics::QualityRangeCursor recheck(scanAudio);
 			int recheckLastLine = 0;
 			auto recheckStart = std::chrono::steady_clock::now();
 			auto lastRecheckProgressPaint = recheckStart - std::chrono::milliseconds(250);
@@ -634,7 +656,14 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 
 			// Same polling loop as the primary scan. C2 drives the repeatability
 			// verdict, but retain C1/CU too so the second pass is complete evidence.
-			while (!recheckDone && !recheckCancelled) {
+			while ((!recheckDone || recheck.More()) && !recheckCancelled) {
+				if (recheckDone) {
+					if (!recheck.Advance(recheckSession,m_drive,startRange,scanCancelled)) {
+						recheckFailed=true;
+						break;
+					}
+					recheckDone=false;
+				}
 				if (scanCancelled()) {
                     recheckCancelled = true;
 					recheckFailed = true;
@@ -696,9 +725,9 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
                 if (!Diagnostics::CaptureScanSpeedChecked(m_drive,result.recheckSpeed,scanCancelled)) {recheckCancelled=true;break;}
                 if (usePlextor && recheckSectors==0 && rLBA==0 && rc1==0 && rc2==0 && rcu==0 && !recheckDone)
                     continue;
-                const auto decision=recheckSequence.Observe(rLBA,recheckSectors,rc1,rc2,rcu,recheckSampleValid);
+                const auto decision=recheck.sequence.Observe(rLBA,recheckSectors,rc1,rc2,rcu,recheckSampleValid);
                 if (decision==Diagnostics::QualitySampleDecision::Invalid) {recheckFailed=true;break;}
-                if (decision==Diagnostics::QualitySampleDecision::Ignore) {if(recheckDone) break;continue;}
+                if (decision==Diagnostics::QualitySampleDecision::Ignore) continue;
                 result.recheckThroughput.Observe(recheckSectors,Diagnostics::ScanNowMs());
 
 				QCheckSample recheckSample;
@@ -722,7 +751,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 				// ── Recheck progress bar ─────────────────────
 				double rpct = 0.0;
 				if (rLBA >= firstLBA && result.totalSectors > 0) {
-					rpct = static_cast<double>(rLBA - firstLBA) * 100.0 / result.totalSectors;
+					rpct = static_cast<double>(recheck.Progress(rLBA,recheckSectors)) * 100.0 / result.totalSectors;
 					if (rpct > 100.0) rpct = 100.0;
 				}
 
@@ -764,8 +793,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
                 std::cout << "\n*** Quality verification cancelled; recorded error evidence retained, pass incomplete ***\n";
                 return false;
             }
-			const bool coverageVerified = HasCompleteQCheckCoverage(result.c2RecheckSamples,
-				result.graphStartLba, result.graphSectors);
+			const bool coverageVerified = AudioScanCoverage(result,true).Complete();
 			if (recheckDone && !recheckFailed && !coverageVerified && !result.c2RecheckSamples.empty())
 				std::cout << "\n  Verification coverage is incomplete or unverified; zero counters are not a clean pass.\n";
 
@@ -776,7 +804,9 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 					std::cout << (result.cuMeasured
 						? "\n  Verification pass: no C2 or CU activity reported.\n"
 						: "\n  Verification pass: no C2 activity reported; CU was NOT MEASURED.\n");
-					if (ClassifyQCheckC2Stability(result) == QCheckC2Stability::Intermittent)
+					if (!result.c2RecheckTotalC1)
+						std::cout << "  All verification counters were zero. Counter reporting remains unverified.\n";
+					else if (ClassifyQCheckC2Stability(result) == QCheckC2Stability::Intermittent)
 						std::cout << "  Primary-pass C2 activity (" << result.totalC2
 							<< ") retained and flagged as intermittent.\n";
 					else
@@ -790,12 +820,9 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 					std::cout << "  Uncorrectable activity is retained as a critical result.\n";
 				}
 				else {
-					// C2 errors reproduced — they're genuine surface or
-					// pressing defects.  Keep the original (first-pass)
-					// results intact for accurate reporting.
-					std::cout << "\n  Recheck CONFIRMED: " << result.c2RecheckTotal
+					std::cout << "\n  Recheck: " << result.c2RecheckTotal
 						<< " C2 errors on re-scan (original: " << result.totalC2 << ").\n";
-					std::cout << "  C2 activity is reproducible; both passes are retained.\n";
+					std::cout << "  " << C2StabilityText(ClassifyQCheckC2Stability(result), result) << "\n";
 				}
 			}
 			else if (recheckDone && !recheckFailed && result.c2RecheckSamples.empty()) {
@@ -885,6 +912,14 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 		result.sustainedC1Rating = "NOT RATED";
 		if (!result.pioneerE22Rating.empty())
 			result.pioneerE22Rating = "NOT RATED";
+	}
+
+	// A measured-region average is still useful, but gaps cannot establish
+	// a whole-disc grade. Never mask a positive uncorrectable observation.
+	if (!PrimaryCoverageComplete(result)) {
+		if (result.qualityRating != "BAD" && !result.c1Unverified)
+			result.qualityRating = "NOT RATED";
+		if (usePioneer) result.pioneerE22Rating = "NOT RATED";
 	}
 
 	// ── Pioneer uncorrectable cross-check via CD Check (0xE6) ─
@@ -1505,6 +1540,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		<< std::setfill('0') << std::setw(2) << (result.totalSeconds % 60)
 		<< std::setfill(' ') << " (mm:ss)\n";
 	std::cout << "  Requested sectors: " << result.totalSectors << "\n";
+	PrintQCheckCoverage(std::cout, result, "  ");
     std::cout << "  Disc layout: " << result.discIdentity << "\n";
     std::cout << "  Requested speed: " << (result.requestedSpeed>0 ? std::to_string(result.requestedSpeed)+"x" : "maximum") << "\n";
     Diagnostics::PrintScanTelemetry(std::cout,result.speed,result.throughput);
@@ -1545,7 +1581,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG, Console::Theme::YellowB);
 		std::cout << result.pioneerE22Rating;
 		Console::Reset();
-		std::cout << " (" << PioneerE22RatingDescription(result.pioneerE22Rating) << ")\n";
+		std::cout << " (" << E22Assessment(result) << ")\n";
 		std::cout << "  Total E22:        " << result.totalPioneerE22 << "\n";
 		ScanQuality::PrintCounterSummary(std::cout, "E22", e22Graph);
 		if (e22Graph.RateAvailable() && result.peaks.sustainedMeasurable)
@@ -1570,7 +1606,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			ScanQuality::PrintWrapped(std::cout,
 				"E22 and C1 peak at the same time slice - one event counted by two "
 				"decoder stages, not two independent findings.", "  ");
-		if (result.pioneerE22Rating == "NOT RATED")
+		if (result.pioneerE22Rating == "NOT RATED" && PrimaryCoverageComplete(result))
 			ScanQuality::PrintWrapped(std::cout,
 				ScanQuality::UnratedNote("E22", result.peaks.scanSpeedX), "  ");
 	}
@@ -1616,7 +1652,13 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		else if (c2Stability == QCheckC2Stability::Unrecoverable)
 			std::cout << "  C2 Assessment: BAD - verification pass reported uncorrectable activity\n";
 		else if (c2Stability == QCheckC2Stability::Reproducible)
-			std::cout << "  C2 Assessment: POOR - C2 activity reproduced on the verification pass\n";
+			std::cout << "  C2 Assessment: Both passes reported C2 in overlapping windows. Exact sectors are unknown.\n";
+		else if (c2Stability == QCheckC2Stability::DifferentWindows)
+			std::cout << "  C2 Assessment: Both passes reported C2, but the measured windows did not overlap.\n";
+		else if (c2Stability == QCheckC2Stability::LocationUnknown)
+			std::cout << "  C2 Assessment: Both passes reported C2. Window lengths could not be verified.\n";
+		else if (c2Stability == QCheckC2Stability::RecheckCountersUnverified)
+			std::cout << "  C2 Assessment: All verification counters were zero. Repeatability remains unverified.\n";
 		else if (c2Stability == QCheckC2Stability::RecheckIncomplete)
 			std::cout << "  C2 Assessment: CAUTION - C2 observed; verification pass incomplete\n";
 		else if (c2Stability == QCheckC2Stability::RecheckUnverified)
@@ -1789,7 +1831,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 				Console::ConfigureTimedGraph(opts, c2Graph);
 				Console::DrawBarGraph(buckets, std::max(peakC2, 1), opts, result.totalSeconds);
 			}
-			else if (c2Graph.valid) {
+			else if (c2Graph.valid && PrimaryCoverageComplete(result)) {
 				Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
 				std::cout << "\n  " << Console::Sym::Check << " No C2 errors on primary pass.\n";
 				Console::Reset();
@@ -1822,7 +1864,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 				Console::ConfigureTimedGraph(opts, e22Graph);
 				Console::DrawBarGraph(buckets, graphMax, opts, result.totalSeconds);
 			}
-			else if (e22Graph.valid) {
+			else if (e22Graph.valid && PrimaryCoverageComplete(result)) {
 				Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
 				std::cout << "\n  " << Console::Sym::Check
 					<< " No Pioneer E22 diagnostic activity reported.\n";
@@ -1848,7 +1890,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 				Console::ConfigureTimedGraph(opts, cuGraph);
 				Console::DrawBarGraph(buckets, std::max(peakCU, 1), opts, result.totalSeconds);
 			}
-			else if (cuGraph.valid) {
+			else if (cuGraph.valid && PrimaryCoverageComplete(result)) {
 				Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
 				std::cout << "\n  " << Console::Sym::Check << " No CU events on primary pass.\n";
 				Console::Reset();
@@ -1972,36 +2014,15 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	}
 	if (!pioneerScan) {
 		std::cout << "  C2 Stability:   ";
-		if (c2Stability == QCheckC2Stability::Intermittent) {
-			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG,
-				Console::Theme::YellowB);
-			std::cout << "INTERMITTENT READ INSTABILITY";
-		}
-		else if (c2Stability == QCheckC2Stability::Unrecoverable) {
-			Console::SetColorRGB(Console::Theme::RedR, Console::Theme::RedG,
-				Console::Theme::RedB);
-			std::cout << "UNRECOVERABLE ACTIVITY ON VERIFICATION PASS";
-		}
-		else if (c2Stability == QCheckC2Stability::Reproducible) {
-			Console::SetColorRGB(Console::Theme::RedR, Console::Theme::RedG,
-				Console::Theme::RedB);
-			std::cout << "REPRODUCIBLE C2 ACTIVITY";
-		}
-		else if (c2Stability == QCheckC2Stability::RecheckIncomplete) {
-			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG,
-				Console::Theme::YellowB);
-			std::cout << "C2 ACTIVITY OBSERVED; RECHECK INCOMPLETE";
-		}
-		else if (c2Stability == QCheckC2Stability::RecheckUnverified) {
-			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG,
-				Console::Theme::YellowB);
-			std::cout << "C2 ACTIVITY OBSERVED; RECHECK FRESHNESS UNVERIFIED";
-		}
-		else {
-			Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG,
-				Console::Theme::GreenB);
-			std::cout << "NO C2 ACTIVITY OBSERVED";
-		}
+		if (c2Stability == QCheckC2Stability::Unrecoverable ||
+			c2Stability == QCheckC2Stability::Reproducible)
+			Console::SetColorRGB(Console::Theme::RedR, Console::Theme::RedG, Console::Theme::RedB);
+		else if (c2Stability == QCheckC2Stability::NoActivity &&
+			!result.c1Unverified && PrimaryCoverageComplete(result))
+			Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
+		else
+			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG, Console::Theme::YellowB);
+		std::cout << C2StabilityText(c2Stability, result);
 		Console::Reset();
 		std::cout << "\n";
 	}
@@ -2009,7 +2030,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		std::cout << "  Pioneer E22:   ";
 		if (result.pioneerE22Rating == "Ideal" || result.pioneerE22Rating == "Good")
 			Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
-		else if (result.pioneerE22Rating == "Acceptable")
+		else if (result.pioneerE22Rating == "Acceptable" || result.pioneerE22Rating == "NOT RATED")
 			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG, Console::Theme::YellowB);
 		else
 			Console::SetColorRGB(Console::Theme::RedR, Console::Theme::RedG, Console::Theme::RedB);
@@ -2028,7 +2049,13 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	Console::Reset();
 
 	// Actionable recommendation based on the overall rating and repeatability.
-	if (!pioneerScan && c2Stability == QCheckC2Stability::Intermittent) {
+	if (qr == "BAD") {
+		std::cout << "  Uncorrectable activity detected. Prioritize verified recovery.\n";
+	}
+	else if (!PrimaryCoverageComplete(result)) {
+		std::cout << "  Coverage is incomplete or unverified. The measurements apply only to the observed windows.\n";
+	}
+	else if (!pioneerScan && c2Stability == QCheckC2Stability::Intermittent) {
 		std::cout << "  C2 activity did not reproduce, but the disc/drive/speed combination was\n"
 			<< "  not fully repeatable. Clean the disc and use Safe mode or verified\n"
 			<< "  re-reading. A clean quality recheck does not validate an earlier copy.\n";
@@ -2058,7 +2085,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	else
 		std::cout << "  Critical errors detected. Data loss likely.\n";
 	if (pioneerScan)
-		std::cout << "  Run Disc Rot Phase 1 / C2 scan or an actual copy/read verification for the copy decision.\n";
+		std::cout << "  Use menu 12 (Multi-Pass Verification) to check audio read consistency independently.\n";
 	std::cout << std::string(60, '=') << "\n";
 
 	// ── Drive compatibility warning ──────────────────────────
@@ -2071,7 +2098,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			<< "     but does not actually report CIRC error statistics.\n"
 			<< "     Quality scan results from this drive are unreliable.\n\n"
 			<< "     Suggestions:\n"
-			<< "       - Try the C2 error scan (option 7) instead.\n"
+			<< "       - Try Multi-Pass Verification (option 12) for independent audio reads.\n"
 			<< "       - Use a known-compatible drive (Plextor PX-708A\n"
 			<< "         through PX-760A, or LiteOn/MediaTek-based).\n";
 	}
@@ -2120,6 +2147,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 	log << "# Prior Copy:            NOT VERIFIED BY THIS QUALITY SCAN\n";
 	log << "# Total Sectors:         " << result.totalSectors << "\n";
 	log << "# Primary Samples:       " << result.samples.size() << "\n";
+	PrintQCheckCoverage(log, result, "# ");
 	if (result.c2RecheckAttempted)
 		log << "# Verification Samples:  " << result.c2RecheckSamples.size() << "\n";
 	log << "# Disc Length:           "
@@ -2208,27 +2236,16 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 				}
 			}
 		}
-		log << "# C2 Stability:          ";
-		if (c2Stability == QCheckC2Stability::Intermittent)
-			log << "INTERMITTENT READ INSTABILITY\n";
-		else if (c2Stability == QCheckC2Stability::Unrecoverable)
-			log << "UNRECOVERABLE ACTIVITY ON VERIFICATION PASS\n";
-		else if (c2Stability == QCheckC2Stability::Reproducible)
-			log << "REPRODUCIBLE C2 ACTIVITY\n";
-		else if (c2Stability == QCheckC2Stability::RecheckIncomplete)
-			log << "C2 ACTIVITY OBSERVED; RECHECK INCOMPLETE\n";
-		else if (c2Stability == QCheckC2Stability::RecheckUnverified)
-			log << "C2 ACTIVITY OBSERVED; RECHECK FRESHNESS UNVERIFIED\n"
-				<< "# Cache eviction was not established; zero counters cannot establish a clean recheck.\n";
-		else
-			log << "NO C2 ACTIVITY OBSERVED\n";
+		log << "# C2 Stability:          " << C2StabilityText(c2Stability, result) << "\n";
+		if (c2Stability == QCheckC2Stability::RecheckUnverified)
+			log << "# Cache eviction was not established; zero counters cannot establish a clean recheck.\n";
 	}
 	if (pioneerScan) {
 		log << "#\n";
 		log << "# --- Pioneer E22 Diagnostic (Not a copy trigger) ---\n";
 		log << "# Meaning:               Raw Pioneer firmware counter; common at low levels\n";
 		log << "# Rating:                " << result.pioneerE22Rating
-			<< " (" << PioneerE22RatingDescription(result.pioneerE22Rating) << ")\n";
+			<< " (" << E22Assessment(result) << ")\n";
 		log << "# Total E22:             " << result.totalPioneerE22 << "\n";
 		ScanQuality::PrintCounterSummary(log, "E22", e22Graph, "# ");
 	}
@@ -2335,7 +2352,8 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 			log << ",";
 			if (s.measuredSectors > 0) log << s.measuredSectors;
 			log << ",";
-			if (s.measuredSectors > 0) log << s.c1 * 75.0 / s.measuredSectors;
+			if (s.measuredSectors > 0 && (result.c2RecheckTotalC1 || result.c2RecheckTotal || result.c2RecheckTotalCU))
+				log << s.c1 * 75.0 / s.measuredSectors;
 			log << "," << s.elapsedMs << "," << (result.recheckStartup.Contains(s.lba)?"Startup":"Main") << "\n";
 		}
 	}

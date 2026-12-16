@@ -46,8 +46,14 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	// Probe hardware quality-scan availability early — these probes print
 	// diagnostics, so do them before the progress bar starts.  Prefer
 	// Pioneer on Pioneer drives to avoid irrelevant LiteOn probe chatter.
-	bool hasPioneerHwC1 = m_drive.SupportsPioneerScan();
-	bool hasLiteOnHwC1 = !hasPioneerHwC1 && m_drive.SupportsLiteOnScan();
+	const auto audioRanges=Diagnostics::QualityAudioRanges(disc);
+	if (audioRanges.empty()) {
+		std::cout<<"No valid audio ranges. Scan incomplete.\n";
+		return false;
+	}
+	bool hasPioneerHwC1 = m_drive.SupportsPioneerScan(audioRanges);
+	bool hasLiteOnHwC1 = !hasPioneerHwC1 && !isPioneerDrive &&
+		m_drive.SupportsLiteOnScan(audioRanges.front().first,audioRanges.front().second);
 	if (!m_drive.IsOpen()) { std::cout << "ERROR: Drive closed after scan cleanup failed. Reopen it.\n"; return false; }
 	bool hasHwC1 = hasPioneerHwC1 || hasLiteOnHwC1;
 	DriveCapabilities cacheCapabilities;
@@ -77,19 +83,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 
 	// Use an identical audio grid at each speed, with extra weight near the outer edge.
 	std::vector<DWORD> sampleLBAs;
-	DWORD maxLBA = 0;
-	DiscRot::AudioRanges audioRanges;
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		const DWORD start = t.trackNumber == 1 ? 0 : t.pregapLBA;
-		if (t.endLBA < start || t.endLBA>=449850 || (!audioRanges.empty() && start<=maxLBA)) {
-            std::cout<<"Invalid or overlapping audio extent. Scan incomplete.\n";
-            return false;
-        }
-		audioRanges.emplace_back(start,t.endLBA);
-		maxLBA = std::max(maxLBA,t.endLBA);
-	}
-	audioRanges = DiscRot::NormalizeAudioRanges(std::move(audioRanges));
+	const DWORD maxLBA=audioRanges.back().second;
     sampleLBAs=Diagnostics::BalanceGrid(audioRanges);
     const auto stopped=[] {return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey();};
     auto evict=[&](DWORD at) {
@@ -439,6 +433,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 						bool ok=poll();
 						if (!ok && hasPioneerHwC1 && !cancelled()) {
 							std::this_thread::sleep_for(std::chrono::milliseconds(200));
+							if (cancelled()) return false;
 							sample={}; ok=poll();
 						}
 						return ok;
@@ -468,7 +463,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 				if (!observed.complete) {
 					hwSweepFailed=true;
 					std::cout << "Hardware pass incomplete at requested " << speeds[step] << "x: " << observed.limitation << "\n";
-					break;
+					// A gap does not invalidate other independent speed settings.
+					// Stop the sweep after a failed command or session.
+					if (!observed.acquisitionFinished) break;
 				}
 			}
 		}
@@ -520,8 +517,11 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         for (const auto& pass:hwPasses)
             history.speeds+=" "+std::to_string(pass.Qualified() ? pass.ActualSpeed() : 0);
     }
-    const bool limited=assessment.partial || observations.evictionFailures || observations.approachFailures ||
+    const bool timingLimited=assessment.partial || observations.evictionFailures || observations.approachFailures ||
         !observations.confirmedSpeeds || !drift || !observations.comparisons;
+    const bool hardwareLimited=hwSweepFailed || (isPioneerDrive && !hasPioneerHwC1) ||
+        (hasHwC1 && std::any_of(hwPasses.begin(),hwPasses.end(),[](const auto& pass){return !pass.Qualified();}));
+    const bool limited=timingLimited || hardwareLimited;
     int stable=0;
     bool suggestedStable=false;
     for (int s=0;s<NUM_SPEEDS;++s) if (assessment.StableRow(s,problematic[s]))
@@ -529,11 +529,12 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         stable=std::max(stable,actualSpeedX[s]);
         if (assessment.suggestedRow==s) suggestedStable=true;
     }
-    if (observations.anyDifference || observations.extraProblems || !observations.confirmedSpeeds ||
+    if (hardwareLimited || observations.anyDifference || observations.extraProblems || !observations.confirmedSpeeds ||
         observations.evictionFailures || observations.approachFailures || !drift ||
         *drift>1.3 || *drift<0.7 || !suggestedStable) {
         if (assessment.recommendationAvailable)
-            assessment.recommendationLimitation=observations.anyDifference ? "audio bytes differed" :
+            assessment.recommendationLimitation=hardwareLimited ? "hardware coverage or counter confidence limited" :
+                observations.anyDifference ? "audio bytes differed" :
                 !observations.confirmedSpeeds ? "distinct confirmation speeds unavailable" :
                 observations.evictionFailures || observations.approachFailures ? "read preparation incomplete" :
                 observations.extraProblems ? "additional reads showed instability or incomplete coverage" :
@@ -576,6 +577,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     if (assessment.haveFullScore)
         report << "  Wider speed range: " << balanceScoreFull << " / 100\n";
     observations.Summary(report,limited);
+    report<<"Timing confidence: "<<(timingLimited?"LIMITED":"HIGH")
+          <<" | Hardware confidence: "<<(hardwareLimited?"LIMITED":hasHwC1?"HIGH":"NOT MEASURED")<<"\n";
     const auto repeated=std::count_if(history.sites.begin(),history.sites.end(),
         [](const auto& item){return (item.second&Diagnostics::Persistent)!=0;});
     report<<"  Primary faults repeated in confirmation: "
@@ -591,7 +594,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     report << "\n  Scores describe sampled read performance at the measured speeds.\n"
         << "  They do not establish physical wobble or verify extraction accuracy.\n\n";
     if (hasHwC1)
-        report << "  Hardware counts cover the same 15-second target at each setting.\n"
+        report << "  Each hardware pass requests the same 15-second target. Gaps exclude a pass from scoring.\n"
             << "  Startup counts are separate. Errors elsewhere on the disc can be missed.\n\n";
 	if (balanceCdCheckAttempted) {
 		report << "--- Pioneer CD Check Data-Loss Cross-Check ---\n";
@@ -668,7 +671,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 			report << "  ** NOTE: Some hardware speed buckets were incomplete. Only completed\n"
 				<< "     buckets at qualified measured speeds can contribute to scoring. **\n";
 		}
-		else if (!usingHwEcc) {
+		if (!usingHwEcc) {
             report << "  Score basis: READ CD/read stability and timing; hardware rates are not comparable.\n";
         }
 		if (!usingHwEcc) {

@@ -292,6 +292,10 @@ int main() {
 	qcheckStability.graphSectors = 75;
 	qcheckStability.c2RecheckSamples.front().measuredSectors = 75;
 	Check(ClassifyQCheckC2Stability(qcheckStability) ==
+		QCheckC2Stability::RecheckCountersUnverified,
+		"Full coverage alone cannot verify an all-zero decoder recheck");
+	qcheckStability.c2RecheckSamples.front().c1 = qcheckStability.c2RecheckTotalC1 = 1;
+	Check(ClassifyQCheckC2Stability(qcheckStability) ==
 		QCheckC2Stability::RecheckUnverified,
 		"Full coverage without established cache eviction cannot establish a clean recheck");
 	qcheckStability.recheckStartupCacheCleared = true;
@@ -300,8 +304,18 @@ int main() {
 		"Q-Check treats a clean verification pass as intermittent");
 	qcheckStability.c2RecheckTotal = 3;
 	Check(ClassifyQCheckC2Stability(qcheckStability) ==
+		QCheckC2Stability::LocationUnknown,
+		"C2 totals without measured locations cannot establish a repeat in the same window");
+	qcheckStability.samples.push_back({0, 0, 12, 0, 0, 75});
+	qcheckStability.c2RecheckSamples.front().c2 = 3;
+	qcheckStability.c2RecheckSamples.front().lba = 74;
+	Check(ClassifyQCheckC2Stability(qcheckStability) ==
 		QCheckC2Stability::Reproducible,
-		"Q-Check treats repeated C2 as reproducible");
+		"A one-sector intersection counts as overlapping C2 windows");
+	qcheckStability.c2RecheckSamples.front().lba = 75;
+	Check(ClassifyQCheckC2Stability(qcheckStability) ==
+		QCheckC2Stability::DifferentWindows,
+		"Adjacent C2 windows do not overlap");
 	qcheckStability.c2RecheckTotalCU = 1;
 	Check(ClassifyQCheckC2Stability(qcheckStability) ==
 		QCheckC2Stability::Unrecoverable,
@@ -310,6 +324,8 @@ int main() {
 	partialRecheckC2.totalC2 = 4;
 	partialRecheckC2.c2RecheckAttempted = true;
 	partialRecheckC2.c2RecheckTotal = 2;
+	partialRecheckC2.samples.push_back({75, 0, 4, 0, 0, 10});
+	partialRecheckC2.c2RecheckSamples.push_back({75, 0, 2, 0, 0, 10});
 	Check(ClassifyQCheckC2Stability(partialRecheckC2) ==
 		QCheckC2Stability::Reproducible,
 		"Q-Check retains reproducible C2 from an incomplete verification pass");

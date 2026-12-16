@@ -41,6 +41,7 @@
 // Each poll covers one time-slice of ~75 sectors (1 second at 1x).
 // ============================================================================
 #include "ScsiDrive.h"
+#include "ScsiFieldPointer.h"
 #include <iostream>
 #include <iomanip>
 #include <vector>
@@ -104,7 +105,8 @@ static DWORD PioneerSliceCount(DWORD lba, DWORD endLBA) {
 // true if both transports succeeded; fills c1/e22 with the parsed counters
 // (already passed through the >300 firmware-garbage guard).
 bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
-	bool* outValid) {
+	bool* outValid, bool& rejected) {
+	rejected = false;
 	c1 = 0;
 	e22 = 0;
 	if (outValid) *outValid = false;
@@ -116,25 +118,27 @@ bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
 	BYTE payload[PIONEER_SCAN_BUFFER_SIZE] = {};
 	BuildCDScanPayload(payload, lba, count);
 
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(writeCdb, 10, payload, PIONEER_SCAN_BUFFER_SIZE,
-		&sk, &asc, &ascq, /*dataIn=*/false);
-	// SendSCSIWithSense already treats NO SENSE / RECOVERED ERROR as success.
-	// Any false return is therefore a real transport or command failure.  Do
-	// not accept an empty sense buffer (SK=0) as a clean, all-zero sample.
-	if (!ok)
+	ScsiCommandSense sense;
+	DWORD transferred = 0;
+	if (!SendSCSIWithDetails(writeCdb, 10, payload, sizeof(payload), sense, false, 60, &transferred)
+		|| sense.Deferred()) {
+		rejected = sense.Rejected();
 		return false;
+	}
+	// A short request may leave the previous window latched. Repeat the
+	// pair without consuming data for an unconfirmed address.
+	if (transferred != sizeof(payload)) return true;
 
-	// Phase 2: READ BUFFER — retrieve the result of the scan just requested.
 	BYTE readCdb[10] = {};
 	BuildPioneerCDB(readCdb, 0x3C);
-
 	BYTE rdBuf[PIONEER_SCAN_BUFFER_SIZE] = {};
-	sk = 0; asc = 0; ascq = 0;
-	ok = SendSCSIWithSense(readCdb, 10, rdBuf, PIONEER_SCAN_BUFFER_SIZE,
-		&sk, &asc, &ascq);
-	if (!ok)
+	transferred = 0;
+	if (!SendSCSIWithDetails(readCdb, 10, rdBuf, sizeof(rdBuf), sense, true, 60, &transferred)
+		|| sense.Deferred()) {
+		rejected = sense.Rejected();
 		return false;
+	}
+	if (transferred != sizeof(rdBuf)) return true;
 
 	// BLER/C1 at offset 13, E22 at offset 5 (big-endian 16-bit). E22 is
 	// correctable second-decoder activity; it is not an E32/CU measurement.
@@ -147,7 +151,6 @@ bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
 			"PioneerScan: ignoring out-of-range CD sample lba=%lu c1=%d e22=%d\n",
 			static_cast<unsigned long>(lba), rawC1, rawE22);
 		OutputDebugStringA(dbg);
-		s_pioneerInvalidCdSamples++;
 	}
 	else {
 		c1 = rawC1;
@@ -158,12 +161,12 @@ bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
 	return true;
 }
 
-bool ScsiDrive::SupportsPioneerScan() {
+bool ScsiDrive::SupportsPioneerScan(const std::vector<std::pair<DWORD,DWORD>>& audio) {
 	if (m_pioneerScanProbed >= 0)
 		return m_pioneerScanProbed == 1;
 
 	std::string vendor, model;
-	GetDriveInfo(vendor, model);
+	if (!GetDriveInfo(vendor, model)) return false;
 
 	// Only probe on Pioneer drives
 	bool isPioneer = false;
@@ -182,43 +185,52 @@ bool ScsiDrive::SupportsPioneerScan() {
 		return false;
 	}
 
-	// Mirror QPxTool's cmd_cd_errc_init(): SEEK to the start, then a single
-	// WRITE+READ slice.  The seek is the step that lets strict drives (e.g.
-	// BDR-S13U) actually answer the vendor scan command instead of returning
-	// CHECK CONDITION / zeroes.
-	if (!SeekToLBA(0)) {
-		if (LastSeekFoundNoMedium())
-			std::cout << "  [PioneerScan] No disc in this drive.\n" << std::flush;
-		else
-			std::cout << "  [PioneerScan] Could not seek to the scan start.\n" << std::flush;
-		// A missing/not-ready disc or transient seek failure says nothing about
-		// firmware support. Leave the probe uncached so a later ready session can
-		// retry instead of being permanently routed to the unreliable C2 path.
-		return false;
+	// Prefer the start, middle and last complete window of the available
+	// audio. A capability-only caller without a TOC can probe just LBA 0.
+	using Window = std::pair<DWORD,DWORD>;
+	std::vector<Window> probes;
+	if (audio.empty()) probes.emplace_back(0,75);
+	else {
+		std::uint64_t length=0;
+		for (auto [first,last] : audio)
+			if (last>=first) length+=std::uint64_t{last}-first+1;
+		for (std::uint64_t offset : {std::uint64_t{0},length/2,length ? length-1 : 0}) {
+			for (auto [first,last] : audio) {
+				if (last<first) continue;
+				const auto n=std::uint64_t{last}-first+1;
+				if (offset>=n) {offset-=n;continue;}
+				const DWORD count=PioneerSliceCount(first,last);
+				const DWORD at=first+static_cast<DWORD>((std::min)(offset,n-count));
+				const Window window{at,count};
+				if (std::find(probes.begin(),probes.end(),window)==probes.end())
+					probes.push_back(window);
+				break;
+			}
+		}
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(150));
-
-	int c1 = 0, e22 = 0;
-	bool valid = false;
-	bool ok = PioneerScanReadSlice(0, PIONEER_CD_SECTORS_PER_SLICE, c1, e22, &valid);
-
-	char dbg[256];
-	snprintf(dbg, sizeof(dbg),
-		"PioneerScan: init slice ok=%d c1=%d e22=%d invalid=%d\n",
-		ok, c1, e22, s_pioneerInvalidCdSamples);
-	OutputDebugStringA(dbg);
-
-	// Reset the probe's invalid-sample bookkeeping so it doesn't leak into the
-	// real scan's summary.
-	s_pioneerInvalidCdSamples = 0;
-
-	if (ok) {
-		m_pioneerScanProbed = 1;
-		return true;
+	for (auto [at,count] : probes) {
+		if (!SeekToLBA(at)) {
+			if (LastSeekFoundNoMedium()) return false;
+			continue;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(150));
+		for (int attempt=0;attempt<2;++attempt) {
+			int c1=0,e22=0;
+			bool valid=false,rejected=false;
+			if (!PioneerScanReadSlice(at,count,c1,e22,&valid,rejected)) {
+				if (rejected) {
+					m_pioneerScanProbed=0;
+					return false;
+				}
+				break;
+			}
+			if (valid) {
+				m_pioneerScanProbed=1;
+				return true;
+			}
+		}
 	}
-
-	std::cout << "  [PioneerScan] Drive rejected the vendor scan command sequence.\n" << std::flush;
-	m_pioneerScanProbed = 0;
+	std::cout << "  [PioneerScan] No valid probe measurement. Support remains unconfirmed.\n";
 	return false;
 }
 
@@ -269,24 +281,17 @@ bool ScsiDrive::PioneerScanPoll(int& c1, int& e22, int& cu,
 		return true;
 	}
 
-	// Skip firmware-garbage slices instead of returning them as pristine 0/0
-	// measurements. Keep advancing until a valid slice or the end of the scan.
-	bool valid = false;
-	while (count != 0) {
-		const DWORD sliceLBA = s_pioneerLBA;
-		if (!PioneerScanReadSlice(sliceLBA, count, c1, e22, &valid)) {
-			scanDone = true;
+	// Retry one malformed reply in place. Yield to the caller between
+	// slices so a streak of invalid responses cannot block cancellation.
+	bool valid = false, rejected = false;
+	currentLBA = s_pioneerLBA;
+	for (int attempt = 0; attempt < 2 && !valid; ++attempt) {
+		if (!PioneerScanReadSlice(currentLBA, count, c1, e22, &valid, rejected))
 			return false;
-		}
-
-		currentLBA = sliceLBA;
-		const bool finalSlice = static_cast<unsigned long long>(sliceLBA) + count - 1 >=
-			s_pioneerEndLBA;
-		if (finalSlice) scanDone = true;
-		else s_pioneerLBA += count;
-		if (valid || finalSlice) break;
-		count = PioneerSliceCount(s_pioneerLBA, s_pioneerEndLBA);
 	}
+	if (!valid) ++s_pioneerInvalidCdSamples;
+	scanDone = static_cast<unsigned long long>(currentLBA) + count - 1 >= s_pioneerEndLBA;
+	if (!scanDone) s_pioneerLBA += count;
 
 	if (outValid) *outValid = valid;
 	if (measuredSectors && valid) *measuredSectors = count;
@@ -302,9 +307,9 @@ bool ScsiDrive::PioneerScanStop() {
 	s_pioneerEndLBA = 0;
 	if (s_pioneerInvalidCdSamples > 0) {
 		std::cout << "\n  [PioneerScan] Ignored " << s_pioneerInvalidCdSamples
-			<< " out-of-range firmware sample"
+			<< " invalid firmware sample"
 			<< (s_pioneerInvalidCdSamples == 1 ? "" : "s")
-			<< " (>300).\n" << std::flush;
+			<< " (wrong reply length or counter >300 after retry).\n" << std::flush;
 	}
 	s_pioneerInvalidCdSamples = 0;
 	return true;

@@ -1,6 +1,7 @@
 #pragma once
 #include "ScanTelemetry.h"
 #include "DiscRotReadConsistency.h"
+#include "QualityScanSession.h"
 
 namespace Diagnostics {
 inline constexpr DWORD kQualityIntervalSectors=75;
@@ -12,10 +13,35 @@ DiscRot::AudioRanges QualityAudioRanges(const Disc& disc) {
     for(const auto& track:disc.tracks) {
         if(!track.isAudio)continue;
         const DWORD first=track.trackNumber==1?0:track.pregapLBA;
-        if(track.endLBA>=first)ranges.emplace_back(first,track.endLBA);
+        if(track.endLBA<first || track.endLBA>=449850 ||
+            (!ranges.empty() && first<=ranges.back().second)) return {};
+        ranges.emplace_back(first,track.endLBA);
     }
     return DiscRot::NormalizeAudioRanges(std::move(ranges));
 }
+
+// Hardware scans must stop at data tracks. Preserve absolute LBAs for
+// graphs and evidence, but advance the progress counter only through audio.
+struct QualityRangeCursor {
+    const DiscRot::AudioRanges& audio;
+    size_t index=0;
+    DWORD previousSectors=0;
+    QualitySampleSequence sequence;
+    explicit QualityRangeCursor(const DiscRot::AudioRanges& ranges)
+        : audio(ranges),sequence(audio.front().first,audio.front().second) {}
+    bool More() const {return index+1<audio.size();}
+    DWORD Progress(DWORD at,DWORD count) const {
+        return previousSectors+(at-audio[index].first)+(count ? count : 1);
+    }
+    template<class Drive,class Start,class Cancelled>
+    bool Advance(QualityScanSession& session,Drive& drive,Start start,Cancelled cancelled) {
+        if (!session.StopOrClose([&]{drive.Close();}) || cancelled()) return false;
+        previousSectors+=audio[index].second-audio[index].first+1;
+        const auto [first,last]=audio[++index];
+        sequence=QualitySampleSequence(first,last);
+        return session.Rearm() && start(first,last);
+    }
+};
 
 // Count complete observations whose start lies in the startup segment. Raw
 // unknown-duration evidence is retained; coverage is never inferred from polls.

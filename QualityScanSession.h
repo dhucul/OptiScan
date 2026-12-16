@@ -12,6 +12,12 @@ public:
 	explicit QualityScanSession(std::function<bool()> stop) : stop_(std::move(stop)) {}
 	QualityScanSession(const QualityScanSession&) = delete;
 	QualityScanSession& operator=(const QualityScanSession&) = delete;
+	// Re-arm cleanup before issuing the next start, including a failed start.
+	bool Rearm() {
+		if (abandoned_ || !stopped_) return false;
+		stopped_ = false;
+		return true;
+	}
 	~QualityScanSession() { try { Stop(); } catch (...) {} }
 	bool Stop() {
 		if (abandoned_) return false;

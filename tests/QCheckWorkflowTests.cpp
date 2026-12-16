@@ -27,6 +27,13 @@ struct DriveState {
     DWORD sectors=150;
     bool active=false, invalidSample=false, failStop=false, cancelOnStop=false, primaryC2=false;
     bool failEviction=false, recheckC2=false, recheckCU=false;
+    bool shiftedC2=false, unknownWidth=false, primaryCU=false;
+    int missingPoll=0;
+    bool silentRecheck=false, rejectE1=false, mixed=false;
+    int liteOnProbes=0;
+    DiscRot::AudioRanges sessions;
+    bool hardwareBalance=false, failVendorStart=false;
+    DWORD scanFirst=0,scanLast=0;
     bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false;
     int cdPolls=0, cdCheckErrors=9;
     bool rot=false, noC2=false, balance=false, failBalanceRepeats=false, failBalanceRetest=false;
@@ -98,8 +105,17 @@ bool OpticalDrive::DetectDriveCapabilities(DriveCapabilities& caps) {return m_dr
 bool OpticalDrive::DefeatDriveCache(DWORD,DWORD) {return true;}
 DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {return disc.leadOutLBA;}
 bool ScsiDrive::SupportsQCheck() {return false;}
-bool ScsiDrive::SupportsPioneerScan() {++state.pioneerProbes;return state.pioneer;}
-bool ScsiDrive::SupportsLiteOnScan() {m_liteonScanMethod=LiteOnScanMethod::MeasuredIntervals;return !state.balance && !state.noC2 && !state.floorDrive;}
+bool ScsiDrive::SupportsPioneerScan(const DiscRot::AudioRanges& ranges) {
+    if(state.mixed && ranges!=DiscRot::AudioRanges{{0,99},{250,349}}) Unexpected();
+    ++state.pioneerProbes;
+    return state.pioneer && !state.rejectE1;
+}
+bool ScsiDrive::SupportsLiteOnScan(DWORD first,DWORD last) {
+    if(state.mixed && (first!=0 || last!=99))Unexpected();
+    ++state.liteOnProbes;
+    m_liteonScanMethod=LiteOnScanMethod::MeasuredIntervals;
+    return (!state.balance || state.hardwareBalance) && !state.noC2 && !state.floorDrive;
+}
 void ScsiDrive::SetSpeed(int multiplier,int) {
     if (!IsOpen()) return;
     if (state.active) Unexpected();
@@ -114,22 +130,36 @@ bool ScsiDrive::GetActualSpeed(WORD& read,WORD& write) {
     return true;
 }
 bool ScsiDrive::LiteOnScanStart(DWORD first,DWORD last) {
-    if (!IsOpen() || state.active || first!=0 || last!=state.sectors-1) Unexpected();
+    if (!IsOpen() || state.active) Unexpected();
+    state.sessions.emplace_back(first,last);
+    if(state.mixed) {
+        if(!((first==0 && last==99) || (first==250 && last==349)))Unexpected();
+    } else if(state.hardwareBalance) {
+        if(last>=state.sectors || last-first+1!=1875 || first%75!=0) Unexpected();
+    } else if(first!=0 || last!=state.sectors-1) Unexpected();
+    state.scanFirst=first;state.scanLast=last;
+    if(state.failVendorStart)return false;
     ++state.pass;state.polls=state.readbacks=0;state.active=true;return true;
 }
 bool ScsiDrive::LiteOnScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,DWORD* covered,bool* valid) {
     if (!IsOpen() || !state.active) Unexpected();
-    lba=state.invalidSample && state.polls>0 ? 50 : state.polls*75;
+    lba=state.invalidSample && state.polls>0 ? 50 : state.scanFirst+state.polls*75;
     ++state.polls;
     c1=4;c2=(state.primaryC2 && state.pass==1) || (state.recheckC2 && state.pass==2) ? 1 : 0;
     cu=state.recheckCU && state.pass==2 ? 1 : 0;
-    done=state.polls==static_cast<int>(state.sectors/75);*covered=75;*valid=true;return true;
+    if(state.shiftedC2)c2=state.polls==state.pass?1:0;
+    if(state.primaryCU && state.pass==1 && state.polls==1)cu=1;
+    if(state.silentRecheck && state.pass==2)c1=c2=cu=0;
+    done=lba+74>=state.scanLast;
+    *valid=state.polls!=state.missingPoll || (state.hardwareBalance && state.pass>1);
+    *covered=(!*valid || (state.unknownWidth && state.polls==2))?0:std::min<DWORD>(75,state.scanLast-lba+1);
+    return true;
 }
 bool ScsiDrive::LiteOnScanStop() {
     if (!IsOpen()) {++state.vendorCommandsAfterClose;return false;}
     ++state.stops;
     if(state.cancelOnStop)g_interrupt.SetInterrupted(true);
-    if(state.failStop || state.failStopPass==state.pass)return false;
+    if(state.failStop || (state.failStopPass>0 && state.failStopPass==state.pass))return false;
     state.active=false;return true;
 }
 bool ScsiDrive::PlextorQCheckStart(DWORD,DWORD) {Unexpected();}
@@ -243,11 +273,12 @@ PioneerCdCheckGrade GradePioneerCdCheckSample(const PioneerCdCheckResult& sample
 namespace Accessibility { bool IsEnabled() {return true;} }
 
 int main() {
+    std::cout << std::unitbuf;
     int failures=0;
     auto check=[&](bool ok,const char* text) {std::cout<<(ok?"[PASS] ":"[FAIL] ")<<text<<'\n';if(!ok)++failures;};
     DiscInfo disc;disc.leadOutLBA=150;TrackInfo track;track.trackNumber=1;track.endLBA=149;disc.tracks.push_back(track);
     auto run=[&](QCheckResult& result,std::string& output) {
-        disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;
+        if(!state.mixed) {disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;}
         OpticalDrive drive;drive.Open(L'D');
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
@@ -446,6 +477,43 @@ int main() {
     check(run(result,output) && result.totalC2==0 && result.totalC1==8 && !result.c2RecheckAttempted,
         "A fresh run clears cancellation, partial observations and verification state");
 
+    state={};state.sectors=151;
+    check(run(result,output) && result.samples.back().measuredSectors==1 &&
+        output.find("Primary coverage: COMPLETE (151/151")!=std::string::npos &&
+        savedLog(result).find("Primary coverage: COMPLETE (151/151")!=std::string::npos,
+        "7: PX-891SAF PLUS measured intervals include a one-sector final window");
+    state={};state.unknownWidth=true;
+    check(run(result,output) && result.totalC1==8 && result.qualityRating=="NOT RATED" &&
+        output.find("Primary coverage: UNVERIFIED (75/150")!=std::string::npos &&
+        savedLog(result).find("first unverified LBA 75-149")!=std::string::npos,
+        "7: a failed head read keeps the Plextor counters without confirming coverage");
+    state={};state.missingPoll=2;state.primaryCU=true;
+    check(run(result,output) && result.qualityRating=="BAD" && result.totalCU==1 &&
+        output.find("Primary coverage: INCOMPLETE")!=std::string::npos,
+        "7: primary CU stays critical even when the last measurement is missing");
+    state={};state.shiftedC2=true;
+    check(run(result,output) && result.totalC2==1 && result.c2RecheckTotal==1 &&
+        ClassifyQCheckC2Stability(result)==QCheckC2Stability::DifferentWindows &&
+        output.find("IN DIFFERENT WINDOWS")!=std::string::npos &&
+        output.find("REPRODUCIBLE")==std::string::npos &&
+        savedLog(result).find("IN DIFFERENT WINDOWS")!=std::string::npos,
+        "7: C2 moved between adjacent Plextor windows and both observations survive");
+    state={};state.shiftedC2=true;state.unknownWidth=true;
+    check(run(result,output) && !result.c2RecheckCompleted &&
+        output.find("LOCATION MATCH UNVERIFIED")!=std::string::npos &&
+        savedLog(result).find("LOCATION MATCH UNVERIFIED")!=std::string::npos,
+        "7: a C2 window of unknown duration cannot establish a repeat or a shift");
+    state={};state.pioneer=true;state.sectors=225;state.missingPoll=2;state.cdCheckUnsupported=true;
+    check(run(result,output) && result.totalC1==8 && result.qualityRating=="NOT RATED" &&
+        result.pioneerE22Rating=="NOT RATED" && output.find("first unverified LBA 75-149")!=std::string::npos &&
+        savedLog(result).find("Primary coverage: INCOMPLETE (150/225")!=std::string::npos &&
+        savedLog(result).find("NOT RATED (incomplete measurement coverage)")!=std::string::npos,
+        "7: an internal Pioneer E1 gap withholds the overall grade and identifies the missing LBA range");
+    state={};state.pioneer=true;state.missingPoll=1;
+    check(run(result,output) && result.qualityRating=="BAD" && HasPioneerCdCheckLoss(result) &&
+        savedLog(result).find("first unverified LBA 0-74")!=std::string::npos,
+        "7: a missing opening E1 window cannot conceal positive Pioneer CD Check evidence");
+
     state={};state.primaryC2=true;g_interrupt.SetInterrupted(false);
     check(run(result,output) && result.c2RecheckCompleted && !result.recheckStartupCacheCleared &&
         result.totalC2==2 && result.c2RecheckTotal==0 &&
@@ -462,6 +530,13 @@ int main() {
         exported.find("INTERMITTENT READ INSTABILITY")==std::string::npos,
         "The saved report separates completed acquisition from unverified recheck freshness");
 
+    state={};state.primaryC2=true;state.sectors=1500;state.silentRecheck=true;
+    check(run(result,output) && result.c2RecheckCompleted && result.recheckStartupCacheCleared &&
+        result.totalC2==20 && ClassifyQCheckC2Stability(result)==QCheckC2Stability::RecheckCountersUnverified &&
+        output.find("RECHECK COUNTERS UNVERIFIED")!=std::string::npos &&
+        output.find("verification pass was clean")==std::string::npos &&
+        savedLog(result).find("RECHECK COUNTERS UNVERIFIED")!=std::string::npos,
+        "7: a fully covered but silent second pass cannot establish intermittent activity");
     state={};state.primaryC2=true;state.sectors=1500;state.failEviction=true;
     check(run(result,output) && result.c2RecheckCompleted && !result.recheckStartupCacheCleared &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::RecheckUnverified,
@@ -527,6 +602,59 @@ int main() {
         std::cout.rdbuf(original);output=log.str();return success;
     };
     DiscRotAnalysis rot;
+    const auto originalDisc=disc;
+    disc.tracks.front().endLBA=99;
+    TrackInfo data;data.trackNumber=2;data.isAudio=false;data.startLBA=data.pregapLBA=100;data.endLBA=249;
+    TrackInfo last;last.trackNumber=3;last.startLBA=last.pregapLBA=250;last.endLBA=349;
+    disc.tracks.push_back(data);disc.tracks.push_back(last);disc.leadOutLBA=350;
+    state={};state.mixed=true;state.primaryC2=true;
+    check(run(result,output) && state.sessions==DiscRot::AudioRanges{{0,99},{250,349},{0,99},{250,349}} &&
+        state.stops==4 && result.totalSectors==200 && result.c2RecheckCompleted &&
+        result.samples.size()==4 && result.samples[1].measuredSectors==25 && result.samples[2].lba==250 &&
+        output.find("Primary coverage: COMPLETE (200/200")!=std::string::npos &&
+        savedLog(result).find("Verification coverage: COMPLETE (200/200")!=std::string::npos,
+        "7: Plextor primary and verification passes stop before data and resume at the next audio LBA");
+    state={};state.mixed=state.pioneer=state.cdCheckUnsupported=true;state.missingPoll=2;
+    check(run(result,output) && state.stops==2 && result.qualityRating=="NOT RATED" &&
+        output.find("first unverified LBA 75-99")!=std::string::npos &&
+        savedLog(result).find("150/200 sectors confirmed")!=std::string::npos,
+        "7: Pioneer gaps in two audio ranges exclude the intervening data track");
+    state={};state.mixed=true;state.failStopPass=1;
+    check(!run(result,output) && state.pass==1 && state.closes==1 && !state.vendorCommandsAfterClose,
+        "7: failed cleanup at a data boundary prevents any further vendor commands");
+    state={};state.mixed=true;
+    check(runRot(rot) && rot.qualityScanComplete && rot.c1RequestedSectors==200 &&
+        state.sessions==DiscRot::AudioRanges{{0,99},{250,349}} && state.stops==2 &&
+        savedLog(rot).find("Phase 0 coverage: COMPLETE (200/200")!=std::string::npos,
+        "10: Disc Rot excludes the intervening data track from hardware reads and coverage");
+    disc=originalDisc;
+    state={};state.pioneer=true;state.rejectE1=true;
+    check(runRot(rot) && state.liteOnProbes==0 && !rot.qualityCountersRecorded &&
+        DiscRot::HasConfirmedFailure(rot) && rot.pioneerCdCheckPartial,
+        "10: an inconclusive Pioneer E1 probe cannot suppress independent native CD Check evidence");
+    state={};state.missingPoll=2;state.primaryCU=true;
+    check(runRot(rot) && !rot.qualityScanComplete && !rot.c1.RateAvailable() &&
+        rot.qualityCUCount==1 && DiscRot::HasConfirmedFailure(rot) && !rot.history.comparable &&
+        output.find("first unverified LBA 75-149")!=std::string::npos &&
+        savedLog(rot).find("Phase 0 coverage: INCOMPLETE (75/150")!=std::string::npos,
+        "10: Plextor CU survives an incomplete pass without a C1 grade or comparable history");
+    state={};state.unknownWidth=true;
+    check(runRot(rot) && !rot.qualityScanComplete && rot.c1.total==8 && !rot.c1.RateAvailable() &&
+        DiscRot::QualityPhaseLimited(rot) &&
+        savedLog(rot).find("Phase 0 coverage: UNVERIFIED (75/150")!=std::string::npos,
+        "10: a failed Plextor head read keeps raw counts without claiming full coverage");
+    state={};state.failVendorStart=true;
+    check(runRot(rot) && state.stops==1 && rot.totalRereadTests>0 &&
+        !rot.qualityCountersRecorded && DiscRot::QualityPhaseLimited(rot) &&
+        !rot.history.comparable && savedLog(rot).find("no usable samples")!=std::string::npos,
+        "10: a failed vendor start is disclosed while independent audio checks continue");
+    state={};state.pioneer=true;state.primaryC2=true;state.missingPoll=1;state.cdCheckUnsupported=true;
+    check(runRot(rot) && !rot.qualityScanComplete && !rot.c1.RateAvailable() &&
+        rot.pioneerE22Total==1 && rot.pioneerE22Rating=="NOT RATED" &&
+        rot.qualityC2Count==0 && !rot.qualityCuMeasured && !DiscRot::HasConfirmedFailure(rot) &&
+        output.find("first unverified LBA 0-74")!=std::string::npos &&
+        savedLog(rot).find("Pioneer E22:          1 total")!=std::string::npos,
+        "10: a Pioneer gap retains E22 as an unrated diagnostic without inventing C2 or CU");
     state={};state.pioneer=true;
     check(runRot(rot) && rot.pioneerCdCheckPartial && !rot.pioneerCdCheckRun &&
         rot.pioneerCdCheckC2Bytes==9 && rot.rotRiskLevel=="HIGH" && DiscRot::HasConfirmedFailure(rot),
@@ -587,5 +715,26 @@ int main() {
         balanceReport.find("balance score unavailable")!=std::string::npos &&
         balanceReport.find("Cache eviction unconfirmed: 900")!=std::string::npos,
         "26: failed cache preparation preserves evidence and withholds a balance grade");
+    disc.leadOutLBA=3000;disc.tracks.front().endLBA=2999;
+    state={};state.balance=state.hardwareBalance=true;state.sectors=3000;
+    state.primaryCU=true;state.missingPoll=12;
+    check(runBalance(balanceReport) && state.pass==6 && state.stops==6 &&
+        output.find("1800/1875")!=std::string::npos &&
+        output.find("Measurement confidence: LIMITED")!=std::string::npos &&
+        balanceReport.find("Hardware confidence: LIMITED")!=std::string::npos &&
+        balanceReport.find("Hardware coverage: INCOMPLETE (1800/1875")!=std::string::npos &&
+        balanceReport.find("Hardware coverage: COMPLETE (1875/1875")!=std::string::npos &&
+        balanceReport.find("Hardware CU observed: 1")!=std::string::npos,
+        "26: a missing Plextor target sample keeps startup CU and permits later independent passes");
+    state={};state.balance=state.hardwareBalance=state.pioneer=true;state.sectors=3000;
+    state.primaryC2=true;state.missingPoll=10;state.radial=Radial::StartRejected;
+    check(runBalance(balanceReport) && state.pass==6 && state.stops==6 &&
+        balanceReport.find("Hardware coverage: INCOMPLETE (1800/1875")!=std::string::npos &&
+        balanceReport.find("E22 observed total: 15")!=std::string::npos &&
+        output.find("Measurement confidence: HIGH")==std::string::npos &&
+        balanceReport.find("Suggested rip setting: request")==std::string::npos &&
+        balanceReport.find("Hardware CU observed")==std::string::npos &&
+        balanceReport.find("hardware C2 observed in an unrated pass")==std::string::npos,
+        "26: missing Pioneer startup coverage withholds the target grade and retains E22 separately");
     return failures==0?0:1;
 }

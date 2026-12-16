@@ -117,7 +117,7 @@ int RunHardwareSweepTests() {
         drive.ResetPass(16);drive.unknownDurationAt=unknownAt;
         auto raw=drive.Run();
         const auto expectedC2=5-(unknownAt%3==0?1:0)+23;
-        check(raw.complete && raw.intervals.size()==15 && raw.c1.total==65 &&
+        check(raw.acquisitionFinished && !raw.complete && raw.intervals.size()==15 && raw.c1.total==65 &&
             raw.secondStageTotal==expectedC2 && raw.cuTotal==7 && raw.intervals[unknownAt].sectors==0 &&
             !raw.Qualified() && !raw.c1.timingKnown && raw.limitation.find("duration")!=std::string::npos,
             "Unknown-duration evidence is preserved at the first, middle and final sample without assigning a rate");

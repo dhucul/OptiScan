@@ -46,6 +46,8 @@ struct HardwareSweepSample {
 
 struct HardwareSweepPass {
     bool attempted = false, complete = false, cancelled = false, cleanupFailed = false;
+    bool acquisitionFinished = false;
+    QCheckCoverage coverage;
     bool cacheCleared = false, cuMeasured = true;
     HardwareSpeedEvidence speed;
     ScanThroughput throughput, targetThroughput;
@@ -77,6 +79,8 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         result.limitation="invalid scan window or startup length";return result;
     }
     const DWORD scanFirst=first-startupSectors;
+    const auto requested=std::uint64_t{last}-scanFirst+1;
+    result.coverage=MeasureQCheckCoverage(result.observations,scanFirst,requested,&HardwareSweepSample::sectors);
     result.startup.Reset(scanFirst,startupSectors);
     const size_t plannedSamples=kHardwareSweepSamples+startupSectors/75;
     if (cancelled()) { result.cancelled = true; result.limitation = "cancelled"; return result; }
@@ -112,7 +116,10 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         if (decision==QualitySampleDecision::Invalid) {
             failed=true;result.limitation="invalid sample range, order or counter";break;
         }
-        if (decision==QualitySampleDecision::Ignore) {if(sample.done) break;continue;}
+        if (decision==QualitySampleDecision::Ignore) {
+            if(sample.done) {result.acquisitionFinished=true;break;}
+            continue;
+        }
         result.throughput.Observe(sample.sectors,now);
         result.observations.push_back(sample);
         result.elapsedMs.push_back(now-result.throughput.startMs);
@@ -130,26 +137,29 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         }
         previousObservationMs=now;
         if (progressUpdate) progressUpdate(result);
-        if (sample.done) break;
+        if (sample.done) {result.acquisitionFinished=true;break;}
     }
     const auto finishedMs=nowMs();
     result.throughput.Finish(finishedMs);
     result.targetThroughput.Finish(finishedMs);
     result.cleanupFailed = !session.Stop();
     result.cancelled = result.cancelled || cancelled();
-    result.complete = !failed && !result.cancelled && !result.cleanupFailed &&
+    result.coverage=MeasureQCheckCoverage(result.observations,scanFirst,requested,&HardwareSweepSample::sectors);
+    result.acquisitionFinished = !failed && !result.cancelled && !result.cleanupFailed &&
+        (result.acquisitionFinished || result.observations.size()==plannedSamples);
+    result.complete = result.acquisitionFinished && result.coverage.Complete() && result.startup.Complete() &&
         result.intervals.size() == kHardwareSweepSamples && result.observations.size()==plannedSamples;
     result.c1 = ScanQuality::SummarizeC1(result.intervals, false);
     // Zero-only counters can be genuine, but cannot establish decoder activity.
     // Keep raw zeros visible without awarding an EXCELLENT measurement band.
     const bool counterActivity=result.HasCounterActivity();
-    const bool trusted=result.complete && result.startup.Complete() && result.cacheCleared && result.speed.Stable() && counterActivity;
+    const bool trusted=result.complete && result.cacheCleared && result.speed.Stable() && counterActivity;
     result.c1 = ScanQuality::SummarizeC1(result.intervals, trusted);
     if (result.cleanupFailed) result.limitation="scan cleanup failed";
     else if (result.cancelled) result.limitation="cancelled";
     else if (!failed) {
-        if (!result.complete) result.limitation="incomplete sample coverage";
-        else if (!result.startup.Complete()) result.limitation="startup duration or coverage unverified";
+        if (result.coverage.unknown) result.limitation="counter duration or coverage unverified";
+        else if (!result.complete) result.limitation="incomplete sample coverage";
         else if (!result.cacheCleared) result.limitation="cache eviction could not be established";
         else if (!result.speed.Stable()) result.limitation="hardware-phase speed missing or changed";
         else if (!counterActivity) result.limitation="zero-only counters; decoder activity unverified";
@@ -166,6 +176,8 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
     if (pass.speed.Stable()) out<<"~"<<pass.ActualSpeed()<<"x (drive-reported during this pass)\n";
     else out<<"UNVERIFIED\n";
     out<<indent<<"Cache eviction: "<<(pass.cacheCleared ? "completed before scan start" : "UNVERIFIED")<<'\n';
+    if (pass.coverage.requested)
+        out<<indent<<"Hardware coverage: "<<pass.coverage.Describe()<<'\n';
     if (!pass.Qualified()) out<<indent<<"NOT RATED - "<<pass.limitation<<'\n';
     else if (pass.ActualSpeed()!=timingSpeed)
         out<<indent<<"Excluded from speed comparison: hardware and timing phases ran at different/unverified speeds.\n";
@@ -186,7 +198,7 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
     if (pass.Qualified()) out<<"; average "<<std::fixed<<std::setprecision(2)
         <<pass.secondStageTotal/pass.c1.MeasuredSeconds()<<"/sec of measured audio\n";
     else out<<"; rate unavailable (unverified measurement)\n";
-    if (!pass.intervals.empty() && pass.secondStageTotal==0)
+    if (pass.Qualified() && pass.secondStageTotal==0)
         out<<indent<<"No "<<secondStage<<" reported in this target; errors outside this window are not measured.\n";
     if (pass.cuTotal>0) out<<indent<<"CU observed total: "<<pass.cuTotal<<'\n';
     out.flags(flags);out.precision(precision);
@@ -264,6 +276,8 @@ inline void PrintHardwareSweepSummary(std::ostream& out,
         else out<<std::setw(10)<<"--";
         out<<'\n';
         if (!pass.Qualified()) {
+            if (pass.coverage.requested && !pass.coverage.Complete())
+                notes["Hardware coverage: "+pass.coverage.Describe()].push_back(row.requestedSpeed);
             const auto reason=pass.limitation=="zero-only counters; decoder activity unverified"
                 ? "Zero counts observed; counter activity unverified (C1 band unavailable)."
                 : "NOT RATED - "+pass.limitation;

@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.54 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.55 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.54-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.55-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.55**
+
+- [Multi-Pass Verification](#multi-pass-verification) offers Quick, Adaptive and Full scans. It compares audio byte by byte and reports how much of the disc was checked.
+- Quality Scan and Disc Rot skip data tracks and flag gaps in hardware measurements. Disc Balance now reports timing and hardware confidence separately and withholds speed advice when hardware coverage is incomplete.
+- Pioneer Quality Scan can retry detection at other audio locations. If the drive rejects native CD Check, menu 30 explains the failure and points to Quality Scan in menu 7.
 
 **New in 3.54**
 
@@ -327,7 +333,7 @@ OptiScan offers multiple quality scans. Each answers a different question about 
 
 **Question answered:** *"What quality counters does this drive's hardware report across the disc?"*
 
-This scan uses **vendor-specific hardware commands** to put the drive into a dedicated error-measurement mode — **no audio data is transferred**. Plextor and LiteOn backends report C1/C2/CU statistics. Pioneer reports C1/BLER plus its raw E22 diagnostic counter; E22 is not treated as verified C2/E32 or CU, and cannot by itself establish copy integrity.
+This read-only scan uses **vendor-specific hardware commands**. The PLEXTOR PX-891SAF PLUS uses the LiteOn/MediaTek backend. Its preferred 0xDF method reads up to 75 audio sectors per measurement and collects C1, C2 and CU counts. A failed interval read leaves the counters visible with unverified coverage. The 0xF3 method provides C1 and C2 without verified durations or CU. Pioneer E1 provides C1/BLER and diagnostic E22. E22 alone cannot establish copy integrity.
 
 On a Pioneer backend, Q-Check also invokes the separate CD Check protocol over the full audio range when firmware supports it. BLER, C2, and Disc Rot use that same shared path through their Pioneer fallback. The engine disables PureRead temporarily, enters the utility's prepare/inspect state, retries transient commands three times, always stops measurement and restores inspection mode, and accepts a clean zero only after the requested range completed with valid data. Unsupported, partial, cancelled, stalled, and invalid scans remain explicitly **unmeasured**.
 
@@ -343,7 +349,9 @@ Three command sets are supported:
 
 If none of these command sets is supported, the hardware scan reports that limitation. On drives with functional C2 error pointers, **C2 error scan** (option 8) and **BLER scan (detailed)** (option 9) can collect read-based error measurements. The LiteOn backend checks probe and sample response lengths before using their counters.
 
-When a Plextor/LiteOn primary pass reports C2 activity, OptiScan automatically runs a full verification pass. Both passes are retained. A clean verification pass is reported as **INTERMITTENT READ INSTABILITY**, not used to erase the original count or validate an earlier extraction; C2 on both passes is reported as **REPRODUCIBLE C2 ACTIVITY**. A pass can be called clean only after it completes with usable measurement samples. If a recheck stalls, is cancelled, or loses communication, any C2/CU already measured still contributes to the verdict and the pass is labeled incomplete; 30 seconds without LBA progress stops polling. Because read behavior depends on the media, drive, firmware, and speed together, the warning describes the disc/drive/speed combination rather than declaring the physical disc alone defective.
+When a Plextor/LiteOn primary pass reports C2 activity, OptiScan automatically runs a full verification pass. It retains both passes and compares the measured LBA windows that reported C2. Overlapping windows indicate activity in the same area. They cannot identify a specific defective sector. The report distinguishes disjoint windows and cases where missing durations prevent comparison. A recheck with zero C2 and CU establishes intermittent activity only with complete coverage, successful cache preparation and observed C1 activity. If all three counters stay at zero, the report keeps the original warning and marks the counters unverified. Positive uncorrectable counts remain critical even with partial coverage.
+
+The console and CSV show confirmed sectors and the first unverified range for each pass. A gap or unknown duration withholds a favorable whole-disc grade. Statistics for the measured audio remain available when their timing is known. Pioneer checks the lengths of both the E1 request and reply. A short request skips the result read so the previous window's counters cannot be reused. A second malformed measurement at the same address leaves a gap. During drive detection, OptiScan can try additional audio windows when the first is unusable. Transient failures leave the drive eligible for a later probe. Thirty seconds without LBA progress stops polling.
 
 **Output:** Per-second backend-specific time-series data, aggregate statistics (total, average, peak), separate quality and C2-stability verdicts, and a CSV log (`qcheck_scan.csv`) for graphing. Plextor/LiteOn CSV rows identify the primary or verification pass and preserve each pass's LBA observations. Pioneer CSV rows contain only measured C1 and diagnostic E22 columns; unmeasured C2/E32 and CU fields are omitted rather than serialized as clean zeroes. Every report states that the quality scan does not verify a prior copy.
 
@@ -1367,11 +1375,15 @@ FLAC input and output require `flac.exe` on `PATH`. Install the command-line too
 
 ## Reading scan speeds and comparing reports
 
+Quality Scan (7), Disc Rot (10) and Disc Balance (26) check the actual LBA ranges covered by each measurement. A drive can finish a scan with missing sectors. Reports identify the first gap and show how many sectors were confirmed. Unknown durations leave coverage unverified. On mixed-mode discs, Quality Scan and Disc Rot scan each contiguous audio range separately. Quality Scan uses the same ranges for C2 verification. Coverage excludes data tracks and reports retain the original LBAs.
+
+Disc Rot keeps raw counters from partial scans, skips C1 and E22 pattern ratings for those scans, and continues independent audio checks. Disc Balance reports timing and hardware confidence separately. A missing hardware window limits overall confidence and withholds the speed recommendation, even when timing is reliable. The scan can still measure the remaining speeds. Both retain observed C2 and CU warnings. Pioneer E22 stays diagnostic. Disc Rot attempts native Pioneer CD Check independently, even if the E1 probe fails.
+
 The hardware workflows use a common 75-sector sample grid anchored at the first audio LBA. Disc Balance rounds its target down to that grid within a contiguous audio range and reads **10 seconds of startup audio followed by the 15-second target**, without restarting between them. It requires room for both segments. Cache eviction protects the entire Balance startup-plus-target range; Q-Check and Disc Rot use the same eviction routine to prepare the initial startup segment before starting their full scans.
 
 Startup observations are explicitly identified and retained. Balance reports startup and target totals separately; startup C2 still withholds a speed recommendation pending independent confirmation, and startup CU still overrides extraction advice. Q-Check and Disc Rot keep their startup segment **inside the full-pass totals**, so no requested sectors or first-sample counts are subtracted. Logs label the regions and state whether startup cache preparation completed. A wholly zero pass remains unverified; activity earlier in the same complete fresh pass can support a measured zero target. Consistent sampling makes comparisons meaningful; it does not calibrate the physical accuracy of the vendor counters.
 
-A completed Q-Check verification pass with zero C2 establishes intermittent activity only when coverage is complete and cache eviction succeeded. Otherwise the report retains the primary C2 warning and marks recheck freshness unverified. Positive verification C2/CU remains evidence even if cache preparation or the pass failed. If Disc Rot's quality phase stops early, its report retains the recorded C1 total, raw peak and known coverage, including startup counts, while withholding C1 rates, ratings and C1 pattern analysis for that partial phase.
+Q-Check distinguishes gaps in verification coverage, unsuccessful cache eviction and an entirely silent set of counters. Each leaves the original C2 warning in place. Positive verification C2/CU remains evidence even if cache preparation or the pass failed. If Disc Rot's quality phase stops early, its report retains the recorded C1 total, raw peak and known coverage, including startup counts, while withholding C1 rates, ratings and C1 pattern analysis for that partial phase.
 
 Q-Check, Disc Balance and Disc Rot's hardware-quality phase record drive-reported speed separately from measured scan throughput. Both use **x** units. A drive readback of approximately **10x** can accompany **2.5x measured throughput**: throughput is audio seconds scanned divided by wall-clock seconds, including scan-command overhead. It is not an independent measurement of spindle speed. Live throughput uses a recent time window; the final report shows the whole-pass average. Unknown counter duration does not acquire a guessed speed.
 

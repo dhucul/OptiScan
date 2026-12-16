@@ -14,9 +14,11 @@ inline void RecordQualityEvidence(const QCheckResult& scan, bool complete, DiscR
     result.qualityStartup=scan.startup;
     result.qualityStartupCacheCleared=scan.startupCacheCleared;
     result.qualitySamples = scan.samples;
-    result.qualityScanComplete = complete && !scan.samples.empty();
+    result.qualityCoverage = AudioScanCoverage(scan);
+    result.qualityScanComplete = complete && result.qualityCoverage.Complete();
     result.qualityCountersRecorded = !scan.samples.empty();
-    result.qualityCuMeasured = scan.cuMeasured && result.qualityCountersRecorded;
+    const bool pioneer = scan.scanMethod.find("Pioneer") != std::string::npos;
+    result.qualityCuMeasured = !pioneer && scan.cuMeasured && result.qualityCountersRecorded;
     const bool countersActive = std::any_of(scan.samples.begin(), scan.samples.end(),
         [](const QCheckSample& sample) {
             return sample.c1 > 0 || sample.c2 > 0 || sample.cu > 0 || sample.pioneerE22 > 0;
@@ -27,9 +29,29 @@ inline void RecordQualityEvidence(const QCheckResult& scan, bool complete, DiscR
         result.qualityScanComplete && !scan.c1Unverified && countersActive);
     result.c1RequestedSectors = scan.totalSectors;
     // Retain observed failures even when a later poll fails or a later pass is clean.
-    const bool hasC2 = result.qualityCountersRecorded && scan.scanMethod.find("Pioneer") == std::string::npos;
+    const bool hasC2 = result.qualityCountersRecorded && !pioneer;
     result.qualityC2Count = hasC2 ? scan.totalC2 : 0;
     result.qualityCUCount = hasC2 && result.qualityCuMeasured ? scan.totalCU : 0;
+    result.pioneerQualityScanRun = pioneer && result.qualityCountersRecorded;
+    result.pioneerE22Total = result.pioneerQualityScanRun ? scan.totalPioneerE22 : 0;
+    result.pioneerE22Rating = "NOT RATED";
+    result.pioneerE22AvgPerSecond = 0;
+    result.pioneerE22Peak = result.pioneerQualityScanRun ? scan.maxPioneerE22PerSecond : 0;
+    result.pioneerE22Observations = {};
+    if (result.pioneerQualityScanRun) {
+        result.pioneerE22Observations = ScanQuality::BuildObservedCounterGraph(
+            QCheckCounterIntervals(scan.samples,&QCheckSample::pioneerE22),
+            scan.graphStartLba,scan.graphSectors ? scan.graphSectors : scan.totalSectors,60,result.c1.RateAvailable());
+        if (result.c1.RateAvailable()) {
+            result.pioneerE22AvgPerSecond = scan.avgPioneerE22PerSecond;
+            result.pioneerE22Rating = RatePioneerE22(result.pioneerE22Total,
+                result.pioneerE22AvgPerSecond,scan.peaks);
+        }
+    }
+}
+
+inline bool QualityPhaseLimited(const DiscRotAnalysis& result) {
+    return result.qualityCoverage.requested && (!result.qualityScanComplete || !result.c1.RateAvailable());
 }
 
 inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
@@ -41,7 +63,7 @@ inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
 // Completeness is independent of observed errors and of display strings.
 // Derive it from current evidence so refinalizing cannot retain a stale state.
 inline bool HasLimitedReadConfidence(const DiscRotAnalysis& result) {
-    return result.c2Unavailable || result.followUpLimited || result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
+    return QualityPhaseLimited(result) || result.c2Unavailable || result.followUpLimited || result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
         (result.pioneerDrive && !result.pioneerCdCheckRun);
 }
 
@@ -152,9 +174,15 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << prefix << "Sampled raw Q CRC/address anomalies: " << result.rawQErrors << " / " << result.rawQChecked
         << " | unavailable " << result.rawQMissing << " | coincident audio/C2 issues " << result.correlatedQ << '\n'
         << prefix << "Q observations are diagnostic only and never increase the preservation risk.\n";
+    if (result.qualityCoverage.requested)
+        out << prefix << "Phase 0 coverage: " << result.qualityCoverage.Describe() << '\n';
+    if (result.qualityCoverage.requested && !result.qualityCountersRecorded)
+        out << prefix << "Phase 0 method: " << result.qualityScanMethod << " (no usable samples)\n";
     if (result.qualityCountersRecorded) {
         out << prefix << "Phase 0 method: " << result.qualityScanMethod
             << (result.qualityScanComplete ? " (complete)" : " (partial; positive error evidence retained)") << '\n';
+        if (!result.c1.RateAvailable())
+            out << prefix << "Phase 0 NOT RATED - coverage or counter reporting unverified.\n";
         if (result.qualityScanMethod.find("Pioneer") == std::string::npos) {
             out << prefix << "Phase 0 observed C2 count: " << result.qualityC2Count << '\n'
                 << prefix << "Phase 0 observed CU count: ";

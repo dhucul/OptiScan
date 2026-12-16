@@ -55,14 +55,15 @@ bool ScsiDrive::LiteOnScanDriveHead(DWORD lba, DWORD sectors) {
 	});
 }
 
-bool ScsiDrive::SupportsLiteOnScan() {
+bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio) {
+	if (lastAudio < firstAudio) return false;
 	if (m_liteonScanProbed >= 0) return m_liteonScanProbed == 1;
 	// Prefer explicit host-driven intervals. A successful F3 response alone
 	// cannot establish interval coverage or CU support (notably on PX-891SAF).
 	if (m_liteonScanActive && !LiteOnScanStop()) { Close(); return false; }
 	const auto selected = ProbeLiteOnScanMethod([&]() {
 		m_liteonScanMethod = LiteOnScanMethod::MeasuredIntervals;
-		if (!LiteOnScanStart(0, 224)) return false;
+		if (!LiteOnScanStart(firstAudio, firstAudio + (std::min)(224UL, lastAudio - firstAudio))) return false;
 		bool accepted = false;
 		for (int trial = 0; trial < 3; ++trial) {
 			int c1 = 0, c2 = 0, cu = 0;
@@ -80,7 +81,7 @@ bool ScsiDrive::SupportsLiteOnScan() {
 	}, [&]() {
 		if (m_liteonScanActive && !LiteOnScanStop()) return false;
 		m_liteonScanMethod = LiteOnScanMethod::CounterSamples;
-		if (!SeekToLBA(0)) return false;
+		if (!SeekToLBA(firstAudio)) return false;
 		bool havePosition = false;
 		DWORD previous = 0;
 		// A command accepted with empty/stale bytes does not establish support.

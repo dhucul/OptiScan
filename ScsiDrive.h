@@ -16,6 +16,7 @@
 #include <string>
 #include <algorithm>
 #include <array>
+#include <utility>
 
 struct ScsiCommandSense;
 class ScsiDrive {
@@ -224,7 +225,7 @@ public:
 	// ── LiteOn/MediaTek quality scan (0xDF vendor command) ───
 	// Used by QPXTool for MediaTek-based LiteOn, ASUS, and Plextor OEM
 	// drives.  Similar to Q-Check but uses a different command set.
-	bool SupportsLiteOnScan();
+	bool SupportsLiteOnScan(DWORD firstAudio = 0, DWORD lastAudio = 224);
 	bool LiteOnScanStart(DWORD startLBA, DWORD endLBA);
 	bool LiteOnScanPoll(int& c1, int& c2, int& cu, DWORD& currentLBA, bool& scanDone,
 		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr);
@@ -260,7 +261,7 @@ public:
 	// not exposed as verified C2/E32 or CU.
 	//   Send scan request: CDB 3B 02 E1 (WRITE BUFFER)
 	//   Read scan results: CDB 3C 02 E1 (READ BUFFER)
-	bool SupportsPioneerScan();
+	bool SupportsPioneerScan(const std::vector<std::pair<DWORD,DWORD>>& audio = {});
 	bool PioneerScanStart(DWORD startLBA, DWORD endLBA);
 	bool PioneerScanPoll(int& c1, int& e22, int& cu, DWORD& currentLBA,
 		bool& scanDone, bool* outValid = nullptr, DWORD* measuredSectors = nullptr);
@@ -446,7 +447,7 @@ private:
 	// passed through the >300 firmware-garbage guard. Shared by the probe and
 	// the per-slice poll. Returns false if either transport hard-fails.
 	bool PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
-		bool* outValid = nullptr);
+		bool* outValid, bool& rejected);
 
 	bool ReadSectorQRaw(DWORD lba, int& qTrack, int& qIndex);
 	bool ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex);

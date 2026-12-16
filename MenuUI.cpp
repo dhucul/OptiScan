@@ -149,10 +149,9 @@ void PrintHelpMenu() {
 	PrintEntry({ "7. Quality Scan (Hardware Error Graphs)",
 		"Performs a hardware-driven CIRC quality measurement: the drive enters a\n"
 		"   dedicated scan mode and reports backend-specific counters per time\n"
-		"   slice without transferring audio data. Plextor/LiteOn report C1, C2,\n"
-		"   and CU; Pioneer reports C1/BLER plus diagnostic E22. This is the\n"
-		"   same measurement QPXTool's Q-Check performs, and provides true C1\n"
-		"   error rates the standard BLER scan cannot measure.\n"
+		"   slice. Reports show confirmed sector coverage and the first gap.\n"
+		"   Plextor/LiteOn C2 activity triggers a verification pass. The report\n"
+		"   compares measured windows across passes when durations are known.\n"
 		"\n"
 		"   Three hardware backends are auto-detected, in order:\n"
 		"     - Plextor Q-Check (0xE9/0xEB): classic Plextor drives -\n"
@@ -160,10 +159,9 @@ void PrintHelpMenu() {
 		"     - Pioneer vendor scan (0x3B/0x3C): Pioneer BDR-* burners\n"
 		"         (e.g. BDR-S13U). E22 is diagnostic-only; verified C2/E32 and\n"
 		"         CU require CD Check support or independent rip verification.\n"
-		"     - LiteOn/MediaTek (0xDF): LiteOn and rebadged MediaTek drives\n"
-		"\n"
-		"   Newer Plextor/Lite-On drives (PX-891SAF, etc.) support D8 reads but\n"
-		"   not Q-Check; use option 8 (BLER Scan) on those instead.",
+		"     - LiteOn/MediaTek, including the PLEXTOR PX-891SAF PLUS. The\n"
+		"       preferred 0xDF method measures C1/C2/CU over up to 75 sectors.\n"
+		"       The 0xF3 method supplies counters without CU or verified duration.",
 		"Hardware quality measurement with backend-accurate counter semantics." });
 
 	PrintEntry({ "8. C2 Error Scan",

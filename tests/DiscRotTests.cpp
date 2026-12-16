@@ -174,7 +174,8 @@ int RunDiscRotTests() {
             QCheckResult vendor;
             vendor.scanMethod = method;
             vendor.cuMeasured = true;
-            vendor.samples.push_back(QCheckSample{});
+            vendor.totalSectors = 75;
+            vendor.samples.push_back({0,0,7,2,0,75});
             vendor.totalC2 = 7;
             vendor.totalCU = 2;
             auto r = base();

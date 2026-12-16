@@ -13,6 +13,7 @@
 #include <vector>
 #include <string>
 #include <utility>
+#include <sstream>
 
 // Completion is required to establish a clean cross-check. Valid positive
 // observations remain evidence even if a later command prevents completion.
@@ -97,6 +98,7 @@ struct QCheckTrackErrors {
 // (0xE9/0xEB), Pioneer (0x3B/0x3C), or LiteOn/MediaTek (0xDF/0xF3)
 // vendor commands.  Aggregate CIRC decoder statistics per time slice.
 struct QCheckResult {
+	DiscRot::AudioRanges audioRanges;
 	std::string discIdentity;
 	int requestedSpeed = 0;
 	Diagnostics::HardwareSpeedEvidence speed, recheckSpeed;
@@ -205,22 +207,130 @@ enum class QCheckC2Stability {
 	NoActivity,
 	Intermittent,
 	Reproducible,
+	DifferentWindows,
+	LocationUnknown,
 	Unrecoverable,
 	RecheckIncomplete,
+	RecheckCountersUnverified,
 	RecheckUnverified
 };
 
+// The scan backend can reach its terminal marker after skipping a reply.
+// Count confirmed sectors independently of poll count and acquisition status.
+struct QCheckCoverage {
+	std::uint64_t requested = 0, covered = 0, gapStart = 0, gapEnd = 0;
+	size_t gaps = 0, unknown = 0;
+	bool Complete() const { return requested && covered == requested && !unknown && !gaps; }
+
+	std::string Describe() const {
+		std::ostringstream out;
+		out << (Complete() ? "COMPLETE" : unknown ? "UNVERIFIED" : "INCOMPLETE")
+			<< " (" << covered << "/" << requested << " sectors confirmed)";
+		if (gaps) out << ", gaps " << gaps << ", first unverified LBA " << gapStart << "-" << gapEnd;
+		if (unknown) out << ", samples of unknown duration " << unknown;
+		return out.str();
+	}
+};
+
+template<class Sample, class Iterator>
+inline QCheckCoverage MeasureQCheckCoverage(Iterator begin, Iterator finish,
+	std::uint32_t firstLba, std::uint64_t sectorCount, DWORD Sample::*width) {
+	QCheckCoverage result;
+	if (!sectorCount || sectorCount > 0x100000000ULL - firstLba) return result;
+	result.requested = sectorCount;
+	std::uint64_t next = firstLba;
+	const auto end = next + sectorCount;
+	auto gapBefore = [&](std::uint64_t at) {
+		if (at > next && ++result.gaps == 1) {
+			result.gapStart = next;
+			result.gapEnd = at - 1;
+		}
+	};
+	for (auto it=begin;it!=finish;++it) {
+		const auto& s=*it;
+		const auto sectors = s.*width;
+		if (!sectors || s.lba < next || std::uint64_t{s.lba} + sectors > end) {
+			++result.unknown;
+			continue;
+		}
+		gapBefore(s.lba);
+		next = std::uint64_t{s.lba} + sectors;
+		result.covered += sectors;
+	}
+	gapBefore(end);
+	return result;
+}
+
+template<class Sample>
+inline QCheckCoverage MeasureQCheckCoverage(const std::vector<Sample>& samples,
+	std::uint32_t firstLba, std::uint64_t sectorCount, DWORD Sample::*width) {
+	return MeasureQCheckCoverage(samples.begin(),samples.end(),firstLba,sectorCount,width);
+}
+
 inline bool HasCompleteQCheckCoverage(const std::vector<QCheckSample>& samples,
 	std::uint32_t firstLba, std::uint64_t sectorCount) {
-	if (samples.empty() || sectorCount == 0 || sectorCount > 0x100000000ULL - firstLba) return false;
-	const std::uint64_t end = std::uint64_t{firstLba} + sectorCount;
-	std::uint64_t next = firstLba;
-	for (const auto& sample : samples) {
-		if (sample.measuredSectors == 0 || sample.lba != next ||
-			sample.measuredSectors > end - next) return false;
-		next += sample.measuredSectors;
+	return MeasureQCheckCoverage(samples, firstLba, sectorCount, &QCheckSample::measuredSectors).Complete();
+}
+
+// Skip data gaps without changing the absolute LBA of an observation.
+inline QCheckCoverage AudioScanCoverage(const QCheckResult& scan, bool recheck=false) {
+	const auto& samples=recheck ? scan.c2RecheckSamples : scan.samples;
+	if (scan.audioRanges.empty())
+		return MeasureQCheckCoverage(samples,scan.graphStartLba,
+			scan.totalSectors ? scan.totalSectors : scan.graphSectors,&QCheckSample::measuredSectors);
+	QCheckCoverage total;
+	auto it=samples.begin();
+	for (auto [first,last] : scan.audioRanges) {
+		const auto begin=it;
+		while (it!=samples.end() && it->lba<=last) ++it;
+		const auto part=MeasureQCheckCoverage(begin,it,first,
+			std::uint64_t{last}-first+1,&QCheckSample::measuredSectors);
+		if (!total.gaps && part.gaps) {
+			total.gapStart=part.gapStart;
+			total.gapEnd=part.gapEnd;
+		}
+		total.requested+=part.requested;
+		total.covered+=part.covered;
+		total.gaps+=part.gaps;
+		total.unknown+=part.unknown;
 	}
-	return next == end;
+	total.unknown+=samples.end()-it;
+	return total;
+}
+
+// A count belongs to the whole measured interval. An overlap localizes
+// repeated activity to comparable windows, never to an individual sector.
+inline QCheckC2Stability CompareQCheckC2Windows(const QCheckResult& result) {
+	bool unknown = false;
+	bool primarySeen = false, recheckSeen = false;
+	auto next = [&](auto& it, const auto& end, bool& seen) {
+		while (it != end) {
+			if (it->c2 > 0) {
+				seen = true;
+				if (it->measuredSectors > 0) break;
+				unknown = true;
+			}
+			++it;
+		}
+	};
+	// Both passes are ordered by QualitySampleSequence. Check remaining
+	// positives for unknown durations even after the other pass runs out.
+	auto a = result.samples.begin();
+	auto b = result.c2RecheckSamples.begin();
+	for (;;) {
+		next(a, result.samples.end(), primarySeen);
+		next(b, result.c2RecheckSamples.end(), recheckSeen);
+		if (a == result.samples.end() && b == result.c2RecheckSamples.end()) break;
+		if (b == result.c2RecheckSamples.end() ||
+			(a != result.samples.end() && std::uint64_t{a->lba} + a->measuredSectors <= b->lba))
+			++a;
+		else if (a == result.samples.end() || std::uint64_t{b->lba} + b->measuredSectors <= a->lba)
+			++b;
+		else
+			return QCheckC2Stability::Reproducible;
+	}
+	return unknown || !primarySeen || !recheckSeen
+		? QCheckC2Stability::LocationUnknown : QCheckC2Stability::DifferentWindows;
 }
 
 inline QCheckC2Stability ClassifyQCheckC2Stability(const QCheckResult& result) {
@@ -230,12 +340,13 @@ inline QCheckC2Stability ClassifyQCheckC2Stability(const QCheckResult& result) {
 	if (result.c2RecheckTotalCU > 0)
 		return QCheckC2Stability::Unrecoverable;
 	if (result.c2RecheckTotal > 0)
-		return QCheckC2Stability::Reproducible;
-	if (result.c2RecheckCompleted && HasCompleteQCheckCoverage(result.c2RecheckSamples,
-		result.graphStartLba, result.graphSectors) &&
-		result.totalC2 > 0)
+		return CompareQCheckC2Windows(result);
+	if (result.c2RecheckCompleted && AudioScanCoverage(result,true).Complete() && result.totalC2 > 0) {
+		if (!result.c2RecheckTotalC1)
+			return QCheckC2Stability::RecheckCountersUnverified;
 		return result.recheckStartupCacheCleared ? QCheckC2Stability::Intermittent
 			: QCheckC2Stability::RecheckUnverified;
+	}
 	if (result.totalC2 > 0)
 		return QCheckC2Stability::RecheckIncomplete;
 	return QCheckC2Stability::NoActivity;
@@ -308,7 +419,9 @@ inline ScanQuality::TimedCounterGraph BuildQCheckCounterGraph(const QCheckResult
 	int QCheckSample::*counter, int width = 60, bool verificationPass = false) {
 	return ScanQuality::BuildObservedCounterGraph(QCheckCounterIntervals(
 		verificationPass ? result.c2RecheckSamples : result.samples, counter),
-		result.graphStartLba, result.graphSectors, width, !result.c1Unverified);
+		result.graphStartLba, result.graphSectors, width, verificationPass
+			? (result.c2RecheckTotalC1 || result.c2RecheckTotal || result.c2RecheckTotalCU)
+			: !result.c1Unverified);
 }
 
 inline void ComputeTimedC1(QCheckResult& result) {
@@ -551,6 +664,7 @@ struct DiscRotAnalysis {
 	bool qualityCountersRecorded = false;
 	bool qualityCuMeasured = false;
 	bool qualityScanComplete = false;
+	QCheckCoverage qualityCoverage;
 	std::string qualityScanMethod;
 	std::string readabilityStatus;
 	DiscZoneStats zones;                        // Error distribution by radial zone
@@ -565,7 +679,7 @@ struct DiscRotAnalysis {
 	ScanQuality::TimedCounterGraph pioneerE22Observations;
 	std::string pioneerE22Rating;               // Ideal / Good / Acceptable / Concerning / NOT RATED
 	bool pioneerDrive = false;                   // Enables explicit CU-unmeasured reporting
-	bool pioneerQualityScanRun = false;          // Phase 0 completed with valid Pioneer samples
+	bool pioneerQualityScanRun = false;          // Phase 0 recorded Pioneer samples, possibly partial
 
 	// Sustained-level statistics and scan-speed confidence for Phase 0. Risk
 	// escalation driven by absolute peak thresholds is gated on this; zone
