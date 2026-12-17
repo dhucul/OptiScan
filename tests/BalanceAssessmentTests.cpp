@@ -234,6 +234,109 @@ int RunBalanceAssessmentTests() {
             !timing.WiderVerified() && timing.allErrors.empty(),
             "26: READ CD C2 has its own coverage and timing alone cannot claim error measurements");
     }
+    {
+        auto samples=warningSweep();
+        samples.resize(4);
+        samples[2].readErrorSignal=100;
+        samples[3].readTimeMs=samples[1].readTimeMs;
+        for (auto& row:samples) {row.c1Rate=4;row.secondStageRate=0;}
+        auto flat=Diagnostics::AssessBalance(samples,50,25,true,false);
+        samples[3].c1Rate=80;
+        auto excluded=Diagnostics::AssessBalance(samples,50,25,true,false);
+        check(excluded.speedFellBack[3] && !excluded.usingHwEcc && !excluded.fullUsingHwEcc &&
+            !flat.usingHwEcc && excluded.errorScore==0 && flat.score==excluded.score &&
+            excluded.PrimaryErrorPlan(true)==flat.PrimaryErrorPlan(true),
+            "26: excluded 24x counters cannot select a different source or change the primary score");
+        samples[3].readTimeMs=160.0/24;
+        samples[1].hardwareVerified=samples[2].hardwareVerified=false;
+        auto sparse=Diagnostics::AssessBalance(samples,50,25,true,false);
+        auto ranges=Diagnostics::ScoreCoverage(sparse,samples,true,true);
+        auto noBitmap=Diagnostics::ScoreCoverage(sparse,samples,true,false);
+        check(!sparse.usingHwEcc && sparse.fullUsingHwEcc && sparse.errorScore==0 &&
+            sparse.score==35 && ranges.primaryErrors==std::set<int>{4,8,16} &&
+            ranges.allErrors==std::set<int>{4,24} && noBitmap.primaryErrors.empty(),
+            "26: one primary hardware speed cannot displace READ CD or claim unavailable error coverage");
+        samples[1].hardwareVerified=samples[2].hardwareVerified=true;
+        auto quiet=Diagnostics::AssessBalance(samples,50,25,true,false);
+        check(!quiet.usingHwEcc && quiet.fullUsingHwEcc && quiet.score==35,
+            "26: variation confined to the wider range qualifies only the wider hardware score");
+        samples[1].c1Rate=6;
+        auto varied=Diagnostics::AssessBalance(samples,50,25,true,false);
+        check(varied.usingHwEcc && varied.PrimaryErrorPlan(true)!=quiet.PrimaryErrorPlan(true),
+            "26: history distinguishes hardware from pointer scores at the same requests");
+    }
+    {
+        auto samples=warningSweep();
+        for (auto& r:samples) {r.c1Rate=4;r.secondStageRate=0;r.hardwareVerified=true;}
+        auto score=[&]{return Diagnostics::AssessBalance(samples,50,25,true,false);};
+        samples[2].c1Rate=256;
+        for (int count:{74,75,76}) {
+            samples[2].secondStageRate=count/15.0;
+            const auto result=score();
+            check(result.errorScore==0 && result.fullErrorScore==0 && result.score==35 &&
+                result.fullScore==35 && result.suggestedSpeed==8,
+                "26: crossing five C2 per second cannot hide severe C1 degradation");
+        }
+        samples[2].c1Rate=4;
+        // A small C2 change cannot displace a stronger READ CD penalty.
+        samples[2].readErrorSignal=100;
+        for (int c1:{59,60}) for (int c2:{7,8,74,75}) {
+            samples[2].c1Rate=c1/15.0;
+            samples[2].secondStageRate=c2/15.0;
+            const auto result=score();
+            check(!result.usingHwEcc && !result.fullUsingHwEcc && result.score==35 && result.fullScore==35 &&
+                result.firstC2WarningSpeed==(c2>7 ? 16 : 0),
+                "26: quiet C1 and marginal hardware C2 preserve stronger READ CD evidence and independent warnings");
+        }
+        samples[2].readErrorSignal=0;
+        samples[2].secondStageRate=8.0/15;
+        check(!score().usingHwEcc && score().score==100,"26: sub-floor C2 alone cannot select hardware scoring");
+        samples[2].secondStageRate=120;
+        check(score().score==35 && score().errorScore==0 &&
+            Diagnostics::AssessBalance(samples,50,25,true,true).score==100,
+            "26: severe C2 still limits quiet C1 while Pioneer E22 remains diagnostic");
+        samples[2].secondStageRate=0;
+        samples[3].c1Rate=256;
+        const auto wider=score();
+        const auto coverage=Diagnostics::ScoreCoverage(wider,samples,true,false);
+        check(!wider.usingHwEcc && wider.fullUsingHwEcc && wider.score==100 && wider.fullScore==35 &&
+            coverage.primaryErrors.empty() && coverage.WiderVerified() && !wider.widerLimitedByPrimary,
+            "26: wider hardware qualifies independently of timing-only primary coverage");
+        samples[3].c1Rate=7;
+        samples[2].readErrorSignal=100;
+        check(score().widerLimitedByPrimary && score().fullErrorScore==0,
+            "26: a READ CD cap on the wider hardware score retains its limiting source");
+        samples[2].readErrorSignal=0;
+        samples[1].c1Rate=5;
+        samples[2].c1Rate=256;
+        samples[2].hardwareMaximumKB=2823;
+        const auto atLimit=score();
+        samples[2].hardwareMaximumKB=2824;
+        const auto above=score();
+        check(atLimit.score==35 && above.score==100 && above.fullScore==35 &&
+            above.PrimaryErrorPlan(true)!=atLimit.PrimaryErrorPlan(true) &&
+            Diagnostics::ScoreCoverage(above,samples,true,false).primaryErrors==std::set<int>{4,8},
+            "26: a hardware pass crossing the raw audio ceiling stays outside primary scoring and history");
+        samples.resize(3);
+        const auto lastAbove=score();
+        check(lastAbove.score==100 && lastAbove.fullScore==35 && lastAbove.haveFullScore &&
+            Diagnostics::ScoreCoverage(lastAbove,samples,true,false).WiderVerified(),
+            "26: a final hardware pass over the raw 16x ceiling extends coverage without another timing row");
+        samples[2].hardwareMaximumKB=2823;
+        check(!score().haveFullScore,"26: no redundant wider score at the exact hardware ceiling");
+        auto pair=clean();
+        pair.resize(2);
+        for (auto& r:pair) r.actualSpeed=4;
+        for (WORD kb:std::array<WORD,3>{700,735,719}) pair[0].timing.Record(true,kb);
+        for (WORD kb:std::array<WORD,3>{701,736,717}) pair[1].timing.Record(true,kb);
+        check(!Diagnostics::BalanceSpeedsMatch(pair[0].timing,pair[1].timing) &&
+            pair[0].SpeedKB()==pair[1].SpeedKB() && !assess(pair).available,
+            "26: overlapping equal-mean readbacks cannot establish two distinct speeds");
+        pair=clean();
+        pair[1].jitterCV=0.32;
+        check(assess(pair).jitterScore==0 && assess(pair).suggestedSpeed==4,
+            "26: severe between-address jitter limits advice below the affected speed");
+    }
     rows=warningSweep();
     auto verifiedBaseline=Diagnostics::AssessBalance(rows,50,25,true,false);
     rows[0].hardwareVerified=false;
@@ -286,6 +389,27 @@ int RunBalanceAssessmentTests() {
     rows=clean();for(auto& r:rows)r.actualSpeed=0;reused=assess(rows);
     check(!reused.available && reused.suggestedSpeed==0 && reused.score==0,
         "26: losing measurement coverage clears old scores and speed recommendations");
+    rows=clean();
+    rows.resize(4);
+    rows[3].readTimeMs=rows[1].readTimeMs;
+    rows[3].readErrorSignal=100;
+    const auto regression=assess(rows);
+    const auto covered=Diagnostics::ScoreCoverage(regression,rows,false,true);
+    check(regression.speedFellBack[3] && !covered.WiderVerified() && !covered.allErrors.count(24),
+        "26: an excluded 24x error row cannot advertise wider scoring coverage");
+    std::ostringstream advice;
+    Diagnostics::PrintBalanceRipRecommendation(advice,full);
+    check(advice.str().find("OptiScan Copy and Rip Tracks automatically")!=std::string::npos,
+        "26: manual speed advice distinguishes automatic extraction defaults");
+    rows=clean();
+    rows.resize(2);
+    for (int i=0;i<2;++i) {
+        rows[i].actualSpeed=7;
+        for (int n=0;n<2;++n) rows[i].timing.Record(true,i ? 1168 : 1296);
+    }
+    const auto sortedRaw=assess(rows);
+    check(sortedRaw.available && sortedRaw.previousRow[0]==1 && sortedRaw.timingPenalty[0]==2,
+        "26: distinct raw rates sort independently of their identical rounded labels");
     return failed;
 }
 

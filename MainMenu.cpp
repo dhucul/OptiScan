@@ -954,6 +954,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
             const bool scored=copier.CheckDiscBalance(disc,balanceScore,&balanceReport,&history,
                 choice==1 ? BalanceMode::Gentle : BalanceMode::Full);
             if (!scored) {
+                if (disc.tracks.empty()) hasTOC=false;
                 Console::Warning("Balance check incomplete or cancelled. No valid score is available.\n");
                 dispatchStatus=1;
             }

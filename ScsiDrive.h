@@ -9,6 +9,7 @@
 #include "MediaIdentity.h"
 #include "LiteOnScanState.h"
 #include <windows.h>
+#include "InterruptHandler.h"
 #include <winioctl.h>     // DEVICE_TYPE — required by ntddstor.h
 #include <ntddcdrm.h>
 #include <ntddscsi.h>
@@ -26,9 +27,22 @@ private:
 	wchar_t m_driveLetter = 0;   // remembered on Open() so Reopen() can re-target
 	WORD m_currentSpeed = CD_SPEED_MAX;
 	friend class ScopedBalanceRefresh;
+    friend class ScopedBalanceReads;
+    BalanceProbeEvidence* m_balanceReads = nullptr;
+    bool BalanceReadStopped() const {
+        return m_balanceReads && (m_balanceReads->mediumChanged || g_interrupt.IsInterrupted());
+    }
 	bool m_balanceRefresh = false;
 	bool m_balanceRestoreMax = false;
-	bool CheckC2SupportAt(DWORD audioLBA, bool balance);
+	bool CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvidence* evidence = nullptr);
+    static int CountC2Pointers(const BYTE* data, bool countBytes = false) {
+        int count = 0;
+        for (int i = 0; i < C2_POINTER_BYTES; ++i) {
+            if (countBytes) count += data[i] != 0 && data[i] != 0xFF;
+            else for (BYTE b = data[i]; b; b >>= 1) count += b & 1;
+        }
+        return count;
+    }
 	C2Mode m_c2Mode = C2Mode::NotSupported;
 	bool m_c1BlockErrorsAvailable = false;     // True if bytes 294-295 contain valid C1 data
 	int m_maxRetries = 5;
@@ -126,6 +140,9 @@ public:
 	// ── Core operations ──────────────────────────────────────
 	bool Open(wchar_t driveLetter);
 	void Close();
+    // A failed end-session command has already been attempted. Close must
+    // not issue another vendor command while the device state is unknown.
+    void CloseAfterScanFailure() { m_liteonScanActive=false; Close(); }
 	// Close and re-Open the same drive letter. Drops the OS handle and all
 	// per-handle driver state carried over from the prior (read) session, so the
 	// next operation runs on a clean handle. Returns false (handle left closed)
@@ -161,7 +178,7 @@ public:
 	// Extract one complete raw P-W response from a focused audio reread.
 	bool ReadRawPWAt(DWORD first, DWORD count, DWORD at, BYTE* subchannel);
 	bool ReadSectorWithC2(DWORD lba, BYTE* audio, BYTE* subchannel, int& c2Errors);
-	bool ReadSectorAudioOnly(DWORD lba, BYTE* audio);
+	bool ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace = nullptr);
 	bool ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio);
 	bool ReadDataSector(DWORD lba, BYTE* data);
 	bool ReadDataSectorWithSubchannel(DWORD lba, BYTE* data, BYTE* subchannel);
@@ -232,8 +249,10 @@ public:
 	// ── LiteOn/MediaTek quality scan (0xDF vendor command) ───
 	// Used by QPXTool for MediaTek-based LiteOn, ASUS, and Plextor OEM
 	// drives.  Similar to Q-Check but uses a different command set.
-	bool SupportsLiteOnScan(DWORD firstAudio = 0, DWORD lastAudio = 224);
-	bool LiteOnScanStart(DWORD startLBA, DWORD endLBA);
+	bool SupportsLiteOnScan(DWORD firstAudio = 0, DWORD lastAudio = 224,
+        BalanceProbeEvidence* evidence = nullptr);
+	// A managed sweep owns the stop budget even if initialization fails.
+    bool LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop = false);
 	bool LiteOnScanPoll(int& c1, int& c2, int& cu, DWORD& currentLBA, bool& scanDone,
 		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr);
 	bool LiteOnScanStop();
@@ -276,7 +295,9 @@ public:
 
 	// ── Drive capabilities ───────────────────────────────────────
 	bool CheckC2Support();
-	bool CheckBalanceC2Support(DWORD audioLBA) { return CheckC2SupportAt(audioLBA, true); }
+	bool CheckBalanceC2Support(DWORD audioLBA, BalanceProbeEvidence* evidence = nullptr) {
+        return CheckC2SupportAt(audioLBA, true, evidence);
+    }
 	bool BalanceRestorePending() const { return m_balanceRestoreMax; }
     C2Mode ActiveC2Mode() const {
         return m_c2Functional ? m_c2Mode : C2Mode::NotSupported;
@@ -437,7 +458,8 @@ private:
 	// CD-DA main-channel form and transparently falls back from 0xF8 to 0x10
 	// (caching the accepted form) when the drive rejects 0xF8. Shared by
 	// ReadSector, ReadSectorAudioOnly, and ReadSectorsAudioOnly.
-	bool ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect, BYTE* buffer, DWORD bufferSize);
+	bool ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect, BYTE* buffer, DWORD bufferSize,
+        C2ReadTrace* trace = nullptr);
 
 	// Reads the audio interval [lba, lba+sectors) purely to move the head so a
 	// LiteOn vendor scan accumulates real error/servo counts. Chunked <= 16
@@ -465,6 +487,21 @@ private:
 	bool ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex);
 	bool ProbeC1BlockErrors();
 	bool ProbeC2Liveness();
+};
+
+// Scope low-level command evidence to this drive and this diagnostic, including
+// reads made by helpers that normally return only the final buffer.
+class ScopedBalanceReads {
+    ScsiDrive& drive;
+    BalanceProbeEvidence* previous;
+public:
+    ScopedBalanceReads(ScsiDrive& d,BalanceProbeEvidence* evidence)
+        : drive(d), previous(d.m_balanceReads) {
+        if (evidence) drive.m_balanceReads=evidence;
+    }
+    ~ScopedBalanceReads() { drive.m_balanceReads=previous; }
+    ScopedBalanceReads(const ScopedBalanceReads&)=delete;
+    ScopedBalanceReads& operator=(const ScopedBalanceReads&)=delete;
 };
 
 // The GUI may open or replace the drive during a prescan. Only defer a
@@ -497,7 +534,9 @@ public:
         : m_drive(drive), m_savedSpeed(drive.GetCurrentSpeed()) {}
     ScopedDriveSpeed(ScsiDrive& drive, int multiplier)
         : ScopedDriveSpeed(drive) { m_drive.SetSpeed(multiplier); }
+    void Dismiss() { m_restore=false; }
     ~ScopedDriveSpeed() {
+        if (!m_restore) return;
         m_drive.SetSpeed(m_savedSpeed == CD_SPEED_MAX
             ? 0
             : (std::max)(1, static_cast<int>(m_savedSpeed / CD_SPEED_1X)));
@@ -507,6 +546,7 @@ public:
 private:
     ScsiDrive& m_drive;
     WORD m_savedSpeed;
+    bool m_restore=true;
 };
 
 // ── RAII: lock the drive tray for the duration of a scope ───────────────────

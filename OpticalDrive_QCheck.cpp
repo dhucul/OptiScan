@@ -1028,6 +1028,7 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 	PioneerPerformanceModeGuard performanceMode(m_drive, !speedAllowed);
 	PioneerCdInspectionGuard inspectionMode(m_drive, true);
 	summary.inspectionModeActive = inspectionMode.inspectionModeActive();
+    inspectionMode.TrackCleanup(summary.cleanupFailed);
 	if (!summary.inspectionModeActive) {
 		std::cout << "  NOTE: Pioneer inspection-state command was rejected; "
 			"trying CD Check directly.\n";
@@ -1059,8 +1060,17 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 			? "short result (" + std::to_string(reading.transferred) + "/64 bytes)"
 			: commandError("result read", reading.sense);
 	};
+    // The Balance cross-check must retain faults even if a retry succeeds.
+    // A rejected optional opcode/field alone says nothing about the medium.
+    auto noteFault = [&](const ScsiCommandSense& sense,const std::string& reason) {
+        if (!speedAllowed || sense.Rejected() || sense.BecomingReady()) return;
+        if (sense.hasCodes && BalanceProbeEvidence::MediaInvalidated(sense.key,sense.asc))
+            summary.mediumChanged=true;
+        if (summary.commandFault.empty() || summary.mediumChanged) summary.commandFault=reason;
+    };
 	auto stopMeasurement = [&](DWORD frameAddress) {
 		cleanupFailed = !pv.CdCheckStop(frameAddress + kFrameToInner, kUnitSectors);
+        summary.cleanupFailed |= cleanupFailed;
 		return !cleanupFailed;
 	};
 	auto startMeasurement = [&](DWORD frameAddress) {
@@ -1073,12 +1083,14 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 				summary.protocolStarted = true;
 				return true;
 			}
+            noteFault(startSense,commandError("start",startSense));
 			summary.startRejected = startSense.Rejected();
 			if (summary.startRejected) return false;
 			// A current NOT READY response did not start a measurement.
 			// A deferred error or transport failure leaves that uncertain.
 			const bool notReady = startSense.Current() && startSense.key == 2;
 			if (!notReady && !stopMeasurement(frameAddress)) return false;
+            if (summary.mediumChanged) return false;
 			if (attempt + 1 < starts) {
 				if (interrupted()) return false;
 				if (startSense.BecomingReady()) {
@@ -1095,6 +1107,8 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		for (int attempt = 0; attempt < kCommandRetries; ++attempt) {
 			if (interrupted()) return false;
 			if (pv.CdCheckRead(reading)) return true;
+            noteFault(reading.sense,readError(reading));
+            if (summary.mediumChanged) return false;
 			if (reading.sense.Rejected()) {
 				// The start succeeded. The caller must still stop this window.
 				summary.resultRejected = true;
@@ -1361,7 +1375,7 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 					break;
 				}
 				if (speedAllowed && !speedAllowed()) {
-					summary.failureReason = "speed unavailable or outside the balance limit";
+					summary.failureReason = "speed unavailable, outside the balance limit or different from baseline";
 					break;
 				}
 				// The geometry query can leave the pickup far from the first
@@ -1381,6 +1395,7 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 						std::cout << "\n  Positioning for first CD Check sample at LBA "
 							<< targetLBA << "...\n" << std::flush;
 					if (!m_drive.SeekToLBA(targetLBA) && m_drive.LastSeekFoundNoMedium()) {
+                        if (speedAllowed) summary.mediumChanged=true;
 						summary.failureReason = "no disc present during positioning";
 						break;
 					}
@@ -1440,13 +1455,13 @@ bool OpticalDrive::RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 				}
 				if (sampleValid && sampleIndex + 1 == sampleFrames.size() && speedAllowed && !speedAllowed()) {
 					summary.cancelled = interrupted();
-					summary.failureReason = "speed unavailable or outside the balance limit";
+					summary.failureReason = "speed unavailable, outside the balance limit or different from baseline";
 					sampleValid = false;
 					break;
 				}
 				if (sampleValid) break;
 				attempts << "\n    Attempt " << measurementAttempt + 1 << ": " << problem;
-				if (summary.startRejected || summary.resultRejected || cleanupFailed) break;
+				if (summary.mediumChanged || summary.startRejected || summary.resultRejected || cleanupFailed) break;
 			}
 
 			if (summary.cancelled) {

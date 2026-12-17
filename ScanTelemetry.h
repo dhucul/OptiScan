@@ -16,6 +16,11 @@ inline std::uint64_t ScanNowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+inline bool WithinSpeedTolerance(WORD minimum,WORD maximum) {
+    return minimum>0 && maximum!=CD_SPEED_MAX && maximum>=minimum &&
+        maximum-minimum <= (std::max)(1,minimum/20);
+}
+
 struct HardwareSpeedEvidence {
     int readbacks = 0;
     bool missing = false;
@@ -29,7 +34,7 @@ struct HardwareSpeedEvidence {
         ++readbacks;
     }
     bool Stable() const {
-        return !missing && readbacks >= 2 && maximumKB-minimumKB <= (std::max)(1,minimumKB/20);
+        return !missing && readbacks >= 2 && WithinSpeedTolerance(minimumKB,maximumKB);
     }
     int ActualSpeed() const {
         return Stable() ? static_cast<int>((sumKB/readbacks+CD_SPEED_1X/2)/CD_SPEED_1X) : 0;

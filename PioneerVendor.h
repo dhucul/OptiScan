@@ -205,7 +205,10 @@ struct PioneerCdCheckSummary {
     bool completed = false;
     bool reliable = false;
     bool cancelled = false;
+    bool cleanupFailed = false;
     bool sawInvalidMeasurement = false;
+    bool mediumChanged = false;
+    std::string commandFault;
     bool usedFallbackGeometry = false;
     uint32_t startFrame = 0;
     uint32_t endFrame = 0;
@@ -486,10 +489,13 @@ public:
     PioneerCdInspectionGuard& operator=(const PioneerCdInspectionGuard&) = delete;
 
     bool inspectionModeActive() const { return m_inspectionModeActive; }
+    void TrackCleanup(bool& failed) { m_cleanupFailed = &failed; }
 
 private:
     PioneerVendor m_pioneer;
     bool m_active = false;
     bool m_restore = false;
     bool m_inspectionModeActive = false;
+    bool m_prepared = false;
+    bool* m_cleanupFailed = nullptr;
 };

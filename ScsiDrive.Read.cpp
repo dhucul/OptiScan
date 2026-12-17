@@ -10,10 +10,13 @@
 
 namespace {
 bool ReadExact(ScsiDrive& drive, BYTE* cdb, BYTE length, void* data, DWORD wanted,
-    BYTE* sense = nullptr, BYTE* asc = nullptr, BYTE* ascq = nullptr, DWORD timeout = 60) {
+    BYTE* sense = nullptr, BYTE* asc = nullptr, BYTE* ascq = nullptr, DWORD timeout = 60,
+    bool* shortTransfer = nullptr) {
     DWORD actual = 0;
-    return data && wanted && drive.SendSCSIWithSense(cdb, length, data, wanted,
-        sense, asc, ascq, true, timeout, &actual) && actual == wanted;
+    const bool ok=data && wanted && drive.SendSCSIWithSense(cdb, length, data, wanted,
+        sense, asc, ascq, true, timeout, &actual);
+    if (shortTransfer) *shortTransfer=ok && actual!=wanted;
+    return ok && actual==wanted;
 }
 
 bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize) {
@@ -81,7 +84,8 @@ bool ScsiDrive::ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex) {
 // For an audio track the returned 2352 bytes are identical across these forms.
 
 bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
-	BYTE* buffer, DWORD bufferSize) {
+    BYTE* buffer, DWORD bufferSize, C2ReadTrace* trace) {
+    if (trace) *trace = {};
 	BYTE cdb[12] = {};
 	cdb[0] = SCSI_READ_CD;
 	cdb[1] = m_cddaSectorType;
@@ -99,7 +103,19 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 	// sense key <= 0x01 both return true); it additionally surfaces the sense
 	// bytes so a hard rejection can be reported and steered, not just guessed.
 	BYTE sk = 0, asc = 0, ascq = 0;
-	if (ReadExact(*this, cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
+    auto readAudio = [&](BYTE* data) {
+        if (BalanceReadStopped()) return false;
+        bool shortTransfer=false;
+        const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, &sk, &asc, &ascq, 60, &shortTransfer);
+        if (!ok && m_balanceReads) {
+            using Phase=BalanceProbeEvidence::Phase;
+            const auto phase=m_liteonScanActive ? Phase::LiteOn : m_balanceReads->audioPhase;
+            m_balanceReads->Failure(phase,lba,sk,asc,ascq,shortTransfer);
+        }
+        if (trace) trace->Record({cdb[9], ok, sk, asc, ascq});
+        return ok;
+    };
+    if (readAudio(buffer)) {
 		// GOOD status confirms this CDB form (sector type + main channel) is
 		// accepted — enough for the subchannel/pregap/C2 paths to adopt it.
 		m_cddaFormDiscovered = true;
@@ -113,7 +129,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 		// zeroed data buffer. Probe the canonical CD-DA form before trusting it.
 		cdb[9] = 0x10;
 		std::vector<BYTE> alt(bufferSize, 0);
-		if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &sk, &asc, &ascq)) {
+		if (readAudio(alt.data())) {
 			memcpy(buffer, alt.data(), bufferSize);
 			if (!IsAllZeroAudio(buffer, bufferSize)) {
 				m_cddaMainChannelFlags = 0x10;
@@ -154,7 +170,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 			}
 			cdb[1] = f.sectorType;
 			cdb[9] = f.mainChannel;
-			if (ReadExact(*this, cdb, 12, buffer, bufferSize, &sk, &asc, &ascq)) {
+			if (readAudio(buffer)) {
 				m_cddaSectorType = f.sectorType;
 				m_cddaMainChannelFlags = f.mainChannel;
 				m_cddaReadFormProbed = true;
@@ -199,6 +215,9 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 	BYTE tmp[AUDIO_SECTOR_SIZE];
 	BYTE sk = 0, asc = 0, ascq = 0;
 	for (const ReadForm& f : forms) {
+        if (BalanceReadStopped()) return;
+        if (m_balanceReads && &f!=forms && f.sectorType==forms[0].sectorType &&
+            f.mainChannel==forms[0].mainChannel) continue;
 		BYTE cdb[12] = {};
 		cdb[0] = SCSI_READ_CD;
 		cdb[1] = f.sectorType;
@@ -209,12 +228,15 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 		cdb[8] = 1;
 		cdb[9] = f.mainChannel;
 		cdb[10] = 0x00;  // main channel only — no subchannel needed to probe form
-		if (ReadExact(*this, cdb, 12, tmp, AUDIO_SECTOR_SIZE, &sk, &asc, &ascq)) {
+        bool shortTransfer=false;
+		if (ReadExact(*this, cdb, 12, tmp, AUDIO_SECTOR_SIZE, &sk, &asc, &ascq, 60, &shortTransfer)) {
 			m_cddaSectorType = f.sectorType;
 			m_cddaMainChannelFlags = f.mainChannel;
 			m_cddaFormDiscovered = true;
 			return;
 		}
+        if (m_balanceReads)
+            m_balanceReads->Failure(BalanceProbeEvidence::Phase::AudioForm,lba,sk,asc,ascq,shortTransfer);
 		m_lastReadSenseKey = sk; m_lastReadASC = asc; m_lastReadASCQ = ascq;
 	}
 }
@@ -267,6 +289,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	int* outC1BlockErrors, int* outC2BlockErrors) {
 
 	c2Errors = 0;
+    if (options.trace) *options.trace = {};
     if (!audio) return false;
 	if (c2Raw) memset(c2Raw, 0, C2_ERROR_SIZE);
 	if (outC1BlockErrors) *outC1BlockErrors = 0;
@@ -293,8 +316,11 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	}
 
 	if (m_c2Mode == C2Mode::PlextorD8) {
+        int blocks = 0;
         if (!PlextorReadC2(lba, audio, c2Errors, c2Raw, options.countBytes,
-            outSenseKey, outASC, outASCQ, outC1BlockErrors, outC2BlockErrors)) return false;
+            outSenseKey, outASC, outASCQ, outC1BlockErrors, &blocks)) return false;
+        if (outC2BlockErrors) *outC2BlockErrors = blocks;
+        if (options.trace) options.trace->Record({0x02, true, 0, 0, 0, c2Errors, blocks});
         if (subchannel) {
             BYTE ignoredAudio[AUDIO_SECTOR_SIZE]{};
             if (!ReadSector(lba, ignoredAudio, subchannel)) return false;
@@ -318,18 +344,38 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	bool useErrorBlock = false;
 	BYTE senseKey = 0, asc = 0, ascq = 0;
 
+    auto readC2 = [&](BYTE* data, BYTE* key, BYTE* a, BYTE* aq) {
+        if (BalanceReadStopped()) return false;
+        const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, key, a, aq);
+        if (!ok && m_balanceReads)
+            m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,*key,*a,*aq);
+        // Decode each successful response before a second form can replace it.
+        if (options.trace) {
+            C2ReadTrace::Command cmd{cdb[9], ok, *key, *a, *aq};
+            if (ok) {
+                const BYTE* counters = data + AUDIO_SECTOR_SIZE;
+                if (subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2)
+                    counters += SUBCHANNEL_SIZE;
+                cmd.pointers = CountC2Pointers(counters, options.countBytes);
+                if (!cmd.ErrorBlock()) cmd.blocks = counters[295];
+            }
+            options.trace->Record(cmd);
+        }
+        return ok;
+    };
+
 	if (m_c2Mode == C2Mode::ErrorBlock) {
 		BYTE c2Bits = 0x02;
 		cdb[9] = m_cddaMainChannelFlags | c2Bits;
 		cdb[10] = subchannel ? 0x01 : 0x00;
 		useErrorBlock = true;
-		bool ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+		bool ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
 			IsAllZeroAudio(buffer.data(), bufferSize)) {
 			cdb[9] = 0x10 | c2Bits;
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
+			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
 				buffer.swap(alt);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
@@ -343,7 +389,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		if (!ok) {
 			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
@@ -367,13 +413,13 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		cdb[9] = m_cddaMainChannelFlags | c2Bits;
 		cdb[10] = subchannel ? 0x01 : 0x00;
 
-		bool ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+		bool ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
 			IsAllZeroAudio(buffer.data(), bufferSize)) {
 			cdb[9] = 0x10 | c2Bits;
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (ReadExact(*this, cdb, 12, alt.data(), bufferSize, &altSk, &altAsc, &altAscq)) {
+			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
 				buffer.swap(alt);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
@@ -387,7 +433,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		if (!ok) {
 			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
@@ -405,10 +451,10 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 			cdb[9] = m_cddaMainChannelFlags | c2Bits;
 			cdb[10] = subchannel ? 0x01 : 0x00;
 
-			ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+			ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 			if (!ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
 				cdb[9] = 0x10 | c2Bits;
-				ok = ReadExact(*this, cdb, 12, buffer.data(), bufferSize, &senseKey, &asc, &ascq);
+				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
 				if (ok) {
 					m_cddaMainChannelFlags = 0x10;
 					m_cddaReadFormProbed = true;
@@ -443,15 +489,8 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	// routinely non-zero on perfect discs and were causing false positives.
 	// In countBytes (PlexTools-style) mode, 0xFF means "no error sample
 	// pointer" and must also be excluded.
-	for (int i = 0; i < C2_POINTER_BYTES; i++) {
-		if (options.countBytes) {
-			if (c2Data[i] != 0 && c2Data[i] != 0xFF) c2Errors++;
-		}
-		else {
-			BYTE b = c2Data[i];
-			while (b) { c2Errors += b & 1; b >>= 1; }
-		}
-	}
+    c2Errors = options.trace ? options.trace->commands[options.trace->lastSuccess].pointers
+                             : CountC2Pointers(c2Data, options.countBytes);
 
 	if (outSenseKey) *outSenseKey = senseKey;
 	if (outASC) *outASC = asc;
@@ -475,7 +514,9 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		// Only apply when the drive is known to populate block error fields;
 		// many drives (especially MediaTek-based) leave bytes 294-295 as zero
 		// regardless of actual errors, which would suppress all real C2 counts.
-		if (m_c1BlockErrorsAvailable &&
+		// For Balance, keep pointer evidence independent of whether an earlier
+        // operation happened to see a populated C1 byte on this handle.
+        if (!options.trace && m_c1BlockErrorsAvailable &&
 			c2Errors > 0 && c2Data[295] == 0 && senseKey == 0x00) {
 			c2Errors = 0;
 			if (c2Raw) {
@@ -601,8 +642,11 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	cdb[9] = 0x02;
 
 	BYTE senseKey = 0, asc = 0, ascq = 0;
+    if (BalanceReadStopped()) return false;
 	bool ok = ReadExact(*this, cdb, 12, buffer.data(), SECTOR_WITH_C2_SIZE,
 		&senseKey, &asc, &ascq);
+    if (!ok && m_balanceReads)
+        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,senseKey,asc,ascq);
 
 	if (outSenseKey) *outSenseKey = senseKey;
 	if (outASC) *outASC = asc;
@@ -622,17 +666,8 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	// In countBytes (PlexTools-style) mode, 0xFF means "no error sample
 	// pointer" and must be excluded — consistent with ReadSectorWithC2Ex
 	// and ReadSectorWithC2ExMultiPass.
-	c2Errors = 0;
 	const BYTE* c2Data = buffer.data() + AUDIO_SECTOR_SIZE;
-	for (int i = 0; i < C2_POINTER_BYTES; i++) {
-		if (countBytes) {
-			if (c2Data[i] != 0 && c2Data[i] != 0xFF) c2Errors++;
-		}
-		else {
-			BYTE b = c2Data[i];
-			while (b) { c2Errors += b & 1; b >>= 1; }
-		}
-	}
+    c2Errors = CountC2Pointers(c2Data, countBytes);
 
 	if (c2Raw) {
 		memcpy(c2Raw, c2Data, C2_POINTER_BYTES);
@@ -705,8 +740,8 @@ bool ScsiDrive::ValidateC2Accuracy(DWORD testLBA) {
 	return true; // PASS - sector stayed clean at all speeds
 }
 
-bool ScsiDrive::ReadSectorAudioOnly(DWORD lba, BYTE* audio) {
-	return ReadCdAudio(lba, 1, 0x00, audio, AUDIO_SECTOR_SIZE);
+bool ScsiDrive::ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace) {
+    return ReadCdAudio(lba, 1, 0x00, audio, AUDIO_SECTOR_SIZE, trace);
 }
 
 bool ScsiDrive::ReadDataSector(DWORD lba, BYTE* data) {

@@ -80,8 +80,11 @@ bool ScsiDrive::CheckC2Support() {
 	return CheckC2SupportAt(0, false);
 }
 
-bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance) {
-	auto stopped = [&] { return balance && g_interrupt.IsInterrupted(); };
+bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvidence* evidence) {
+    BalanceProbeEvidence local;
+    if (balance && !evidence) evidence=&local;
+    ScopedBalanceReads scope(*this,balance ? evidence : nullptr);
+	auto stopped = [&] { return balance && BalanceReadStopped(); };
 	if (stopped()) return false;
 	// Disc Balance needs only the read transport at a known audio address.
 	// Keep the general capability check's C1 characterization separate.
@@ -93,6 +96,16 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance) {
 		cdb[5] = static_cast<BYTE>(audioLBA);
 		DWORD transferred = 0;
 		const bool ok = SendSCSIWithSense(cdb, 12, data, size, sk, asc, ascq, true, 60, &transferred);
+        if (balance && evidence) {
+            evidence->lba = audioLBA;
+            if (!ok || transferred!=size) {
+                evidence->Failure(BalanceProbeEvidence::Phase::C2,audioLBA,*sk,*asc,*ascq,ok);
+            } else {
+                const BYTE* counters = data + AUDIO_SECTOR_SIZE;
+                evidence->pointers = CountC2Pointers(counters);
+                evidence->blocks = size == SECTOR_WITH_C2_SIZE ? counters[295] : -1;
+            }
+        }
 		if (balance) return ok && transferred == size && !stopped();
 		return ok || *sk == 0x01;
 	};
@@ -216,6 +229,7 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance) {
 		return true;
 	}
 
+    if (stopped()) return false;
 	m_c2Mode = C2Mode::NotSupported;
 	m_c1BlockErrorsAvailable = false;
 	OutputDebugStringA("CheckC2Support: No C2 mode supported\n");

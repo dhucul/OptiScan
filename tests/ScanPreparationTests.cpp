@@ -61,6 +61,22 @@ int RunScanPreparationTests() {
         [](WORD&){return false;},[]{return false;},[]{return std::uint64_t{0};});
     check(!invalid.attempted && !invalidStarted,
         "A non-fifteen-second target is rejected before entering measurement mode");
+    for (int e22At:{-1,0,10}) {
+        int polls=0;
+        auto quiet=Diagnostics::MeasureHardwareSweep(1500,2624,[]{return true;},
+            [](DWORD,DWORD){return true;},
+            [&](Diagnostics::HardwareSweepSample& sample) {
+                sample.lba=750+75*polls;
+                sample.sectors=75;
+                sample.secondStage=polls==e22At ? 1 : 0;
+                sample.done=++polls==25;
+                return true;
+            },[]{return true;},[](WORD& kb){kb=704;return true;},[]{return false;},
+            []{return 0ULL;},{},750,false,32,true);
+        check(quiet.complete && !quiet.Qualified() &&
+            quiet.startup.secondStage+quiet.secondStageTotal==(e22At==-1 ? 0 : 1),
+            "26: Pioneer E22 in either segment stays visible without qualifying zero C1");
+    }
     RunState state;
     auto pass=run(state);
     check(pass.Qualified() && state.starts==1 && state.stops==1 && state.polls==25 &&

@@ -95,7 +95,7 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {return true;}
 bool ScsiDrive::TestOverread(bool) { return false; }
 bool ScsiDrive::GetMediaProfile(WORD& profile, std::string& name) { profile = 0x0009; name = "CD-R"; return true; }
-bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio) {
+bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio, C2ReadTrace*) {
     ++audioReads;
     if (verifyRead) return verifyRead(at,audio);
     if (verificationFixture) {std::memset(audio,0x33,AUDIO_SECTOR_SIZE);return true;}

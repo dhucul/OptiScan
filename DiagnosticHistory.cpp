@@ -14,9 +14,14 @@ std::string Digest(const std::string& text) {
     out<<std::hex<<HashBytes(reinterpret_cast<const BYTE*>(text.data()),text.size());
     return out.str();
 }
+std::string CandidateKey(const History& h);
 std::string Encode(const History& h) {
     std::ostringstream out;
-    out<<HistoryKey(h)<<' '<<h.score<<' '<<h.clusters<<' '<<std::quoted(h.confirmation)<<' '<<h.sites.size()<<'\n';
+    out<<CandidateKey(h)<<' '<<h.score<<' '<<h.clusters<<' '<<std::quoted(h.confirmation)<<' '<<h.sites.size()<<'\n';
+    if (!h.balancePlan.empty()) {
+        out<<"R2 "<<h.speedRanges.size()<<'\n';
+        for (auto [lo,hi]:h.speedRanges) out<<lo<<' '<<hi<<'\n';
+    }
     for (auto [lba,flags]:h.sites) out<<lba<<' '<<flags<<'\n';
     return out.str();
 }
@@ -60,6 +65,20 @@ void LegacyFollowUpLabels(std::ifstream& in,std::streamoff summaryStart,History&
     }
 }
 
+bool CompatibleSpeeds(const History& a,const History& b) {
+    if (a.balancePlan!=b.balancePlan || a.speedRanges.size()!=b.speedRanges.size() ||
+        a.speedRequests!=b.speedRequests || a.speedRanges.size()!=a.speedRequests.size()) return false;
+    // Compare the union across both runs and all phases at this request.
+    std::map<int,std::pair<WORD,WORD>> combined;
+    for (size_t i=0;i<a.speedRanges.size();++i) {
+        auto& [low,high]=combined.try_emplace(a.speedRequests[i],a.speedRanges[i]).first->second;
+        low=(std::min)({low,a.speedRanges[i].first,b.speedRanges[i].first});
+        high=(std::max)({high,a.speedRanges[i].second,b.speedRanges[i].second});
+        if (!WithinSpeedTolerance(low,high)) return false;
+    }
+    return true;
+}
+
 bool Load(const fs::path& path,const std::string& key,History& h,bool balance=false) {
     std::ifstream in(path,std::ios::binary|std::ios::ate);
     if (!in || in.tellg()<32) return false;
@@ -77,6 +96,13 @@ bool Load(const fs::path& path,const std::string& key,History& h,bool balance=fa
     std::string stored;
     unsigned count=0;
     if (!(rows>>stored>>h.score>>h.clusters>>std::quoted(h.confirmation)>>count) || stored!=key || count>450000) return false;
+    if (!h.balancePlan.empty()) {
+        size_t ranges=0;
+        if (!(rows>>marker>>ranges) || marker!="R2" || ranges!=h.speedRanges.size()) return false;
+        for (auto& [lo,hi]:h.speedRanges) {
+            if (!(rows>>lo>>hi) || !WithinSpeedTolerance(lo,hi)) return false;
+        }
+    }
     const unsigned allowed=balance ? 4095u|followUpTypes : h.method.starts_with("MultiPass ") ? 32767u : 4095u;
     for (unsigned n=0;n<count;++n) {
         DWORD at; unsigned bits;
@@ -235,9 +261,16 @@ std::string CompareBalance(const History& old,const History& now) {
 }
 }
 
-std::string HistoryKey(const History& h) {
+namespace {
+std::string CandidateKey(const History& h) {
     if (!h.comparable || h.fingerprint.empty() || h.drive.empty() || h.layout.empty() ||
         h.method.empty() || h.speeds.empty() || !h.coverage) return {};
+    if (!h.balancePlan.empty()) {
+        if (h.speedRanges.empty() || std::any_of(h.speedRanges.begin(),h.speedRanges.end(),
+            [](const auto& p){return !WithinSpeedTolerance(p.first,p.second);})) return {};
+        return Digest("balance-v3\n"+h.layout+"\n"+h.fingerprint+"\n"+h.drive+"\n"+
+            h.method+"\n"+h.balancePlan+"\n"+std::to_string(h.coverage));
+    }
     // Older multi-pass maps counted unavailable Q packets as anomalies
     // and omitted confirmation conflicts from the final audio verdict.
     const char* version=h.method.starts_with("MultiPass ") ? "v2\n" : "v1\n";
@@ -245,9 +278,22 @@ std::string HistoryKey(const History& h) {
         "\n"+h.speeds+"\n"+std::to_string(h.coverage));
 }
 
+}
+
+// A scan identity records exact ranges. Lookups first group compatible
+// plans since a five-percent tolerance cannot be represented by a hash.
+std::string HistoryKey(const History& h) {
+    const auto group=CandidateKey(h);
+    if (group.empty() || h.balancePlan.empty()) return group;
+    std::ostringstream key;
+    key<<group;
+    for (auto [lo,hi]:h.speedRanges) key<<' '<<lo<<'-'<<hi;
+    return Digest(key.str());
+}
+
 std::string CompareHistory(const History& old,const History& now) {
-    const auto key=HistoryKey(now);
-    if (key.empty() || key!=HistoryKey(old)) return "History unavailable: incompatible or incomplete scans.\n";
+    const auto key=CandidateKey(now);
+    if (key.empty() || key!=CandidateKey(old) || !CompatibleSpeeds(old,now)) return "History unavailable: incompatible or incomplete scans.\n";
     if (now.score>=0 || old.score>=0) {
         if (old.score<0 || old.score>100 || now.score<0 || now.score>100)
             return "History unavailable: missing or invalid balance score.\n";
@@ -328,7 +374,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
     const auto folder=fs::path(root)/L"DiagnosticHistory";
     fs::create_directories(folder,ec);
     if (ec) return false;
-    const auto key=HistoryKey(h);
+    const auto key=CandidateKey(h);
     const std::string prefix=std::string(balance ? "Balance_" : h.method.starts_with("MultiPass ") ? "MultiPass_" : "DiscRot_")+
         (key.empty() ? "limited" : key)+"_";
     comparison=key.empty() ? "History unavailable: fingerprint, drive identity, speed or coverage unconfirmed.\n" :
@@ -347,7 +393,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
         for (const auto& candidate:candidates) {
             History prior=h;
             prior.sites.clear();
-            if (Load(candidate,key,prior,balance)) {
+            if (Load(candidate,key,prior,balance) && CompatibleSpeeds(prior,h)) {
                 const auto name=candidate.filename().u8string();
                 const std::string filename(name.begin(),name.end());
                 const auto baseline="Baseline: "+filename+"\n";

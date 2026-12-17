@@ -423,13 +423,14 @@ PioneerCdInspectionGuard::PioneerCdInspectionGuard(ScsiDrive& drive, bool active
     // audio disc, then enters inspection state immediately before measurement.
     // Arm cleanup before the writes so every partial transition gets mode 2.
     m_restore = true;
-    m_pioneer.SetCdInspectionMode(0);
+    m_prepared = m_pioneer.SetCdInspectionMode(0);
     m_inspectionModeActive = m_pioneer.SetCdInspectionMode(1);
 }
 
 PioneerCdInspectionGuard::~PioneerCdInspectionGuard() {
-    if (m_restore)
-        m_pioneer.SetCdInspectionMode(2);
+    if (m_restore && !m_pioneer.SetCdInspectionMode(2) &&
+        (m_prepared || m_inspectionModeActive) && m_cleanupFailed)
+        *m_cleanupFailed = true;
 }
 
 bool PioneerVendor::GetRealTimePureReadStatus(PioneerRtPureReadStatus& status) {

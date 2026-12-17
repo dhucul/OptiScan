@@ -1,0 +1,258 @@
+#define NOMINMAX
+#include "../ScsiDrive.h"
+#include "../BalanceMeasurements.h"
+#include "../DriveCapabilityParsing.h"
+#include <iostream>
+#include <stdexcept>
+
+// Link the production probe, READ CD decoder and Balance measurement loop.
+// Only the device boundary is simulated. No drive handle is opened.
+namespace {
+enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnly, Positive, Short,
+    Silent, FailedAlternate, Replaced, FailedC2Alternate, Hardware, Transport, MediaChange,
+    ShortPrimary, FormError, FormChange, FormUnsupported };
+bool plextor=false;
+Reply reply=Reply::Clean;
+int primary=0, fallback=0;
+struct Clock {
+    static inline int tick=0;
+    static auto now(){return std::chrono::milliseconds(++tick);}
+};
+}
+bool ScsiDrive::Open(wchar_t) {m_handle=reinterpret_cast<HANDLE>(1);return true;}
+void ScsiDrive::Close(){m_handle=INVALID_HANDLE_VALUE;}
+bool ScsiDrive::TrySetSpeedAndVerify(int,int,WORD*,WORD*){return true;}
+bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model){
+    vendor=plextor ? "PLEXTOR" : "TEST";model="MMC";return true;
+}
+bool ScsiDrive::ProbeC1BlockErrors(){return true;}
+bool ScsiDrive::SendSCSI(void*,BYTE,void*,DWORD,bool,DWORD){throw std::runtime_error("Unexpected command");}
+bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
+    BYTE* sk,BYTE* asc,BYTE* ascq,bool,DWORD,DWORD* transferred) {
+    const auto* cdb=static_cast<BYTE*>(command);
+    if (!transferred || !data || (cdb[0]!=SCSI_READ_CD && cdb[0]!=0xD8) || size<AUDIO_SECTOR_SIZE)
+        throw std::runtime_error("Unexpected transport call");
+    *transferred=0;
+    if (sk) *sk=0;
+    if (asc) *asc=0;
+    if (ascq) *ascq=0;
+    const int form=cdb[0]==0xD8 ? 4 : cdb[9]&6;
+    if (form==4) ++primary;
+    if (form==2) ++fallback;
+    if (!form && cdb[9]==0xf8 && (reply==Reply::FormError || reply==Reply::FormChange || reply==Reply::FormUnsupported)) {
+        if (reply==Reply::FormUnsupported) { *sk=5; *asc=0x24; return false; }
+        *sk=reply==Reply::FormChange ? 6 : 3;
+        *asc=reply==Reply::FormChange ? 0x28 : 0x11;
+        return false;
+    }
+    if (form==4 && (reply==Reply::Hardware || reply==Reply::Transport || reply==Reply::MediaChange)) {
+        *sk=reply==Reply::Hardware ? 4 : reply==Reply::Transport ? 0xff : 6;
+        *asc=reply==Reply::Hardware ? 0x44 : reply==Reply::Transport ? 0 : 0x28;
+        return false;
+    }
+    if ((form==4 && reply==Reply::FailedC2Alternate && cdb[9]==0x14) ||
+        (!form && reply==Reply::FailedAlternate && cdb[9]==0x10) ||
+        (form && reply==Reply::BothFail) ||
+        (form==4 && (reply==Reply::MediumError || reply==Reply::Unsupported))) {
+        if (sk) *sk=reply==Reply::Unsupported ? 5 : 3;
+        if (asc) *asc=reply==Reply::Unsupported ? 0x24 : 0x11;
+        return false;
+    }
+    auto* bytes=static_cast<BYTE*>(data);
+    std::fill_n(bytes,size,BYTE(0));
+    const bool verifyC2=reply==Reply::Replaced || reply==Reply::FailedC2Alternate;
+    const bool replaced=verifyC2 && form && cdb[9]==0xfc;
+    if (reply!=Reply::Silent && reply!=Reply::FailedAlternate &&
+        !(verifyC2 && (!form || replaced))) std::fill_n(bytes,AUDIO_SECTOR_SIZE,BYTE(1));
+    if (form==4) {
+        if (replaced || reply==Reply::Conflict || reply==Reply::Positive || reply==Reply::Short)
+            bytes[AUDIO_SECTOR_SIZE]=1;
+        if (replaced || reply==Reply::BlockOnly || reply==Reply::Positive)
+            bytes[AUDIO_SECTOR_SIZE+295]=2;
+    }
+    *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortPrimary && form==4)) ? size-1 : size;
+    return true;
+}
+int main() {
+    int failed=0;
+    auto check=[&](bool ok,const char* label){
+        std::cout<<(ok?"[PASS] ":"[FAIL] ")<<"26: "<<label<<"\n";if(!ok)++failed;
+    };
+    ScsiDrive drive;
+    drive.Open(L'X');
+    check(drive.CheckBalanceC2Support(0),"MMC ErrorPointers probe accepted");
+    auto sample=[&](Reply next) {
+        primary=fallback=0;reply=next;
+        Diagnostics::BalanceMeasurements observations;
+        return observations.Measure<Clock>(drive,300,{{0,1000}},true,
+            [](DWORD){return true;},[]{return false;},[]{},true);
+    };
+    auto clean=sample(Reply::Clean);
+    check(clean.FullyTimed() && primary==2 && !fallback,"clean pair supplies two independent timings");
+    auto recovered=sample(Reply::MediumError);
+    check(primary==3 && fallback==3 && recovered.raw.successfulReads==3 &&
+        recovered.raw.failedReads==3 && !recovered.timed.successfulReads && !recovered.stoppedAfterPair,
+        "three medium errors and three successful alternate formats supply no retry latency");
+    auto failedReads=sample(Reply::BothFail);
+    check(failedReads.raw.failedReads==6 && !failedReads.raw.successfulReads,
+        "two failed commands per repeat are counted exactly once each");
+    reply=Reply::Unsupported;
+    C2ReadTrace trace;
+    C2ReadOptions opts;
+    opts.trace=&trace;
+    Diagnostics::PCM audio{};
+    int c2=0;
+    check(drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) &&
+        trace.failures==1 && trace.ChangedFormat() && !trace.commands[0].ok &&
+        trace.commands[0].key==5 && trace.commands[0].asc==0x24 &&
+        trace.commands[1].ok && trace.commands[1].key==0 && trace.commands[1].ErrorBlock(),
+        "unsupported form retains distinct sense and fallback format");
+    auto fresh=sample(Reply::Conflict);
+    reply=Reply::Clean;
+    check(drive.CheckC2Support() && drive.SupportsC1BlockErrors() && drive.CheckBalanceC2Support(0),
+        "batch handle retains prior MMC C1 capability");
+    auto reused=sample(Reply::Conflict);
+    check(fresh.raw.c2Total==3 && reused.raw.c2Total==3 &&
+        drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) && trace.conflictingCounters && c2==1,
+        "C1 capability cannot erase conflicting C2 pointers");
+    check(drive.ReadSectorWithC2(300,audio.data(),nullptr,c2) && c2==0,
+        "unrelated read callers preserve their existing counter policy");
+    for (auto response:{Reply::Unsupported,Reply::MediumError,Reply::Positive,Reply::BlockOnly,Reply::Short}) {
+        reply=response;
+        BalanceProbeEvidence probe;
+        const bool supported=drive.CheckBalanceC2Support(123,&probe);
+        check(probe.lba==123 && supported==(response!=Reply::Short) &&
+            probe.mediumErrors==(response==Reply::MediumError ? 1 : 0) &&
+            (!probe.mediumErrors || probe.asc==0x11) &&
+            probe.pointers==(response==Reply::Positive ? 1 : 0) &&
+            (probe.blocks>0)==(response==Reply::Positive || response==Reply::BlockOnly) &&
+            probe.ReadWarning()==(response!=Reply::Unsupported) &&
+            (response!=Reply::Short || (!probe.faults.empty() && probe.faults.front().shortTransfer)),
+            "C2 discovery separates unsupported commands, medium errors, valid counters and short transfers");
+    }
+    for (auto failure:{Reply::Hardware,Reply::Transport,Reply::ShortPrimary}) {
+        reply=failure;
+        Diagnostics::BalanceMeasurements observations;
+        auto& probe=observations.probe;
+        check(drive.CheckBalanceC2Support(320,&probe) && drive.ActiveC2Mode()==C2Mode::ErrorBlock &&
+            observations.TransportLimited() && probe.faults.size()==1 && probe.faults[0].at==320 &&
+            probe.faults[0].shortTransfer==(failure==Reply::ShortPrimary),
+            "successful ErrorBlock negotiation cannot erase hardware, transport or short transfer failures");
+    }
+    for (bool d8:{false,true}) {
+        plextor=d8;
+        reply=Reply::MediaChange;
+        primary=fallback=0;
+        BalanceProbeEvidence probe;
+        check(!drive.CheckBalanceC2Support(321,&probe) && probe.mediumChanged && primary==1 && !fallback,
+            "medium change prevents any further D8 or MMC negotiation");
+    }
+    plextor=false;
+    for (bool changed:{false,true}) {
+        ScsiDrive freshDrive;
+        freshDrive.Open(L'X');
+        reply=changed ? Reply::FormChange : Reply::FormError;
+        BalanceProbeEvidence probe;
+        check(freshDrive.CheckBalanceC2Support(350,&probe)==!changed && probe.mediumChanged==changed &&
+            probe.faults.size()==1 && probe.faults[0].at==350 &&
+            probe.faults[0].phase==BalanceProbeEvidence::Phase::AudioForm,
+            "format discovery records a failed form once and stops on medium change");
+    }
+    for (bool eviction:{false,true}) for (bool unsupported:{false,true}) {
+        ScsiDrive freshDrive;
+        freshDrive.Open(L'X');
+        Diagnostics::BalanceMeasurements reads;
+        ScopedBalanceReads scope(freshDrive,&reads.probe);
+        reply=Reply::Silent;
+        freshDrive.ReadSectorAudioOnly(125,audio.data());
+        reply=unsupported ? Reply::FormUnsupported : Reply::FormError;
+        auto point=reads.Measure<Clock>(freshDrive,0,{{0,1000}},false,
+            [&](DWORD){return !eviction || freshDrive.ReadSectorsAudioOnly(226,1,audio.data());},
+            []{return false;},[]{},true);
+        std::ostringstream log;
+        reads.ReadWarnings(log);
+        const auto where=eviction ? "Cache eviction at LBA 226" : "Head positioning at LBA 150";
+        check(point.FullyTimed() && !point.raw.failedReads && !reads.commandFailures &&
+            reads.TransportLimited()==!unsupported && reads.probe.faults.size()==(unsupported ? 0 : 1) &&
+            (unsupported || log.str().find(std::string(where)+": medium error, sense 3/11/0")!=std::string::npos),
+            "recovered preparation faults retain phase and sense once, while unsupported forms stay benign");
+    }
+    for (bool silent:{false,true}) {
+        ScsiDrive freshDrive;
+        freshDrive.Open(L'X');
+        reply=silent ? Reply::FailedAlternate : Reply::FormError;
+        Diagnostics::BalanceMeasurements observations;
+        observations.probe.audioPhase=BalanceProbeEvidence::Phase::Fingerprint;
+        ScopedBalanceReads scope(freshDrive,&observations.probe);
+        const bool ok=freshDrive.ReadSectorAudioOnly(125,audio.data());
+        std::ostringstream log;
+        observations.ReadWarnings(log);
+        check(ok && observations.probe.faults.size()==1 && observations.TransportLimited() &&
+            log.str().find("Fingerprint command at LBA 125: medium error, sense 3/11/0")!=std::string::npos,
+            "fingerprint success retains primary and silent alternate failures");
+    }
+    for (bool d8:{false,true}) {
+        plextor=d8;
+        reply=Reply::Clean;
+        check(drive.CheckBalanceC2Support(0) &&
+            drive.ActiveC2Mode()==(d8 ? C2Mode::PlextorD8 : C2Mode::ErrorPointers),
+            "selected the requested MMC or Plextor transport");
+        for (auto response:{Reply::BlockOnly,Reply::Conflict}) {
+            reply=response;
+            const bool block=response==Reply::BlockOnly;
+            check(drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) &&
+                trace.attempts==1 && trace.conflictingCounters &&
+                trace.commands[0].blocks==(block ? 2 : 0) && c2==(block ? 0 : 1),
+                "both disagreement directions preserve independent C2 counters");
+            Diagnostics::BalanceMeasurements reads;
+            const auto point=reads.Measure<Clock>(drive,300,{{0,1000}},true,
+                [](DWORD){return true;},[]{return false;},[]{},true);
+            Diagnostics::History history;
+            reads.Record(point,300,{{0,1000}},4,"primary",history,true,true);
+            std::ostringstream warnings;
+            reads.ReadWarnings(warnings);
+            check(!point.stoppedAfterPair && reads.TransportLimited() && reads.suspects.contains(300) &&
+                bool(history.sites[300]&Diagnostics::C2)==!block &&
+                point.raw.c2Total==(block ? 0 : 3) && reads.unverifiedBlocks==(block ? 6 : 0) &&
+                warnings.str().find("unverified")!=std::string::npos,
+                "counter disagreement forces follow-up without inventing pointer bits");
+        }
+    }
+    plextor=false;
+    for (auto response:{Reply::Silent,Reply::FailedAlternate,Reply::Replaced,Reply::FailedC2Alternate}) {
+        ScsiDrive unknown;
+        unknown.Open(L'X');
+        reply=response;
+        const bool c2Mode=response==Reply::Replaced || response==Reply::FailedC2Alternate;
+        if (c2Mode) check(unknown.CheckBalanceC2Support(300),"silent discovery permits C2 verification");
+        Diagnostics::BalanceMeasurements reads;
+        const auto point=reads.Measure<Clock>(unknown,300,{{0,1000}},c2Mode,
+            [](DWORD){return true;},[]{return false;},[]{},true);
+        const auto log=reads.commands.str();
+        if (response==Reply::FailedC2Alternate) {
+            check(!point.timed.successfulReads && point.raw.successfulReads==3 &&
+                point.raw.failedReads==3 && point.raw.c2Total==3 && !reads.replacedPointers,
+                "a failed alternate counts the original successful buffer and its C2 exactly once");
+        } else if (c2Mode) {
+            check(!point.different && point.raw.c2Total==1 && point.timed.successfulReads==2 && !point.timed.c2Total &&
+                reads.replacedPointers==1 && reads.retries==1 && !reads.commandFailures &&
+                log.find("0xfc OK sense 0/0/0 C2 pointers 1 blocks 2")!=std::string::npos &&
+                log.find("0x14 OK sense 0/0/0 C2 pointers 0 blocks 0")!=std::string::npos,
+                "two successful forms preserve the first bitmap without timing the retry");
+        } else {
+            const bool failedCheck=response==Reply::FailedAlternate;
+            check(!point.timed.successfulReads && point.raw.successfulReads==3 &&
+                point.raw.failedReads==(failedCheck ? 3 : 0) && reads.retries==3 &&
+                log.find("audio-only 0xf8 OK")!=std::string::npos &&
+                (log.find("3/11/0 (medium error)")!=std::string::npos)==failedCheck,
+                "silent audio-only retries never supply timings and only real failures carry sense");
+        }
+    }
+    BYTE capacity[12]={0,10,0,0,0,1,0,1};
+    using DriveCapabilityParsing::ReadBufferKiB;
+    check(ReadBufferKiB(capacity,12)==65 && !ReadBufferKiB(capacity,7) && !ReadBufferKiB(capacity,13),
+        "capacity requires an exact transfer and rounds a partial KiB up");
+    capacity[1]=9;
+    check(!ReadBufferKiB(capacity,12),"capacity rejects a truncated declared response");
+    return failed ? 1 : 0;
+}

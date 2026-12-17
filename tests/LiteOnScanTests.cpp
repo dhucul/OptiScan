@@ -18,9 +18,11 @@ struct FakeDrive {
     std::string vendor="PIONEER";
     std::vector<DWORD> probeAddresses;
     bool cancelProbe=false, shortC2=false, errorBlockOnly=false;
+    bool cancelHead=false;
+    int workAfterCancel=0;
     bool oldSupported=true, failRead=false, failInit=false, failPoll=false, failStop=false;
     bool blankResponse=false, zeroCounters=false, stuckPosition=false;
-    bool distinctCounterBytes=false;
+    bool distinctCounterBytes=false, failReset=false;
     DWORD oldResponseBytes=256, newResponseBytes=16;
     std::deque<DWORD> pioneerReplies;
     std::deque<DWORD> pioneerWrites;
@@ -54,8 +56,9 @@ bool ScsiDrive::SeekToLBA(DWORD lba) { fake[this].position=lba; return true; }
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
     vendor=fake[this].vendor;model="BDR-S13U";return true;
 }
-bool ScsiDrive::ReadCdAudio(DWORD lba,DWORD count,BYTE,BYTE*,DWORD) {
+bool ScsiDrive::ReadCdAudio(DWORD lba,DWORD count,BYTE,BYTE*,DWORD,C2ReadTrace*) {
     fake[this].reads.push_back({lba,count});
+    if (fake[this].cancelHead) g_interrupt.SetInterrupted(true);
     return !fake[this].failRead;
 }
 bool ScsiDrive::SendSCSIWithDetails(void* raw,BYTE length,void* data,DWORD size,
@@ -116,10 +119,12 @@ bool ScsiDrive::SendSCSIWithSense(void* raw,BYTE,void* data,DWORD size,
             ++state.oldStops;
             return !state.failStop;
         }
+        if(g_interrupt.IsInterrupted()) ++state.workAfterCancel;
         if(!state.oldSupported || (state.failInit && cdb[1]==0xA0)) {
             if(sk)*sk=5;
             return false;
         }
+        if(cdb[1]==0x97 && state.failReset) return false;
         if(cdb[1]==0x82 && cdb[2]==5 && !state.zeroCounters) { out[1]=2; out[3]=1; out[4]=3; }
         if(cdb[1]==0x82 && cdb[2]==5 && state.distinctCounterBytes) {
             out[0]=0x01;out[1]=0x23;out[2]=0x04;out[3]=0x56;out[4]=0x78;
@@ -211,10 +216,59 @@ int main() {
     g_interrupt.SetInterrupted(false);probe.cancelProbe=false;probe.probeAddresses.clear();
     check(compact.CheckC2Support() && probe.c1Checks==1 && probe.probeAddresses==std::vector<DWORD>{0},
         "Standard capability discovery retains its original C1 characterization");
+    {
+        ScsiDrive cancelled;
+        auto& transport=fake[&cancelled];
+        transport.cancelHead=true;
+        BalanceProbeEvidence evidence;
+        check(!cancelled.SupportsLiteOnScan(0,224,&evidence) && transport.reads.size()==1 &&
+            !transport.workAfterCancel && !transport.newCommands && transport.oldStops==1,
+            "26: cancellation in the first head chunk allows only probe cleanup");
+        g_interrupt.SetInterrupted(false);
+        transport.cancelHead=false;
+        transport.failRead=true;
+        check(cancelled.SupportsLiteOnScan(0,224,&evidence) && evidence.incompleteHead && evidence.HardwareWarning(),
+            "26: valid LiteOn packets do not imply complete preliminary head reads");
+        transport.reads.clear();
+        transport.cancelHead=true;
+        ScopedBalanceReads scope(cancelled,&evidence);
+        int a=0,b=0,c=0;
+        DWORD at=0;
+        bool done=false;
+        check(cancelled.LiteOnScanStart(0,224) && !cancelled.LiteOnScanPoll(a,b,c,at,done) &&
+            cancelled.LiteOnScanStop() && transport.reads.size()==1 && !transport.workAfterCancel,
+            "26: active sweep cancellation skips remaining head reads and vendor polls");
+        g_interrupt.SetInterrupted(false);
+    }
+    for (auto positions:{std::deque<unsigned>{10000,10075},std::deque<unsigned>{0,10000},
+                         std::deque<unsigned>{75,0}}) {
+        ScsiDrive invalid;
+        fake[&invalid]={};
+        fake[&invalid].oldSupported=false;
+        fake[&invalid].positions=positions;
+        BalanceProbeEvidence evidence;
+        check(!invalid.SupportsLiteOnScan(0,2999,&evidence) && evidence.invalidPosition &&
+            evidence.HardwareWarning() && !evidence.liteOnC2 && !evidence.liteOnCu,
+            "26: out-of-range or regressing F3 probe positions cannot identify disc errors");
+    }
     ScsiDrive measured;
-    check(measured.SupportsLiteOnScan() && measured.LiteOnScanMeasuresCu() &&
+    BalanceProbeEvidence observed;
+    check(measured.SupportsLiteOnScan(0,224,&observed) && measured.LiteOnScanMeasuresCu() &&
         fake[&measured].newCommands==0,
         "Actual probe chooses measured intervals before the alternate protocol");
+    check(observed.liteOnCu==9 && observed.liteOnC2==3,
+        "26: all three measured probe intervals retain C2 and CU");
+    BalanceProbeEvidence cached;
+    check(measured.SupportsLiteOnScan(0,224,&cached) && !cached.HardwareWarning(),
+        "26: cached capability cannot replay earlier preliminary counters");
+    ScsiDrive stopFailure;
+    stopFailure.Open(L'X');
+    fake[&stopFailure].failStop=true;
+    BalanceProbeEvidence beforeClose;
+    check(!stopFailure.SupportsLiteOnScan(0,74,&beforeClose) && !stopFailure.IsOpen() &&
+        fake[&stopFailure].oldStops==2 && !fake[&stopFailure].newCommands &&
+        beforeClose.liteOnCu==3 && beforeClose.liteOnC2==1,
+        "26: probe stop failure retains decoded C2 and CU and closes after two attempts");
     fake[&measured].reads.clear();
     check(measured.LiteOnScanStart(0,104),"Measured scan starts with exact requested range");
     int c1=0,c2=0,cu=0; DWORD lba=0,sectors=0; bool done=false,valid=false;
@@ -265,6 +319,14 @@ int main() {
     measured.LiteOnScanStop();
     fake[&measured].oldResponseBytes=256; fake[&measured].zeroCounters=false;
 
+    measured.LiteOnScanStart(75,149);
+    fake[&measured].failReset=true;
+    check(!measured.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid) &&
+        valid && lba==75 && sectors==75 && c2==1 && cu==3,
+        "26: decoded C2 and CU survive a failed DF counter reset as raw evidence");
+    fake[&measured].failReset=false;
+    measured.LiteOnScanStop();
+
     ScsiDrive shortProbe;
     fake[&shortProbe].oldResponseBytes=4; fake[&shortProbe].newResponseBytes=7;
     check(!shortProbe.SupportsLiteOnScan(),
@@ -274,7 +336,9 @@ int main() {
         "A failed short-response probe can recover when complete counters arrive");
 
     ScsiDrive counter; fake[&counter].oldSupported=false;
-    check(counter.SupportsLiteOnScan() && !counter.LiteOnScanMeasuresCu(),
+    BalanceProbeEvidence alternate;
+    check(counter.SupportsLiteOnScan(0,224,&alternate) && !counter.LiteOnScanMeasuresCu() &&
+        alternate.liteOnC2==2 && alternate.liteOnCu==0,
         "Alternate protocol is available only after measured protocol fails and has no CU");
     check(measured.LiteOnScanMeasuresCu() && measured.SupportsLiteOnScan(),
         "Probing another drive cannot change a cached drive's protocol");
@@ -346,6 +410,20 @@ int main() {
     fake[&measured].failRead=false;
     measured.LiteOnScanStop();
 
+    ScsiDrive managed;
+    managed.Open(L'X');
+    check(managed.SupportsLiteOnScan(), "26: measured transport for managed start failure");
+    auto& managedState=fake[&managed];
+    managedState.failInit=managedState.failStop=true;
+    managedState.oldStops=0;
+    {
+        QualityScanSession session([&]{return managed.LiteOnScanStop();});
+        check(!managed.LiteOnScanStart(0,74,true) && !managedState.oldStops &&
+            !session.Finish(), "26: failed initialization leaves cleanup to the owning session");
+        managed.CloseAfterScanFailure();
+    }
+    check(!managed.IsOpen() && managedState.oldStops==2,
+        "26: initialization, stop, close and destruction share one retry budget");
     ScsiDrive initFailure; fake[&initFailure].failInit=true;
     check(initFailure.SupportsLiteOnScan() && !initFailure.LiteOnScanMeasuresCu() &&
         fake[&initFailure].oldStops>0,

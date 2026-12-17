@@ -44,6 +44,18 @@ struct BalanceSpeedSample {
     int hardwareActualSpeed = 0;
     bool hardwareVerified = false;
     std::optional<bool> hardwareMatchesTiming;
+    HardwareSpeedEvidence timing;
+    int hardwareMaximumKB = 0;
+    bool HardwareInAudioRange() const {
+        return hardwareMaximumKB ? hardwareMaximumKB<=BalanceSpeedLimitKB(16) : hardwareActualSpeed<=16;
+    }
+    double SpeedKB() const {
+        return timing.Stable() ? double(timing.sumKB)/timing.readbacks : actualSpeed*double(CD_SPEED_1X);
+    }
+    bool SameSpeed(const BalanceSpeedSample& other) const {
+        if (timing.Stable() && other.timing.Stable()) return !BalanceSpeedsDistinct(timing,other.timing);
+        return actualSpeed==other.actualSpeed;
+    }
     bool MatchingHardware() const {
         return hardwareVerified && hardwareActualSpeed>0 && actualSpeed>0 &&
             hardwareMatchesTiming.value_or(hardwareActualSpeed==actualSpeed);
@@ -78,9 +90,18 @@ struct BalanceAssessment {
     BalanceReadEvidence readEvidence;
     bool available = false;
     bool partial = false;
-    bool usingHwEcc = false;
+    bool usingHwEcc = false, fullUsingHwEcc = false;
+    bool primaryWithinAudioRange = false;
+    // Ordered by measured speed so a different baseline also changes compatibility.
+    std::vector<int> primaryErrorRequests;
+    std::string PrimaryErrorPlan(bool hasReadCdC2) const {
+        std::string plan = usingHwEcc ? "hardware" : hasReadCdC2 ? "READ CD" : "timing";
+        for (int request : primaryErrorRequests) plan += "/" + std::to_string(request);
+        return "primary errors " + plan + " ";
+    }
     bool stabilityAvailable = false;
     bool haveFullScore = false;
+    bool widerLimitedByPrimary = false;
     bool recommendationAvailable = false;
     const char* recommendationLimitation = nullptr;
     int score = 0, fullScore = 0;
@@ -108,7 +129,9 @@ struct BalanceAssessment {
 // from the selected error source, separately from the timing range.
 struct BalanceScoreCoverage {
     std::set<int> timing, primaryErrors, allErrors, missingHardware;
+    bool rawWider=false;
     bool WiderVerified() const {
+        if (rawWider) return !allErrors.empty();
         return allErrors.size()>=2 && !primaryErrors.empty() &&
             *allErrors.rbegin()>*primaryErrors.rbegin();
     }
@@ -117,21 +140,22 @@ struct BalanceScoreCoverage {
 inline BalanceScoreCoverage ScoreCoverage(const BalanceAssessment& assessment,
     const std::vector<BalanceSpeedSample>& rows,bool hasHardware,bool hasReadCdC2) {
     BalanceScoreCoverage coverage;
-    std::set<int> matched;
     for (size_t i=0;i<rows.size();++i) {
         if (!assessment.compared[i]) continue;
         const auto& row=rows[i];
         coverage.timing.insert(row.actualSpeed);
         const bool usable=row.UsableHardware();
-        if (usable) matched.insert(row.actualSpeed);
-        if (assessment.usingHwEcc ? !usable : !hasReadCdC2) continue;
-        const int speed=assessment.usingHwEcc ? row.hardwareActualSpeed : row.actualSpeed;
-        coverage.allErrors.insert(speed);
-        if (assessment.primaryCompared[i]) coverage.primaryErrors.insert(speed);
-    }
-    if (hasHardware) {
-        for (int speed:coverage.timing)
-            if (!matched.count(speed)) coverage.missingHardware.insert(speed);
+        if (hasHardware && !usable) coverage.missingHardware.insert(row.actualSpeed);
+        if (assessment.speedFellBack[i]) continue;
+        const bool primaryHardware=usable && (!assessment.primaryWithinAudioRange || row.HardwareInAudioRange());
+        if (assessment.primaryCompared[i] && (assessment.usingHwEcc ? primaryHardware : hasReadCdC2))
+            coverage.primaryErrors.insert(assessment.usingHwEcc ? row.hardwareActualSpeed : row.actualSpeed);
+        if (assessment.fullUsingHwEcc ? usable : hasReadCdC2) {
+            coverage.allErrors.insert(assessment.fullUsingHwEcc ? row.hardwareActualSpeed : row.actualSpeed);
+            if ((assessment.fullUsingHwEcc && !primaryHardware) ||
+                (!assessment.primaryCompared[i] && (row.timing.Stable() || assessment.fullUsingHwEcc)))
+                coverage.rawWider=true;
+        }
     }
     return coverage;
 }
@@ -174,7 +198,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
         }
     }
     std::vector<size_t> rows;
-    std::set<int> distinct;
+    std::vector<size_t> distinct;
     for (size_t i=0; i<input.size(); ++i) {
         const auto& r = input[i];
         if (r.actualSpeed <= 0 || r.validReads < minValidSamples ||
@@ -182,20 +206,18 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
             !std::isfinite(r.jitterCV) || !std::isfinite(r.stabilityRatio) ||
             !std::isfinite(r.readErrorSignal)) continue;
         rows.push_back(i);
-        distinct.insert(r.actualSpeed);
+        if (std::none_of(distinct.begin(),distinct.end(),[&](size_t prior){return r.SameSpeed(input[prior]);}))
+            distinct.push_back(i);
     }
     if (distinct.size() < 2) return result;
     std::stable_sort(rows.begin(), rows.end(), [&](size_t left, size_t right) {
-        return input[left].actualSpeed < input[right].actualSpeed;
+        return input[left].SpeedKB() < input[right].SpeedKB();
     });
     const int NUM_SPEEDS = static_cast<int>(rows.size());
     std::vector<int> speeds, validReadSamplesPerSpeed, hwSamplesPerSpeed;
     std::vector<double> avgReadTimeMs, jitterCoeffVar, avgStabilityRatio,
         avgReadErrorSignalPerSpeed, hwC1PerSpeed, hwSecondStagePerSpeed;
     std::vector<bool> stabilityMeasured;
-    double minHardware = 1e9, maxHardware = 0;
-    int validHardware = 0;
-    std::set<int> hardwareSpeeds;
     for (size_t i : rows) {
         const auto& r=input[i];
         result.compared[i]=true;
@@ -210,42 +232,31 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
         avgReadErrorSignalPerSpeed.push_back(r.readErrorSignal);
         hwC1PerSpeed.push_back(hwUsable ? r.c1Rate : 0.0);
         hwSecondStagePerSpeed.push_back(hwUsable ? r.secondStageRate : 0.0);
-        if (hwUsable) {
-            ++validHardware;
-            hardwareSpeeds.insert(r.actualSpeed);
-            const double level=r.c1Rate+(hasPioneerHwC1 ? 0 : r.secondStageRate);
-            minHardware=std::min(minHardware,level);
-            maxHardware=std::max(maxHardware,level);
-        }
     }
-    bool hwEccFlat = validHardware < 2 || hardwareSpeeds.size() < 2 ||
-        maxHardware < 0.5 || maxHardware-minHardware < 0.5;
-    auto coverageCapForSpeed = [&](int maximumSpeed) {
+    auto speedKB=[&](int i){return input[rows[i]].SpeedKB();};
+    auto sameSpeed=[&](int a,int b){return input[rows[a]].SameSpeed(input[rows[b]]);};
+    auto coverageCapForSpeed = [&](double maximumKB) {
         std::vector<int> coverage;
         for (const auto& r : input)
-            if (r.actualSpeed > 0 && r.actualSpeed <= maximumSpeed) coverage.push_back(r.validReads);
+            if (r.actualSpeed > 0 && r.SpeedKB() <= maximumKB) coverage.push_back(r.validReads);
         return BalanceCoverageCap(coverage, requestedSamples, 0, static_cast<int>(coverage.size())-1);
     };
     int balanceScore = 0;
 	const int baselineIdx = 0;
-	if (hasHwC1 && hwSamplesPerSpeed[baselineIdx] == 0)
-		hwEccFlat = true;
-
-	// Audio-relevant speed ceiling for error scoring.
-	// Professional CD players run at 1x; quality rippers at 4x-8x.
-	// ECC errors that only appear at 24x+ are likely drive/mechanical
-	// artifacts, not disc balance problems.  Cap error scoring at 16x
-	// (index 2) so high-speed errors are reported but don't tank the score.
-	constexpr int MAX_AUDIO_RELEVANT_SPEED = 16;
-	int errorCeilingIdx = 0;
-	for (int s = 0; s < NUM_SPEEDS; s++) {
-		if (speeds[s] <= MAX_AUDIO_RELEVANT_SPEED) errorCeilingIdx = s;
-	}
-	// If the drive's floor is above the preferred range, use its lowest two
-	// distinct measured speeds and report that actual range. Include all
-	// repeated measurements at the ceiling, not just the first matching row.
-	while (errorCeilingIdx + 1 < NUM_SPEEDS && speeds[errorCeilingIdx] == speeds[baselineIdx]) ++errorCeilingIdx;
-	while (errorCeilingIdx + 1 < NUM_SPEEDS && speeds[errorCeilingIdx+1] == speeds[errorCeilingIdx]) ++errorCeilingIdx;
+    // A rounded 16x label can represent speeds above the audio ceiling.
+    // Use the entire measured range, with the same allowance as mode limits.
+    auto inAudioRange=[&](int i) {
+        const auto& row=input[rows[i]];
+        return row.timing.Stable() ? row.timing.maximumKB<=BalanceSpeedLimitKB(16) : row.actualSpeed<=16;
+    };
+    int errorCeilingIdx=0;
+    while (errorCeilingIdx+1<NUM_SPEEDS && inAudioRange(errorCeilingIdx+1)) ++errorCeilingIdx;
+    // A high drive floor may require the lowest two distinct settings.
+    if (sameSpeed(errorCeilingIdx,baselineIdx)) {
+        while (errorCeilingIdx+1<NUM_SPEEDS && sameSpeed(errorCeilingIdx,baselineIdx)) ++errorCeilingIdx;
+        while (errorCeilingIdx+1<NUM_SPEEDS && sameSpeed(errorCeilingIdx+1,errorCeilingIdx)) ++errorCeilingIdx;
+    }
+    result.primaryWithinAudioRange=inAudioRange(errorCeilingIdx);
 
 	// Detect speed fallback: if a higher speed step has read times that
 	// match or exceed a much lower speed, the drive silently fell back.
@@ -261,46 +272,46 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		}
 	}
 
-	// ECC-specific fallback: if HW errors spike at speed[s-1] but drop to
-	// near-zero at speed[s], the drive likely couldn't sustain that speed
-	// during the ECC scan and silently fell back to a lower speed.
-	// This complements timing-based detection — the two sweeps use
-	// different disc regions and the drive may behave differently.
-	std::vector<bool> eccFellBack(NUM_SPEEDS, false);
-	if (hasHwC1 && !hwEccFlat) {
-		for (int s = 1; s < NUM_SPEEDS; s++) {
-			if (hwSamplesPerSpeed[s - 1] == 0 || hwSamplesPerSpeed[s] == 0)
-				continue;
-			double prevErrors = hwC1PerSpeed[s - 1]
-				+ (hasPioneerHwC1 ? 0.0 : hwSecondStagePerSpeed[s - 1]);
-			double curErrors = hwC1PerSpeed[s]
-				+ (hasPioneerHwC1 ? 0.0 : hwSecondStagePerSpeed[s]);
-			// Previous speed had significant errors but this speed dropped
-			// to near-zero — strong sign the drive fell back for the scan
-			if (prevErrors > 20.0 && curErrors < 1.0) {
-				eccFellBack[s] = true;
-			}
-		}
-	}
-
-	// Error score: compare low-speed baseline to high-speed errors.
-	// Prefer hardware C1 data (ECC decoder) over READ CD C2 bitmap —
-	// the bitmap is non-functional on many MediaTek-based drives.
-	// BUT if the ECC data is flat (firmware ignores SetSpeed), fall through
-	// to timing-based scoring — the per-speed comparison is meaningless.
-	bool usingHwEcc = (hasHwC1 && !hwEccFlat);
+    // Choose an error source independently for each range. Neither an
+    // excluded row nor hardware outside the range can qualify its baseline.
+    auto eligibleHardware=[&](int i,bool primary) {
+        return hwSamplesPerSpeed[i] && !speedFellBack[i] &&
+            (!primary || !result.primaryWithinAudioRange || input[rows[i]].HardwareInAudioRange());
+    };
+    constexpr double HW_C2_NOISE_FLOOR = 5.0;
+    enum class HardwareSignal { None, C1, C2Only };
+    auto hardwareSignal=[&](int ceiling,bool primary) {
+        if (!hasHwC1 || !eligibleHardware(baselineIdx,primary)) return HardwareSignal::None;
+        double minC1=hwC1PerSpeed[baselineIdx],maxC1=minC1;
+        double minC2=hwSecondStagePerSpeed[baselineIdx],maxC2=minC2;
+        bool distinctSpeed=false;
+        for (int i=baselineIdx+1;i<=ceiling;++i) {
+            if (!eligibleHardware(i,primary)) continue;
+            distinctSpeed |= !sameSpeed(i,baselineIdx);
+            minC1=(std::min)(minC1,hwC1PerSpeed[i]);
+            maxC1=(std::max)(maxC1,hwC1PerSpeed[i]);
+            minC2=(std::min)(minC2,hwSecondStagePerSpeed[i]);
+            maxC2=(std::max)(maxC2,hwSecondStagePerSpeed[i]);
+        }
+        // Opposing changes in two different counters must not cancel out.
+        if (!distinctSpeed) return HardwareSignal::None;
+        if (maxC1-minC1>=0.5) return HardwareSignal::C1;
+        if (!hasPioneerHwC1 && maxC2>=HW_C2_NOISE_FLOOR && maxC2-minC2>=0.5 &&
+            maxC2>hwSecondStagePerSpeed[baselineIdx]) return HardwareSignal::C2Only;
+        return HardwareSignal::None;
+    };
 
 	// Error sub-score, factored out so it can be evaluated over two speed
 	// ranges: the audio-relevant ceiling (<=16x) for the primary score, and
 	// the full sweep (incl. 24/32/40x) for the secondary "full-speed" score.
 	// 'ceilIdx' is the highest speed index that contributes to the score.
-	auto ComputeErrorScore = [&](int ceilIdx) -> int {
+	auto ComputeErrorScore = [&](int ceilIdx,bool useHardware,bool primary) -> int {
 		if (ceilIdx <= baselineIdx)
-			return coverageCapForSpeed(speeds[ceilIdx]);
+			return coverageCapForSpeed(speedKB(ceilIdx));
 		int errorScore = 0;
 
-		if (hasHwC1 && !hwEccFlat) {
-			bool scoredSecondStage = false;
+		if (useHardware) {
+			int secondStageScore = 100;
 
 			// LiteOn's second-stage counter is a C2 measurement and can contribute
 			// to this advisory physical-balance score. Pioneer reports raw E22 in
@@ -308,77 +319,59 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 			// Balance must not run it through C2 thresholds or let it change the
 			// score, suggested speed, or copy guidance.
 			if (!hasPioneerHwC1) {
-				constexpr double HW_C2_NOISE_FLOOR = 5.0; // C2/sec below this = ignore
 				double hwC2Baseline = std::max(hwSecondStagePerSpeed[baselineIdx], 1.0);
 				double peakHwC2Ratio = 0.0;
 				double peakHwC2Abs = 0.0;
 				for (int s = baselineIdx + 1; s <= ceilIdx; s++) {
-					if (hwSamplesPerSpeed[s] == 0) continue;
-					if (speedFellBack[s]) continue;
+					if (!eligibleHardware(s,primary)) continue;
 					peakHwC2Abs = std::max(peakHwC2Abs, hwSecondStagePerSpeed[s]);
 					double ratio = hwSecondStagePerSpeed[s] / hwC2Baseline;
 					peakHwC2Ratio = std::max(peakHwC2Ratio, ratio);
 				}
 
 				if (peakHwC2Abs >= HW_C2_NOISE_FLOOR && peakHwC2Ratio > 1.0) {
-					errorScore = ContinuousScore(peakHwC2Ratio, {
+					secondStageScore = ContinuousScore(peakHwC2Ratio, {
 						{1.0, 100}, {4.0, 90}, {10.0, 70}, {25.0, 45}, {60.0, 15}, {120.0, 0}
 						});
-					scoredSecondStage = true;
 				}
 			}
 
-			if (!scoredSecondStage) {
-				// No scored second-stage signal — use C1 ratio analysis. C1 is
-				// corrected in-drive and rises with speed on every disc, so these
-				// breakpoints are deliberately tolerant: a 2-4x climb over baseline is
-				// normal and stays at/near 100; only a large climb (8x+) is penalized.
-				double hwBaseline = std::max(hwC1PerSpeed[baselineIdx], 1.0);
-				double peakHwRatio = 0.0;
-				for (int s = baselineIdx + 1; s <= ceilIdx; s++) {
-					if (hwSamplesPerSpeed[s] == 0) continue;
-					if (speedFellBack[s]) continue;
-					double ratio = hwC1PerSpeed[s] / hwBaseline;
-					if (ratio > peakHwRatio) peakHwRatio = ratio;
-				}
+			// C2 activity may tighten the error cap but never erase a C1 penalty.
+			double hwBaseline = std::max(hwC1PerSpeed[baselineIdx], 1.0);
+			double peakHwRatio = 0.0;
+			for (int s = baselineIdx + 1; s <= ceilIdx; s++) {
+				if (!eligibleHardware(s,primary)) continue;
+				double ratio = hwC1PerSpeed[s] / hwBaseline;
+				if (ratio > peakHwRatio) peakHwRatio = ratio;
+			}
 
-				errorScore = ContinuousScore(peakHwRatio, {
-					{1.0, 100}, {4.0, 100}, {8.0, 80}, {16.0, 55}, {32.0, 30}, {64.0, 0}
-					});
+			errorScore = ContinuousScore(peakHwRatio, {
+				{1.0, 100}, {4.0, 100}, {8.0, 80}, {16.0, 55}, {32.0, 30}, {64.0, 0}
+				});
 
-				// C1 trend detection (only within the scored range). Also widened:
-				// the first-half vs second-half climb has to be substantial before it
-				// caps the score, since some climb is expected.
-				int numActive = (ceilIdx + 1) - baselineIdx;
-				if (numActive >= 4) {
-					int half = numActive / 2;
-					double lowSum = 0.0, highSum = 0.0;
-					int lowN = 0, highN = 0;
-					for (int i = 0; i < half; i++) {
-						int idx = baselineIdx + i;
-						if (hwSamplesPerSpeed[idx] == 0) continue;
-						lowSum += hwC1PerSpeed[idx];
-						lowN++;
-					}
-					for (int i = half; i < numActive; i++) {
-						int idx = baselineIdx + i;
-						if (hwSamplesPerSpeed[idx] == 0) continue;
-						highSum += hwC1PerSpeed[idx];
-						highN++;
-					}
+			// C1 trend detection (only within the scored range). Also widened:
+			// the first-half vs second-half climb has to be substantial before it
+			// caps the score, since some climb is expected.
+            std::vector<double> active;
+            for (int i=baselineIdx;i<=ceilIdx;++i)
+                if (eligibleHardware(i,primary)) active.push_back(hwC1PerSpeed[i]);
+            if (active.size()>=4) {
+                const int lowN=static_cast<int>(active.size()/2);
+                const int highN=static_cast<int>(active.size())-lowN;
+                const double lowSum=std::accumulate(active.begin(),active.begin()+lowN,0.0);
+                const double highSum=std::accumulate(active.begin()+lowN,active.end(),0.0);
+				double lowAvg = lowN > 0 ? lowSum / lowN : 0.0;
+				double highAvg = highN > 0 ? highSum / highN : 0.0;
+				double trendRatio = (lowAvg > 0.1 && highN > 0) ? highAvg / lowAvg : 0.0;
 
-					double lowAvg = lowN > 0 ? lowSum / lowN : 0.0;
-					double highAvg = highN > 0 ? highSum / highN : 0.0;
-					double trendRatio = (lowAvg > 0.1 && highN > 0) ? highAvg / lowAvg : 0.0;
-
-					if (lowN > 0 && highN > 0) {
-						int trendCap = ContinuousScore(trendRatio, {
-							{1.0, 100}, {3.0, 90}, {6.0, 65}, {12.0, 35}, {24.0, 0}
-							});
-						errorScore = std::min(errorScore, trendCap);
-					}
+				if (lowN > 0 && highN > 0) {
+					int trendCap = ContinuousScore(trendRatio, {
+						{1.0, 100}, {3.0, 90}, {6.0, 65}, {12.0, 35}, {24.0, 0}
+						});
+					errorScore = std::min(errorScore, trendCap);
 				}
 			}
+			errorScore = std::min(errorScore, secondStageScore);
 		}
 		else {
 			// READ CD/timing path (no usable hardware ECC speed comparison).
@@ -399,30 +392,66 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		}
 		// Relative ratios can hide absolute failures when every speed fails at a
 		// similar rate. Cap the error score by successful-read coverage.
-		const int coverageCap = coverageCapForSpeed(speeds[ceilIdx]);
+		const int coverageCap = coverageCapForSpeed(speedKB(ceilIdx));
 		return std::min(errorScore, coverageCap);
 	};
 
-	// Primary error sub-score: audio-relevant speeds only (<=16x).
-	int errorScore = ComputeErrorScore(errorCeilingIdx);
-	// Secondary error sub-score: full sweep, including 24/32/40x. Clamped to the
-	// primary score so the wider range can only reveal MORE degradation, never
-	// less. (The scorer can switch between its second-stage and C1 fallback paths
-	// as the range widens; without this clamp that path switch could rarely make
-	// the full-speed score read higher than the audio one, contradicting it.)
-	int errorScoreFull = std::min(ComputeErrorScore(NUM_SPEEDS - 1), errorScore);
+    // A C2-only change can tighten the read-based cap, but crossing
+    // the noise floor must never remove a stronger READ CD penalty.
+    auto selectErrorScore=[&](int ceiling,bool primary,bool& useHardware) {
+        const auto signal=hardwareSignal(ceiling,primary);
+        useHardware=signal!=HardwareSignal::None;
+        const int score=ComputeErrorScore(ceiling,useHardware,primary);
+        if (signal==HardwareSignal::C2Only) {
+            const int readScore=ComputeErrorScore(ceiling,false,primary);
+            if (readScore<score) {
+                useHardware=false;
+                return readScore;
+            }
+        }
+        return score;
+    };
+    const int errorScore=selectErrorScore(errorCeilingIdx,true,result.usingHwEcc);
+    const int wider=selectErrorScore(NUM_SPEEDS-1,false,result.fullUsingHwEcc);
+    result.widerLimitedByPrimary=wider>errorScore;
+    const int errorScoreFull=(std::min)(wider,errorScore);
+    for (int i=baselineIdx;i<=errorCeilingIdx;++i)
+        if (!speedFellBack[i] && (!result.usingHwEcc || eligibleHardware(i,true)))
+            result.primaryErrorRequests.push_back(input[rows[i]].requestedSpeed);
+
+	// ECC-specific fallback: if HW errors spike at speed[s-1] but drop to
+	// near-zero at speed[s], the drive likely couldn't sustain that speed
+	// during the ECC scan and silently fell back to a lower speed.
+	// This complements timing-based detection — the two sweeps use
+	// different disc regions and the drive may behave differently.
+	std::vector<bool> eccFellBack(NUM_SPEEDS, false);
+	if (result.fullUsingHwEcc) {
+		for (int s = 1; s < NUM_SPEEDS; s++) {
+			if (speedFellBack[s-1] || speedFellBack[s] || !hwSamplesPerSpeed[s-1] || !hwSamplesPerSpeed[s])
+				continue;
+			double prevErrors = hwC1PerSpeed[s - 1]
+				+ (hasPioneerHwC1 ? 0.0 : hwSecondStagePerSpeed[s - 1]);
+			double curErrors = hwC1PerSpeed[s]
+				+ (hasPioneerHwC1 ? 0.0 : hwSecondStagePerSpeed[s]);
+			// Previous speed had significant errors but this speed dropped
+			// to near-zero — strong sign the drive fell back for the scan
+			if (prevErrors > 20.0 && curErrors < 1.0) {
+				eccFellBack[s] = true;
+			}
+		}
+	}
 
 	// Jitter score
 	double baselineCV = std::max(jitterCoeffVar[baselineIdx], 0.01);
-	double peakJitterRatio = 0.0;
-	for (int s = baselineIdx + 1; s < NUM_SPEEDS; s++) {
-		double ratio = jitterCoeffVar[s] / baselineCV;
-		if (ratio > peakJitterRatio) peakJitterRatio = ratio;
-	}
-
-	int jitterScore = ContinuousScore(peakJitterRatio, {
-		{1.0, 100}, {2.0, 100}, {4.0, 75}, {8.0, 50}, {16.0, 25}, {32.0, 0}
+	constexpr double zeroJitterScoreRatio = 32.0;
+	auto jitterAt = [&](int s) {
+		return ContinuousScore(jitterCoeffVar[s]/baselineCV, {
+			{1.0, 100}, {2.0, 100}, {4.0, 75}, {8.0, 50}, {16.0, 25}, {zeroJitterScoreRatio, 0}
 		});
+	};
+	int jitterScore=100;
+	for (int s=baselineIdx+1;s<NUM_SPEEDS;++s)
+		jitterScore=std::min(jitterScore,jitterAt(s));
 
 	// Read stability score: per-sector worst/best ratio increase with speed.
 	// This directly measures wobble — a balanced disc reads the same sector
@@ -472,7 +501,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 
 		double timeRatio = avgReadTimeMs[s] / avgReadTimeMs[prev];
 
-		if (speeds[s] == speeds[prev] && timeRatio <= 1.15) continue;
+		if (sameSpeed(s,prev) && timeRatio <= 1.15) continue;
 		if (timeRatio >= 1.0) {
 			// Regression: higher speed is actually slower (or equal)
 			scalingPenalties += 2;
@@ -489,7 +518,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	// If the requested speed doubled but read time barely changed, the drive
 	// refused to go faster — a strong wobble indicator.
 
-	const double actualBaselineSpeed = speeds[baselineIdx];
+	const double actualBaselineSpeed = speedKB(baselineIdx);
 
 	int throttlePenalties = 0;
 	for (int s = baselineIdx + 1; s <= ceilingIdx; s++) {
@@ -497,7 +526,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 			continue;
 
 		// Expected time ratio if speed scaling were perfect
-		double expectedRatio = actualBaselineSpeed / speeds[s];
+		double expectedRatio = actualBaselineSpeed / speedKB(s);
 		// Actual time ratio
 		double actualRatio = avgReadTimeMs[s] / avgReadTimeMs[baselineIdx];
 
@@ -583,17 +612,18 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	int safeSpeedIdx = blocksRecommendation(speeds[baselineIdx]) ? -1 : baselineIdx;
 	for (int s = baselineIdx + 1; safeSpeedIdx >= 0 && s < NUM_SPEEDS; s++) {
 		if (blocksRecommendation(speeds[s])) break;
+		if (!jitterAt(s)) break;
 		if (speedFellBack[s] || eccFellBack[s]) break;
 
 		// Check for timing regression or plateau
 		int prev = (s == baselineIdx + 1) ? baselineIdx : s - 1;
 		if (avgReadTimeMs[s] > 0.001 && avgReadTimeMs[prev] > 0.001) {
 			double timeRatio = avgReadTimeMs[s] / avgReadTimeMs[prev];
-			if (speeds[s] > speeds[prev] ? timeRatio >= 0.95 : timeRatio > 1.15) break;
+			if (!sameSpeed(s,prev) ? timeRatio >= 0.95 : timeRatio > 1.15) break;
 
 			// Also check against expected scaling from baseline
 			if (avgReadTimeMs[baselineIdx] > 0.001) {
-				double expectedRatio = actualBaselineSpeed / speeds[s];
+				double expectedRatio = actualBaselineSpeed / speedKB(s);
 				double actualRatio = avgReadTimeMs[s] / avgReadTimeMs[baselineIdx];
 				if (actualRatio > expectedRatio * 1.5) break;  // throttled
 			}
@@ -605,7 +635,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 			break;
 
 		// Check for ECC error spike (if available)
-		if (usingHwEcc) {
+		if (result.fullUsingHwEcc) {
 			double baseC1 = std::max(hwC1PerSpeed[baselineIdx], 1.0);
 			if (hwSamplesPerSpeed[s] == 0) break;
 			if (hwC1PerSpeed[s] / baseC1 > 3.0) break;
@@ -618,11 +648,10 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 
     result.available = true;
     result.partial = rows.size() != input.size();
-    result.usingHwEcc = usingHwEcc;
     result.stabilityAvailable = stabilityAvailable;
     result.maximumMeasuredSpeed = speeds.back();
     result.primaryMaximumSpeed = speeds[errorCeilingIdx];
-    result.haveFullScore = speeds.back() > result.primaryMaximumSpeed;
+    result.haveFullScore = errorCeilingIdx+1<NUM_SPEEDS;
     result.score = balanceScore;
     result.fullScore = balanceScoreFull;
     result.errorScore = errorScore;
@@ -646,6 +675,10 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     }
     for (size_t i=0; i<rows.size(); ++i) {
         result.primaryCompared[rows[i]] = i <= static_cast<size_t>(errorCeilingIdx);
+        // The final vendor pass can cross 16x even when its timing row does not.
+        const int index=static_cast<int>(i);
+        if (result.fullUsingHwEcc && eligibleHardware(index,false) && !eligibleHardware(index,true))
+            result.haveFullScore=true;
         result.speedFellBack[rows[i]] = speedFellBack[i];
         result.eccFellBack[rows[i]] = eccFellBack[i];
         result.timingPenalty[rows[i]] = timingPenalty[i];
@@ -715,6 +748,8 @@ inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessm
             <<"  Use secure extraction and independently verify the recovered audio.\n";
         out.flags(flags);return;
     }
+    if (assessment.recommendationAvailable)
+        out<<"  For tools with manual speed selection. OptiScan Copy and Rip Tracks automatically use the drive minimum.\n";
     if (assessment.recommendationAvailable && assessment.testedRequest>assessment.suggestedSpeed)
         out<<"  Suggested rip setting: request at most "<<assessment.suggestedSpeed
             <<"x. Tested request "<<assessment.testedRequest<<"x ran at ~"

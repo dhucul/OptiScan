@@ -97,10 +97,22 @@ inline std::uint64_t HashBytes(const BYTE* bytes,size_t count,
     for (size_t i=0;i<count;++i) { hash^=bytes[i]; hash*=1099511628211ULL; }
     return hash;
 }
+enum class FingerprintStatus { Insufficient, Cancelled, Failed, Different, Silent, Identified };
+struct FingerprintResult {
+    FingerprintStatus status=FingerprintStatus::Insufficient;
+    DWORD at=0;
+    bool ReadProblem() const {
+        return status==FingerprintStatus::Failed || status==FingerprintStatus::Different;
+    }
+};
+
 // Identify sampled audio in addition to the layout. An unreadable sample,
 // differing pair or silent-only disc disables automatic history matching.
 template<class Read,class Stop>
-std::string Fingerprint(const Ranges& ranges,Read read,Stop stop) {
+std::string Fingerprint(const Ranges& ranges,Read read,Stop stop,FingerprintResult* result=nullptr) {
+    FingerprintResult local;
+    auto& info=result ? *result : local;
+    info={};
     const DWORD total=SectorCount(ranges);
     if (total<12) return {};
     std::uint64_t hash=14695981039346656037ULL;
@@ -108,23 +120,29 @@ std::string Fingerprint(const Ranges& ranges,Read read,Stop stop) {
     for (int i=0;i<12;++i) {
         const auto at=AudioAt(ranges,DWORD(std::uint64_t(total)*(2*i+1)/24));
         PCM a{},b{};
-        if (stop() || !read(at,a.data()) || stop() || !read(at,b.data()) || a!=b) return {};
+        info.at=at;
+        for (auto* bytes:{a.data(),b.data()}) {
+            if (stop()) {info.status=FingerprintStatus::Cancelled;return {};}
+            if (!read(at,bytes)) {info.status=FingerprintStatus::Failed;return {};}
+        }
+        if (a!=b) {info.status=FingerprintStatus::Different;return {};}
         if (std::any_of(a.begin(),a.end(),[](BYTE v){return v!=0;})) ++active;
         hash=HashBytes(a.data(),a.size(),hash);
     }
-    if (active<3) return {};
+    if (active<3) {info.status=FingerprintStatus::Silent;return {};}
+    info.status=FingerprintStatus::Identified;
     std::ostringstream out; out<<std::hex<<hash;
     return out.str();
 }
 template<class Drive,class Caps,class Stop>
-void Identify(History& h,Drive& drive,const Caps& caps,const Ranges& ranges,Stop stop) {
+void Identify(History& h,Drive& drive,const Caps& caps,const Ranges& ranges,Stop stop,FingerprintResult* result=nullptr) {
     h.coverage=SectorCount(ranges);
     // The TOC alone does not encode the exact audio extents used by the scan.
     for (auto [first,last]:ranges)
         h.layout+=" "+std::to_string(first)+"-"+std::to_string(last);
     if (!caps.model.empty() && !caps.firmware.empty())
         h.drive=caps.vendor+" "+caps.model+" firmware "+caps.firmware+" "+caps.serialNumber;
-    h.fingerprint=Fingerprint(ranges,[&](DWORD at,BYTE* b){return drive.ReadSectorAudioOnly(at,b);},stop);
+    h.fingerprint=Fingerprint(ranges,[&](DWORD at,BYTE* b){return drive.ReadSectorAudioOnly(at,b);},stop,result);
 }
 
 struct Vote {

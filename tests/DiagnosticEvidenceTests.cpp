@@ -31,7 +31,7 @@ struct Simulated {
     DWORD badQ=MAXDWORD;
     void SetSpeed(int x) {speed=x;}
     bool GetActualSpeed(WORD& x,WORD&) {x=WORD((clamp?8:speed)*CD_SPEED_1X);return !noSpeed;}
-    bool ReadSectorAudioOnly(DWORD at,BYTE* data) {
+    bool ReadSectorAudioOnly(DWORD at,BYTE* data, C2ReadTrace* = nullptr) {
         if (!approach) return false;
         std::fill_n(data,AUDIO_SECTOR_SIZE,BYTE(at));
         return true;
@@ -42,6 +42,9 @@ struct Simulated {
         if (calls==dissent) {data[2351]^=1;c2=7;}
         if (speed==40) data[120]^=1;
         return true;
+    }
+    bool ReadSectorWithC2Ex(DWORD at,BYTE* data,BYTE* sub,int& c2,BYTE*,const C2ReadOptions&) {
+        return ReadSectorWithC2(at,data,sub,c2);
     }
     bool ReadSector(DWORD at,BYTE*,BYTE* sub) {
         if (missingQ) return false;
@@ -243,6 +246,15 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         !BalanceSpeedsMatch(speedPair(1000),speedPair(1051)) &&
         !BalanceSpeedsMatch(speedPair(680),speedPair(730)) && !BalanceSpeedsMatch(four,missingReading),
         "26: accept the exact 5% boundary but reject missing and out-of-tolerance same-rounded speeds");
+    HardwareSweepPass joint;
+    joint.speed=speedPair(1025);
+    joint.timingReadbacks=speedPair(1000);
+    joint.allReadbacks=joint.speed;
+    joint.allReadbacks->Record(true,1050);
+    const bool atBoundary=joint.MatchesTiming(6);
+    joint.allReadbacks->Record(true,1051);
+    check(atBoundary && joint.allReadbacks->Stable() && !joint.MatchesTiming(6),
+        "26: combined timing and hardware ranges accept exactly 5% but reject one more kB/s");
     auto high=d;
     high.speed=40;
     auto changed=m.Measure(high,200,ranges,true,clear,stop,[]{});
@@ -364,6 +376,10 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         Fingerprint(ranges,[&](DWORD,BYTE* b){b[2351]=BYTE(++reads);return true;},stop).empty() &&
         Fingerprint(ranges,[](DWORD,BYTE*){return false;},stop).empty(),
         "10/26: silent, inconsistent and unreadable samples cannot identify an earlier disc");
+    FingerprintResult silent;
+    Fingerprint(ranges,[](DWORD,BYTE*){return true;},stop,&silent);
+    check(silent.status==FingerprintStatus::Silent && !silent.ReadProblem(),
+        "26: silent fingerprint samples do not fabricate an extraction fault");
     History h;
     h.fingerprint=fingerprint;h.layout="layout A";h.drive="model firmware serial";
     h.method=ReadMethod(C2Mode::ErrorPointers);h.coverage=1000;h.speeds="8x";h.comparable=true;
@@ -518,6 +534,86 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     check(summary.find("No shared primary")!=std::string::npos && summary.find("no shared confirmation")!=std::string::npos &&
         summary.find("C2 errors: not measured")!=std::string::npos && summary.find("[OK]")==std::string::npos,
         "26: do not describe missing coverage or unavailable C2 as clean");
+    check(ExcessiveDrift(2.0) && ExcessiveDrift(0.69) && !ExcessiveDrift(1.30) &&
+        !ExcessiveDrift(0.70),"26: large drift limits timing confidence and disables history");
+    check(m.repeatedAtSetting.empty() && (history.sites[200]&Persistent),
+        "26: a repeated fault at a different speed remains address-level evidence");
+    m.Record(changed,200,ranges,4,"confirm",history,false,true);
+    check(m.repeatedAtSetting.count(200),"26: the same fault at a matching request has separate evidence");
+    History measured=h;
+    measured.method="Gentle / raw readbacks";
+    measured.speeds="8/8";
+    measured.score=90;
+    measured.RecordSpeed("primary",8,speedPair(1408));
+    auto other=measured;
+    other.score=95;
+    other.speedRanges={{WORD{1321},WORD{1321}}};
+    check(HistoryKey(measured)!=HistoryKey(other) && CompareHistory(measured,other).find("incompatible")!=std::string::npos &&
+        SaveDiagnostic(root,true,measured,save,first,summary) &&
+        SaveDiagnostic(root,true,other,save,second,summary) &&
+        summary.find("90 previously")==std::string::npos,
+        "26: identical rounded speeds cannot override incompatible stored raw ranges");
+    auto compatible=measured;
+    compatible.speedRanges={{WORD{1410},WORD{1410}}};
+    compatible.score=96;
+    compatible.speeds="8/8 adjusted";
+    check(SaveDiagnostic(root,true,compatible,save,third,summary) &&
+        summary.find("90 previously, 96 now")!=std::string::npos,
+        "26: history skips the latest incompatible raw speed and uses the matching baseline");
+    {
+        auto driftScan=[&](WORD primary,WORD retest) {
+            auto scan=h;
+            scan.method="Gentle / combined";
+            scan.RecordSpeed("primary",4,speedPair(primary));
+            scan.RecordSpeed("retest",4,speedPair(retest));
+            scan.RecordSpeed("confirm",4,speedPair(retest));
+            return scan;
+        };
+        const auto left=driftScan(704,675),right=driftScan(737,704);
+        check(CompareHistory(left,right).find("incompatible")!=std::string::npos &&
+            SaveDiagnostic(root,true,left,save,first,summary) &&
+            SaveDiagnostic(root,true,right,save,second,summary) &&
+            summary.find("previously")==std::string::npos,
+            "26: history compares the combined speed span across all phases at a request");
+        check(CompareHistory(left,driftScan(705,700)).find("incompatible")==std::string::npos,
+            "26: the combined history rule still accepts small drift across phases");
+    }
+    auto boundary=[&](WORD readback) {
+        History scan=h;
+        scan.method="Gentle / boundary";
+        std::vector<BalanceSpeedSample> rows;
+        for (int x:{4,8,16}) {
+            auto& row=rows.emplace_back();
+            row.requestedSpeed=x;
+            row.timing=speedPair(x==16 ? readback : WORD(x*CD_SPEED_1X));
+            row.actualSpeed=row.timing.ActualSpeed();
+            row.validReads=50;
+            row.readTimeMs=160.0/x;
+            row.stabilityMeasured=true;
+            row.stabilityRatio=1;
+            row.readErrorSignal=x==16 ? 100 : 0;
+            scan.RecordSpeed("primary",x,row.timing);
+        }
+        const auto result=AssessBalance(rows,50,25,false,false);
+        scan.score=result.score;
+        scan.balancePlan+=result.PrimaryErrorPlan(true);
+        return scan;
+    };
+    const auto atLimit=boundary(2823),above=boundary(2824);
+    check(atLimit.score==35 && above.score==100 &&
+        CompareHistory(atLimit,above).find("incompatible")!=std::string::npos &&
+        SaveDiagnostic(root,true,atLimit,save,first,summary) &&
+        SaveDiagnostic(root,true,above,save,second,summary) &&
+        summary.find("first compatible")!=std::string::npos,
+        "26: crossing the raw 16x limit changes scored rows and starts a separate saved baseline");
+    auto adjacent=boundary(2825);
+    check(SaveDiagnostic(root,true,adjacent,save,third,summary) &&
+        summary.find("100 previously, 100 now")!=std::string::npos,
+        "26: small readback differences still compare when the scoring range is unchanged");
+    const auto lower=boundary(2903),upper=boundary(2904);
+    check(lower.score==100 && upper.score==lower.score && lower.balancePlan==upper.balancePlan &&
+        CompareHistory(lower,upper).find("100 previously, 100 now")!=std::string::npos,
+        "26: crossing a display rounding boundary cannot change the primary range or create a score gain");
     h.drive.clear();
     check(SaveDiagnostic(root,true,h,save,third,summary) && summary.find("unavailable")!=std::string::npos &&
         HistoryKey(h).empty(),"10/26: retain reports with missing identity without comparing them");

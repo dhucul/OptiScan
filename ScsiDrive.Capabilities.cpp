@@ -240,16 +240,10 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	if (caps.bufferSizeKB == 0) {
 		BYTE rbcCdb[10] = { 0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0 };
 		BYTE rbc[12] = {};
-		if (SendSCSI(rbcCdb, 10, rbc, sizeof(rbc))) {
-			DWORD totalBytes = (static_cast<DWORD>(rbc[4]) << 24)
-				| (static_cast<DWORD>(rbc[5]) << 16)
-				| (static_cast<DWORD>(rbc[6]) << 8)
-				|  static_cast<DWORD>(rbc[7]);
-			DWORD kb = totalBytes / 1024;
-			// Real optical-drive buffers are ~64 KB .. 128 MB.
-			if (kb >= 64 && kb <= 128u * 1024u)
-				caps.bufferSizeKB = static_cast<int>(kb);
-		}
+        DWORD transferred = 0;
+        if (SendSCSIWithSense(rbcCdb, 10, rbc, sizeof(rbc), nullptr, nullptr, nullptr,
+                true, 60, &transferred))
+            caps.bufferSizeKB = DriveCapabilityParsing::ReadBufferKiB(rbc, transferred);
 	}
 
 	return true;

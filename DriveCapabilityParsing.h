@@ -28,6 +28,15 @@ inline uint32_t ReadBE32(const BYTE* p) {
 		| static_cast<uint32_t>(p[3]);
 }
 
+// READ BUFFER CAPACITY (10), block bit clear. Require the complete
+// declared 12-byte reply and never underestimate a partial KiB.
+inline int ReadBufferKiB(const BYTE* data, size_t transferred) {
+    if (!data || transferred != 12 || ReadBE16(data) != 10) return 0;
+    const auto bytes = ReadBE32(data + 4);
+    if (bytes < 64u * 1024 || bytes > 128u * 1024 * 1024) return 0;
+    return static_cast<int>((bytes + 1023) / 1024);
+}
+
 inline bool IsCDProfile(WORD profile) {
 	return profile == 0x0008 || profile == 0x0009 || profile == 0x000A
 		|| profile == 0x0020 || profile == 0x0021 || profile == 0x0022;

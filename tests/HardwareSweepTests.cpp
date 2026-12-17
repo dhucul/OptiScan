@@ -180,8 +180,13 @@ int RunHardwareSweepTests() {
         "Partially entered scan mode is cleaned up after a failed start");
     drive.startFails=false;drive.ResetPass(16);drive.stopFails=true;
     auto stopFailed=drive.Run();
-    check(stopFailed.cleanupFailed && !stopFailed.Qualified() && drive.stopCount>=2 && drive.stopCount<=4,
-        "Unconfirmed cleanup cannot publish rated observations or permit a following pass");
+    check(stopFailed.cleanupFailed && !stopFailed.Qualified() && drive.stopCount==2,
+        "26: unconfirmed cleanup gets two attempts including session destruction");
+    drive.ResetPass(16);drive.startFails=true;
+    auto failedCleanup=drive.Run();
+    check(failedCleanup.cleanupFailed && !failedCleanup.Qualified() && drive.stopCount==2,
+        "26: failed start uses the same terminal stop budget");
+    drive.startFails=false;
     const auto ranges=DiscRot::NormalizeAudioRanges({{0,1999},{4000,7999}});
     auto selected=Diagnostics::HardwareSweepRange(ranges,3000);
     check(selected && selected->first==4800 && selected->second==5924,

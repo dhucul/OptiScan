@@ -64,18 +64,34 @@ inline constexpr std::int64_t BalanceSpeedLimitKB(int limitX) {
 }
 
 // Compare the full spread in kB/s. Rounded multipliers are for display.
-inline bool BalanceSpeedsMatch(const HardwareSpeedEvidence& a,const HardwareSpeedEvidence& b) {
-    if(!a.Stable() || !b.Stable()) return false;
-    auto combined=a;
-    combined.Record(true,b.minimumKB);
-    combined.Record(true,b.maximumKB);
-    return combined.Stable();
+inline bool IncludeBalanceSpeed(HardwareSpeedEvidence& range,const HardwareSpeedEvidence& next) {
+    if (!range.Stable() || !next.Stable()) return false;
+    const auto low=(std::min)(range.minimumKB,next.minimumKB);
+    const auto high=(std::max)(range.maximumKB,next.maximumKB);
+    if (!WithinSpeedTolerance(low,high)) return false;
+    range.minimumKB=low;
+    range.maximumKB=high;
+    range.sumKB+=next.sumKB;
+    range.readbacks+=next.readbacks;
+    return true;
+}
+inline bool BalanceSpeedsMatch(HardwareSpeedEvidence a,const HardwareSpeedEvidence& b) {
+    return IncludeBalanceSpeed(a,b);
+}
+
+// A failed match alone does not prove a second speed. In particular two
+// overlapping intervals may have the same mean despite a wide joint span.
+inline bool BalanceSpeedsDistinct(const HardwareSpeedEvidence& a,const HardwareSpeedEvidence& b) {
+    return a.Stable() && b.Stable() &&
+        (a.maximumKB<b.minimumKB || b.maximumKB<a.minimumKB) &&
+        !BalanceSpeedsMatch(a,b);
 }
 
 struct HardwareSweepSample {
     DWORD lba = 0, sectors = 0;
     int c1 = 0, secondStage = 0, cu = 0;
     bool valid = true, done = false;
+    bool resetFailed = false;
 };
 
 struct HardwareSweepPass {
@@ -85,9 +101,15 @@ struct HardwareSweepPass {
     bool cacheCleared = false, cuMeasured = true;
     HardwareSpeedEvidence speed;
     std::optional<HardwareSpeedEvidence> timingReadbacks;
+    // Preserve in-session telemetry separately from pre-start readbacks.
+    std::optional<HardwareSpeedEvidence> allReadbacks;
+    bool repeatedSpeed = false;
     bool MatchesTiming(int timingSpeed) const {
-        return timingSpeed>0 && (timingReadbacks ? BalanceSpeedsMatch(speed,*timingReadbacks) :
+        return timingSpeed>0 && (timingReadbacks ? BalanceSpeedsMatch(allReadbacks ? *allReadbacks : speed,*timingReadbacks) :
             ActualSpeed()==timingSpeed);
+    }
+    bool ComparableAt(int timingSpeed) const {
+        return Qualified() && !repeatedSpeed && MatchesTiming(timingSpeed);
     }
     ScanThroughput throughput, targetThroughput;
     QualityStartupSummary startup;
@@ -111,7 +133,7 @@ template<class Evict, class Start, class Poll, class Stop, class ReadSpeed, clas
 HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     Start start, Poll poll, Stop stop, ReadSpeed readSpeed, Cancelled cancelled, Now nowMs,
     std::function<void(const HardwareSweepPass&)> progressUpdate = {}, DWORD startupSectors=0, bool cuMeasured=true,
-    int limitX=0) {
+    int limitX=0, bool pioneer=false) {
     HardwareSweepPass result;
     result.targetFirst=first;result.targetLast=last;result.cuMeasured=cuMeasured;
     if(last<first || std::uint64_t{last}-first+1!=kHardwareSweepSamples*kQualityIntervalSectors ||
@@ -129,7 +151,7 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     result.attempted = true;
     QualityScanSession session(stop);
     if (!start(scanFirst,last)) {
-        result.cleanupFailed = !session.Stop();
+        result.cleanupFailed = !session.Finish();
         result.limitation = result.cleanupFailed ? "scan cleanup failed" : "scan could not start";
         return result;
     }
@@ -154,9 +176,16 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     while (!failed && result.observations.size() < plannedSamples) {
         if (cancelled()) { result.cancelled=true; break; }
         HardwareSweepSample sample;
-        if (!poll(sample)) { failed=true; result.limitation="hardware poll failed"; break; }
+        if (!poll(sample)) {
+            failed=true;
+            if (!sample.resetFailed || !sample.valid) {
+                result.limitation="hardware poll failed";
+                break;
+            }
+            result.limitation="counter reset failed after a valid sample";
+        }
         if (cancelled()) { result.cancelled=true; break; }
-        captureSpeed();
+        if (!failed) captureSpeed();
         if (cancelled()) {result.cancelled=true;break;}
         const auto now=nowMs();
         if (progress==DWORD(-1) || sample.lba>progress) { progress=sample.lba;lastProgress=now; }
@@ -192,7 +221,7 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     const auto finishedMs=nowMs();
     result.throughput.Finish(finishedMs);
     result.targetThroughput.Finish(finishedMs);
-    result.cleanupFailed = !session.Stop();
+    result.cleanupFailed = !session.Finish();
     result.cancelled = result.cancelled || cancelled();
     result.coverage=MeasureQCheckCoverage(result.observations,scanFirst,requested,&HardwareSweepSample::sectors);
     result.acquisitionFinished = !failed && !result.cancelled && !result.cleanupFailed &&
@@ -202,7 +231,10 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
     result.c1 = ScanQuality::SummarizeC1(result.intervals, false);
     // Zero-only counters can be genuine, but cannot establish decoder activity.
     // Keep raw zeros visible without awarding an EXCELLENT measurement band.
-    const bool counterActivity=result.HasCounterActivity();
+    // E22 can be present without a single C1 indication. It must
+    // never qualify a Pioneer baseline or change the scoring backend.
+    const bool counterActivity=pioneer ? (result.c1.total>0 || result.startup.c1>0)
+                                       : result.HasCounterActivity();
     const bool trusted=result.complete && result.cacheCleared && result.speed.Stable() && counterActivity;
     result.c1 = ScanQuality::SummarizeC1(result.intervals, trusted);
     if (result.cleanupFailed) result.limitation="scan cleanup failed";
@@ -212,7 +244,9 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         else if (!result.complete) result.limitation="incomplete sample coverage";
         else if (!result.cacheCleared) result.limitation="cache eviction could not be established";
         else if (!result.speed.Stable()) result.limitation="hardware-phase speed missing or changed";
-        else if (!counterActivity) result.limitation="zero-only counters; decoder activity unverified";
+        else if (!counterActivity) result.limitation=pioneer ?
+            "Pioneer C1 activity unverified (E22 diagnostic only)" :
+            "zero-only counters; decoder activity unverified";
         else if (!result.c1.RateAvailable()) result.limitation="counter duration or ordering unverified";
         else result.limitation.clear();
     }
@@ -229,6 +263,8 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
     if (pass.coverage.requested)
         out<<indent<<"Hardware coverage: "<<pass.coverage.Describe()<<'\n';
     if (!pass.Qualified()) out<<indent<<"NOT RATED - "<<pass.limitation<<'\n';
+    else if (pass.repeatedSpeed)
+        out<<indent<<"Excluded from speed comparison: hardware speed is not distinct from an earlier pass.\n";
     else if (!pass.MatchesTiming(timingSpeed))
         out<<indent<<"Excluded from speed comparison: hardware and timing phases ran at different/unverified speeds.\n";
     if(pass.startup.plannedSectors>0) {
@@ -254,20 +290,36 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
     out.flags(flags);out.precision(precision);
 }
 
+inline std::string BalanceReadbackRange(WORD low,WORD high) {
+    if (!low) return "--";
+    return low==high ? std::to_string(low) : std::to_string(low)+"-"+std::to_string(high);
+}
+
 struct MeasuredSpeedGroup {
-    int speed = 0; // Zero keeps missing/unstable readbacks separate from measured speeds.
+    int speed = 0; // Display label only.
     std::vector<size_t> rows;
+    WORD minimumKB = 0, maximumKB = 0;
 };
 
-inline std::vector<MeasuredSpeedGroup> GroupMeasuredSpeeds(const std::vector<int>& speeds) {
-    std::map<int,std::vector<size_t>> measured;
-    std::vector<size_t> unknown;
-    for (size_t i=0;i<speeds.size();++i) {
-        if (speeds[i]>0) measured[speeds[i]].push_back(i);
-        else unknown.push_back(i);
-    }
+inline std::vector<MeasuredSpeedGroup> GroupMeasuredSpeeds(const std::vector<HardwareSpeedEvidence>& speeds) {
+    std::vector<size_t> measured, unknown;
+    for (size_t i=0;i<speeds.size();++i)
+        (speeds[i].ActualSpeed()>0 ? measured : unknown).push_back(i);
+    std::stable_sort(measured.begin(),measured.end(),[&](size_t a,size_t b) {
+        return speeds[a].minimumKB<speeds[b].minimumKB;
+    });
+    // Matching is not transitive. Keep the entire group within tolerance,
+    // then restore acquisition order inside each group.
     std::vector<MeasuredSpeedGroup> groups;
-    for (const auto& [speed,rows] : measured) groups.push_back({speed,rows});
+    for (size_t i:measured) {
+        const auto& rate=speeds[i];
+        if (groups.empty() || !WithinSpeedTolerance(groups.back().minimumKB,rate.maximumKB))
+            groups.push_back({rate.ActualSpeed(),{},rate.minimumKB,rate.maximumKB});
+        auto& group=groups.back();
+        group.maximumKB=(std::max)(group.maximumKB,rate.maximumKB);
+        group.rows.push_back(i);
+    }
+    for (auto& group:groups) std::sort(group.rows.begin(),group.rows.end());
     if (!unknown.empty()) groups.push_back({0,unknown});
     return groups;
 }
@@ -333,6 +385,8 @@ inline void PrintHardwareSweepSummary(std::ostream& out,
                 : "NOT RATED - "+pass.limitation;
             notes[reason].push_back(row.requestedSpeed);
         }
+        else if (pass.repeatedSpeed)
+            notes["Excluded from speed comparison: hardware speed is not distinct from an earlier pass."].push_back(row.requestedSpeed);
         else if (!row.timingCompared || !pass.MatchesTiming(row.timingSpeed))
             notes["Excluded from speed comparison: timing coverage or speed does not match."].push_back(row.requestedSpeed);
         if (row.variationFlag)
@@ -370,7 +424,7 @@ inline void PrintHardwareSweepSummary(std::ostream& out,
         ScanQuality::PrintWrapped(out,reason,"    ");
     }
     out<<"  -- = unavailable. Audio(s) in the target table is covered audio, not scan elapsed time.\n"
-        <<"  Rows with the same readback are repeat observations; counts are not pooled.\n";
+        <<"  Readbacks are rounded. Repeats use the full 5% speed range and counts are not pooled.\n";
     if (haveZeros)
         out<<"  Zero counts can describe a quiet region; they do not verify error detection.\n";
     if (haveStartup) {
@@ -390,14 +444,15 @@ inline void PrintHardwareSweepGroups(std::ostream& out,
     const std::vector<HardwareSweepReportRow>& rows, const char* secondStage) {
     const auto flags=out.flags();const auto precision=out.precision();
     out<<std::dec;
-    std::vector<int> speeds;
+    std::vector<HardwareSpeedEvidence> speeds;
     std::vector<size_t> attempted,notRun;
     for (size_t i=0;i<rows.size();++i) {
-        if (rows[i].pass.attempted) {attempted.push_back(i);speeds.push_back(rows[i].pass.ActualSpeed());}
+        if (rows[i].pass.attempted) {attempted.push_back(i);speeds.push_back(rows[i].pass.speed);}
         else notRun.push_back(i);
     }
     for (const auto& group : GroupMeasuredSpeeds(speeds)) {
         PrintMeasuredSpeedHeading(out,group,"hardware observations");
+        if (group.speed>0) out<<"    Hardware readbacks: "<<BalanceReadbackRange(group.minimumKB,group.maximumKB)<<" kB/s\n";
         if (group.speed>0 && group.rows.size()>1) {
             out<<"    These are repeat reads at the same approximate reported speed.\n"
                 <<"    Differences within this group do not establish a speed effect.\n";
@@ -445,7 +500,7 @@ inline void PrintHardwareSweepGroups(std::ostream& out,
             if (!row.timingCompared)
                 out<<"      Excluded from speed comparison: timing speed or coverage unverified.\n";
             PrintHardwareSweepEvidence(out,row.pass,row.requestedSpeed,row.timingSpeed,secondStage,"      ");
-            if (row.timingCompared && row.pass.Qualified() && row.pass.MatchesTiming(row.timingSpeed)) {
+            if (row.timingCompared && row.pass.ComparableAt(row.timingSpeed)) {
                 if (row.variationFlag) out<<"      Measurement variation flagged; cause unconfirmed.\n";
                 else if (!row.primaryCompared) out<<"      Wider verified range only.\n";
             }

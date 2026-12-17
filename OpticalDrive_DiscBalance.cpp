@@ -28,6 +28,13 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     history.layout=Diagnostics::ScanDiscIdentity(disc);
 	if (savedReport) savedReport->clear();
 	balanceScore = 0;
+    Diagnostics::BalanceMeasurements observations;
+    ScopedBalanceReads reads(m_drive,&observations.probe);
+    auto invalidateDisc=[&] {
+        history={};
+        disc={};
+        return "Disc changed or removed. Refresh the disc before scanning again.\n";
+    };
 	DriveDoorLockGuard doorLock(m_drive);
 
 	// Pioneer PureRead interpolates/re-reads to hide errors after retries, which
@@ -50,7 +57,14 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	}
 	DriveCapabilities cacheCapabilities;
     // Reject impossible cache geometry without seeking or changing speed.
-    if (!m_drive.ReadDriveMetadata(cacheCapabilities) || !m_drive.IsOpen() || cacheCapabilities.bufferSizeKB<=0) {
+    const bool metadata=!observations.probe.mediumChanged && m_drive.ReadDriveMetadata(cacheCapabilities);
+    if (observations.probe.mediumChanged) {
+        const std::string reason=std::string("INCOMPLETE - ")+invalidateDisc();
+        std::cout<<reason;
+        if (savedReport) *savedReport=reason;
+        return false;
+    }
+    if (!metadata || !m_drive.IsOpen() || cacheCapabilities.bufferSizeKB<=0) {
         const std::string reason="INCOMPLETE - drive buffer size unavailable. Cannot prepare independent timing reads.\n";
         std::cout<<reason;
         if (savedReport) *savedReport=reason;
@@ -65,11 +79,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     speedLog<<"Disc Balance mode: "<<modeName<<" | local cache preparation\n";
     auto logSpeed=[&](const char* phase,const Diagnostics::BalanceSpeedCheck& check,const std::string& note="") {
         const auto& e=check.evidence;
-        std::string rate="--";
-        if (e.readbacks) {
-            rate=std::to_string(e.minimumKB);
-            if (e.minimumKB!=e.maximumKB) rate+="-"+std::to_string(e.maximumKB);
-        }
+        const auto rate=Diagnostics::BalanceReadbackRange(e.minimumKB,e.maximumKB);
         const int actual=check.Actual();
         speedLog<<"  "<<std::left<<std::setw(17)<<phase<<std::right
                 <<std::setw(7)<<(std::to_string(check.requested)+"x")
@@ -87,8 +97,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	std::vector<DWORD> sampleLBAs;
 	const DWORD maxLBA=audioRanges.back().second;
     sampleLBAs=Diagnostics::BalanceGrid(audioRanges,gentle ? 24 : 50);
-    const auto stopped=[] {return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey();};
-    Diagnostics::BalanceMeasurements observations;
+    const auto stopped=[&] {return observations.probe.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey();};
     const int bufferKB=cacheCapabilities.bufferSizeKB;
 	if (sampleLBAs.empty()) return false;
 
@@ -112,33 +121,42 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     // Use the first timing setting for the preliminary media reads too.
     // Keep the failed row if the drive only accepts the 8x fallback.
     std::vector<Diagnostics::BalanceSpeedCheck> startup;
-    auto incompleteStartup=[&](const std::string& reason) {
-        std::cout<<"  INCOMPLETE - "<<reason<<"\n";
-        if (savedReport) *savedReport="INCOMPLETE - "+reason+"\n"+speedLog.str();
+    std::vector<Diagnostics::HardwareSweepPass> hwPasses;
+    auto abortWithEvidence=[&](const std::string& reason) {
+        std::ostringstream evidence;
+        evidence<<"INCOMPLETE - "<<reason<<"\n";
+        observations.IncompleteWarnings(evidence);
+        if (observations.probe.mediumChanged || balanceCdCheck.mediumChanged)
+            evidence<<invalidateDisc();
+        if (balanceCdCheck.worstC2Bytes>0)
+            evidence<<"Pioneer uncorrectable bytes observed: "<<balanceCdCheck.worstC2Bytes<<"\n";
+        for (size_t i=0;i<hwPasses.size();++i) {
+            const auto& pass=hwPasses[i];
+            if (!pass.attempted) continue;
+            const int timing=pass.timingReadbacks ? pass.timingReadbacks->ActualSpeed() : 0;
+            Diagnostics::PrintHardwareSweepEvidence(evidence,pass,speeds[i],timing,
+                isPioneerDrive ? "E22" : "C2");
+            if (pass.cuMeasured && pass.cuTotal+pass.startup.cu>0)
+                evidence<<"[WARN] Hardware CU observed: "<<pass.cuTotal+pass.startup.cu<<"\n";
+        }
+        std::cout<<"\n"<<evidence.str();
+        if (savedReport) *savedReport=evidence.str()+speedLog.str()+observations.commands.str()+observations.details.str();
         return false;
     };
-    std::vector<Diagnostics::HardwareSweepPass> hwPasses;
+    auto interrupted=[&] {
+        if (observations.probe.mediumChanged) return abortWithEvidence("Media change during Disc Balance.");
+        return false;
+    };
     auto stopForSpeed=[&](const char* phase,const Diagnostics::BalanceSpeedCheck& check) {
         logSpeed(phase,check," - stopped");
         m_drive.SpinDown();
-        const std::string reason=std::string("INCOMPLETE - ")+phase+": "+check.Description()+". Scan stopped.\n";
-        std::cout<<"\n  "<<reason;
-        if (savedReport) {
-            for (size_t i=0;i<hwPasses.size();++i) {
-                const auto& pass=hwPasses[i];
-                if (!pass.attempted) continue;
-                const int timing=pass.timingReadbacks ? pass.timingReadbacks->ActualSpeed() : 0;
-                Diagnostics::PrintHardwareSweepEvidence(speedLog,pass,speeds[i],timing,isPioneerDrive ? "E22" : "C2");
-            }
-            *savedReport=reason+speedLog.str()+observations.details.str();
-        }
-        return false;
+        return abortWithEvidence(std::string(phase)+": "+check.Description()+". Scan stopped.");
     };
     speedLog<<"  Phase            Request    Drive         kB/s  Checks  Notes\n";
     for (int setting : {4,8}) {
         auto& check=startup.emplace_back(limitX);
         const bool ready=check.Begin(m_drive,setting,stopped);
-        if (stopped() || !m_drive.IsOpen()) return false;
+        if (stopped() || !m_drive.IsOpen()) return interrupted();
         if (check.OverLimit()) return stopForSpeed("Startup",check);
         logSpeed("Startup",check);
         std::cout<<"  Startup: "<<check.Description()<<"\n";
@@ -146,35 +164,37 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     }
     auto& initial=startup.back();
     if (!initial.Actual())
-        return incompleteStartup("No verified startup speed at 4x or 8x. No audio reads performed.");
+        return abortWithEvidence("No verified startup speed at 4x or 8x. No audio reads performed.");
 
     // A vendor session can change the drive setting. Reconfirm it before
     // any further audio reads, retaining the original readings for timing.
     auto stillVerified=[&] {
-        if (stopped() || !m_drive.IsOpen()) return false;
+        if (stopped() || !m_drive.IsOpen()) return interrupted();
         initial.Capture(m_drive);
-        if (stopped() || !m_drive.IsOpen()) return false;
+        if (stopped() || !m_drive.IsOpen()) return interrupted();
         if (initial.OverLimit()) return stopForSpeed("Startup recheck",initial);
         if (initial.Actual()>0) return true;
         logSpeed("Startup recheck",initial);
-        return incompleteStartup("Startup speed no longer verified after preliminary reads.");
+        return abortWithEvidence("Startup speed no longer verified after preliminary reads.");
     };
 	bool hasPioneerHwC1 = m_drive.SupportsPioneerScan(audioRanges);
-	bool hasLiteOnHwC1 = !hasPioneerHwC1 && !isPioneerDrive &&
-		m_drive.SupportsLiteOnScan(audioRanges.front().first,audioRanges.front().second);
-	if (!m_drive.IsOpen()) { std::cout << "ERROR: Drive closed after scan cleanup failed. Reopen it.\n"; return false; }
+	bool hasLiteOnHwC1 = !stopped() && !hasPioneerHwC1 && !isPioneerDrive &&
+		m_drive.SupportsLiteOnScan(audioRanges.front().first,audioRanges.front().second,&observations.probe);
+    if (!m_drive.IsOpen()) {
+        if (restoreSpeed) restoreSpeed->Dismiss();
+        return abortWithEvidence("Drive closed after scan cleanup failed. Reopen it.");
+    }
 	bool hasHwC1 = hasPioneerHwC1 || hasLiteOnHwC1;
     if (!stillVerified()) return false;
-    const auto mode=m_drive.CheckBalanceC2Support(audioRanges.front().first)
+    const auto mode=m_drive.CheckBalanceC2Support(audioRanges.front().first,&observations.probe)
         ? m_drive.ActiveC2Mode() : C2Mode::NotSupported;
-    if (stopped()) return false;
+    if (stopped()) return interrupted();
+    if (observations.probe.mediumErrors || observations.probe.pointers || observations.probe.blocks>0)
+        observations.suspects.insert(observations.probe.lba);
     const bool hasReadCdC2=mode!=C2Mode::NotSupported;
     if (!m_drive.IsOpen()) return false;
-	if (!hasReadCdC2 && !hasHwC1) {
-		std::cout << "ERROR: Disc balance check requires READ CD C2 or a supported\n"
-			<< "       Pioneer/LiteOn hardware quality-scan backend.\n";
-		return false;
-	}
+    if (!hasReadCdC2 && !hasHwC1)
+        return abortWithEvidence("Disc balance check requires READ CD C2 or a supported Pioneer/LiteOn hardware quality-scan backend.");
 	if (!hasReadCdC2) {
 		std::cout << "  NOTE: READ CD C2 is unavailable; the timing sweep will use\n"
 			<< "        audio-only reads and the hardware quality scan.\n";
@@ -203,7 +223,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             settle=[&] {
                 for (int i=0;i<4;++i) {
                     if (stopped()) return false;
-                    Sleep(50);
+                    Diagnostics::BalanceClock::Wait(50);
                 }
                 if (stopped()) return false;
                 check.Capture(m_drive);
@@ -220,7 +240,12 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         (hasPioneerHwC1 ? "Pioneer" : hasLiteOnHwC1 ? m_drive.LiteOnScanMethodName() : "no vendor")+
         " / buffer KiB "+std::to_string(cacheCapabilities.bufferSizeKB);
     if (!stillVerified()) return false;
-    Diagnostics::Identify(history,m_drive,cacheCapabilities,audioRanges,stopped);
+    Diagnostics::FingerprintResult fingerprint;
+    observations.probe.audioPhase=BalanceProbeEvidence::Phase::Fingerprint;
+    Diagnostics::Identify(history,m_drive,cacheCapabilities,audioRanges,stopped,&fingerprint);
+    observations.probe.audioPhase=BalanceProbeEvidence::Phase::Sweep;
+    for (const auto& fault:observations.probe.faults) observations.suspects.insert(fault.at);
+    observations.SetIdentification(fingerprint);
     if (!stillVerified()) return false;
     const int totalTests=capacity*requestedSamples;
     int completed=0;
@@ -264,17 +289,17 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 
     for (size_t row=0;row<requests.size();++row) {
         const int setting=requests[row];
-        if (stopped()) {progress.Finish(false);return false;}
+        if (stopped()) {progress.Finish(false);return interrupted();}
         Diagnostics::BalanceSpeedCheck check(limitX);
         if (row<startup.size()) check=startup[row];
         else check.Begin(m_drive,setting,stopped);
         if (check.OverLimit()) {progress.Finish(false);return stopForSpeed("Timing",check);}
         const bool ready=check.Actual()>0;
-        if (stopped()) {progress.Finish(false);return false;}
+        if (stopped()) {progress.Finish(false);return interrupted();}
         const int s=static_cast<int>(speeds.size());
         bool duplicate=false;
         for (int i=0;ready && i<s;++i) {
-            if (usable(i) && Diagnostics::BalanceSpeedsMatch(timingChecks[i],check.evidence)) {
+            if (usable(i) && !Diagnostics::BalanceSpeedsDistinct(timingChecks[i],check.evidence)) {
                 duplicate=true;
                 break;
             }
@@ -284,7 +309,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             progress.SetLabel("  Timing");
             logSpeed("Timing",check,duplicate ? " - duplicate, skipped" : " - excluded before sampling");
             history.speeds+=std::to_string(setting)+"/"+(duplicate ? "duplicate"+std::to_string(check.Actual()) : "0")+" ";
-            if (!duplicate) speeds.push_back(setting);
+            if (duplicate) history.RecordSpeed("duplicate",setting,check.evidence);
+            else speeds.push_back(setting);
             progress.Update(completed+=requestedSamples,totalTests);
             continue;
         }
@@ -312,13 +338,13 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 			}
 
             const auto point=measure(lba,check,pendingWarmup);
-            if (stopped()) {progress.Finish(false);return false;}
             observations.Record(point,lba,audioRanges,speeds[s],"primary",history,true,hasReadCdC2);
+            if (stopped()) {progress.Finish(false);return interrupted();}
             if (point.FullyTimed()) paired.emplace(lba,point.timed);
             if (check.OverLimit()) {progress.Finish(false);return stopForSpeed("Timing",check);}
             progress.SetLabel("  Timing "+check.LiveSpeed());
             progress.Update(++completed,totalTests);
-            if ((point.Flags()&~Diagnostics::Sampled) || !point.FullyTimed()) problematic[s]=true;
+            if ((point.Flags()&~Diagnostics::Sampled) || point.unverifiedBlocks || !point.FullyTimed()) problematic[s]=true;
             const auto& repeats=point.raw;
             readCdC2Totals[s]+=repeats.c2Total;
             successfulC2Reads[s]+=repeats.successfulReads;
@@ -350,6 +376,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         logSpeed("Timing",check,check.Actual() ? "" : " - excluded during sampling");
         if (!check.Actual()) std::cout<<"\n  Excluded: "<<check.Description()<<"\n";
         timingChecks[s]=check.evidence;
+        history.RecordSpeed("primary",setting,check.evidence);
         history.speeds+=std::to_string(speeds[s])+"/"+std::to_string(actualSpeedX[s])+" ";
 		avgReadErrorSignalPerSpeed[s] = (tested > 0)
 			? static_cast<double>(totalReadErrorSignal) / tested : 0.0;
@@ -452,7 +479,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 			avgStabilityRatio[s] = stabilitySum / stabilityCount;
 			stabilityMeasured[s] = true;
 		}
-        if (usable(s) && (baseline<0 || actualSpeedX[s]<actualSpeedX[baseline])) {
+        if (usable(s) && (baseline<0 || timingChecks[s].sumKB*timingChecks[baseline].readbacks < timingChecks[baseline].sumKB*timingChecks[s].readbacks)) {
             baseline=s;
             pairedBaseline=std::move(paired);
         }
@@ -467,27 +494,30 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         std::ostringstream limited;
         limited<<"\nINCOMPLETE - balance score unavailable. Two distinct stable readbacks with sufficient "
             "cache-prepared timings are required.\n";
+        observations.IncompleteWarnings(limited);
         observations.Summary(limited,true);
         std::cout<<limited.str();
-        if (savedReport) *savedReport=limited.str()+speedLog.str()+observations.details.str();
+        if (savedReport) *savedReport=limited.str()+speedLog.str()+observations.commands.str()+observations.details.str();
         return false;
     };
-    if (stopped()) return false;
+    if (stopped()) return interrupted();
     std::vector<int> qualified;
     for (int i=0;i<NUM_SPEEDS;++i) {
         if (!usable(i)) continue;
         const bool same=std::any_of(qualified.begin(),qualified.end(),[&](int prior) {
-            return Diagnostics::BalanceSpeedsMatch(timingChecks[i],timingChecks[prior]);
+            return !Diagnostics::BalanceSpeedsDistinct(timingChecks[i],timingChecks[prior]);
         });
         if (!same) qualified.push_back(i);
     }
-    if (baseline<0 || qualified.size()<2 ||
-        !Diagnostics::HasDistinctBalanceSpeeds(actualSpeedX,validReadSamplesPerSpeed,minValidSamples)) {
+    if (baseline<0 || qualified.size()<2) {
         progress.Finish(false);
         return incomplete();
     }
     progress.Finish(true);
-    const bool higherBaseline=actualSpeedX[baseline]>16;
+    // Keep the original timing telemetry intact. Each accepted phase must
+    // fit the combined spread at this request, including earlier phases.
+    auto matchedRanges=timingChecks;
+    const bool higherBaseline=timingChecks[baseline].maximumKB>Diagnostics::BalanceSpeedLimitKB(16);
     if (higherBaseline) {
         const std::string note="Limited low-speed coverage: no qualified setting at or below 16x. Baseline ~"+
             std::to_string(actualSpeedX[baseline])+"x.\n";
@@ -506,10 +536,10 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     bool retestWarmup=true;
     if (retestReady) for (size_t i=0;i<n;++i) {
         const DWORD at=sampleLBAs[n==1 ? 0 : i*(sampleLBAs.size()-1)/(n-1)];
-        if (stopped()) {std::cout<<"\n";return false;}
+        if (stopped()) {std::cout<<"\n";return interrupted();}
         auto point=measure(at,retest,retestWarmup,&timingChecks[baseline]);
-        if (stopped()) {std::cout<<"\n";return false;}
         observations.Record(point,at,audioRanges,speeds[baseline],"retest",history,false,hasReadCdC2,true);
+        if (stopped()) {std::cout<<"\n";return interrupted();}
         if (retest.OverLimit()) return stopForSpeed("Retest",retest);
         if (!Diagnostics::BalanceSpeedsMatch(retest.evidence,timingChecks[baseline])) break;
         std::cout<<"\r  Retest "<<retest.LiveSpeed()<<"  "<<i+1<<"/"<<n<<"   "<<std::flush;
@@ -519,8 +549,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             ratios.push_back(point.timed.bestMs/prior->second.bestMs);
     }
     if (retestReady) std::cout<<"\n";
-    if (stopped()) return false;
+    if (stopped()) return interrupted();
     const auto drift=Diagnostics::Drift(ratios,timingChecks[baseline],retest.evidence);
+    Diagnostics::IncludeBalanceSpeed(matchedRanges[baseline],retest.evidence);
     std::string retestIssue;
     if (!drift) {
         if (!retest.Actual()) retestIssue=retest.Description();
@@ -531,10 +562,12 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         std::cout<<"  Retest excluded - "<<retestIssue<<"\n";
     }
     logSpeed("Retest",retest,drift ? "" : " - excluded");
+    history.RecordSpeed("retest",speeds[baseline],retest.evidence);
     history.speeds+="retest "+std::to_string(speeds[baseline])+"/"+std::to_string(retest.Actual())+" ";
 
     // Reuse distinct settings that held their speed during the primary sweep.
-    std::sort(qualified.begin(),qualified.end(),[&](int a,int b){return actualSpeedX[a]<actualSpeedX[b];});
+    std::sort(qualified.begin(),qualified.end(),[&](int a,int b){return timingChecks[a].sumKB*timingChecks[b].readbacks <
+        timingChecks[b].sumKB*timingChecks[a].readbacks;});
     auto follow=qualified;
     if (follow.size()>3) follow={follow.front(),follow[(follow.size()-1)/2],follow.back()};
     const auto extra=observations.Extras(audioRanges);
@@ -549,9 +582,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     confirmation.Start();
     for (int row:follow) {
         const int setting=speeds[row],expected=actualSpeedX[row];
-        if (stopped()) return false;
+        if (stopped()) return interrupted();
         Diagnostics::BalanceSpeedCheck check(limitX);
-        auto matches=[&]() {return Diagnostics::BalanceSpeedsMatch(check.evidence,timingChecks[row]);};
+        auto matches=[&]() {return Diagnostics::BalanceSpeedsMatch(check.evidence,matchedRanges[row]);};
         const bool ready=check.Begin(m_drive,setting,stopped) && matches();
         if (check.OverLimit()) {confirmation.Finish(false);return stopForSpeed("Confirmation",check);}
         confirmation.SetLabel("  Confirm");
@@ -559,24 +592,28 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         const int end=extraDone+static_cast<int>(extra.size());
         bool pendingWarmup=true;
         if (ready) for (DWORD at:extra) {
-            const auto point=measure(at,check,pendingWarmup,&timingChecks[row]);
-            if (stopped()) return false;
+            const auto point=measure(at,check,pendingWarmup,&matchedRanges[row]);
             observations.Record(point,at,audioRanges,setting,"confirm",history,false,hasReadCdC2);
+            if (stopped()) return interrupted();
             if (check.OverLimit()) {confirmation.Finish(false);return stopForSpeed("Confirmation",check);}
             confirmation.SetLabel("  Confirm "+check.LiveSpeed());
             confirmation.Update(++extraDone,extraTests);
             if (!matches()) break;
         }
-        if (stopped()) return false;
+        if (stopped()) return interrupted();
         const bool matched=ready && matches() && end==extraDone && std::none_of(distinct.begin(),distinct.end(),
-            [&](const auto& prior){return Diagnostics::BalanceSpeedsMatch(prior,check.evidence);});
-        if (matched) distinct.push_back(check.evidence);
+            [&](const auto& prior){return !Diagnostics::BalanceSpeedsDistinct(prior,check.evidence);});
+        if (matched) {
+            distinct.push_back(check.evidence);
+            Diagnostics::IncludeBalanceSpeed(matchedRanges[row],check.evidence);
+        }
         else {
             allReported=false;
             if (ready) std::cout<<"\n  Confirmation: "<<check.Description()<<" - excluded\n";
         }
         if (extraDone<end) confirmation.Update(extraDone=end,extraTests);
         logSpeed("Confirmation",check,matched ? "" : " - excluded, expected ~"+std::to_string(expected)+"x");
+        history.RecordSpeed("confirm",setting,check.evidence);
         history.speeds+=std::to_string(setting)+"/"+std::to_string(check.Actual())+" ";
     }
     confirmation.Finish(true);
@@ -593,7 +630,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	std::vector<double> hwSecondStagePerSpeed(NUM_SPEEDS, 0.0);
 	std::vector<int> hwSamplesPerSpeed(NUM_SPEEDS, 0);
 	bool hwSweepFailed = false;
-    bool hardwareMismatch=false;
+    bool hardwareMismatch=false, repeatedHardware=false;
 	const char* hwSecondStageLabel = hasPioneerHwC1 ? "E22" : "C2";
 
 	if (hasHwC1) {
@@ -609,28 +646,27 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 				<< window->first << "-" << window->second << ".\n"
 				<< "Aligned 10-second startup: LBAs " << scanFirst << "-" << window->first-1 << ".\n"
                 << "The scan continues into the target without restarting; all startup counts are retained.\n";
-			auto cancelled = [] { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); };
+			const auto& cancelled = stopped;
 			for (int step=0; step<NUM_SPEEDS; ++step) {
-				if (cancelled()) return false;
+				if (cancelled()) return interrupted();
                 Diagnostics::BalanceSpeedCheck check(limitX);
                 if (!check.Begin(m_drive,speeds[step],cancelled)) {
-                    if (cancelled()) return false;
+                    if (cancelled()) return interrupted();
                     if (check.OverLimit()) return stopForSpeed("Hardware",check);
                     logSpeed("Hardware",check," - excluded before scan");
                     hwPasses[step].limitation=check.Description();
                     hwSweepFailed=true;
                     continue;
                 }
-                bool repeated=false;
-                for (int i=0;i<step;++i) {
-                    const auto& earlier=hwPasses[i];
-                    if (usable(i) && earlier.Qualified() && earlier.MatchesTiming(actualSpeedX[i]) &&
-                        Diagnostics::BalanceSpeedsMatch(earlier.speed,check.evidence)) {
-                        repeated=true;
-                        break;
+                auto repeatsHardwareSpeed=[&](const Diagnostics::HardwareSpeedEvidence& speed) {
+                    for (int i=0;i<step;++i) {
+                        const auto& earlier=hwPasses[i];
+                        if (usable(i) && earlier.ComparableAt(actualSpeedX[i]) &&
+                            !Diagnostics::BalanceSpeedsDistinct(earlier.speed,speed)) return true;
                     }
-                }
-                if (repeated) {
+                    return false;
+                };
+                if (repeatsHardwareSpeed(check.evidence)) {
                     logSpeed("Hardware",check," - duplicate, skipped");
                     hwPasses[step].limitation="hardware setting duplicates an earlier measured speed";
                     hardwareMismatch=true;
@@ -638,13 +674,16 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                 }
 				auto pass = Diagnostics::MeasureHardwareSweep(window->first,window->second,
 					[&] {
-						return Diagnostics::PrepareBalanceCache(scanFirst,window->second,audioRanges,
-							cacheCapabilities.bufferSizeKB,
-							[&](DWORD start,DWORD count,BYTE* data) { return m_drive.ReadSectorsAudioOnly(start,count,data); },
-							cancelled);
+                        observations.probe.audioPhase=BalanceProbeEvidence::Phase::Eviction;
+                        const bool cleared=Diagnostics::PrepareBalanceCache(scanFirst,window->second,audioRanges,
+                            cacheCapabilities.bufferSizeKB,
+                            [&](DWORD start,DWORD count,BYTE* data) { return m_drive.ReadSectorsAudioOnly(start,count,data); },
+                            cancelled);
+                        observations.probe.audioPhase=BalanceProbeEvidence::Phase::Sweep;
+                        return cleared;
 					},
 					[&](DWORD first,DWORD last) {
-						return hasPioneerHwC1 ? m_drive.PioneerScanStart(first,last) : m_drive.LiteOnScanStart(first,last);
+						return hasPioneerHwC1 ? m_drive.PioneerScanStart(first,last) : m_drive.LiteOnScanStart(first,last,/*callerOwnsStop=*/true);
 					},
 					[&](Diagnostics::HardwareSweepSample& sample) {
 						auto poll = [&] {
@@ -652,7 +691,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 								? m_drive.PioneerScanPoll(sample.c1,sample.secondStage,sample.cu,sample.lba,sample.done,&sample.valid,&sample.sectors)
 								: m_drive.LiteOnScanPoll(sample.c1,sample.secondStage,sample.cu,sample.lba,sample.done,&sample.sectors,&sample.valid);
 						};
-						bool ok=poll();
+	                    sample.valid=false;
+                    bool ok=poll();
+                    sample.resetFailed=!ok && hasLiteOnHwC1 && sample.valid;
 						if (!ok && hasPioneerHwC1 && !cancelled()) {
 							std::this_thread::sleep_for(std::chrono::milliseconds(200));
 							if (cancelled()) return false;
@@ -672,22 +713,33 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                     [&](const Diagnostics::HardwareSweepPass& live) {
                         std::cout << "\r  Hardware " << check.LiveSpeed() << " | throughput " << Diagnostics::ScanSpeedText(live.throughput.CurrentX())
                             << " | startup " << live.startup.samples << "/10 | target " << live.intervals.size() << "/15   " << std::flush;
-                    },Diagnostics::kQualityStartupSectors,hasLiteOnHwC1 && m_drive.LiteOnScanMeasuresCu(),limitX);
+                    },Diagnostics::kQualityStartupSectors,hasLiteOnHwC1 && m_drive.LiteOnScanMeasuresCu(),limitX,hasPioneerHwC1);
                 std::cout << "\n";
                 if (pass.complete && !check.Actual()) {
                     pass.c1=ScanQuality::SummarizeC1(pass.intervals,false);
                     pass.limitation="speed unavailable or changed after scan start";
                 }
-                pass.timingReadbacks=timingChecks[step];
-                if (actualSpeedX[step] && pass.ActualSpeed() && !pass.MatchesTiming(actualSpeedX[step]))
+                pass.timingReadbacks=matchedRanges[step];
+                pass.allReadbacks=check.evidence;
+                history.RecordSpeed("hardware",speeds[step],check.evidence);
+                if (actualSpeedX[step] && pass.ActualSpeed() && !Diagnostics::IncludeBalanceSpeed(matchedRanges[step],check.evidence))
                     hardwareMismatch=true;
+                // A drive can settle at an earlier speed after entering vendor mode.
+                // Keep the measured counters and absolute warnings, but exclude
+                // this pass from relative scoring and compatible history.
+                if (usable(step) && pass.Qualified() && pass.MatchesTiming(actualSpeedX[step]) &&
+                    repeatsHardwareSpeed(pass.speed)) {
+                    pass.repeatedSpeed=true;
+                    repeatedHardware=true;
+                }
                 hwPasses[step] = std::move(pass);
 				const auto& observed = hwPasses[step];
-				if (observed.cleanupFailed) {
-					std::cout << "ERROR: Hardware scan cleanup failed; drive closed. Reopen it.\n";
-					m_drive.Close(); return false;
-				}
-				if (observed.cancelled || cancelled()) return false;
+                if (observed.cleanupFailed) {
+                    if (restoreSpeed) restoreSpeed->Dismiss();
+                    m_drive.CloseAfterScanFailure();
+                    return abortWithEvidence("Hardware scan cleanup failed. Drive closed. Reopen it.");
+                }
+				if (observed.cancelled || cancelled()) return interrupted();
                 if (check.OverLimit()) return stopForSpeed("Hardware",check);
                 logSpeed("Hardware",check,check.Actual() ? "" : " - speed unverified");
 				if (observed.Qualified()) {
@@ -713,21 +765,31 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	if (isPioneerDrive) {
 		balanceCdCheckAttempted = true;
         Diagnostics::BalanceSpeedCheck cdSpeed(limitX);
-        if (cdSpeed.Begin(m_drive,speeds[baseline],stopped)) {
+        const auto baselineMatches=[&] {
+            return cdSpeed.Actual()>0 &&
+                Diagnostics::BalanceSpeedsMatch(cdSpeed.evidence,matchedRanges[baseline]);
+        };
+        if (cdSpeed.Begin(m_drive,speeds[baseline],stopped) && baselineMatches()) {
             RunPioneerCdCheckMeasurement(disc, PioneerCdCheckScanMode::Quick,
                 balanceCdCheck, "  CD Check", [&] {
                     if (stopped()) return false;
                     cdSpeed.Capture(m_drive);
-                    return !stopped() && cdSpeed.Actual()>0;
+                    return !stopped() && baselineMatches();
                 });
-        } else balanceCdCheck.failureReason="could not verify the baseline setting";
-        if (cdSpeed.OverLimit()) {
-            if (balanceCdCheck.worstC2Bytes>0)
-                speedLog<<"Pioneer uncorrectable bytes observed: "<<balanceCdCheck.worstC2Bytes<<"\n";
-            return stopForSpeed("CD Check",cdSpeed);
+        } else balanceCdCheck.failureReason="could not match the verified baseline speed";
+        if (balanceCdCheck.cleanupFailed) {
+            logSpeed("CD Check",cdSpeed," - cleanup failed");
+            if (restoreSpeed) restoreSpeed->Dismiss();
+            m_drive.CloseAfterScanFailure();
+            return abortWithEvidence("Pioneer CD Check cleanup failed. Drive closed. Reopen it. "+
+                balanceCdCheck.failureReason);
         }
-        logSpeed("CD Check",cdSpeed);
-        if (!cdSpeed.Actual()) hardwareMismatch=true;
+        if (balanceCdCheck.mediumChanged || observations.probe.mediumChanged)
+            return abortWithEvidence("Media change during Pioneer CD Check. "+balanceCdCheck.failureReason);
+        if (cdSpeed.OverLimit()) return stopForSpeed("CD Check",cdSpeed);
+        logSpeed("CD Check",cdSpeed,baselineMatches() ? "" : " - baseline speed mismatch");
+        if (!baselineMatches()) hardwareMismatch=true;
+        else history.RecordSpeed("radial",speeds[baseline],cdSpeed.evidence);
 		if (balanceCdCheck.cancelled ||
 			InterruptHandler::Instance().IsInterrupted()) {
 			m_drive.SpinDown();
@@ -737,6 +799,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	}
 
 	m_drive.SpinDown();
+    if (stopped()) return interrupted();
 
 	// ── Scoring: combine error signal, jitter, and scaling ──────────────
 
@@ -745,10 +808,14 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 		measurements.push_back({speeds[s], actualSpeedX[s], validReadSamplesPerSpeed[s],
 			avgReadTimeMs[s], jitterCoeffVar[s], avgStabilityRatio[s], stabilityMeasured[s],
 			avgReadErrorSignalPerSpeed[s], hwC1PerSpeed[s], hwSecondStagePerSpeed[s], hwSamplesPerSpeed[s],
-			hwPasses[s].ActualSpeed(),hwPasses[s].Qualified(),hwPasses[s].MatchesTiming(actualSpeedX[s])});
+			hwPasses[s].ActualSpeed(),hwPasses[s].Qualified(),hwPasses[s].ComparableAt(actualSpeedX[s]),timingChecks[s],
+            hwPasses[s].allReadbacks ? hwPasses[s].allReadbacks->maximumKB : hwPasses[s].speed.maximumKB});
 	}
     Diagnostics::BalanceReadEvidence readEvidence;
-    readEvidence.failedReads = std::accumulate(failedReadAttempts.begin(),failedReadAttempts.end(),observations.extraFailures);
+    readEvidence.hardwareCuTotal=observations.probe.liteOnCu;
+    readEvidence.startupC2Total=observations.probe.liteOnC2;
+    readEvidence.failedReads = observations.probe.mediumErrors + static_cast<int>(observations.probe.faults.size())
+        + std::accumulate(failedReadAttempts.begin(),failedReadAttempts.end(),observations.extraFailures);
     if (hasReadCdC2)
         readEvidence.readCdC2Total = std::accumulate(readCdC2Totals.begin(),readCdC2Totals.end(),observations.extraC2);
     for (const auto& pass:hwPasses)
@@ -758,15 +825,23 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	auto assessment = Diagnostics::AssessBalance(measurements, requestedSamples,
 		minValidSamples, hasHwC1, hasPioneerHwC1,readEvidence);
     if (!assessment.available) return incomplete();
+    if (mode==C2Mode::ErrorPointers) history.method+=" / raw MMC pointer evidence v2";
+    if (observations.fallbackReads) history.method+=" / ErrorBlock retries";
+    if (observations.counterConflicts || observations.blockOnlyReads) history.method+=" / conflicting counters";
     history.method+=assessment.usingHwEcc ? " / hardware scoring" : " / read scoring";
+    history.balancePlan+=assessment.PrimaryErrorPlan(hasReadCdC2);
     if (assessment.usingHwEcc) {
         history.speeds+=" hardware";
         for (const auto& pass:hwPasses)
             history.speeds+=" "+std::to_string(pass.Qualified() ? pass.ActualSpeed() : 0);
     }
-    const bool timingLimited=higherBaseline || assessment.partial || observations.PreparationLimited() ||
+    const bool drifted=Diagnostics::ExcessiveDrift(drift);
+    const bool timingLimited=drifted || fingerprint.ReadProblem() || observations.TransportLimited() ||
+        higherBaseline || assessment.partial || observations.PreparationLimited() ||
         !observations.confirmedSpeeds || !drift || !observations.comparisons;
-    const bool hardwareLimited=hwSweepFailed || hardwareMismatch || (isPioneerDrive && !hasPioneerHwC1) ||
+    const bool radialFault=balanceCdCheckAttempted && (!balanceCdCheck.commandFault.empty() ||
+        (!balanceCdCheck.reliable && !balanceCdCheck.NativeUnavailable()));
+    const bool hardwareLimited=radialFault || observations.probe.HardwareWarning() || hwSweepFailed || hardwareMismatch || repeatedHardware || (isPioneerDrive && !hasPioneerHwC1) ||
         (hasHwC1 && std::any_of(hwPasses.begin(),hwPasses.end(),[](const auto& pass){return !pass.Qualified();}));
     const bool limited=timingLimited || hardwareLimited;
     int stable=0;
@@ -776,11 +851,14 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         stable=std::max(stable,actualSpeedX[s]);
         if (assessment.suggestedRow==s) suggestedStable=true;
     }
-    if (hardwareLimited || higherBaseline || assessment.partial || observations.anyDifference || observations.extraProblems || !observations.confirmedSpeeds ||
-        observations.PreparationLimited() || !drift ||
-        *drift>1.3 || *drift<0.7 || !suggestedStable) {
+    if (limited || observations.anyDifference || observations.extraProblems || !suggestedStable) {
         if (assessment.recommendationAvailable)
-            assessment.recommendationLimitation=hardwareMismatch ? "hardware and timing speeds differ" :
+            assessment.recommendationLimitation=fingerprint.ReadProblem() ? "fingerprint read failure or audio difference" :
+                observations.probe.ReadWarning() ? "preliminary C2 evidence needs confirmation" :
+                observations.TransportLimited() ? "read retries or conflicting C2 evidence" :
+                repeatedHardware ? "hardware speed is not distinct from an earlier pass" :
+                hardwareMismatch ? "hardware and timing speeds differ" :
+                radialFault ? "Pioneer CD Check requires independent verification" :
                 hardwareLimited ? "hardware coverage or counter confidence limited" :
                 higherBaseline ? "no verified baseline at or below 16x" :
                 assessment.partial ? "timing speed or coverage unverified" :
@@ -824,13 +902,32 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     summary<<"  Drive speeds compared: ";
     listSpeeds(coverage.timing);
     summary<<"  |  "<<modeName<<"\n";
+    if (coverage.timing.size()<qualified.size()) {
+        summary<<"  Distinct timing ranges (kB/s, rounded labels overlap):";
+        for (int row:qualified)
+            summary<<" "<<Diagnostics::BalanceReadbackRange(timingChecks[row].minimumKB,timingChecks[row].maximumKB);
+        summary<<"\n";
+    }
     if (!coverage.missingHardware.empty()) {
         summary<<"  Hardware error coverage incomplete at timing speeds: ";
         listSpeeds(coverage.missingHardware);
         summary<<"\n";
     }
-    if (showWider)
-        summary<<"  Both scores use the same timing measurements. Only the error range changes.\n";
+    const char* primarySource=usingHwEcc ? "hardware" : hasReadCdC2 ? "READ CD" : "timing and read failures";
+    if (showWider) {
+        summary<<"  Both scores use the same timing measurements. ";
+        if (assessment.widerLimitedByPrimary)
+            summary<<"The wider "<<(assessment.fullUsingHwEcc ? "hardware" : "READ CD")
+                   <<" error sub-score is capped by the primary "<<primarySource<<" result.\n";
+        else if (assessment.usingHwEcc==assessment.fullUsingHwEcc)
+            summary<<"Only the error range changes.\n";
+        else summary<<"The wider range uses "<<(assessment.fullUsingHwEcc ? "hardware" : "READ CD")<<" errors.\n";
+    }
+    if (radialFault)
+        summary<<"  [WARN] Pioneer CD Check: "<<(balanceCdCheck.commandFault.empty() ?
+            balanceCdCheck.failureReason : balanceCdCheck.commandFault)<<". Verify independently.\n";
+    if (assessment.jitterScore==0)
+        summary<<"  [WARN] Severe read-time variation between addresses limits speed advice.\n";
     if (assessment.partial) summary<<"  PARTIAL SPEED COVERAGE - unverified or insufficient timing rows are excluded.\n";
     report<<"\n"<<std::string(60,'=')<<"\n";
     observations.Summary(report,limited);
@@ -843,6 +940,10 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     report<<"  Highest stable primary readback: "<<(stable ? std::to_string(stable)+"x" : "unconfirmed")
           <<"\n  Additional confirmation: "<<extra.size()<<" addresses | "<<distinct.size()<<" distinct readbacks"
           <<" | "<<observations.extraFailures<<" failed attempts including baseline retest\n";
+    if (observations.confirmedSpeeds && repeated)
+        report<<"  Repeated at a matched setting: "<<observations.repeatedAtSetting.size()
+              <<" | repeated only across settings: "<<repeated-observations.repeatedAtSetting.size()<<"\n";
+    observations.ReadWarnings(summary);
     observations.FollowUpSummary(summary);
     if (observations.anyDifference) summary<<"  Audio bytes differed. Use secure extraction and independent verification.\n";
     else summary << "  Audio extraction: " << Diagnostics::BalanceExtractionGuidance(assessment) << "\n";
@@ -913,7 +1014,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 		report << "--- Hardware observations (target totals by pass) ---\n";
 		for (int s=0; s<NUM_SPEEDS; ++s)
 			hardwareRows.push_back({hwPasses[s],speeds[s],actualSpeedX[s],assessment.compared[s],
-				assessment.primaryCompared[s],speedFellBack[s] || eccFellBack[s]});
+				assessment.primaryCompared[s] && (!assessment.primaryWithinAudioRange || measurements[s].HardwareInAudioRange()),
+                speedFellBack[s] || eccFellBack[s]});
 		Diagnostics::PrintHardwareSweepSummary(report,hardwareRows,hwSecondStageLabel);
 
 		if (hasPioneerHwC1) {
@@ -930,7 +1032,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 				<< "     buckets at qualified measured speeds can contribute to scoring. **\n";
 		}
 		if (!usingHwEcc) {
-            report << "  Score basis: READ CD/read stability and timing; hardware rates are not comparable.\n";
+            report<<"  Score basis: "<<(hasReadCdC2 ? "READ CD/read stability and timing" : "timing and read failures only")
+                  <<". Hardware rates do not determine the primary score.\n";
         }
 		if (!usingHwEcc) {
 			report << "\n";
@@ -959,10 +1062,12 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         report << '\n';
     }
     report << "  Read times use the fastest successful repeat, then a trimmed mean.\n"
-        << "  Only timings with successful cache eviction and head positioning are scored.\n"
+        << "  Scored timings require successful cache preparation and head positioning.\n"
         << "  * Limited speed gain or timing variation; the cause is not determined.\n";
 
-	report << "\n  Error Sub-Score:     " << errorScore << " / 100";
+	report << "\n  Error Sub-Score:     ";
+    if (usingHwEcc || hasReadCdC2) report << errorScore << " / 100";
+    else report << "N/A";
 	if (usingHwEcc && hasPioneerHwC1)
 		report << "  (hardware C1; Pioneer E22 diagnostic-only)";
 	else if (usingHwEcc)
@@ -975,7 +1080,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 		report << "  (timing/read-failure signal; C2 unavailable)";
 	report << "\n";
     if (showWider)
-        report<<"  Error Sub-Score*:    "<<errorScoreFull<<" / 100  (* wider range)\n";
+        report<<"  Error Sub-Score*:    "<<errorScoreFull<<" / 100  (* wider range)"
+              <<(assessment.widerLimitedByPrimary ? std::string(" capped by primary ")+primarySource : "")<<"\n";
     else if (assessment.haveFullScore)
         report<<"  Error Sub-Score*:    N/A (no wider error coverage)\n";
 	report << "  Jitter Sub-Score:    " << jitterScore << " / 100\n";
@@ -991,7 +1097,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 
     if (drift) report<<"  Matched timing retest: "<<ratios.size()<<" paired LBAs, "
         <<std::fixed<<std::setprecision(1)<<(*drift-1)*100<<"% median change"
-        <<((*drift>1.3 || *drift<0.7) ? " (large variation, cause unconfirmed)" : "")<<'\n';
+        <<(drifted ? " (large variation, cause unconfirmed)" : "")<<'\n';
 
     if (readEvidence.HasUncorrectable()) {
         report << "\n  Uncorrectable data takes priority over the mechanical score.\n"
@@ -1026,7 +1132,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     std::cout<<report.str();
     // Use the active theme on screen. Keep the same rows in plain text for the file.
     std::string scoreRows;
-    auto printScore=[&](const char* range,int score,const std::set<int>& measured,bool available) {
+    auto printScore=[&](const char* range,int score,const std::set<int>& measured,bool available,bool hardware,bool capped=false) {
         std::ostringstream row;
         row<<"  "<<std::left<<std::setw(30)<<(std::string("Balance Score (")+range+"):")<<std::right;
         auto color=Console::Color::Yellow;
@@ -1038,9 +1144,11 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             row<<std::setw(3)<<score<<" / 100 ("<<grade<<")  |  ";
             if (measured.empty()) row<<"timing and read failures only";
             else {
-                row<<(usingHwEcc ? "hardware" : "READ CD");
-                if (measured.size()==1) row<<" errors at "<<*measured.begin()<<"x only";
+                row<<(hardware ? "hardware" : "READ CD");
+                if (measured.size()==1 && coverage.timing.size()<qualified.size()) row<<" errors near "<<*measured.begin()<<"x (rounded)";
+                else if (measured.size()==1) row<<" errors at "<<*measured.begin()<<"x only";
                 else row<<" errors through "<<*measured.rbegin()<<"x";
+                if (capped) row<<", capped by primary "<<primarySource;
             }
         }
         row<<"\n";
@@ -1050,10 +1158,10 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         Console::Reset();
         scoreRows+=text;
     };
-    printScore(assessment.primaryMaximumSpeed<=16 ? "audio speeds" : "lower speeds",
-        balanceScore,coverage.primaryErrors,true);
+    printScore(assessment.primaryWithinAudioRange ? "audio speeds" : "lower speeds",
+        balanceScore,coverage.primaryErrors,true,usingHwEcc);
     if (assessment.haveFullScore)
-        printScore("wider range",balanceScoreFull,coverage.allErrors,showWider);
+        printScore("wider range",balanceScoreFull,coverage.allErrors,showWider,assessment.fullUsingHwEcc,assessment.widerLimitedByPrimary);
     std::cout<<summary.str();
     if (savedReport) {
         report<<"\n--- Drive speed checks ---\n"<<speedLog.str();
@@ -1077,6 +1185,8 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                 report << ',' << pass.elapsedMs[i] << '\n';
             }
         }
+        if (observations.commandFailures || observations.retries || observations.blockOnlyReads)
+            report<<"\n--- Read command evidence ---\n"<<observations.commands.str();
         report<<"\n# Primary, retest and adaptive samples. Blank C2 means unavailable.\n"<<observations.details.str();
         if (!retestIssue.empty()) summary<<"  Retest excluded - "<<retestIssue<<"\n";
         *savedReport=scoreRows+summary.str()+report.str();

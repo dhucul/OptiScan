@@ -1,5 +1,7 @@
 #pragma once
 #include "Constants.h"
+#include "ScanTelemetry.h"
+#include <vector>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -21,6 +23,18 @@ struct History {
     bool comparable=false;
     int score=-1, clusters=-1;
     std::map<DWORD,unsigned> sites;
+    // Versioned Balance history uses the requested plan to find candidates,
+    // then checks every stored min/max interval before comparing evidence.
+    std::string balancePlan;
+    std::vector<std::pair<WORD,WORD>> speedRanges;
+    // The versioned plan identifies each phase and its request in order.
+    // Loading a compatible candidate reuses this mapping from the current plan.
+    std::vector<int> speedRequests;
+    void RecordSpeed(const char* phase,int request,const HardwareSpeedEvidence& e) {
+        balancePlan+=std::string(phase)+std::to_string(request)+" ";
+        speedRequests.push_back(request);
+        speedRanges.emplace_back(e.minimumKB,e.maximumKB);
+    }
 };
 using SaveReport = std::function<bool(const std::filesystem::path&)>;
 bool SaveDiagnostic(const std::wstring& root, bool balance, const History& current,

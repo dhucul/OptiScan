@@ -291,7 +291,7 @@ bool ScsiDrive::ReadSectorsAudioOnly(DWORD first, DWORD count, BYTE* audio) {
 void ScsiDrive::SetSpeed(int read, int) { speed = read; if (read == 2) ++slowdowns; }
 bool ScsiDrive::ReadSectorQSingle(DWORD lba, int& track, int& index) { return Position(lba, track, index, false); }
 bool ScsiDrive::ReadSectorQ(DWORD lba, int& track, int& index) { return Position(lba, track, index, true); }
-bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* data) {
+bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* data, C2ReadTrace*) {
     if (g_interrupt.IsInterrupted()) ++readsAfterCancel;
     ++audioProbes;
     std::fill_n(data, AUDIO_SECTOR_SIZE, BYTE{0});

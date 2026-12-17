@@ -46,11 +46,33 @@ int RunSpeedReportTests() {
     check(report.str().find("Requested: 8x")<report.str().find("Requested: 4x") &&
         report.str().find("C2 raw totals by pass: 15; 0")!=std::string::npos,
         "Reverse acquisition order is retained within an actual-speed group");
-    const auto groups=Diagnostics::GroupMeasuredSpeeds({16,10,0,10,-1});
+    auto rate=[](WORD kb) {
+        Diagnostics::HardwareSpeedEvidence e;
+        e.Record(true,kb);e.Record(true,kb);
+        return e;
+    };
+    const auto groups=Diagnostics::GroupMeasuredSpeeds({rate(16*CD_SPEED_1X),first.speed,{},second.speed,{}});
     check(groups.size()==3 && groups[0].speed==10 && groups[0].rows==std::vector<size_t>({1,3}) &&
         groups[1].speed==16 && groups[1].rows==std::vector<size_t>({0}) &&
         groups[2].speed==0 && groups[2].rows==std::vector<size_t>({2,4}),
         "Grouping preserves source row identity and separates unknown speeds");
+    auto slow=first,fast=second;
+    slow.speed=rate(1168);fast.speed=rate(1296);
+    report.str("");report.clear();
+    Diagnostics::PrintHardwareSweepGroups(report,{{fast,8,7},{slow,4,7}},"C2");
+    text=report.str();
+    check(text.find("repeated measurements")==std::string::npos &&
+        text.find("Hardware readbacks: 1168 kB/s")<text.find("Hardware readbacks: 1296 kB/s") &&
+        text.find("Hardware readbacks: 1296 kB/s")!=std::string::npos,
+        "26: distinct hardware rates rounded to 7x stay separate and sorted in the saved report");
+    check(Diagnostics::BalanceReadbackRange(1764,1764)=="1764" &&
+        Diagnostics::BalanceReadbackRange(1764,1770)=="1764-1770" &&
+        Diagnostics::BalanceReadbackRange(0,0)=="--",
+        "26: raw rates distinguish fixed, varying and unavailable speed readbacks");
+    const auto bridge=Diagnostics::GroupMeasuredSpeeds({rate(1050),rate(1000),rate(1070)});
+    check(bridge.size()==2 && bridge[0].rows==std::vector<size_t>({0,1}) &&
+        bridge[1].rows==std::vector<size_t>({2}),
+        "26: consecutive five-percent matches cannot bridge an incompatible hardware range");
     const auto unknown=capture(30,9,0,false);
     report.str("");report.clear();
     Diagnostics::PrintHardwareSweepGroups(report,{{unknown,24,24},{unknown,32,32}},"C2");

@@ -3,7 +3,9 @@
 // ============================================================================
 #pragma once
 
+#include <array>
 #include <string>
+#include <vector>
 
 // Drive offset detection structures
 struct DriveOffsetInfo {
@@ -36,10 +38,79 @@ enum class C2Mode {
 	PlextorD8       // Plextor vendor command
 };
 
+// A capability probe may read real media before a transport is selected.
+// Keep preliminary observations separate from the timed and target samples.
+struct BalanceProbeEvidence {
+    unsigned long lba = 0;
+    int mediumErrors = 0, pointers = 0, blocks = -1;
+    unsigned char asc = 0, ascq = 0;
+    int liteOnC2 = 0, liteOnCu = 0;
+    enum class Phase { LiteOn, AudioForm, C2, Fingerprint, Eviction, Positioning, Sweep };
+    struct Fault {
+        Phase phase;
+        unsigned long at;
+        unsigned char key, asc, ascq;
+        bool shortTransfer;
+    };
+    std::vector<Fault> faults;
+    Phase audioPhase = Phase::Sweep;
+    bool mediumChanged = false;
+    bool incompleteHead = false, headReadFailed = false, invalidPosition = false;
+    static bool MediaInvalidated(unsigned char key,unsigned char code) {
+        return (key==6 && code==0x28) || (key==2 && code==0x3a);
+    }
+    void Failure(Phase phase,unsigned long at,unsigned char key,unsigned char code,
+                 unsigned char qualifier,bool shortTransfer=false) {
+        // Unsupported opcode or field during negotiation is not a media fault.
+        if (!shortTransfer && key==5 && (code==0x20 || code==0x24) && !qualifier) return;
+        if (phase==Phase::C2 && key==3 && !shortTransfer) {
+            ++mediumErrors;
+            asc=code;
+            ascq=qualifier;
+            return;
+        }
+        headReadFailed |= phase==Phase::LiteOn;
+        mediumChanged |= !shortTransfer && MediaInvalidated(key,code);
+        // Ordinary sampled errors are already owned by the per-command trace.
+        if (phase!=Phase::Sweep || mediumChanged)
+            faults.push_back({phase,at,key,code,qualifier,shortTransfer});
+    }
+    bool ReadWarning() const { return mediumErrors || pointers || blocks > 0 || !faults.empty(); }
+    bool HardwareWarning() const { return liteOnC2 || liteOnCu || incompleteHead || headReadFailed || invalidPosition; }
+};
+
+// Optional per-read evidence for diagnostics. A successful retry must not
+// conceal a failed command or supply a single-command timing.
+struct C2ReadTrace {
+    struct Command {
+        unsigned char flags;
+        bool ok;
+        unsigned char key, asc, ascq;
+        int pointers = 0, blocks = -1; // -1 means the response has no block counter.
+        bool AudioOnly() const { return (flags & 6) == 0; }
+        bool ErrorBlock() const { return (flags & 6) == 2; }
+    };
+    // Up to four CD-DA forms, or two main-channel forms per MMC C2 format.
+    std::array<Command,4> commands{};
+    int attempts = 0, failures = 0, lastSuccess = -1;
+    bool conflictingCounters = false;
+    void Record(Command cmd) {
+        commands.at(attempts++) = cmd;
+        if (!cmd.ok) { ++failures; return; }
+        lastSuccess = attempts - 1;
+        if (cmd.blocks >= 0 && (cmd.pointers > 0) != (cmd.blocks > 0))
+            conflictingCounters = true;
+    }
+    bool ChangedFormat() const {
+        return attempts > 1 && commands.front().ErrorBlock() != commands[attempts-1].ErrorBlock();
+    }
+};
+
 // Enhanced C2 reading options
 struct C2ReadOptions {
 	bool multiPass = false;
 	int passCount = 3;
 	bool defeatCache = false;
 	bool countBytes = false;  // true = PlexTools-style byte counting
+    C2ReadTrace* trace = nullptr;  // single-pass diagnostics only
 };
