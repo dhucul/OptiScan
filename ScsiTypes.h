@@ -38,11 +38,20 @@ enum class C2Mode {
 	PlextorD8       // Plextor vendor command
 };
 
+// MMC-3 table 150, READ CD error field 10b. The summary is a bitwise
+// OR, never a count. An absent summary (01b or vendor D8) is distinct
+// from a zero summary. Keep both values for anomalous firmware replies.
+struct MmcC2Summary {
+    int reported = -1, bitmapOr = 0;
+    bool Mismatch() const { return reported >= 0 && reported != bitmapOr; }
+};
+
 // A capability probe may read real media before a transport is selected.
 // Keep preliminary observations separate from the timed and target samples.
 struct BalanceProbeEvidence {
     unsigned long lba = 0;
     int mediumErrors = 0, pointers = 0, blocks = -1;
+    MmcC2Summary mmc;
     unsigned char asc = 0, ascq = 0;
     int liteOnC2 = 0, liteOnCu = 0;
     enum class Phase { LiteOn, AudioForm, C2, Fingerprint, Eviction, Positioning, Sweep };
@@ -75,7 +84,7 @@ struct BalanceProbeEvidence {
         if (phase!=Phase::Sweep || mediumChanged)
             faults.push_back({phase,at,key,code,qualifier,shortTransfer});
     }
-    bool ReadWarning() const { return mediumErrors || pointers || blocks > 0 || !faults.empty(); }
+    bool ReadWarning() const { return mediumErrors || pointers || blocks > 0 || mmc.Mismatch() || !faults.empty(); }
     bool HardwareWarning() const { return liteOnC2 || liteOnCu || incompleteHead || headReadFailed || invalidPosition; }
 };
 
@@ -86,7 +95,8 @@ struct C2ReadTrace {
         unsigned char flags;
         bool ok;
         unsigned char key, asc, ascq;
-        int pointers = 0, blocks = -1; // -1 means the response has no block counter.
+        int pointers = 0, blocks = -1; // Vendor D8 only.
+        MmcC2Summary mmc;
         bool AudioOnly() const { return (flags & 6) == 0; }
         bool ErrorBlock() const { return (flags & 6) == 2; }
     };
@@ -98,7 +108,7 @@ struct C2ReadTrace {
         commands.at(attempts++) = cmd;
         if (!cmd.ok) { ++failures; return; }
         lastSuccess = attempts - 1;
-        if (cmd.blocks >= 0 && (cmd.pointers > 0) != (cmd.blocks > 0))
+        if (cmd.mmc.Mismatch() || (cmd.blocks >= 0 && (cmd.pointers > 0) != (cmd.blocks > 0)))
             conflictingCounters = true;
     }
     bool ChangedFormat() const {

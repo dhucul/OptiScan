@@ -12,7 +12,6 @@
 #include <string>
 
 enum class PioneerCdCheckScanMode;
-enum class BalanceMode { Gentle, Full };
 struct PioneerCdCheckSummary;
 namespace WriteDiscInternal { class SourceReview; }
 namespace CopyQRecovery { struct Report; }
@@ -320,7 +319,7 @@ public:
 
 	// Disc balance / wobble detection
 	bool CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport = nullptr,
-        Diagnostics::History* history = nullptr, BalanceMode scanMode = BalanceMode::Gentle);
+        Diagnostics::History* history = nullptr);
 
 private:
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,

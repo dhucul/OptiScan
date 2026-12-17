@@ -35,6 +35,16 @@ private:
 	bool m_balanceRefresh = false;
 	bool m_balanceRestoreMax = false;
 	bool CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvidence* evidence = nullptr);
+    // READ CD error field 01b supplies just the bitmap. For 10b skip
+    // the summary and undefined pad byte before counting any pointers.
+    static const BYTE* BalanceMmcBitmap(const BYTE* data, bool extended, MmcC2Summary& summary) {
+        summary = {};
+        if (!extended) return data;
+        summary.reported = data[0];
+        data += 2;
+        for (int i = 0; i < C2_POINTER_BYTES; ++i) summary.bitmapOr |= data[i];
+        return data;
+    }
     static int CountC2Pointers(const BYTE* data, bool countBytes = false) {
         int count = 0;
         for (int i = 0; i < C2_POINTER_BYTES; ++i) {
@@ -494,12 +504,26 @@ private:
 class ScopedBalanceReads {
     ScsiDrive& drive;
     BalanceProbeEvidence* previous;
+    const bool restoreMode;
+    const uint64_t session;
+    const C2Mode priorMode;
+    const bool priorC1;
 public:
-    ScopedBalanceReads(ScsiDrive& d,BalanceProbeEvidence* evidence)
-        : drive(d), previous(d.m_balanceReads) {
+    ScopedBalanceReads(ScsiDrive& d,BalanceProbeEvidence* evidence,bool isolateMode=false)
+        : drive(d), previous(d.m_balanceReads), restoreMode(isolateMode),
+          session(d.m_openSession), priorMode(d.m_c2Mode), priorC1(d.m_c1BlockErrorsAvailable) {
         if (evidence) drive.m_balanceReads=evidence;
     }
-    ~ScopedBalanceReads() { drive.m_balanceReads=previous; }
+    ~ScopedBalanceReads() {
+        // The outer sweep owns its preferred format. Nested probes must
+        // leave it selected until the sweep finishes, including retries.
+        if (restoreMode && drive.IsOpen() && drive.m_openSession==session &&
+            drive.m_c2Functional && drive.m_balanceReads && !drive.m_balanceReads->mediumChanged) {
+            drive.m_c2Mode=priorMode;
+            drive.m_c1BlockErrorsAvailable=priorC1;
+        }
+        drive.m_balanceReads=previous;
+    }
     ScopedBalanceReads(const ScopedBalanceReads&)=delete;
     ScopedBalanceReads& operator=(const ScopedBalanceReads&)=delete;
 };

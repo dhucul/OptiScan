@@ -38,18 +38,133 @@ int RunBalanceAssessmentTests() {
     auto assess=[](const auto& rows) {return Diagnostics::AssessBalance(rows,50,25,false,false);};
     auto rows=clean();
     auto full=assess(rows);
+    {
+        // PX-891SAF PLUS report, 345426 sectors. Only the 10x and 16x
+        // timings qualify, although all three high-speed drops were observed.
+        auto sample=clean();
+        sample[0].actualSpeed=10;
+        sample[0].readTimeMs=68.7241;
+        sample[0].jitterCV=0.1328;
+        sample[0].stabilityRatio=1.02;
+        sample[1].redundant=true;
+        sample[2].readTimeMs=39.4951;
+        sample[2].jitterCV=0.1248;
+        sample[2].stabilityRatio=1.04;
+        sample[2].sustainedDelay=0.052;
+        for (int i=3;i<6;++i) sample[i].actualSpeed=0;
+        Diagnostics::BalanceReadEvidence evidence;
+        auto replay=[&] {return Diagnostics::AssessBalance(sample,50,25,false,false,evidence);};
+        evidence.RecordSpeedDrop(24,1,2,4200,4000); // exactly 5%
+        evidence.RecordSpeedDrop(32,1,2,5645,0);
+        evidence.RecordSpeedDrop(32,1,2,CD_SPEED_MAX,2823);
+        evidence.RecordSpeedDrop(40,1,2,2823,7057);
+        evidence.RecordSpeedDrop(40,2,1,7057,2823);
+        check(evidence.speedDrops.empty() && replay().score==96,
+            "26: no slowdown inferred from jitter, absent polls, rising rates or an inward seek");
+        evidence.RecordSpeedDrop(24,297446,306810,4234,2823);
+        const int once=replay().score;
+        evidence.RecordSpeedDrop(32,316290,325886,5645,2823);
+        const int twice=replay().score;
+        evidence.RecordSpeedDrop(40,316290,325886,7057,5645);
+        auto adjusted=replay();
+        check(once<96 && twice<once && twice>adjusted.score && adjusted.score==64 &&
+            adjusted.fullScore==64 && adjusted.timingBase==96 && adjusted.partial &&
+            !adjusted.compared[4],"26: successive outer-edge drops lower both scores without qualifying excluded timings");
+        evidence.RecordPass("primary",24,{50,150,0});
+        check(replay().score==18 && replay().fullScore==18,
+            "26: the stricter failed-read limit still wins after speed loss");
+    }
+    {
+        // A clean fastest read at every address must not hide slower repeats.
+        auto repeated=[&](int slowSites,double ratio) {
+            Diagnostics::BalanceStability stability;
+            for (int i=0;i<50;++i) {
+                Diagnostics::BalanceReadRepeats timed;
+                timed.Record(true,5,0);
+                timed.Record(true,i<slowSites ? 5*ratio : 5,0);
+                stability.Record(timed);
+            }
+            auto sweep=clean();
+            sweep[4].stabilityRatio=stability.MeanRatio();
+            sweep[4].sustainedDelay=stability.SustainedDelay();
+            return assess(sweep);
+        };
+        const auto isolated=repeated(1,3.4), scattered=repeated(8,1.5);
+        const auto sustained=repeated(50,1.5), doubled=repeated(50,2.0);
+        check(isolated.score>=98 && isolated.stabilityScore<100 &&
+            scattered.score<isolated.score && sustained.score<scattered.score &&
+            doubled.score<sustained.score && doubled.score==60 && doubled.fullScore==60,
+            "26: an isolated stall stays visible while repeated delays progressively lower both scores");
+        auto sweep=clean();
+        for (auto& r:sweep) {r.stabilityRatio=1.5;r.sustainedDelay=1.0/3;}
+        check(assess(sweep).score==sustained.score,
+            "26: a similarly unstable baseline cannot conceal sustained repeat delays");
+        sweep=clean();
+        sweep[0].jitterCV=0.15;
+        sweep[1].jitterCV=0.25;
+        check(assess(sweep).jitterScore==90 && assess(sweep).score<100,
+            "26: a ten-point CV rise is visible even when baseline jitter has not doubled");
+        sweep=clean();
+        sweep.resize(2);
+        sweep[1].readTimeMs=21;
+        const auto nearIdeal=assess(sweep);
+        sweep[1].readTimeMs=25;
+        const auto shortfall=assess(sweep);
+        check(nearIdeal.score==100 && shortfall.scalingScore==84 && shortfall.score<nearIdeal.score &&
+            shortfall.timingPenalty[1]==0,
+            "26: partial speed gains lower scaling before a plateau without inventing a regression");
+        sweep=clean();
+        sweep[2].validReads=45;
+        const auto reduced=assess(sweep);
+        sweep[2].validReads=46;
+        const auto better=assess(sweep);
+        check(reduced.errorScore==60 && reduced.score==60 && better.score>reduced.score &&
+            better.score==better.errorScore && better.score<75,
+            "26: ten percent missing coverage no longer jumps from a 60 sub-score to a perfect verdict");
+        std::ostringstream math;
+        Diagnostics::PrintBalanceCalculation(math,reduced,true);
+        check(math.str().find("coverage limit 60  |  applied limit 60")!=std::string::npos &&
+            math.str().find("Primary score = max(0, min(100, 60) - 0) = 60")!=std::string::npos,
+            "26: the audit trail shows the measured coverage cap even with perfect timing");
+        sweep=clean();
+        sweep[3].readErrorSignal=6;
+        const auto wider=assess(sweep);
+        check(wider.score==100 && wider.fullScore==80 && wider.fullErrorScore==80,
+            "26: moderate errors above 16x limit only the wider result");
+    }
     Diagnostics::BalanceReadRepeats recovered;
     recovered.Record(false,1000,999);recovered.Record(true,10,0);recovered.Record(true,10,0);
     Diagnostics::BalanceReadEvidence failures;
-    failures.failedReads=recovered.failedReads;
+    failures.RecordPass("primary",4,{recovered.failedReads,recovered.successfulReads+recovered.failedReads});
     const auto failedRepeat=Diagnostics::AssessBalance(rows,50,25,false,false,failures);
     std::ostringstream failedReport;
     Diagnostics::PrintBalanceRipRecommendation(failedReport,failedRepeat);
     check(recovered.c2Total==0 && recovered.FailurePenalty()>0 &&
-        failedRepeat.available && !failedRepeat.recommendationAvailable && failedRepeat.suggestedSpeed==0 &&
+        failedRepeat.available && failedRepeat.score==18 && failedRepeat.fullScore==18 &&
+        !failedRepeat.recommendationAvailable && failedRepeat.suggestedSpeed==0 &&
         failedReport.str().find("Failed read attempts: 1")!=std::string::npos &&
         Diagnostics::BalanceExtractionGuidance(failedRepeat).find("failed read attempts")!=std::string::npos,
         "26: successful retries preserve failure evidence without inventing C2 and withhold rip advice");
+    {
+        Diagnostics::BalanceReadEvidence mixed;
+        mixed.RecordPass("primary",4,{1,150});
+        mixed.RecordPass("retest",4,{3,30});
+        mixed.RecordPass("confirmation",40,{0,600});
+        const auto failedRetest=Diagnostics::AssessBalance(rows,50,25,false,false,mixed);
+        check(failedRetest.score==60 && failedRetest.readEvidence.failedReads==4 &&
+            failedRetest.readEvidence.worstPass.attempted==30 && !failedRetest.recommendationAvailable,
+            "26: later good confirmations do not dilute a failing retest");
+        mixed.RecordPass("confirmation",16,{6,24});
+        const auto failedConfirm=Diagnostics::AssessBalance(rows,50,25,false,false,mixed);
+        check(failedConfirm.score==30 && failedConfirm.fullScore==30 &&
+            failedConfirm.readEvidence.worstRequest==16 && failedConfirm.readEvidence.failedReads==10,
+            "26: an absolute command failure limit can fall below the relative score floor");
+        Diagnostics::BalanceReadEvidence equal;
+        for (auto& row:rows) equal.RecordPass("primary",row.requestedSpeed,{50,150});
+        auto same=Diagnostics::AssessBalance(rows,50,25,false,false,equal);
+        check(same.score==18 && same.fullScore==18 && same.readEvidence.failedReads==300,
+            "26: 300 failed commands cannot normalize to a clean score");
+    }
     failures.hardwareCuTotal=2;
     const auto both=Diagnostics::AssessBalance(rows,50,25,false,false,failures);
     check(Diagnostics::BalanceExtractionGuidance(both).find("Uncorrectable")!=std::string::npos,
@@ -59,11 +174,42 @@ int RunBalanceAssessmentTests() {
     auto observedC2=Diagnostics::AssessBalance(rows,50,25,false,false,c2Evidence);
     std::ostringstream c2Report;
     Diagnostics::PrintBalanceRipRecommendation(c2Report,observedC2);
-    check(observedC2.available && observedC2.score==full.score && !observedC2.recommendationAvailable &&
+    check(observedC2.available && observedC2.score==90 && observedC2.fullScore==90 && !observedC2.recommendationAvailable &&
         observedC2.suggestedSpeed==0 &&
         Diagnostics::BalanceExtractionGuidance(observedC2).find("READ CD C2 observed")!=std::string::npos &&
         c2Report.str().find("successful reads: 18")!=std::string::npos,
-        "26: positive repeat/re-test C2 survives a perfect mechanical score in extraction advice");
+        "26: positive sample C2 limits otherwise perfect timing and blocks advice");
+    {
+        Diagnostics::BalanceReadEvidence aggregate;
+        aggregate.readCdC2Total=62000;
+        const auto bounded=Diagnostics::AssessBalance(rows,50,25,false,false,aggregate);
+        check(bounded.minimumPositiveReads==27 && bounded.score==35 && bounded.fullScore==35 &&
+            !bounded.recommendationAvailable,"26: a total of 62000 pointers alone cannot be scored as a single positive read");
+        Diagnostics::BalanceReadEvidence concentrated;
+        concentrated.pointerSites=1;
+        concentrated.RecordPass("confirmation",40,{0,620,62000});
+        concentrated.RecordPass("primary",4,{0,150,0});
+        auto severe=Diagnostics::AssessBalance(rows,50,25,false,false,concentrated);
+        check(severe.pointerSiteCap==90 && severe.pointerRateCap==35 &&
+            severe.score==35 && severe.fullScore==35 && !severe.recommendationAvailable &&
+            severe.readEvidence.readCdC2Total==62000,
+            "26: high C2 per successful read in confirmation constrains both scores despite other clean passes");
+        Diagnostics::BalanceReadEvidence scattered;
+        scattered.RecordPass("primary",40,{0,150,5});
+        scattered.pointerSites=5;
+        auto widespread=Diagnostics::AssessBalance(rows,50,25,false,false,scattered);
+        check(widespread.pointerSiteCap==60 && widespread.pointerRateCap==100 &&
+            widespread.score==60 && widespread.fullScore==60,
+            "26: five distinct C2 addresses cost more than a single affected address");
+        scattered.pointerSites=1;
+        check(Diagnostics::AssessBalance(rows,50,25,false,false,scattered).score==90,
+            "26: repeats at one address do not manufacture additional damaged sites");
+        Diagnostics::BalanceReadEvidence weak;
+        weak.pointerSites=1;
+        weak.RecordPass("primary",40,{1,101,600});
+        check(Diagnostics::AssessBalance(rows,50,25,false,false,weak).pointerRateCap==80,
+            "26: failed commands cannot dilute the observed pointer count per successful read");
+    }
     check(full.available && !full.partial && full.score==100 && full.haveFullScore && full.suggestedSpeed==40,
         "26: a complete verified sweep retains its full range and recommendation");
     for (size_t i=2;i<rows.size();++i) rows[i].actualSpeed=0;
@@ -75,6 +221,7 @@ int RunBalanceAssessmentTests() {
     for (size_t i=2;i<rows.size();++i) {
         rows[i].readTimeMs=1000000;
         rows[i].jitterCV=10000;
+        rows[i].sustainedDelay=1;
         rows[i].stabilityRatio=10000;
         rows[i].readErrorSignal=1000000;
         rows[i].validReads=0;
@@ -252,29 +399,57 @@ int RunBalanceAssessmentTests() {
         auto sparse=Diagnostics::AssessBalance(samples,50,25,true,false);
         auto ranges=Diagnostics::ScoreCoverage(sparse,samples,true,true);
         auto noBitmap=Diagnostics::ScoreCoverage(sparse,samples,true,false);
-        check(!sparse.usingHwEcc && sparse.fullUsingHwEcc && sparse.errorScore==0 &&
+        check(!sparse.usingHwEcc && !sparse.fullUsingHwEcc && sparse.widerHardwareScore.has_value() && sparse.errorScore==0 &&
             sparse.score==35 && ranges.primaryErrors==std::set<int>{4,8,16} &&
-            ranges.allErrors==std::set<int>{4,24} && noBitmap.primaryErrors.empty(),
+            ranges.allErrors==std::set<int>{4,8,16,24} && noBitmap.primaryErrors.empty(),
             "26: one primary hardware speed cannot displace READ CD or claim unavailable error coverage");
         samples[1].hardwareVerified=samples[2].hardwareVerified=true;
         auto quiet=Diagnostics::AssessBalance(samples,50,25,true,false);
-        check(!quiet.usingHwEcc && quiet.fullUsingHwEcc && quiet.score==35,
+        check(!quiet.usingHwEcc && !quiet.fullUsingHwEcc && quiet.widerHardwareScore.has_value() && quiet.score==35,
             "26: variation confined to the wider range qualifies only the wider hardware score");
         samples[1].c1Rate=6;
         auto varied=Diagnostics::AssessBalance(samples,50,25,true,false);
-        check(varied.usingHwEcc && varied.PrimaryErrorPlan(true)!=quiet.PrimaryErrorPlan(true),
+        check(!varied.usingHwEcc && varied.primaryHardwareScore.has_value() &&
+            varied.PrimaryErrorPlan(true)==quiet.PrimaryErrorPlan(true) && varied.score==35,
+            "26: a newly eligible C1 trend cannot displace a stronger read penalty");
+        samples[2].readErrorSignal=0;
+        auto hardware=Diagnostics::AssessBalance(samples,50,25,true,false);
+        check(hardware.usingHwEcc && hardware.PrimaryErrorPlan(true)!=varied.PrimaryErrorPlan(true),
             "26: history distinguishes hardware from pointer scores at the same requests");
     }
     {
         auto samples=warningSweep();
         for (auto& r:samples) {r.c1Rate=4;r.secondStageRate=0;r.hardwareVerified=true;}
         auto score=[&]{return Diagnostics::AssessBalance(samples,50,25,true,false);};
+        for (double signal:{6.0,100.0}) {
+            samples[2].readErrorSignal=signal;
+            samples[2].c1Rate=67.0/15;
+            const auto before=score();
+            samples[2].c1Rate=68.0/15;
+            const auto after=score();
+            check(!before.primaryHardwareScore && after.primaryHardwareScore==100 &&
+                !after.usingHwEcc && after.score==(signal==6 ? 80 : 35) &&
+                before.score==after.score && before.fullScore==after.fullScore && after.fullScore==after.score,
+                "26: a single extra C1 count across the activation threshold cannot improve either score");
+        }
+        samples[2].readErrorSignal=0;
+        for (auto& row:samples) row.c1Rate=219.99;
+        check(score().score==100 && score().recommendationAvailable,
+            "26: the POOR C1 cutoff does not round up an in-band rate");
+        samples[5].c1Rate=220;
+        check(score().score==49 && score().fullScore==49 && !score().recommendationAvailable &&
+            score().poorC1Speed==40 && !score().suggestedSpeed,
+            "26: a verified POOR target at the boundary constrains both scores and blocks speed advice");
+        samples[5].hardwareVerified=false;
+        check(score().score==100 && score().recommendationAvailable,
+            "26: unverified counters cannot create an absolute C1 warning");
+        for (auto& row:samples) {row.c1Rate=4;row.hardwareVerified=true;}
         samples[2].c1Rate=256;
         for (int count:{74,75,76}) {
             samples[2].secondStageRate=count/15.0;
             const auto result=score();
             check(result.errorScore==0 && result.fullErrorScore==0 && result.score==35 &&
-                result.fullScore==35 && result.suggestedSpeed==8,
+                result.fullScore==35 && !result.recommendationAvailable && !result.suggestedSpeed,
                 "26: crossing five C2 per second cannot hide severe C1 degradation");
         }
         samples[2].c1Rate=4;
@@ -299,13 +474,13 @@ int RunBalanceAssessmentTests() {
         samples[3].c1Rate=256;
         const auto wider=score();
         const auto coverage=Diagnostics::ScoreCoverage(wider,samples,true,false);
-        check(!wider.usingHwEcc && wider.fullUsingHwEcc && wider.score==100 && wider.fullScore==35 &&
+        check(!wider.usingHwEcc && wider.fullUsingHwEcc && wider.score==49 && wider.fullScore==35 && !wider.recommendationAvailable &&
             coverage.primaryErrors.empty() && coverage.WiderVerified() && !wider.widerLimitedByPrimary,
             "26: wider hardware qualifies independently of timing-only primary coverage");
         samples[3].c1Rate=7;
         samples[2].readErrorSignal=100;
-        check(score().widerLimitedByPrimary && score().fullErrorScore==0,
-            "26: a READ CD cap on the wider hardware score retains its limiting source");
+        check(!score().fullUsingHwEcc && score().widerHardwareScore.has_value() && score().fullErrorScore==0,
+            "26: wider read evidence remains the limiting source when hardware reports fewer problems");
         samples[2].readErrorSignal=0;
         samples[1].c1Rate=5;
         samples[2].c1Rate=256;
@@ -313,13 +488,13 @@ int RunBalanceAssessmentTests() {
         const auto atLimit=score();
         samples[2].hardwareMaximumKB=2824;
         const auto above=score();
-        check(atLimit.score==35 && above.score==100 && above.fullScore==35 &&
+        check(atLimit.score==35 && above.score==49 && above.fullScore==35 && above.errorScore==100 &&
             above.PrimaryErrorPlan(true)!=atLimit.PrimaryErrorPlan(true) &&
             Diagnostics::ScoreCoverage(above,samples,true,false).primaryErrors==std::set<int>{4,8},
-            "26: a hardware pass crossing the raw audio ceiling stays outside primary scoring and history");
+            "26: a pass above the audio ceiling contributes only its absolute C1 limit to the primary result");
         samples.resize(3);
         const auto lastAbove=score();
-        check(lastAbove.score==100 && lastAbove.fullScore==35 && lastAbove.haveFullScore &&
+        check(lastAbove.score==49 && lastAbove.fullScore==35 && lastAbove.haveFullScore &&
             Diagnostics::ScoreCoverage(lastAbove,samples,true,false).WiderVerified(),
             "26: a final hardware pass over the raw 16x ceiling extends coverage without another timing row");
         samples[2].hardwareMaximumKB=2823;

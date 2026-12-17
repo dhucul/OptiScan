@@ -333,10 +333,10 @@ void PrintHelpMenu() {
 		"Identifying drive hardware for compatibility or capability research." });
 
 	PrintEntry({ "26. Disc Balance Check",
-		"Gentle (default) stops above 32x. Full stops above 40x.\n"
-		"   Uses nearby cache reads and skips duplicate reported speeds.\n"
-		"   Rechecks flagged sectors and outer audio at multiple settings.\n"
-		"   Reports confidence and suggests a rip setting when supported.",
+		"Reads up to 50 sites spaced by radius, three times per speed up to 40x.\n"
+		"   Checks for normal CLV and CAV timing changes across the disc.\n"
+		"   Rechecks flagged sectors and all three regions at multiple settings.\n"
+		"   Scores read stability and flags limits on manual speed advice.",
 		"Checking speed-dependent read stability and comparing earlier scans." });
 
 	// ═════════════════════════════════════════════════════════════════════

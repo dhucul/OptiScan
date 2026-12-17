@@ -28,12 +28,6 @@ bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize) {
 }
 }
 
-// C2_POINTER_BYTES is defined in Constants.h (included via ScsiDrive.h).
-// In ErrorPointers mode the drive returns 296 bytes, but bytes 294-295 are
-// C1/C2 *block error statistics* from the hardware ECC decoder — NOT error
-// pointers.  C1 block errors are routine even on perfect discs and must
-// never be counted as C2 errors.
-
 // ── ParseRawSubchannel ──────────────────────────────────────────────────
 // De-interleaves the 96-byte raw P–W subchannel block into the 12-byte
 // Q channel, validates CRC-16-CCITT, and extracts BCD-encoded track
@@ -356,8 +350,8 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
                 if (subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2)
                     counters += SUBCHANNEL_SIZE;
-                cmd.pointers = CountC2Pointers(counters, options.countBytes);
-                if (!cmd.ErrorBlock()) cmd.blocks = counters[295];
+                const BYTE* bitmap = BalanceMmcBitmap(counters, !cmd.ErrorBlock(), cmd.mmc);
+                cmd.pointers = CountC2Pointers(bitmap, options.countBytes);
             }
             options.trace->Record(cmd);
         }
@@ -484,11 +478,9 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		c2Data = subData + SUBCHANNEL_SIZE;
 	}
 
-	// Only count the 294 actual C2 error pointer bytes.  Bytes 294-295
-	// in ErrorPointers mode are C1/C2 block error statistics — C1 counts are
-	// routinely non-zero on perfect discs and were causing false positives.
-	// In countBytes (PlexTools-style) mode, 0xFF means "no error sample
-	// pointer" and must also be excluded.
+    // Traced Disc Balance reads use the negotiated MMC layout. Other
+    // readers retain their existing drive-specific interpretation.
+    if (options.trace && !useErrorBlock) c2Data += 2;
     c2Errors = options.trace ? options.trace->commands[options.trace->lastSuccess].pointers
                              : CountC2Pointers(c2Data, options.countBytes);
 
@@ -501,23 +493,13 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		memcpy(c2Raw, c2Data, C2_POINTER_BYTES);
 	}
 
-	// Extract C1/C2 block error statistics from bytes 294-295.
-	// Only valid in ErrorPointers mode — ErrorBlock has a different layout.
-	if (!useErrorBlock) {
+    // Legacy C1/C2 heuristic for untraced callers only. The standard
+    // MMC summary and pad are not independent C1 and C2 counters.
+    if (!options.trace && !useErrorBlock) {
 		if (outC1BlockErrors) *outC1BlockErrors = static_cast<int>(c2Data[294]);
 		if (outC2BlockErrors) *outC2BlockErrors = static_cast<int>(c2Data[295]);
 
-		// Cross-check: the drive's CIRC decoder reports its own C2 block error
-		// count in byte 295.  If it says zero but the pointer bitmap produced a
-		// non-zero count, the bitmap contains drive-specific padding/status bytes
-		// rather than real error pointers.  Trust the hardware counter.
-		// Only apply when the drive is known to populate block error fields;
-		// many drives (especially MediaTek-based) leave bytes 294-295 as zero
-		// regardless of actual errors, which would suppress all real C2 counts.
-		// For Balance, keep pointer evidence independent of whether an earlier
-        // operation happened to see a populated C1 byte on this handle.
-        if (!options.trace && m_c1BlockErrorsAvailable &&
-			c2Errors > 0 && c2Data[295] == 0 && senseKey == 0x00) {
+        if (m_c1BlockErrorsAvailable && c2Errors > 0 && c2Data[295] == 0 && senseKey == 0x00) {
 			c2Errors = 0;
 			if (c2Raw) {
 				memset(c2Raw, 0, C2_POINTER_BYTES);

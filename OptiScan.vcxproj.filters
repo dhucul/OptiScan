@@ -87,7 +87,9 @@
     <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscFollowUp.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceCache.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BalanceLocation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceMeasurements.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BalanceRotation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="MultiPassVerification.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="QualityScanPreparation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScanTelemetry.h"><Filter>Header Files</Filter></ClInclude>

@@ -15,7 +15,7 @@ constexpr int AUDIO_SECTOR_SIZE = 2352;       // Raw 16-bit stereo PCM per secto
 constexpr int SUBCHANNEL_SIZE = 96;           // P–W subchannel block
 constexpr int RAW_SECTOR_SIZE = 2448;         // Audio (2352) + subchannel (96)
 constexpr int C2_ERROR_SIZE = 296;            // C2 error pointer / flag block
-constexpr int C2_POINTER_BYTES = 294;         // Actual error pointers (excludes 2-byte block error stats)
+constexpr int C2_POINTER_BYTES = 294;         // MMC bitmap, excluding optional summary and padding
 constexpr int SECTOR_WITH_C2_SIZE = 2648;     // Audio (2352) + C2 (296)
 constexpr int FULL_SECTOR_WITH_C2 = 2744;     // Audio (2352) + subchannel (96) + C2 (296)
 
@@ -49,7 +49,7 @@ enum class LogOutput {
 // ── Sector sizes ────────────────────────────────────────────────────────
 // Red Book audio: 2352 bytes PCM (588 stereo samples × 4 bytes/sample).
 // Subchannel:     96 bytes (P–W channels, 1 byte per bit × 96 bits).
-// C2 error block: 296 bytes (294 error pointers + 2 block-error stats).
+// C2 error block: 296 bytes (294 bitmap bytes plus a summary and pad for MMC 10b).
 // Combined sizes are used to size SCSI transfer buffers depending on
 // which data the caller requested.
 

@@ -193,7 +193,7 @@ int main() {
     check(!info.GetActualSpeed(read,write),"Impossible transferred lengths never confirm the current speed");
     ScsiDrive compact;
     auto& probe=fake[&compact];
-    check(compact.CheckBalanceC2Support(0x012345) && compact.ActiveC2Mode()==C2Mode::ErrorPointers &&
+    check(compact.CheckBalanceC2Support(0x012345) && compact.ActiveC2Mode()==C2Mode::ErrorBlock &&
         probe.formLBA==0x012345 && probe.probeAddresses==std::vector<DWORD>{0x012345} && !probe.c1Checks,
         "26: Pioneer MMC C2 uses the audio LBA and omits the three-zone C1 probe");
     probe.vendor="PLEXTOR";probe.probeAddresses.clear();
@@ -205,8 +205,8 @@ int main() {
         "26: a previous D8 mode cannot establish MMC counter reliability");
     probe.probeAddresses.clear();probe.errorBlockOnly=true;
     check(compact.CheckBalanceC2Support(4567) && compact.ActiveC2Mode()==C2Mode::ErrorBlock &&
-        probe.probeAddresses==std::vector<DWORD>{4567,4567,4567} && !probe.c1Checks,
-        "26: MMC fallback reads only the same audio address with the 294-byte layout");
+        probe.probeAddresses==std::vector<DWORD>{4567} && !probe.c1Checks,
+        "26: MMC requests just the 294-byte bitmap at the audio address");
     probe.errorBlockOnly=false;probe.shortC2=true;
     check(!compact.CheckBalanceC2Support(123) && compact.ActiveC2Mode()==C2Mode::NotSupported,
         "26: short C2 replies cannot establish a usable transport");

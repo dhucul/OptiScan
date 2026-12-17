@@ -61,19 +61,53 @@ inline DWORD SectorCount(const Ranges& ranges) {
     for (const auto& [lo,hi]:ranges) total+=hi-lo+1;
     return total;
 }
-inline std::vector<DWORD> BalanceGrid(const Ranges& ranges,DWORD count=50) {
+// Nominal CD geometry, matching the fallback in the Pioneer radial check.
+// r^2 grows with recorded length. LBA is physical, including any data gaps.
+// Pitch in micrometres times velocity in m/s gives square mm per second.
+inline constexpr double kBalanceRadiusSquaredPerSector=1.6*1.2/(75.0*3.141592653589793);
+inline double BalanceRadius(double lba,double velocity=1.2) {
+    return std::sqrt(25.0*25.0+kBalanceRadiusSquaredPerSector*lba*(velocity/1.2));
+}
+inline unsigned BalanceRegion(DWORD at,const Ranges& ranges) {
+    const double inner=BalanceRadius(ranges.front().first);
+    const double span=BalanceRadius(ranges.back().second)-inner;
+    const double offset=BalanceRadius(at)-inner;
+    return span<=0 || 3*offset<span ? 0 : 3*offset<2*span ? 1 : 2;
+}
+
+// Space the samples by playable radial distance. Skip data extents without
+// collapsing their contribution to the physical radius of later audio.
+inline std::vector<DWORD> BalanceGrid(const Ranges& ranges,DWORD count=50,bool midpoints=false) {
     const DWORD n=SectorCount(ranges);
-    std::set<DWORD> grid;
-    if (count<2) return {};
-    if (n<=count) {
-        for (DWORD i=0;i<n;++i) grid.insert(AudioAt(ranges,i));
-    } else {
-        for (DWORD i=0;i<count;++i) {
-            const double t=double(i)/(count-1);
-            grid.insert(AudioAt(ranges,DWORD((1.5*t-0.5*t*t)*(n-1))));
+    if (count<2 || !n) return {};
+    count=std::min(count,n);
+    std::vector<DWORD> grid;
+    grid.reserve(count);
+    double width=0;
+    for (const auto& [lo,hi]:ranges) width+=BalanceRadius(double(hi)+1)-BalanceRadius(lo);
+    DWORD next=0;
+    for (DWORD i=0;i<count;++i) {
+        const double fraction=midpoints ? (i+0.5)/count : count==1 ? 0.0 : double(i)/(count-1);
+        double distance=width*fraction;
+        DWORD ordinal=0;
+        for (const auto& [lo,hi]:ranges) {
+            const double start=BalanceRadius(lo);
+            const double length=BalanceRadius(double(hi)+1)-start;
+            if (distance<length) {
+                const double r=start+distance;
+                const double offset=(r*r-start*start)/kBalanceRadiusSquaredPerSector;
+                ordinal+=static_cast<DWORD>(std::clamp(offset,0.0,double(hi-lo)));
+                break;
+            }
+            distance-=length;
+            ordinal+=hi-lo+1;
         }
+        // Rounding must never repeat an address or exhaust a tiny extent.
+        ordinal=std::clamp(ordinal,next,n-(count-i));
+        grid.push_back(AudioAt(ranges,ordinal));
+        next=ordinal+1;
     }
-    return {grid.begin(),grid.end()};
+    return grid;
 }
 inline std::optional<DWORD> Approach(DWORD at,const Ranges& ranges) {
     for (const auto& [lo,hi]:ranges) if (at>=lo && at<=hi) {

@@ -67,6 +67,46 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<message<<'\n';
         if (!ok) ++failures;
     };
+    {
+        DiscInfo disc;
+        auto add=[&](int n,DWORD first,DWORD start,DWORD last,bool audio) {
+            auto& t=disc.tracks.emplace_back();
+            t.trackNumber=n; t.isAudio=audio;
+            t.pregapLBA=first; t.startLBA=start; t.endLBA=last;
+        };
+        add(1,0,75,499,true);
+        add(2,500,500,899,false);
+        add(3,1000,1121,6000,true);
+        const BalanceLocations locate(disc);
+        disc={};
+        check(locate(0)=="LBA 0 (Track 1, -00:01.000 pregap)" &&
+            locate(499)=="LBA 499 (Track 1, 00:05.653)" &&
+            locate(500)=="LBA 500" && locate(999)=="LBA 999" && locate(6001)=="LBA 6001",
+            "26: keep the original TOC across media changes and leave data, gaps and lead-out unmapped");
+        check(locate(1000)=="LBA 1000 (Track 3, -00:01.613 pregap)" &&
+            locate(1120)=="LBA 1120 (Track 3, -00:00.013 pregap)" &&
+            locate(1121)=="LBA 1121 (Track 3, 00:00.000)" &&
+            locate(5620)=="LBA 5620 (Track 3, 00:59.987)" &&
+            locate(5621)=="LBA 5621 (Track 3, 01:00.000)",
+            "26: track times start at TOC INDEX 01 and round CD frames to milliseconds");
+        BalanceMeasurements events;
+        events.locations=locate;
+        History history;
+        BalancePoint problem;
+        problem.raw.failedReads=1;
+        problem.raw.c2Total=7;
+        problem.different=true;
+        events.Record(problem,1121,{{1000,6000}},16,"retest",history,false,true,true);
+        events.Record(problem,1121,{{1000,6000}},24,"confirm",history,false,true);
+        events.probe.Failure(BalanceProbeEvidence::Phase::Positioning,1120,3,0x11,5);
+        std::ostringstream log;
+        events.IncompleteWarnings(log);
+        check(log.str().find("LBA 1121 (Track 3, 00:00.000) | retest 16x failed 1 C2 pointers 7 audio differed"
+            " | confirm 24x failed 1 C2 pointers 7 audio differed")!=std::string::npos &&
+            log.str().find("Head positioning at LBA 1120 (Track 3, -00:00.013 pregap): medium error")!=std::string::npos &&
+            events.details.str().find(",3,00:00.000\n")!=std::string::npos,
+            "26: failed follow-up samples retain every phase and the positioning command uses its own LBA");
+    }
     const Ranges ranges{{0,499},{1000,1499}};
     const auto grid=BalanceGrid(ranges);
     check(grid.size()==50 && grid.front()==0 && grid.back()==1499 &&
@@ -78,11 +118,58 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     auto stop=[] {return false;};
     auto clear=[](DWORD){return true;};
     const Ranges plextor{{0,299109}};
-    const auto gentleGrid=BalanceGrid(plextor,24);
-    check(gentleGrid.size()==24 && gentleGrid.front()==0 && gentleGrid.back()==299109 &&
-        std::is_sorted(gentleGrid.begin(),gentleGrid.end()),"26: Gentle sweeps from inner to outer audio in order");
+    const auto fullGrid=BalanceGrid(plextor);
+    check(fullGrid.size()==50 && fullGrid.front()==0 && fullGrid.back()==299109 &&
+        std::is_sorted(fullGrid.begin(),fullGrid.end()),"26: Full sweeps from inner to outer audio in order");
+    std::array<int,3> radialCounts{};
+    bool even=true;
+    const double outerRadius=BalanceRadius(299109);
+    for (size_t i=0;i<fullGrid.size();++i) {
+        ++radialCounts[BalanceRegion(fullGrid[i],plextor)];
+        even&=std::abs(BalanceRadius(fullGrid[i])-(25+(outerRadius-25)*i/49))<0.001;
+    }
+    check(even && radialCounts==std::array<int,3>{17,16,17} &&
+        std::adjacent_find(grid.begin(),grid.end())==grid.end(),
+        "26: 50 unique audio sites span equal radial intervals and all three thirds");
+    std::vector<BalanceTimingPoint> clv,cav,flat,step,noisy;
+    for (DWORD at:fullGrid) {
+        const double fraction=BalanceRadius(at)/outerRadius;
+        clv.push_back({at,2+6*fraction});
+        cav.push_back({at,2+6/fraction});
+        flat.push_back({at,8});
+        step.push_back({at,at<100000 ? 6.0 : 8.0});
+        noisy.push_back({at,2+6/fraction+(noisy.size()%2 ? 0.15 : -0.15)});
+    }
+    const auto rising=AnalyzeBalanceTiming(clv,plextor),falling=AnalyzeBalanceTiming(cav,plextor);
+    check(rising.rawCV>0.1 && falling.rawCV>0.1 && rising.jitterCV<1e-8 && falling.jitterCV<1e-8 &&
+        std::abs(rising.scoredMs-8)<1e-8 && std::abs(falling.scoredMs-8)<1e-8,
+        "26: smooth CLV rotation and CAV transfer curves with fixed overhead compare at the same radius");
+    const auto jitter=AnalyzeBalanceTiming(noisy,plextor),abrupt=AnalyzeBalanceTiming(step,plextor);
+    check(jitter.jitterCV>0.01 && jitter.jitterCV<jitter.rawCV && abrupt.jitterCV==abrupt.rawCV &&
+        abrupt.rawCV>0.1 && AnalyzeBalanceTiming(flat,plextor).scoredMs==8 &&
+        !AnalyzeBalanceTiming(clv,plextor,true).explained,
+        "26: residual noise, steps and contradictory timing trends survive the rotation correction");
+    auto nearThreshold=[&](double noise) {
+        std::vector<BalanceTimingPoint> sample;
+        for (DWORD at:fullGrid) {
+            const double ms=2*(0.6+0.4*outerRadius/BalanceRadius(at)+(at%2 ? -noise : noise));
+            sample.push_back({at,std::round(ms*10000)/10000});
+        }
+        return AnalyzeBalanceTiming(sample,plextor,true);
+    };
+    const auto before=nearThreshold(0.04294),after=nearThreshold(0.04295);
+    check(before.explained>0.85 && after.explained<0.85 && after.correction>0.99 &&
+        std::abs(before.jitterCV-after.jitterCV)<0.0001 && std::abs(before.scoredMs-after.scoredMs)<0.0001,
+        "26: a one-tick difference near 85 percent cannot flip both scaling and jitter");
+    const auto partialFit=nearThreshold(0.046);
+    check(partialFit.correction>0 && partialFit.correction<1 &&
+        partialFit.jitterCV<partialFit.rawCV && partialFit.jitterCV>after.jitterCV,
+        "26: partial timing corrections retain measured residual variation");
+    cav.resize(30);
+    check(!AnalyzeBalanceTiming(cav,plextor).explained,
+        "26: no timing fit without outer audio support");
     bool local=true;
-    for (DWORD at:gentleGrid) {
+    for (DWORD at:fullGrid) {
         std::set<DWORD> discarded;
         const bool ok=PrepareBalanceCache(at,at,plextor,512,[&](DWORD first,DWORD count,BYTE*) {
             if (!count || count>24) return false;
@@ -150,37 +237,35 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     check(followUpText.str().find("timing variations: 2")!=std::string::npos &&
         followUpText.str().find("No read errors or audio differences")!=std::string::npos,
         "26: timing alone is distinct from audio errors");
-    for (bool gentle:{true,false}) {
+    {
         BalanceMeasurements settlingReads;
         Simulated transition;
         transition.dissent=0;
-        TransitionClock::durationUs=gentle ? std::array<int,4>{22234,74805,75338,75000}
-                                          : std::array<int,4>{22090,75332,75085,75367};
+        TransitionClock::durationUs={22090,75332,75085,75367};
         TransitionClock::tick=0;
         int polls=0,prepared=0;
         const auto settled=settlingReads.Measure<TransitionClock>(transition,0,ranges,true,
-            [&](DWORD){++prepared;return true;},stop,[]{},gentle,[&]{++polls;return transition.calls==1;});
+            [&](DWORD){++prepared;return true;},stop,[]{},[&]{++polls;return transition.calls==1;});
         History captured;
         settlingReads.Record(settled,0,ranges,4,"retest",captured,false,true,true);
         check(settled.FullyTimed() && !settled.Unstable() && settled.warmupRead && polls==1 &&
             settled.raw.bestMs<23 && settled.timed.bestMs>74 && settled.timed.worstMs<76 &&
-            settled.timed.successfulReads==(gentle ? 2 : 3) && prepared==settled.timed.successfulReads+1 &&
+            settled.timed.successfulReads==3 && prepared==settled.timed.successfulReads+1 &&
             !settlingReads.extraProblems && captured.sites.empty() && settlingReads.suspects.empty(),
-            gentle ? "26: Gentle excludes the 22 ms transition and retains a fresh 75 ms retest pair" :
-                     "26: Full excludes the 22 ms transition and keeps all three retest timings");
+            "26: Full excludes the 22 ms transition and keeps all three retest timings");
     }
     Simulated stableReads;
     stableReads.dissent=0;
     BalanceMeasurements genuine;
     TransitionClock::durationUs={22000,75000,22000,75000};
     TransitionClock::tick=0;
-    auto unstable=genuine.Measure<TransitionClock>(stableReads,0,ranges,true,clear,stop,[]{},true,[]{return true;});
+    auto unstable=genuine.Measure<TransitionClock>(stableReads,0,ranges,true,clear,stop,[]{},[]{return true;});
     check(unstable.Unstable() && unstable.timed.successfulReads==3,
         "26: a 22 ms outlier after warm-up still counts as unstable timing");
     Simulated badWarmup;
     badWarmup.dissent=1;
     BalanceMeasurements retained;
-    auto bad=retained.Measure<ReadClock>(badWarmup,0,ranges,true,clear,stop,[]{},true,[]{return true;});
+    auto bad=retained.Measure<ReadClock>(badWarmup,0,ranges,true,clear,stop,[]{},[]{return true;});
     bad.raw.failedReads=1; // A separate failed transfer at this location also needs a label.
     History faults;
     retained.Record(bad,0,ranges,4,"retest",faults,false,true,true);
@@ -194,22 +279,22 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         mixedSummary.str().find("audio differences: 1")!=std::string::npos && mixedSummary.str().find("No read errors")==std::string::npos,
         "26: warm-up C2 and dissent survive alongside follow-up timing and failed reads");
     BalanceMeasurements aborted;
-    auto refused=aborted.Measure<ReadClock>(stableReads,0,ranges,true,clear,stop,[]{},true,[]{return false;});
+    auto refused=aborted.Measure<ReadClock>(stableReads,0,ranges,true,clear,stop,[]{},[]{return false;});
     check(refused.warmupRead && refused.raw.successfulReads==1 && !refused.FullyTimed() &&
         !refused.timed.successfulReads && aborted.references.empty(),
         "26: failed speed recheck prevents any timed read or consensus");
     BalanceMeasurements adaptive;
-    auto pair=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{},true);
-    check(pair.FullyTimed() && pair.raw.successfulReads==2 && adaptive.references.count(200) &&
-        adaptive.comparisons==1,"26: Gentle completes a clean pair with two independent votes");
+    auto triple=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{});
+    check(triple.FullyTimed() && triple.raw.successfulReads==3 && adaptive.references.count(200) &&
+        adaptive.comparisons==2,"26: all three agreeing reads contribute to the reference");
     quiet.dissent=4;
-    auto issue=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{},true);
+    auto issue=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{});
     check(issue.different && issue.raw.c2Total==7 && issue.raw.successfulReads==3,
-        "26: disagreement and C2 retain all three reads in Gentle mode");
+        "26: disagreement and C2 retain all three reads in Full mode");
     int attempts=0;
-    auto partialPair=adaptive.Measure<ReadClock>(quiet,300,ranges,true,[&](DWORD){return ++attempts!=1;},stop,[]{},true);
+    auto partialPair=adaptive.Measure<ReadClock>(quiet,300,ranges,true,[&](DWORD){return ++attempts!=1;},stop,[]{});
     check(!partialPair.FullyTimed() && partialPair.raw.successfulReads==3 && partialPair.timed.successfulReads==2,
-        "26: a failed preparation cannot trigger a gentle early exit");
+        "26: two timings after a failed preparation are incomplete");
     Simulated d;
     BalanceMeasurements m;
     auto p=m.Measure(d,200,ranges,true,clear,stop,[]{});
@@ -218,8 +303,11 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     History history;
     m.Record(p,200,ranges,4,"primary",history,true,true);
     auto extra=m.Extras(ranges);
-    check(extra.count(199) && extra.count(201) && extra.count(1469) && m.zones[0].unstable==1,
-        "26: adaptive confirmation includes suspect neighbors and additional outer samples");
+    const auto routine=BalanceGrid(ranges,8,true);
+    check(extra.count(199) && extra.count(201) && routine.size()==8 && routine.front()<100 &&
+        routine.back()>1400 && std::all_of(routine.begin(),routine.end(),[&](DWORD at){return extra.count(at);}) &&
+        m.zones[0].unstable==1,
+        "26: adaptive confirmation includes suspect neighbors and routine samples across both audio extents");
     auto unprepared=m.Measure(d,400,ranges,true,[](DWORD){return false;},stop,[]{});
     check(!unprepared.timed.successfulReads && unprepared.raw.successfulReads==3 && m.evictionFailures==3 &&
         m.comparisons==2,"26: unconfirmed cache eviction never supplies a timing or a matching audio vote");
@@ -541,7 +629,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     m.Record(changed,200,ranges,4,"confirm",history,false,true);
     check(m.repeatedAtSetting.count(200),"26: the same fault at a matching request has separate evidence");
     History measured=h;
-    measured.method="Gentle / raw readbacks";
+    measured.method="Full / raw readbacks";
     measured.speeds="8/8";
     measured.score=90;
     measured.RecordSpeed("primary",8,speedPair(1408));
@@ -563,7 +651,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     {
         auto driftScan=[&](WORD primary,WORD retest) {
             auto scan=h;
-            scan.method="Gentle / combined";
+            scan.method="Full / combined";
             scan.RecordSpeed("primary",4,speedPair(primary));
             scan.RecordSpeed("retest",4,speedPair(retest));
             scan.RecordSpeed("confirm",4,speedPair(retest));
@@ -580,7 +668,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     }
     auto boundary=[&](WORD readback) {
         History scan=h;
-        scan.method="Gentle / boundary";
+        scan.method="Full / boundary";
         std::vector<BalanceSpeedSample> rows;
         for (int x:{4,8,16}) {
             auto& row=rows.emplace_back();

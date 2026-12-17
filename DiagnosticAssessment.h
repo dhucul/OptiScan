@@ -33,12 +33,17 @@ inline bool HasDistinctBalanceSpeeds(const std::vector<int>& speeds,
     return measured.size() >= 2;
 }
 
+// Use the same loss scale for missing locations and failed command fractions.
+inline int BalanceLossCap(double fraction) {
+    return ContinuousScore(fraction, {{0.0,100},{0.02,90},{0.10,60},{0.25,30},{0.50,0}});
+}
+
 inline int BalanceCoverageCap(const std::vector<int>& validSamples, int requested,
     int first, int last) {
     if (requested <= 0 || first < 0 || last < first || last >= static_cast<int>(validSamples.size())) return 0;
     double worst = 0;
     for (int i=first; i<=last; ++i)
         worst = std::max(worst, 1.0 - static_cast<double>(validSamples[i])/requested);
-    return ContinuousScore(worst, {{0.0,100},{0.02,90},{0.10,60},{0.25,30},{0.50,0}});
+    return BalanceLossCap(worst);
 }
 } // namespace Diagnostics

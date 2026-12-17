@@ -1,6 +1,7 @@
 #pragma once
 #include "DiagnosticEvidence.h"
 #include "DiscBalanceAssessment.h"
+#include "BalanceRotation.h"
 #include <chrono>
 
 namespace Diagnostics {
@@ -34,6 +35,7 @@ struct BalanceSpeedCheck {
     int requested=0;
     bool accepted=false;
     HardwareSpeedEvidence evidence;
+    BalanceLocalRates radial;
     WORD latestKB=0;
     // Progress follows the last poll. Scoring and limits still use the entire pass.
     template<class Drive>
@@ -44,18 +46,55 @@ struct BalanceSpeedCheck {
         evidence.Record(ok,latestKB);
         return ok;
     }
+    template<class Drive>
+    bool CaptureAt(Drive& drive,DWORD at,const Ranges& ranges,bool site=true) {
+        const auto prior=evidence;
+        const bool ok=Capture(drive);
+        if (!evidence.missing && !OverLimit()) radial.Record(prior,latestKB,at,ranges,site);
+        return ok;
+    }
+    bool Radial() const {return radial.Verified(evidence);}
+    // A probe can move the pickup without exposing its final LBA. Keep
+    // the raw poll and require a full positional match during the sweep.
+    bool AwaitPosition(const Ranges& ranges) const {
+        return accepted && !OverLimit() && !evidence.missing && !radial.local.readbacks &&
+            evidence.readbacks>=2 && evidence.minimumKB*1.05>=
+                evidence.maximumKB*BalanceLocalRates::Fraction(ranges,BalanceLocalRates::candidates-1);
+    }
+    int BandPeak() const {return Radial() ? radial.BandPeak(evidence) : evidence.maximumKB;}
+    const HardwareSpeedEvidence& Rates() const {return Radial() ? radial.Outer() : evidence;}
+    // While crossing the disc a CAV trace can be plausible before there
+    // is enough coverage to qualify it. Only Actual() qualifies a row.
+    bool CanContinue(const HardwareSpeedEvidence* expected=nullptr,bool expectLocal=false) const {
+        if (!accepted || OverLimit() || evidence.missing) return false;
+        if (!expected) return evidence.ActualSpeed()>0 || radial.Possible(evidence);
+        if (!expectLocal) return BalanceSpeedsMatch(evidence,*expected);
+        if (!radial.local.readbacks) return evidence.ActualSpeed()>0;
+        return radial.Possible(evidence) &&
+            WithinSpeedTolerance((std::min)(expected->minimumKB,radial.Outer().minimumKB),
+                                 (std::max)(expected->maximumKB,radial.Outer().maximumKB));
+    }
+    bool CanStart(const HardwareSpeedEvidence& expected,bool expectLocal,const Ranges& ranges) const {
+        if (!expectLocal) return Matches(expected,false);
+        return Actual()>0 && BalanceLocalRates::Feasible(evidence,expected,
+            BalanceLocalRates::Fraction(ranges,radial.selected));
+    }
+    bool Matches(const HardwareSpeedEvidence& expected,bool expectLocal) const {
+        return Actual()>0 && Radial()==expectLocal && BalanceSpeedsMatch(Rates(),expected);
+    }
     std::string LiveSpeed() const {
         if (OverLimit()) return "over limit";
         if (evidence.missing || latestKB<CD_SPEED_1X/2) return "speed unavailable";
         const int x=(latestKB+CD_SPEED_1X/2)/CD_SPEED_1X;
-        return "~"+std::to_string(x)+"x"+(evidence.Stable() ? "" : " (unstable)");
+        return "~"+std::to_string(x)+"x"+(evidence.Stable() ? "" : radial.Possible(evidence) ? " (radial)" : " (unstable)");
     }
     bool OverLimit() const {return evidence.maximumKB>BalanceSpeedLimitKB(limitX);}
-    int Actual() const {return accepted && !OverLimit() ? evidence.ActualSpeed() : 0;}
+    int Actual() const {return accepted && !OverLimit() ? Rates().ActualSpeed() : 0;}
     template<class Drive,class Stop>
     bool Begin(Drive& drive,int setting,Stop stop) {
         requested=setting;
         evidence={};
+        radial={};
         latestKB=0;
         accepted=!stop() && drive.RequestSpeed(setting);
         if (!accepted) return false;
@@ -72,12 +111,13 @@ struct BalanceSpeedCheck {
         const int actual=Actual();
         if (actual) {
             out<<"~"<<actual<<"x";
+            if (Radial()) out<<" outer equivalent";
             if (actual!=requested) out<<" ("<<requested<<"x requested)";
             return out.str();
         }
         out<<requested<<"x requested, ";
         if (!accepted) out<<"speed command failed";
-        else if (OverLimit()) out<<"peak "<<evidence.maximumKB<<" kB/s exceeds the selected mode limit of "<<limitX<<"x ("<<BalanceSpeedLimitKB(limitX)<<" kB/s)";
+        else if (OverLimit()) out<<"peak "<<evidence.maximumKB<<" kB/s exceeds the scan limit of "<<limitX<<"x ("<<BalanceSpeedLimitKB(limitX)<<" kB/s)";
         else if (evidence.missing || evidence.readbacks<2 || evidence.Stable()) out<<"missing or invalid speed readback";
         else out<<"speed changed by more than 5%";
         return out.str();
@@ -87,8 +127,10 @@ struct BalanceSpeedCheck {
 struct BalancePoint {
     BalanceReadRepeats raw,timed;
     int unverifiedBlocks=0;
-    bool stoppedAfterPair=false;
+    bool summaryConflict=false;
+    bool UnverifiedC2() const {return unverifiedBlocks || summaryConflict;}
     bool warmupRead=false;
+    WORD endKB=0, unscoredDropFromKB=0;
     bool different=false;
     bool Unstable() const {return timed.successfulReads>=2 && timed.bestMs>0.001 && timed.worstMs>3*timed.bestMs;}
     unsigned Flags() const {
@@ -99,10 +141,14 @@ struct BalancePoint {
         if (Unstable()) flags|=Timing;
         return flags;
     }
-    bool FullyTimed() const {return timed.successfulReads==(stoppedAfterPair ? 2 : 3);}
+    bool FullyTimed() const {return timed.successfulReads==3;}
 };
 
 struct BalanceMeasurements {
+    BalanceLocations locations;
+    // Keep all affected addresses in the common console/report summary.
+    // Multiple attempts at a site share a location, with phase and request.
+    std::map<DWORD,std::ostringstream> siteIssues;
     struct RegionStats {int points=0, unstable=0, incomplete=0;};
     std::map<DWORD,PCM> references;
     std::array<RegionStats,3> zones{};
@@ -116,6 +162,7 @@ struct BalanceMeasurements {
     bool incompleteFollowUp=false;
     long long extraC2=0;
     long long recordedPointers=0;
+    std::set<DWORD> pointerSites;
     DWORD firstPointerLBA=0;
     std::string firstPointerPhase;
     bool confirmedSpeeds=false, extraProblems=false;
@@ -124,10 +171,10 @@ struct BalanceMeasurements {
     std::set<DWORD> repeatedAtSetting;
     FingerprintResult identification;
     BalanceProbeEvidence probe;
-    int blockOnlyReads=0, unverifiedBlocks=0, replacedPointers=0;
+    int summaryConflicts=0, blockOnlyReads=0, unverifiedBlocks=0, replacedPointers=0;
     int retries=0, fallbackReads=0, counterConflicts=0, commandFailures=0;
     std::ostringstream commands;
-    bool TransportLimited() const {return retries || counterConflicts || blockOnlyReads || fallbackReads || probe.ReadWarning();}
+    bool TransportLimited() const {return retries || summaryConflicts || counterConflicts || blockOnlyReads || fallbackReads || probe.ReadWarning();}
     void SetIdentification(FingerprintResult result) {
         identification=result;
         if (result.ReadProblem()) {
@@ -146,14 +193,14 @@ struct BalanceMeasurements {
     }
     std::ostringstream details;
     BalanceMeasurements() {
-        details<<"\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier,UntimedWarmup,FailedReads\n";
+        details<<"\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier,UntimedWarmup,FailedReads,RadiusMm,EndKBps,Track,TrackTime\n";
     }
 
     // An unsuccessful preparation cannot contribute timing or a matching
     // audio vote. Always retain failures, differing bytes and C2 evidence.
     template<class Clock=BalanceClock,class Drive,class Evict,class Stop,class Progress>
     BalancePoint Measure(Drive& drive,DWORD at,const Ranges& ranges,bool c2,Evict evict,Stop stopped,Progress progress,
-                         bool gentle=false,const std::function<bool()>& afterWarmup={}) {
+                         const std::function<bool()>& afterWarmup={}) {
         BalancePoint point;
         const auto position=Approach(at,ranges);
         PCM bytes{},firstRaw{};
@@ -193,6 +240,12 @@ struct BalanceMeasurements {
                     point.raw.Record(true,ms,cmd.pointers);
                     replacedPointers+=cmd.pointers;
                 }
+                if (cmd.mmc.Mismatch()) {
+                    point.summaryConflict=true;
+                    if (++summaryConflicts==1)
+                        commands<<"  First MMC C2 summary mismatch at "<<locations(at)<<": summary 0x"
+                                <<std::hex<<cmd.mmc.reported<<", bitmap OR 0x"<<cmd.mmc.bitmapOr<<std::dec<<".\n";
+                }
                 if (cmd.blocks>0 && !cmd.pointers) {
                     ++blockOnlyReads;
                     unverifiedBlocks+=cmd.blocks;
@@ -207,7 +260,7 @@ struct BalanceMeasurements {
             if (trace.ChangedFormat()) ++fallbackReads;
             if (trace.failures || trace.attempts>1) {
                 commandFailures+=trace.failures;
-                commands<<"  LBA "<<at<<" | "<<trace.failures<<" failed of "<<trace.attempts<<" MMC commands";
+                commands<<"  "<<locations(at)<<" | "<<trace.failures<<" failed of "<<trace.attempts<<" MMC commands";
                 for (int i=0;i<trace.attempts;++i) {
                     const auto& cmd=trace.commands[i];
                     commands<<(cmd.AudioOnly() ? " | audio-only" : cmd.ErrorBlock() ? " | ErrorBlock" : " | ErrorPointers")
@@ -215,6 +268,8 @@ struct BalanceMeasurements {
                             <<" sense "<<int(cmd.key)<<'/'<<int(cmd.asc)<<'/'<<int(cmd.ascq)<<std::dec;
                     if (cmd.ok && !cmd.AudioOnly()) {
                         commands<<" C2 pointers "<<cmd.pointers;
+                        if (cmd.mmc.reported>=0) commands<<" summary 0x"<<std::hex<<cmd.mmc.reported
+                            <<" bitmap OR 0x"<<cmd.mmc.bitmapOr<<std::dec;
                         if (cmd.blocks>=0) commands<<" blocks "<<cmd.blocks;
                     }
                     if (!cmd.ok && cmd.key==3) commands<<" (medium error)";
@@ -243,11 +298,6 @@ struct BalanceMeasurements {
                 continue;
             }
             progress();
-            if (gentle && repeat==1 && point.timed.successfulReads==2 && !point.different &&
-                !point.raw.failedReads && !point.raw.c2Total && !point.unverifiedBlocks && point.timed.bestMs>0.001 && !point.Unstable()) {
-                point.stoppedAfterPair=true;
-                break;
-            }
         }
         // One read cannot establish a cross-speed reference. A 2:1 split
         // retains one dissent, regardless of which value arrived first.
@@ -268,21 +318,33 @@ struct BalanceMeasurements {
                 firstPointerPhase=phase;
             }
             recordedPointers+=p.raw.c2Total;
+            pointerSites.insert(at);
         }
         anyDifference|=p.different;
-        const unsigned region=Region(at,ranges);
+        const unsigned region=BalanceRegion(at,ranges);
         const auto faults=p.Flags()&~Sampled;
+        if (faults || p.UnverifiedC2() || p.unscoredDropFromKB) {
+            auto& issue=siteIssues[at];
+            issue<<" | "<<phase<<" "<<x<<"x";
+            if (p.unscoredDropFromKB)
+                issue<<" speed dropped "<<p.unscoredDropFromKB<<" -> "<<p.endKB<<" kB/s";
+            if (p.raw.failedReads) issue<<" failed "<<p.raw.failedReads;
+            if (p.raw.c2Total) issue<<" C2 pointers "<<p.raw.c2Total;
+            if (p.UnverifiedC2()) issue<<" C2 unverified";
+            if (p.different) issue<<" audio differed";
+            if (p.Unstable()) issue<<" slow repeat";
+        }
         if (probe.mediumChanged) {
             // Preserve the interrupted sample for the incomplete report only.
             if (!p.raw.successfulReads && !p.raw.failedReads) return;
-            commands<<"  Incomplete "<<phase<<" sample at LBA "<<at<<" (media change).\n";
+            commands<<"  Incomplete "<<phase<<" sample at "<<locations(at)<<" (media change).\n";
         } else if (main) {
             auto& zone=zones[region];
             ++zone.points;
             if (!p.FullyTimed()) ++zone.incomplete;
             // A block-only discrepancy needs another read, but it must not
             // become a confirmed pointer error if the discrepancy repeats.
-            if (faults || p.unverifiedBlocks) {
+            if (faults || p.UnverifiedC2()) {
                 ++zone.unstable;
                 suspects.insert(at);
                 primaryByRequest[{at,x}]|=faults;
@@ -298,9 +360,9 @@ struct BalanceMeasurements {
             extraFailures+=p.raw.failedReads;
             extraC2+=p.raw.c2Total;
             extraPositive+=p.raw.c2PositiveReads;
-            extraProblems|=faults!=0 || p.unverifiedBlocks || !p.FullyTimed();
+            extraProblems|=faults!=0 || p.UnverifiedC2() || !p.FullyTimed();
             if (retest) {
-                if (faults || p.unverifiedBlocks) suspects.insert(at);
+                if (faults || p.UnverifiedC2()) suspects.insert(at);
             } else {
                 // Confirmation is accepted only after matching the original
                 // request's entire speed range in FinishConfirmation's caller.
@@ -319,7 +381,7 @@ struct BalanceMeasurements {
             }
         }
         if (p.unverifiedBlocks)
-            commands<<"  "<<phase<<" "<<x<<"x LBA "<<at<<": "<<p.unverifiedBlocks
+            commands<<"  "<<phase<<" "<<x<<"x "<<locations(at)<<": "<<p.unverifiedBlocks
                     <<" unverified C2 blocks with empty bitmap.\n";
         details<<phase<<','<<x<<','<<at<<','<<RegionName(region)<<','<<p.raw.successfulReads<<','
             <<p.timed.successfulReads<<',';
@@ -328,14 +390,18 @@ struct BalanceMeasurements {
         if (p.timed.successfulReads) details<<p.timed.worstMs;
         details<<',';
         if (c2 && p.raw.successfulReads) details<<p.raw.c2Total;
-        details<<','<<p.different<<','<<p.Unstable()<<','<<p.warmupRead<<','<<p.raw.failedReads<<'\n';
+        details<<','<<p.different<<','<<p.Unstable()<<','<<p.warmupRead<<','<<p.raw.failedReads
+            <<','<<BalanceRadius(at)<<',';
+        if (p.endKB) details<<p.endKB;
+        locations.AppendCsv(details,at);
+        details<<'\n';
     }
 
     void IncompleteWarnings(std::ostream& out) const {
         ReadWarnings(out);
         if (recordedPointers)
             out<<"  [WARN] READ CD C2 pointers before stop: "<<recordedPointers
-               <<" (includes repeats, first in "<<firstPointerPhase<<" at LBA "<<firstPointerLBA
+               <<" (includes repeats, first in "<<firstPointerPhase<<" at "<<locations(firstPointerLBA)
                <<"). Verify the audio independently.\n";
     }
     void ReadWarnings(std::ostream& out) const {
@@ -351,7 +417,7 @@ struct BalanceMeasurements {
                 f.phase==Phase::Eviction ? "Cache eviction" :
                 f.phase==Phase::Positioning ? "Head positioning" :
                 f.phase==Phase::C2 ? "C2 probe" : "Sweep read";
-            out<<"  [WARN] "<<phase<<" at LBA "<<f.at<<": ";
+            out<<"  [WARN] "<<phase<<" at "<<locations(f.at)<<": ";
             if (f.shortTransfer) out<<"short transfer";
             else if (f.key==0xff) out<<"transport failure";
             else out<<(f.key==3 ? "medium error" : f.key==4 ? "hardware error" :
@@ -363,16 +429,22 @@ struct BalanceMeasurements {
             out<<"  [WARN] LiteOn preliminary probe: C2 "<<probe.liteOnC2<<", CU "<<probe.liteOnCu
                <<" (excluded from target rates). Verify the audio independently.\n";
         if (probe.mediumErrors)
-            out<<"  [WARN] C2 probe at LBA "<<probe.lba<<": "<<probe.mediumErrors
+            out<<"  [WARN] C2 probe at "<<locations(probe.lba)<<": "<<probe.mediumErrors
                <<(probe.mediumErrors==1 ? " medium error" : " medium errors")<<", last sense 3/"<<std::hex<<int(probe.asc)<<'/'<<int(probe.ascq)<<std::dec<<".\n";
-        if (probe.pointers || probe.blocks>0) {
-            out<<"  [WARN] C2 probe at LBA "<<probe.lba<<": C2 pointers "<<probe.pointers;
+        if (probe.pointers || probe.blocks>0 || probe.mmc.Mismatch()) {
+            out<<"  [WARN] C2 probe at "<<locations(probe.lba)<<": C2 pointers "<<probe.pointers;
+            if (probe.mmc.Mismatch())
+                out<<", summary 0x"<<std::hex<<probe.mmc.reported<<", bitmap OR 0x"<<probe.mmc.bitmapOr
+                   <<std::dec<<" (unverified)";
             if (probe.blocks>=0) {
                 out<<", block count "<<probe.blocks;
                 if ((probe.pointers>0)!=(probe.blocks>0)) out<<" (counter disagreement, unverified)";
             }
             out<<". Excluded from timing samples.\n";
         }
+        if (summaryConflicts)
+            out<<"  [WARN] MMC C2 summary disagrees with bitmap on "<<summaryConflicts
+               <<" reads. Layout unverified, pointer observations retained.\n";
         if (blockOnlyReads)
             out<<"  [WARN] Positive C2 block count with empty bitmap: "<<blockOnlyReads
                <<" reads, "<<unverifiedBlocks<<" blocks. Counter reliability unverified.\n";
@@ -381,8 +453,13 @@ struct BalanceMeasurements {
                <<". Included in raw counts only.\n";
         if (identification.ReadProblem())
             out<<"  [WARN] Fingerprint "<<(identification.status==FingerprintStatus::Failed ?
-                "read failed" : "audio differed")<<" at LBA "<<identification.at
+                "read failed" : "audio differed")<<" at "<<locations(identification.at)
                 <<". Retained for follow-up and independent verification.\n";
+        if (!siteIssues.empty()) {
+            out<<"  Affected samples by location and requested speed\n";
+            for (const auto& [at,issues]:siteIssues)
+                out<<"    "<<locations(at)<<issues.str()<<'\n';
+        }
         if (commandFailures)
             out<<"  [WARN] Failed MMC read commands: "<<commandFailures<<".\n";
         if (retries)
@@ -394,7 +471,7 @@ struct BalanceMeasurements {
     }
     void FollowUpSummary(std::ostream& out) const {
         if (firstFollowUpOutlier)
-            out<<"  Follow-up timing variations: "<<followUpOutliers<<" (first at LBA "<<*firstFollowUpOutlier<<")\n";
+            out<<"  Follow-up timing variations: "<<followUpOutliers<<" (first at "<<locations(*firstFollowUpOutlier)<<")\n";
         if (extraFailures || extraPositive || followUpDifferences) {
             if (extraFailures) out<<"  [WARN] Failed follow-up reads: "<<extraFailures<<"\n";
             if (extraPositive) out<<"  [WARN] Follow-up reads with C2 errors: "<<extraPositive<<"\n";
@@ -406,18 +483,16 @@ struct BalanceMeasurements {
     std::set<DWORD> Extras(const Ranges& ranges) const {
         std::set<DWORD> grid;
         for (DWORD at:suspects) AddWindow(grid,at,1,ranges);
-        const DWORD n=SectorCount(ranges);
-        for (int i=0;i<8 && n;++i)
-            grid.insert(AudioAt(ranges,DWORD(std::uint64_t(n-1)*(69+4*i)/100)));
+        for (DWORD at:BalanceGrid(ranges,8,true)) grid.insert(at);
         return grid;
     }
     void Summary(std::ostream& out,bool limited) const {
-        out<<"\n--- Measurement confidence: "<<(limited ? "LIMITED" : "HIGH")<<" ---\n"
+        out<<"\n--- Sampling checks: "<<(limited ? "LIMITED" : "COMPLETE")<<" ---\n"
            <<"Untimed speed warm-up reads: "<<warmupReads<<" (error evidence retained)\n"
            <<"Cache eviction unconfirmed: "<<evictionFailures<<" attempts | Head positioning failed: "
            <<approachFailures<<"\nSkipped addresses (no safe preparation): "<<unavailable
            <<" | Preparations using other audio ranges: "<<alternativePreparations
-           <<"\nIndependent audio comparisons: ";
+           <<"\nPrepared audio comparisons: ";
         if (comparisons) out<<comparisons-differences<<" / "<<comparisons<<" matched ("
             <<std::fixed<<std::setprecision(2)<<100.0*(comparisons-differences)/comparisons<<"%)";
         else out<<"unmeasured";

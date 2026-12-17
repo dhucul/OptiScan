@@ -102,8 +102,10 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
                 evidence->Failure(BalanceProbeEvidence::Phase::C2,audioLBA,*sk,*asc,*ascq,ok);
             } else {
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
+                const bool d8 = cdb[0] == 0xD8;
+                evidence->blocks = d8 ? counters[295] : -1;
+                if (!d8) counters = BalanceMmcBitmap(counters, size == SECTOR_WITH_C2_SIZE, evidence->mmc);
                 evidence->pointers = CountC2Pointers(counters);
-                evidence->blocks = size == SECTOR_WITH_C2_SIZE ? counters[295] : -1;
             }
         }
 		if (balance) return ok && transferred == size && !stopped();
@@ -170,64 +172,31 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
 	EnsureCddaReadForm(audioLBA);
 	if (stopped()) return false;
 
-	// C2 + block error bits (byte 9 bits 2:1 = 10b -> 0xFC)
-	// MMC spec: ErrorPointers returns 296 bytes — 294 C2 pointers + C1/C2
-	// block error counts in bytes 294-295.  The drive accepted the 296-byte
-	// layout, so bytes 294-295 are structurally present.  A short probe
-	// cannot distinguish "drive doesn't populate the field" from "disc is
-	// pristine and C1 genuinely = 0".  Enable C1 collection and let the
-	// full scan (200k+ sectors) validate — if the drive reports C1, we will
-	// see it over a full disc.
-	BYTE cdb1[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1, static_cast<BYTE>(m_cddaMainChannelFlags | 0x04), 0x00, 0 };
-	std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
-	BYTE sk = 0, a = 0, aq = 0;
-	bool ok = probe(cdb1, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-	if (!ok && !stopped() && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-		cdb1[9] = 0x10 | 0x04;
-		ok = probe(cdb1, buffer.data(), SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-		if (ok) {
-			m_cddaMainChannelFlags = 0x10;
-			m_cddaReadFormProbed = true;
-			OutputDebugStringA("CheckC2Support: 0xF8+C2 rejected; using 0x10+C2.\n");
-		}
-	}
-
-	snprintf(dbg, sizeof(dbg), "CheckC2Support: ErrorPointers probe ok=%d sk=0x%02X\n", ok, sk);
-	OutputDebugStringA(dbg);
-
-	if (ok) {
-		// A previous D8 probe says nothing about the MMC block counters.
-		const bool knownMmcCounters = m_c2Mode == C2Mode::ErrorPointers && m_c1BlockErrorsAvailable;
-		m_c2Mode = C2Mode::ErrorPointers;
-		// ErrorPointers defines bytes 294-295 as C1/C2 block error counts,
-		// but many drives (especially MediaTek-based) accept the 296-byte
-		// layout without populating these fields.  Use heuristic probe;
-		// for reliable C1 data, use Q-Check (0xE9/0xEB) instead.
-		m_c1BlockErrorsAvailable = balance ? knownMmcCounters : ProbeC1BlockErrors();
-		snprintf(dbg, sizeof(dbg), "CheckC2Support: ErrorPointers mode, C1=%d\n",
-			m_c1BlockErrorsAvailable);
-		OutputDebugStringA(dbg);
-		return true;
-	}
-
-	// C2 error block (byte 9 bits 2:1 = 01b -> 0xFA)
-	BYTE cdb2[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1, static_cast<BYTE>(m_cddaMainChannelFlags | 0x02), 0x00, 0 };
-	ok = probe(cdb2, buffer.data(), balance ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-	if (!ok && !stopped() && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-		cdb2[9] = 0x10 | 0x02;
-		ok = probe(cdb2, buffer.data(), balance ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE, &sk, &a, &aq);
-		if (ok) {
-			m_cddaMainChannelFlags = 0x10;
-			m_cddaReadFormProbed = true;
-			OutputDebugStringA("CheckC2Support: 0xF8+C2 block rejected; using 0x10+C2.\n");
-		}
-	}
-	if (ok) {
-		m_c2Mode = C2Mode::ErrorBlock;
-		m_c1BlockErrorsAvailable = false;  // ErrorBlock has different layout
-		OutputDebugStringA("CheckC2Support: ErrorBlock mode, C1 not available\n");
-		return true;
-	}
+    // Balance needs only C2 pointers. Prefer 01b (294 bytes) to avoid
+    // vendor differences in the extended form. Keep the existing discovery
+    // order and allocation for legacy callers that characterize C1.
+    std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
+    auto tryMmc = [&](BYTE bits) {
+        const DWORD size = balance && bits == 0x02 ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE;
+        BYTE cdb[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1,
+            static_cast<BYTE>(m_cddaMainChannelFlags | bits), 0, 0 };
+        BYTE sk = 0, a = 0, aq = 0;
+        bool ok = probe(cdb, buffer.data(), size, &sk, &a, &aq);
+        if (!ok && !stopped() && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
+            cdb[9] = 0x10 | bits;
+            ok = probe(cdb, buffer.data(), size, &sk, &a, &aq);
+            if (ok) {
+                m_cddaMainChannelFlags = 0x10;
+                m_cddaReadFormProbed = true;
+            }
+        }
+        if (!ok) return false;
+        const bool knownMmcCounters = m_c2Mode == C2Mode::ErrorPointers && m_c1BlockErrorsAvailable;
+        m_c2Mode = bits == 0x02 ? C2Mode::ErrorBlock : C2Mode::ErrorPointers;
+        m_c1BlockErrorsAvailable = bits == 0x04 && (balance ? knownMmcCounters : ProbeC1BlockErrors());
+        return true;
+    };
+    if (balance ? (tryMmc(0x02) || tryMmc(0x04)) : (tryMmc(0x04) || tryMmc(0x02))) return true;
 
     if (stopped()) return false;
 	m_c2Mode = C2Mode::NotSupported;

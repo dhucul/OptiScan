@@ -1,6 +1,8 @@
 #pragma once
 #include "DiagnosticAssessment.h"
+#include "BalanceLocation.h"
 #include "HardwareSweep.h"
+#include <array>
 #include <numeric>
 #include <ostream>
 #include <limits>
@@ -29,6 +31,28 @@ struct BalanceReadRepeats {
     }
 };
 
+// Retain the mean ratio for reporting and the original outlier checks. For
+// sustained variation, measure the fraction of the slower read spent waiting
+// beyond the faster one. This bounds each address's contribution to [0,1].
+struct BalanceStability {
+    int count = 0;
+    double sumRatio = 0, sumSquares = 0, largestSquare = 0;
+
+    void Record(const BalanceReadRepeats& timed) {
+        if (timed.successfulReads < 2 || timed.bestMs <= 0.001 || timed.worstMs < timed.bestMs) return;
+        const double delay = 1.0 - timed.bestMs / timed.worstMs;
+        sumRatio += timed.worstMs / timed.bestMs;
+        sumSquares += delay * delay;
+        largestSquare = (std::max)(largestSquare, delay * delay);
+        ++count;
+    }
+    double MeanRatio() const { return count ? sumRatio / count : 0.0; }
+    double SustainedDelay() const {
+        // A single scheduling stall is not evidence of repeated slowdowns.
+        return count > 1 ? std::sqrt((sumSquares - largestSquare) / (count - 1)) : 0.0;
+    }
+};
+
 struct BalanceSpeedSample {
     int requestedSpeed = 0;
     int actualSpeed = 0;
@@ -46,6 +70,13 @@ struct BalanceSpeedSample {
     std::optional<bool> hardwareMatchesTiming;
     HardwareSpeedEvidence timing;
     int hardwareMaximumKB = 0;
+    double sustainedDelay = 0;
+    int timingBandPeakKB = 0;
+    bool redundant = false;
+    bool TimingInAudioRange() const {
+        if (timingBandPeakKB) return timingBandPeakKB<=BalanceSpeedLimitKB(16);
+        return timing.Stable() ? timing.maximumKB<=BalanceSpeedLimitKB(16) : actualSpeed<=16;
+    }
     bool HardwareInAudioRange() const {
         return hardwareMaximumKB ? hardwareMaximumKB<=BalanceSpeedLimitKB(16) : hardwareActualSpeed<=16;
     }
@@ -66,6 +97,33 @@ struct BalanceSpeedSample {
     }
 };
 
+struct BalanceReadPass {
+    int failed = 0, attempted = 0;
+    long long pointers = 0;
+    double PointersPerRead() const {
+        return attempted>failed ? double(pointers)/(attempted-failed) : 0.0;
+    }
+    void Add(const BalanceReadRepeats& raw) {
+        failed += raw.failedReads;
+        attempted += raw.failedReads + raw.successfulReads;
+        pointers += raw.c2Total;
+    }
+    double FailureRate() const { return attempted ? double(failed)/attempted : 0.0; }
+};
+
+inline constexpr std::array<int,6> kBalanceRequests{4,8,16,24,32,40};
+inline constexpr int kHighSpeedPasses=static_cast<int>(std::count_if(
+    kBalanceRequests.begin(),kBalanceRequests.end(),[](int request){return request>16;}));
+
+struct BalanceSpeedDrop {
+    int request;
+    DWORD at;
+    WORD beforeKB,afterKB;
+    // Give the same 5% allowance as throughput scaling. A change from
+    // one valid local readback to the next is independent of the request.
+    double Loss() const {return 1.0-1.05*afterKB/beforeKB;}
+};
+
 struct BalanceReadEvidence {
     long long hardwareCuTotal = 0;
     int pioneerUncorrectableBytes = 0;
@@ -73,6 +131,48 @@ struct BalanceReadEvidence {
     long long readCdC2Total = 0;
     long long unratedTargetC2Total = 0;
     int failedReads = 0; // Includes failed repeats and the timing re-test, regardless of speed readback.
+    int probePointers = 0;
+    int pointerSites = 0;
+    BalanceReadPass worstPointers;
+    const char* pointerPhase = "";
+    int pointerRequest = 0;
+    BalanceReadPass worstPass;
+    const char* worstPhase = "";
+    int worstRequest = 0;
+    int targetFailures = 0;
+    std::vector<BalanceSpeedDrop> speedDrops;
+    // The outward sweep stops at the first disqualifying poll. Record
+    // only a downward step between completed site polls in that sweep.
+    // Startup, settling, unlocated polls and missing data have no vote.
+    void RecordSpeedDrop(int request,DWORD previous,DWORD at,WORD before,WORD after) {
+        if (request<=16 || at<=previous || !after || before<=after || before==CD_SPEED_MAX ||
+            WithinSpeedTolerance(after,before)) return;
+        speedDrops.push_back({request,at,before,after});
+    }
+    double SpeedLossRms() const {
+        double squares=0;
+        for (const auto& drop:speedDrops) squares+=drop.Loss()*drop.Loss();
+        // Fixed denominator: losing a second speed must never dilute the first.
+        return std::sqrt(squares/kHighSpeedPasses);
+    }
+
+    // Preserve command counts for each phase before any timing exclusions.
+    // Extra successful confirmation reads cannot dilute a failing sweep.
+    void RecordPass(const char* phase, int request, BalanceReadPass pass) {
+        if (pass.PointersPerRead()>worstPointers.PointersPerRead()) {
+            worstPointers=pass;
+            pointerPhase=phase;
+            pointerRequest=request;
+        }
+        readCdC2Total+=pass.pointers;
+        targetFailures += pass.failed;
+        failedReads += pass.failed;
+        if (pass.FailureRate() > worstPass.FailureRate()) {
+            worstPass = pass;
+            worstPhase = phase;
+            worstRequest = request;
+        }
+    }
     bool HasUncorrectable() const { return hardwareCuTotal>0 || pioneerUncorrectableBytes>0; }
 };
 
@@ -106,6 +206,22 @@ struct BalanceAssessment {
     const char* recommendationLimitation = nullptr;
     int score = 0, fullScore = 0;
     int errorScore = 0, fullErrorScore = 0;
+    // Expose actual intermediate values so the report never re-scores rounded data.
+    int worstTiming = 0, nextTiming = 0, timingBase = 0, agreementPenalty = 0;
+    int adjustedTiming = 0;
+    int primaryCap = 0, widerCap = 0;
+    int primaryCoverageCap = 0, widerCoverageCap = 0;
+    int primaryReadScore = 0, widerReadScore = 0;
+    std::optional<int> primaryHardwareScore, widerHardwareScore;
+    int failureCap = 100, otherFailureCap = 100, pointerCap = 100;
+    int pointerSiteCap = 100, pointerRateCap = 100;
+    long long minimumPositiveReads = 0;
+    static constexpr int poorC1Cap = 49; // Top of the POOR range.
+    double highestPoorC1 = 0;
+    int poorC1Speed = 0;
+    int AbsoluteLimit() const {
+        return std::min({failureCap,otherFailureCap,pointerCap,highestPoorC1>0 ? poorC1Cap : 100});
+    }
     int jitterScore = 0, stabilityScore = 0, scalingScore = 0;
     int suggestedSpeed = 0, suggestedActualSpeed = 0, maximumMeasuredSpeed = 0, primaryMaximumSpeed = 0;
     int suggestedRow = -1, testedRequest = 0;
@@ -160,9 +276,14 @@ inline BalanceScoreCoverage ScoreCoverage(const BalanceAssessment& assessment,
     return coverage;
 }
 
-// This is the production balance policy, shared with regression tests. Unknown
-// speed rows never enter a comparison or recommendation. Known-speed failures
-// still constrain coverage even if they supplied too few timings to compare.
+// The same curve applies to a relative read signal and to pointer
+// density against a reference of one pointer per successful command.
+inline int BalanceReadSignalScore(double signal) {
+    return ContinuousScore(signal,{{1.0,100},{3.0,100},{6.0,80},{15.0,55},{40.0,25},{80.0,0}});
+}
+
+// Unknown speed rows never enter a comparison or recommendation.
+// Preserve absolute error evidence even for a row with no usable timing.
 inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& input,
     int requestedSamples, int minValidSamples, bool hasHwC1, bool hasPioneerHwC1,
     const BalanceReadEvidence& readEvidence = {}) {
@@ -182,6 +303,40 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
             (result.firstInsufficientReadSpeed == 0 || r.actualSpeed < result.firstInsufficientReadSpeed))
             result.firstInsufficientReadSpeed = r.actualSpeed;
     }
+    // Absolute evidence applies across the scan even if its timing row was
+    // rejected or a flat C1 trend could not qualify a relative comparison.
+    if (hasHwC1) for (const auto& r:input) {
+        if (r.hardwareVerified && r.hardwareActualSpeed>0 && r.hardwareSamples>0 &&
+            ScanQuality::RateC1(r.c1Rate)==ScanQuality::C1Rating::Poor &&
+            r.c1Rate>result.highestPoorC1) {
+            result.highestPoorC1=r.c1Rate;
+            result.poorC1Speed=r.hardwareActualSpeed;
+        }
+    }
+    result.failureCap=BalanceLossCap(readEvidence.worstPass.FailureRate());
+    // Setup faults have no complete count of successful commands. Charge one
+    // grid location per fault, never a fabricated command failure percentage.
+    const int otherFailures=readEvidence.failedReads-readEvidence.targetFailures;
+    if (otherFailures>0) result.otherFailureCap=BalanceLossCap(double(otherFailures)/requestedSamples);
+    // Count affected addresses once, even when confirmation revisits them.
+    // Also evaluate absolute pointer density in each pass, before speed,
+    // timing or hardware filtering. Preserve the existing 35-point floor
+    // for a returned read with errors. Actual failures can go below it.
+    if (readEvidence.probePointers>0 || readEvidence.readCdC2Total>0) {
+        const int sites=std::clamp(readEvidence.pointerSites,1,requestedSamples);
+        result.pointerSiteCap=(std::max)(35,BalanceLossCap(double(sites)/requestedSamples));
+        if (readEvidence.readCdC2Total>0 && !readEvidence.worstPointers.pointers) {
+            // Aggregate-only evidence lacks a denominator. A single bitmap
+            // holds 2,352 pointers at most. Bound the positive command count
+            // without claiming that the commands hit different addresses.
+            result.minimumPositiveReads=1+(readEvidence.readCdC2Total-1)/(8*C2_POINTER_BYTES);
+            result.pointerRateCap=(std::max)(35,BalanceLossCap(double(result.minimumPositiveReads)/requestedSamples));
+        } else {
+            result.pointerRateCap=(std::max)(35,BalanceReadSignalScore(readEvidence.worstPointers.PointersPerRead()));
+        }
+        result.pointerCap=(std::min)(result.pointerSiteCap,result.pointerRateCap);
+    }
+
     // Absolute, independently verified C2 warnings do not require a relative
     // C1 baseline or usable timing at the same request. They retain their own
     // hardware-phase speed. Pioneer E22 remains diagnostic-only.
@@ -201,10 +356,10 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     std::vector<size_t> distinct;
     for (size_t i=0; i<input.size(); ++i) {
         const auto& r = input[i];
-        if (r.actualSpeed <= 0 || r.validReads < minValidSamples ||
+        if (r.redundant || r.actualSpeed <= 0 || r.validReads < minValidSamples ||
             !std::isfinite(r.readTimeMs) || r.readTimeMs <= 0.001 ||
             !std::isfinite(r.jitterCV) || !std::isfinite(r.stabilityRatio) ||
-            !std::isfinite(r.readErrorSignal)) continue;
+            !std::isfinite(r.readErrorSignal) || !std::isfinite(r.sustainedDelay)) continue;
         rows.push_back(i);
         if (std::none_of(distinct.begin(),distinct.end(),[&](size_t prior){return r.SameSpeed(input[prior]);}))
             distinct.push_back(i);
@@ -247,7 +402,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     // Use the entire measured range, with the same allowance as mode limits.
     auto inAudioRange=[&](int i) {
         const auto& row=input[rows[i]];
-        return row.timing.Stable() ? row.timing.maximumKB<=BalanceSpeedLimitKB(16) : row.actualSpeed<=16;
+        return row.TimingInAudioRange();
     };
     int errorCeilingIdx=0;
     while (errorCeilingIdx+1<NUM_SPEEDS && inAudioRange(errorCeilingIdx+1)) ++errorCeilingIdx;
@@ -386,9 +541,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 				if (ratio > peakReadErrorRatio) peakReadErrorRatio = ratio;
 			}
 
-			errorScore = ContinuousScore(peakReadErrorRatio, {
-				{1.0, 100}, {3.0, 100}, {6.0, 80}, {15.0, 55}, {40.0, 25}, {80.0, 0}
-				});
+			errorScore = BalanceReadSignalScore(peakReadErrorRatio);
 		}
 		// Relative ratios can hide absolute failures when every speed fails at a
 		// similar rate. Cap the error score by successful-read coverage.
@@ -396,25 +549,25 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		return std::min(errorScore, coverageCap);
 	};
 
-    // A C2-only change can tighten the read-based cap, but crossing
-    // the noise floor must never remove a stronger READ CD penalty.
-    auto selectErrorScore=[&](int ceiling,bool primary,bool& useHardware) {
-        const auto signal=hardwareSignal(ceiling,primary);
-        useHardware=signal!=HardwareSignal::None;
-        const int score=ComputeErrorScore(ceiling,useHardware,primary);
-        if (signal==HardwareSignal::C2Only) {
-            const int readScore=ComputeErrorScore(ceiling,false,primary);
-            if (readScore<score) {
-                useHardware=false;
-                return readScore;
-            }
-        }
-        return score;
+    // A qualifying vendor trend can only tighten the read-based score.
+    // Keep both scores so the report and recommendation can use the evidence
+    // even when the other source sets the numeric limit.
+    auto selectErrorScore=[&](int ceiling,bool primary,bool& useHardware,int& readScore,
+                              std::optional<int>& hardwareScore) {
+        readScore=ComputeErrorScore(ceiling,false,primary);
+        if (hardwareSignal(ceiling,primary)==HardwareSignal::None) return readScore;
+        hardwareScore=ComputeErrorScore(ceiling,true,primary);
+        useHardware=*hardwareScore<=readScore;
+        return std::min(readScore,*hardwareScore);
     };
-    const int errorScore=selectErrorScore(errorCeilingIdx,true,result.usingHwEcc);
-    const int wider=selectErrorScore(NUM_SPEEDS-1,false,result.fullUsingHwEcc);
+    const int errorScore=selectErrorScore(errorCeilingIdx,true,result.usingHwEcc,
+        result.primaryReadScore,result.primaryHardwareScore);
+    const int wider=selectErrorScore(NUM_SPEEDS-1,false,result.fullUsingHwEcc,
+        result.widerReadScore,result.widerHardwareScore);
     result.widerLimitedByPrimary=wider>errorScore;
     const int errorScoreFull=(std::min)(wider,errorScore);
+    result.primaryCoverageCap=coverageCapForSpeed(speedKB(errorCeilingIdx));
+    result.widerCoverageCap=coverageCapForSpeed(speedKB(NUM_SPEEDS-1));
     for (int i=baselineIdx;i<=errorCeilingIdx;++i)
         if (!speedFellBack[i] && (!result.usingHwEcc || eligibleHardware(i,true)))
             result.primaryErrorRequests.push_back(input[rows[i]].requestedSpeed);
@@ -425,7 +578,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	// This complements timing-based detection — the two sweeps use
 	// different disc regions and the drive may behave differently.
 	std::vector<bool> eccFellBack(NUM_SPEEDS, false);
-	if (result.fullUsingHwEcc) {
+	if (result.widerHardwareScore.has_value()) {
 		for (int s = 1; s < NUM_SPEEDS; s++) {
 			if (speedFellBack[s-1] || speedFellBack[s] || !hwSamplesPerSpeed[s-1] || !hwSamplesPerSpeed[s])
 				continue;
@@ -441,22 +594,26 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		}
 	}
 
-	// Jitter score
+	// A fractional loss of 0.10 leaves a sub-score of 90. Keep the existing
+	// severe-event caps, but also resolve changes between their thresholds.
+	auto scoreAfterLoss = [](double loss) {
+		return static_cast<int>(std::lround(100.0 * (1.0 - std::clamp(loss, 0.0, 1.0))));
+	};
+	// A large baseline CV can hide substantial increases below a doubling.
 	double baselineCV = std::max(jitterCoeffVar[baselineIdx], 0.01);
 	constexpr double zeroJitterScoreRatio = 32.0;
 	auto jitterAt = [&](int s) {
-		return ContinuousScore(jitterCoeffVar[s]/baselineCV, {
+		const int relative = ContinuousScore(jitterCoeffVar[s]/baselineCV, {
 			{1.0, 100}, {2.0, 100}, {4.0, 75}, {8.0, 50}, {16.0, 25}, {zeroJitterScoreRatio, 0}
 		});
+		return std::min(relative, scoreAfterLoss(jitterCoeffVar[s] - baselineCV));
 	};
 	int jitterScore=100;
 	for (int s=baselineIdx+1;s<NUM_SPEEDS;++s)
 		jitterScore=std::min(jitterScore,jitterAt(s));
 
-	// Read stability score: per-sector worst/best ratio increase with speed.
-	// This directly measures wobble — a balanced disc reads the same sector
-	// in the same time regardless of attempt, while wobble causes the servo
-	// to hunt, producing large read-time spread for individual sectors.
+	// Read stability includes both speed-dependent and sustained variation.
+	// Timing alone cannot distinguish disc, drive and host effects.
 	int stabilityBaselineIdx = baselineIdx;
 	while (stabilityBaselineIdx < NUM_SPEEDS && !stabilityMeasured[stabilityBaselineIdx])
 		stabilityBaselineIdx++;
@@ -474,12 +631,15 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		{1.0, 100}, {1.5, 100}, {2.5, 75}, {4.0, 50}, {8.0, 25}, {16.0, 0}
 		}) : 100;
 
-	// Also check absolute stability at top speed — cap score based on
-	// raw worst/best ratio regardless of baseline comparison.
+	// Include the lowest speed too. Repeated delays at every setting can
+	// otherwise cancel out when compared against the baseline.
 	if (stabilityAvailable) {
 		double maxStability = 0.0;
-		for (int s = 0; s < NUM_SPEEDS; s++)
-			if (stabilityMeasured[s]) maxStability = std::max(maxStability, avgStabilityRatio[s]);
+		for (int s = 0; s < NUM_SPEEDS; s++) {
+			if (!stabilityMeasured[s]) continue;
+			maxStability = std::max(maxStability, avgStabilityRatio[s]);
+			stabilityScore = std::min(stabilityScore, scoreAfterLoss(input[rows[s]].sustainedDelay));
+		}
 		int absoluteStabilityCap = ContinuousScore(maxStability, {
 			{1.0, 100}, {3.0, 75}, {5.0, 50}, {10.0, 25}, {20.0, 0}
 			});
@@ -488,10 +648,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 
 	const int ceilingIdx = NUM_SPEEDS - 1;
 
-	// Speed scaling score: detect when the drive fails to go faster at higher
-	// speed settings.  Wobble causes the servo to struggle, so the drive
-	// plateaus or even regresses — read times stop decreasing or increase.
-	// Compare adjacent speed pairs between baseline and ceiling only.
+	// Adjacent plateaus and regressions describe timing, not their cause.
 	int scalingScore = 100;
 	int scalingPenalties = 0;
 	std::vector<int> timingPenalty(NUM_SPEEDS, 0);
@@ -514,10 +671,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		}
 	}
 
-	// After collecting avgReadTimeMs[], detect if the drive throttled.
-	// If the requested speed doubled but read time barely changed, the drive
-	// refused to go faster — a strong wobble indicator.
-
+	// Compare observed timing gain with ideal inverse-speed scaling.
 	const double actualBaselineSpeed = speedKB(baselineIdx);
 
 	int throttlePenalties = 0;
@@ -530,7 +684,13 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		// Actual time ratio
 		double actualRatio = avgReadTimeMs[s] / avgReadTimeMs[baselineIdx];
 
-		// If actual is more than 1.5× the expected, drive is throttling
+		// Credit the fraction of expected throughput actually delivered, with
+		// 5% headroom for small timing/readback differences. Only distinct
+		// speeds establish a throughput comparison.
+		if (!sameSpeed(s,baselineIdx))
+			scalingScore = std::min(scalingScore, scoreAfterLoss(1.0 - 1.05 * expectedRatio / actualRatio));
+
+		// Retain the cap for multiple large shortfalls.
 		if (actualRatio > expectedRatio * 1.5)
 			throttlePenalties++;
 	}
@@ -543,21 +703,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	else if (scalingPenalties <= 4) scalingScore = std::min(scalingScore, 25);
 	else                            scalingScore = 0;
 
-	// Final score: concordance-adjusted combination, weighted toward the
-	// signals that actually track wobble.
-	//
-	// Rationale (B): the scored error axis (C1 plus LiteOn C2 or the READ CD
-	// balance signal) climbs with speed on essentially
-	// every disc through a given drive, so it's a weak wobble discriminator and
-	// a strong false-positive source. Stability (per-sector servo hunting) and
-	// scaling (drive failing to speed up / falling back) are the signals that
-	// genuinely separate a warped disc from a flat one. So the verdict is driven
-	// by the worst of {stability, scaling, jitter}; the error axis can pull the
-	// score down only when it is severe, and is otherwise capped to an advisory
-	// nudge. AccurateRip (external, in dBpoweramp) remains the real correctness
-	// gate — this score only advises on physical disc condition.
-
-	// Primary signals: the wobble-specific trio.
+	// Both ranges share the same three timing measurements.
 	int primaryScores[] = { stabilityScore, scalingScore, jitterScore };
 	std::sort(std::begin(primaryScores), std::end(primaryScores));
 	int worst = primaryScores[0];
@@ -568,41 +714,31 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 	int blendedBase = (worst * 7 + secondWorst * 3) / 10;
 	blendedBase = std::min(blendedBase, worst + 10);
 
-	// Concordance penalty: only among the primary wobble signals. Each
-	// additional degraded primary signal (<75) adds confidence the wobble is
-	// real rather than measurement noise.
+	// This is a heuristic penalty. The timing measures share the same reads.
 	int degradedCount = 0;
 	for (int sc : primaryScores) {
 		if (sc < 75) degradedCount++;
 	}
 	int concordancePenalty = (degradedCount >= 2) ? (degradedCount - 1) * 5 : 0;
 
-	// Apply the error-axis cap, then the concordance penalty. The error axis
-	// only matters when it's clearly bad: a mild error climb (errScore >= 60)
-	// is treated as normal drive behavior and ignored for the verdict. Below
-	// that it caps the score, preserving severity down to a floor of 35. A low
-	// errScore means the disc errors at a speed in the scored range. The 35
-	// floor keeps "error alone" from reaching the deepest POOR scores, which
-	// still require a primary wobble signal (stability/scaling/jitter) to agree.
-	// AccurateRip (external, in dBpoweramp) remains the real correctness gate.
-	auto FinalizeScore = [&](int errScore) -> int {
-		int blended = blendedBase;
-		if (errScore < 60) {
-			int errorCap = std::max(35, errScore);
-			blended = std::min(blended, errorCap);
-		}
-		return std::max(0, blended - concordancePenalty);
-	};
+    // The floor belongs only to the relative score. In particular, a 100%
+    // failed pass must still be able to reduce both results to zero.
+    result.worstTiming=worst;
+    result.nextTiming=secondWorst;
+    result.timingBase=blendedBase;
+    // Preserve the observed slowdown even when that pass cannot enter
+    // the timing comparison. Existing absolute error limits still apply.
+    result.adjustedTiming=static_cast<int>(std::lround(blendedBase*(1-readEvidence.SpeedLossRms())));
+    result.agreementPenalty=concordancePenalty;
+    result.primaryCap=std::min(result.AbsoluteLimit(),std::max(35,errorScore));
+    result.widerCap=std::min(result.AbsoluteLimit(),std::max(35,errorScoreFull));
+    auto finalize=[&](int cap) {
+        return std::max(0,std::min(result.adjustedTiming,cap)-result.agreementPenalty);
+    };
+    balanceScore=finalize(result.primaryCap);
+    const int balanceScoreFull=finalize(result.widerCap);
 
-	// Primary score: error axis limited to audio-relevant speeds (<=16x). This
-	// is the value returned to the caller and used for the rip recommendation.
-	balanceScore = FinalizeScore(errorScore);
-	// Secondary score: error axis includes the full speed sweep (24/32/40x).
-	// Reported alongside the primary score as a mechanical-health view; it does
-	// not change the audio rip recommendation.
-	int balanceScoreFull = FinalizeScore(errorScoreFull);
-
-	// Determine the highest speed that showed no wobble degradation.
+	// Determine the highest request that passes the independent speed checks.
 	// Walk up from baseline; stop at the first speed with a regression,
 	// plateau, fallback, or significant error/stability increase.
 	auto blocksRecommendation = [&](int speed) {
@@ -635,7 +771,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 			break;
 
 		// Check for ECC error spike (if available)
-		if (result.fullUsingHwEcc) {
+		if (result.widerHardwareScore.has_value()) {
 			double baseC1 = std::max(hwC1PerSpeed[baselineIdx], 1.0);
 			if (hwSamplesPerSpeed[s] == 0) break;
 			if (hwC1PerSpeed[s] / baseC1 > 3.0) break;
@@ -647,7 +783,8 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		? std::min(speeds[safeSpeedIdx], input[rows[safeSpeedIdx]].requestedSpeed) : 0;
 
     result.available = true;
-    result.partial = rows.size() != input.size();
+    result.partial = rows.size()+std::count_if(input.begin(),input.end(),
+        [](const auto& row){return row.redundant;}) != input.size();
     result.stabilityAvailable = stabilityAvailable;
     result.maximumMeasuredSpeed = speeds.back();
     result.primaryMaximumSpeed = speeds[errorCeilingIdx];
@@ -667,9 +804,13 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
         result.suggestedRow=static_cast<int>(rows[safeSpeedIdx]);
         result.testedRequest=input[result.suggestedRow].requestedSpeed;
     }
-    // Positive uncorrectable observations survive partial/unrated passes.
-    // Keep the mechanical score, but do not recommend an extraction speed.
-    if (readEvidence.HasUncorrectable() || readEvidence.failedReads>0 || readEvidence.startupC2Total>0 ||
+    // Safety checks remain independent of the score and the source that set it.
+    if (result.highestPoorC1>0)
+        result.recommendationLimitation="target C1 reached the POOR range";
+    else if (readEvidence.probePointers>0)
+        result.recommendationLimitation="preliminary C2 evidence needs confirmation";
+    if (result.recommendationLimitation || readEvidence.HasUncorrectable() ||
+        readEvidence.failedReads>0 || readEvidence.startupC2Total>0 ||
         readEvidence.readCdC2Total>0 || readEvidence.unratedTargetC2Total>0) {
         result.WithholdRecommendation();
     }
@@ -686,11 +827,71 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     }
     return result;
 }
+inline void PrintBalanceCalculation(std::ostream& out, const BalanceAssessment& a, bool showWider,
+                                    const BalanceLocations& locations={}) {
+    if (!a.available) return;
+    out<<"\nScore calculation (points out of 100)\n"
+       <<"  Timing = min("<<a.worstTiming+10<<", floor((7 x "<<a.worstTiming<<" + 3 x "
+       <<a.nextTiming<<") / 10)) = "<<a.timingBase<<"\n";
+    if (!a.readEvidence.speedDrops.empty()) {
+        for (const auto& drop:a.readEvidence.speedDrops)
+            out<<"  "<<drop.request<<"x at "<<locations(drop.at)<<": "<<drop.beforeKB<<" -> "<<drop.afterKB
+               <<" kB/s, excess loss "<<100*drop.Loss()<<"% (5% allowance)\n";
+        out<<"  High-speed loss = RMS over "<<kHighSpeedPasses<<" planned requests = "
+           <<100*a.readEvidence.SpeedLossRms()<<"%\n"
+           <<"  Adjusted timing = round("<<a.timingBase<<" x (1 - loss)) = "<<a.adjustedTiming<<"\n";
+    }
+    if (a.agreementPenalty)
+        out<<"  Multiple timing scores below 75 cost "<<a.agreementPenalty<<" points.\n";
+    if (a.failureCap<100) {
+        const auto& evidence=a.readEvidence;
+        out<<"  Worst failed-read fraction: "<<evidence.worstPass.failed<<"/"<<evidence.worstPass.attempted
+           <<" ("<<evidence.worstPhase<<", request "<<evidence.worstRequest<<"x) | limit "<<a.failureCap<<"\n";
+    }
+    if (a.otherFailureCap<100)
+        out<<"  Preparation and probe failures: "<<a.readEvidence.failedReads-a.readEvidence.targetFailures
+           <<" | limit "<<a.otherFailureCap<<"\n";
+    if (a.pointerCap<100) {
+        const auto& evidence=a.readEvidence;
+        if (evidence.pointerSites)
+            out<<"  C2 addresses: "<<evidence.pointerSites<<" distinct | site limit "<<a.pointerSiteCap<<"\n";
+        if (a.minimumPositiveReads)
+            out<<"  Aggregate C2 implies at least "<<a.minimumPositiveReads<<" positive reads | limit "<<a.pointerRateCap<<"\n";
+        if (evidence.worstPointers.pointers) {
+            const auto& pass=evidence.worstPointers;
+            out<<"  Peak C2 density: "<<pass.pointers<<" pointers / "<<pass.attempted-pass.failed
+               <<" successful reads ("<<evidence.pointerPhase<<", request "<<evidence.pointerRequest
+               <<"x) | rate limit "<<a.pointerRateCap<<"\n";
+        }
+        out<<"  C2 limit across both scores: "<<a.pointerCap<<"\n";
+    }
+    if (a.highestPoorC1>0) out<<"  POOR target C1 | limit "<<a.poorC1Cap<<"\n";
+    auto sources=[&](const char* label,int read,const std::optional<int>& hardware) {
+        if (hardware) out<<"  "<<label<<" read score "<<read<<"  |  hardware score "<<*hardware
+                        <<"  |  lower score "<<std::min(read,*hardware)<<"\n";
+    };
+    sources("Primary",a.primaryReadScore,a.primaryHardwareScore);
+    if (showWider) sources("Wider",a.widerReadScore,a.widerHardwareScore);
+    auto range=[&](const char* label,int signal,int coverage,int cap,int score) {
+        out<<"  "<<label<<" relative score "<<signal<<"  |  coverage limit "<<coverage
+           <<"  |  applied limit "<<cap<<"\n"
+           <<"  "<<label<<" score = max(0, min("<<a.adjustedTiming<<", "<<cap<<") - "
+           <<a.agreementPenalty<<") = "<<score<<"\n";
+    };
+    range("Primary",a.errorScore,a.primaryCoverageCap,a.primaryCap,a.score);
+    if (showWider) range("Wider",a.fullErrorScore,a.widerCoverageCap,a.widerCap,a.fullScore);
+    if (a.errorScore<35 || (showWider && a.fullErrorScore<35))
+        out<<"  Relative errors and C2 have a 35-point floor. Failed reads can score lower.\n";
+}
 inline std::string BalanceExtractionGuidance(const BalanceAssessment& assessment) {
     if (assessment.readEvidence.HasUncorrectable())
         return "Uncorrectable data observed - use recovery and verify independently";
     if (assessment.readEvidence.failedReads>0)
         return "Caution - failed read attempts observed; use secure extraction and verify independently";
+    if (assessment.highestPoorC1>0)
+        return "Caution - POOR target C1. Verify with secure extraction";
+    if (assessment.readEvidence.probePointers>0)
+        return "Caution - preliminary C2 pointers observed. Verify with secure extraction";
     if (assessment.readEvidence.unratedTargetC2Total>0)
         return "Caution - hardware C2 observed in an unrated pass; verify independently";
     if (assessment.readEvidence.readCdC2Total>0)
@@ -707,12 +908,11 @@ inline std::string BalanceExtractionGuidance(const BalanceAssessment& assessment
         : "Caution - use the suggested setting and verify the rip";
 }
 
-inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessment& assessment) {
+inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessment& assessment,bool outerRate=false) {
     const auto flags=out.flags();
     out<<std::dec;
     if (assessment.readEvidence.failedReads>0)
-        out<<"  Failed read attempts: "<<assessment.readEvidence.failedReads
-            <<" (includes repeats and the timing re-test; successful retries do not erase failures).\n";
+        out<<"  Failed read attempts: "<<assessment.readEvidence.failedReads<<" (including retries and follow-up).\n";
     if (assessment.readEvidence.HasUncorrectable()) {
         out<<"  Suggested rip setting: NOT ESTABLISHED - uncorrectable data observed.\n"
             <<"  Use Secure/Paranoid recovery and independently verify the recovered audio.\n";
@@ -748,21 +948,20 @@ inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessm
             <<"  Use secure extraction and independently verify the recovered audio.\n";
         out.flags(flags);return;
     }
-    if (assessment.recommendationAvailable)
-        out<<"  For tools with manual speed selection. OptiScan Copy and Rip Tracks automatically use the drive minimum.\n";
     if (assessment.recommendationAvailable && assessment.testedRequest>assessment.suggestedSpeed)
         out<<"  Suggested rip setting: request at most "<<assessment.suggestedSpeed
-            <<"x. Tested request "<<assessment.testedRequest<<"x ran at ~"
+            <<"x. Tested request "<<assessment.testedRequest<<(outerRate ? "x had outer equivalent ~" : "x ran at ~")
             <<assessment.suggestedActualSpeed<<"x. Verify the readback when ripping.\n";
     else if (assessment.recommendationAvailable)
         out<<"  Suggested rip setting: request "<<assessment.suggestedSpeed
-            <<"x (drive-reported speed ~"<<assessment.suggestedActualSpeed<<"x).\n"
-            <<"  Lower requested settings may run at the same drive speed.\n";
+            <<(outerRate ? "x (outer equivalent ~" : "x (drive-reported speed ~")<<assessment.suggestedActualSpeed<<"x).\n";
     else if (assessment.recommendationLimitation)
         out<<"  Suggested rip setting: NOT ESTABLISHED - "<<assessment.recommendationLimitation<<".\n";
     else if (assessment.firstInsufficientReadSpeed>0)
         out<<"  Suggested rip setting: NOT ESTABLISHED - no usable measured speed below the read-coverage limit.\n";
     else out<<"  Suggested rip setting: NOT ESTABLISHED - no lower measured speed passed the C2 warning limit.\n";
+    if (assessment.recommendationAvailable)
+        out<<"  Manual setting only. OptiScan Copy and Rip Tracks automatically use the drive minimum.\n";
     if (assessment.firstInsufficientReadSpeed>0)
         out<<"  Insufficient readable samples at ~"<<assessment.firstInsufficientReadSpeed
             <<"x; this limits the recommendation even when that timing row was excluded.\n";

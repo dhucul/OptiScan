@@ -10,8 +10,8 @@
 namespace {
 enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnly, Positive, Short,
     Silent, FailedAlternate, Replaced, FailedC2Alternate, Hardware, Transport, MediaChange,
-    ShortPrimary, FormError, FormChange, FormUnsupported };
-bool plextor=false;
+    ShortPrimary, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported };
+bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
 int primary=0, fallback=0;
 struct Clock {
@@ -45,7 +45,11 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
         *asc=reply==Reply::FormChange ? 0x28 : 0x11;
         return false;
     }
-    if (form==4 && (reply==Reply::Hardware || reply==Reply::Transport || reply==Reply::MediaChange)) {
+    if (form==2 && extendedOnly) {
+        *sk=5; *asc=0x24; return false;
+    }
+    const bool preferred=cdb[0]==0xD8 || form==2;
+    if (preferred && (reply==Reply::Hardware || reply==Reply::Transport || reply==Reply::MediaChange)) {
         *sk=reply==Reply::Hardware ? 4 : reply==Reply::Transport ? 0xff : 6;
         *asc=reply==Reply::Hardware ? 0x44 : reply==Reply::Transport ? 0 : 0x28;
         return false;
@@ -53,7 +57,7 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
     if ((form==4 && reply==Reply::FailedC2Alternate && cdb[9]==0x14) ||
         (!form && reply==Reply::FailedAlternate && cdb[9]==0x10) ||
         (form && reply==Reply::BothFail) ||
-        (form==4 && (reply==Reply::MediumError || reply==Reply::Unsupported))) {
+        (form==(probeCompact ? 2 : 4) && (reply==Reply::MediumError || reply==Reply::Unsupported))) {
         if (sk) *sk=reply==Reply::Unsupported ? 5 : 3;
         if (asc) *asc=reply==Reply::Unsupported ? 0x24 : 0x11;
         return false;
@@ -64,13 +68,30 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
     const bool replaced=verifyC2 && form && cdb[9]==0xfc;
     if (reply!=Reply::Silent && reply!=Reply::FailedAlternate &&
         !(verifyC2 && (!form || replaced))) std::fill_n(bytes,AUDIO_SECTOR_SIZE,BYTE(1));
-    if (form==4) {
+    if (form==4 && cdb[0]==0xD8) {
         if (replaced || reply==Reply::Conflict || reply==Reply::Positive || reply==Reply::Short)
             bytes[AUDIO_SECTOR_SIZE]=1;
         if (replaced || reply==Reply::BlockOnly || reply==Reply::Positive)
             bytes[AUDIO_SECTOR_SIZE+295]=2;
     }
-    *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortPrimary && form==4)) ? size-1 : size;
+    if (form && cdb[0]==SCSI_READ_CD) {
+        const bool extended=form==4;
+        if (size!=static_cast<DWORD>(AUDIO_SECTOR_SIZE+(extended ? C2_ERROR_SIZE : C2_POINTER_BYTES)))
+            throw std::runtime_error("Wrong MMC allocation");
+        auto* field=bytes+AUDIO_SECTOR_SIZE;
+        auto* bitmap=field+(extended ? 2 : 0);
+        if (replaced || reply==Reply::Conflict || reply==Reply::Positive || reply==Reply::Short)
+            bitmap[0]=1;
+        if (reply==Reply::RawTail || (extended && reply==Reply::BadSummary))
+            bitmap[C2_POINTER_BYTES-1]=0x20;
+        if (extended) {
+            if (reply==Reply::PadOnly) field[1]=0x20;
+            if (reply==Reply::BlockOnly) field[0]=2;
+            if (reply==Reply::Positive || replaced) field[0]=1;
+            if (reply==Reply::RawTail) field[0]=0x20;
+        }
+    }
+    *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortPrimary && preferred)) ? size-1 : size;
     return true;
 }
 int main() {
@@ -80,18 +101,42 @@ int main() {
     };
     ScsiDrive drive;
     drive.Open(L'X');
-    check(drive.CheckBalanceC2Support(0),"MMC ErrorPointers probe accepted");
+    for (bool extended:{false,true}) {
+        extendedOnly=extended;
+        for (auto response:{Reply::PadOnly,Reply::RawTail,Reply::BadSummary}) {
+            reply=response;
+            Diagnostics::BalanceMeasurements reads;
+            const bool conflict=extended && response==Reply::BadSummary;
+            const int expected=response==Reply::RawTail || conflict ? 1 : 0;
+            const auto mode=extended ? C2Mode::ErrorPointers : C2Mode::ErrorBlock;
+            check(drive.CheckBalanceC2Support(0,&reads.probe) && drive.ActiveC2Mode()==mode &&
+                reads.probe.pointers==expected && reads.probe.blocks==-1 && reads.probe.mmc.Mismatch()==conflict,
+                "MMC probe distinguishes optional padding, final bitmap bit and inconsistent summary");
+            const auto point=reads.Measure<Clock>(drive,300,{{0,1000}},true,
+                [](DWORD){return true;},[]{return false;},[]{});
+            std::ostringstream warnings;
+            reads.ReadWarnings(warnings);
+            check(point.FullyTimed() && point.raw.c2Total==3*expected && !reads.unverifiedBlocks &&
+                point.summaryConflict==conflict && reads.summaryConflicts==(conflict ? 3 : 0) &&
+                warnings.str().find("block count")==std::string::npos &&
+                (warnings.str().find("bitmap OR 0x20")!=std::string::npos)==conflict,
+                "0x20 is one bit in a bitmap, ignored in padding, never 32 error blocks");
+        }
+    }
+    reply=Reply::Clean;
+    check(drive.CheckBalanceC2Support(0),"MMC extended fallback probe accepted");
+    extendedOnly=false; // Allow a later successful retry of the compact form.
     auto sample=[&](Reply next) {
         primary=fallback=0;reply=next;
         Diagnostics::BalanceMeasurements observations;
         return observations.Measure<Clock>(drive,300,{{0,1000}},true,
-            [](DWORD){return true;},[]{return false;},[]{},true);
+            [](DWORD){return true;},[]{return false;},[]{});
     };
     auto clean=sample(Reply::Clean);
-    check(clean.FullyTimed() && primary==2 && !fallback,"clean pair supplies two independent timings");
+    check(clean.FullyTimed() && primary==3 && !fallback,"clean samples still supply three independent timings");
     auto recovered=sample(Reply::MediumError);
     check(primary==3 && fallback==3 && recovered.raw.successfulReads==3 &&
-        recovered.raw.failedReads==3 && !recovered.timed.successfulReads && !recovered.stoppedAfterPair,
+        recovered.raw.failedReads==3 && !recovered.timed.successfulReads,
         "three medium errors and three successful alternate formats supply no retry latency");
     auto failedReads=sample(Reply::BothFail);
     check(failedReads.raw.failedReads==6 && !failedReads.raw.successfulReads,
@@ -109,8 +154,18 @@ int main() {
         "unsupported form retains distinct sense and fallback format");
     auto fresh=sample(Reply::Conflict);
     reply=Reply::Clean;
+    extendedOnly=true;
     check(drive.CheckC2Support() && drive.SupportsC1BlockErrors() && drive.CheckBalanceC2Support(0),
         "batch handle retains prior MMC C1 capability");
+    {
+        BalanceProbeEvidence probe;
+        ScopedBalanceReads balance(drive,&probe,true);
+        extendedOnly=false;
+        check(drive.CheckBalanceC2Support(0,&probe) && drive.ActiveC2Mode()==C2Mode::ErrorBlock,
+            "Disc Balance can select the compact bitmap on an existing batch handle");
+    }
+    check(drive.ActiveC2Mode()==C2Mode::ErrorPointers && drive.SupportsC1BlockErrors(),
+        "ending Disc Balance restores the previous read mode and C1 capability");
     auto reused=sample(Reply::Conflict);
     check(fresh.raw.c2Total==3 && reused.raw.c2Total==3 &&
         drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) && trace.conflictingCounters && c2==1,
@@ -120,12 +175,14 @@ int main() {
     for (auto response:{Reply::Unsupported,Reply::MediumError,Reply::Positive,Reply::BlockOnly,Reply::Short}) {
         reply=response;
         BalanceProbeEvidence probe;
+        probeCompact=true;
+        extendedOnly=response==Reply::Positive || response==Reply::BlockOnly;
         const bool supported=drive.CheckBalanceC2Support(123,&probe);
         check(probe.lba==123 && supported==(response!=Reply::Short) &&
             probe.mediumErrors==(response==Reply::MediumError ? 1 : 0) &&
             (!probe.mediumErrors || probe.asc==0x11) &&
             probe.pointers==(response==Reply::Positive ? 1 : 0) &&
-            (probe.blocks>0)==(response==Reply::Positive || response==Reply::BlockOnly) &&
+            probe.blocks==-1 && probe.mmc.Mismatch()==(response==Reply::BlockOnly) &&
             probe.ReadWarning()==(response!=Reply::Unsupported) &&
             (response!=Reply::Short || (!probe.faults.empty() && probe.faults.front().shortTransfer)),
             "C2 discovery separates unsupported commands, medium errors, valid counters and short transfers");
@@ -134,17 +191,17 @@ int main() {
         reply=failure;
         Diagnostics::BalanceMeasurements observations;
         auto& probe=observations.probe;
-        check(drive.CheckBalanceC2Support(320,&probe) && drive.ActiveC2Mode()==C2Mode::ErrorBlock &&
+        check(drive.CheckBalanceC2Support(320,&probe) && drive.ActiveC2Mode()==C2Mode::ErrorPointers &&
             observations.TransportLimited() && probe.faults.size()==1 && probe.faults[0].at==320 &&
             probe.faults[0].shortTransfer==(failure==Reply::ShortPrimary),
-            "successful ErrorBlock negotiation cannot erase hardware, transport or short transfer failures");
+            "successful extended negotiation cannot erase hardware, transport or short transfer failures");
     }
     for (bool d8:{false,true}) {
         plextor=d8;
         reply=Reply::MediaChange;
         primary=fallback=0;
         BalanceProbeEvidence probe;
-        check(!drive.CheckBalanceC2Support(321,&probe) && probe.mediumChanged && primary==1 && !fallback,
+        check(!drive.CheckBalanceC2Support(321,&probe) && probe.mediumChanged && primary+fallback==1,
             "medium change prevents any further D8 or MMC negotiation");
     }
     plextor=false;
@@ -168,7 +225,7 @@ int main() {
         reply=unsupported ? Reply::FormUnsupported : Reply::FormError;
         auto point=reads.Measure<Clock>(freshDrive,0,{{0,1000}},false,
             [&](DWORD){return !eviction || freshDrive.ReadSectorsAudioOnly(226,1,audio.data());},
-            []{return false;},[]{},true);
+            []{return false;},[]{});
         std::ostringstream log;
         reads.ReadWarnings(log);
         const auto where=eviction ? "Cache eviction at LBA 226" : "Head positioning at LBA 150";
@@ -194,6 +251,7 @@ int main() {
     for (bool d8:{false,true}) {
         plextor=d8;
         reply=Reply::Clean;
+        extendedOnly=true;
         check(drive.CheckBalanceC2Support(0) &&
             drive.ActiveC2Mode()==(d8 ? C2Mode::PlextorD8 : C2Mode::ErrorPointers),
             "selected the requested MMC or Plextor transport");
@@ -202,18 +260,18 @@ int main() {
             const bool block=response==Reply::BlockOnly;
             check(drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) &&
                 trace.attempts==1 && trace.conflictingCounters &&
-                trace.commands[0].blocks==(block ? 2 : 0) && c2==(block ? 0 : 1),
+                trace.commands[0].blocks==(d8 ? (block ? 2 : 0) : -1) && trace.commands[0].mmc.Mismatch()==!d8 && c2==(block ? 0 : 1),
                 "both disagreement directions preserve independent C2 counters");
             Diagnostics::BalanceMeasurements reads;
             const auto point=reads.Measure<Clock>(drive,300,{{0,1000}},true,
-                [](DWORD){return true;},[]{return false;},[]{},true);
+                [](DWORD){return true;},[]{return false;},[]{});
             Diagnostics::History history;
             reads.Record(point,300,{{0,1000}},4,"primary",history,true,true);
             std::ostringstream warnings;
             reads.ReadWarnings(warnings);
-            check(!point.stoppedAfterPair && reads.TransportLimited() && reads.suspects.contains(300) &&
+            check(point.raw.successfulReads==3 && reads.TransportLimited() && reads.suspects.contains(300) &&
                 bool(history.sites[300]&Diagnostics::C2)==!block &&
-                point.raw.c2Total==(block ? 0 : 3) && reads.unverifiedBlocks==(block ? 6 : 0) &&
+                point.raw.c2Total==(block ? 0 : 3) && reads.unverifiedBlocks==(block && d8 ? 6 : 0) && point.summaryConflict==!d8 &&
                 warnings.str().find("unverified")!=std::string::npos,
                 "counter disagreement forces follow-up without inventing pointer bits");
         }
@@ -227,7 +285,7 @@ int main() {
         if (c2Mode) check(unknown.CheckBalanceC2Support(300),"silent discovery permits C2 verification");
         Diagnostics::BalanceMeasurements reads;
         const auto point=reads.Measure<Clock>(unknown,300,{{0,1000}},c2Mode,
-            [](DWORD){return true;},[]{return false;},[]{},true);
+            [](DWORD){return true;},[]{return false;},[]{});
         const auto log=reads.commands.str();
         if (response==Reply::FailedC2Alternate) {
             check(!point.timed.successfulReads && point.raw.successfulReads==3 &&
@@ -236,8 +294,8 @@ int main() {
         } else if (c2Mode) {
             check(!point.different && point.raw.c2Total==1 && point.timed.successfulReads==2 && !point.timed.c2Total &&
                 reads.replacedPointers==1 && reads.retries==1 && !reads.commandFailures &&
-                log.find("0xfc OK sense 0/0/0 C2 pointers 1 blocks 2")!=std::string::npos &&
-                log.find("0x14 OK sense 0/0/0 C2 pointers 0 blocks 0")!=std::string::npos,
+                log.find("0xfc OK sense 0/0/0 C2 pointers 1 summary 0x1 bitmap OR 0x1")!=std::string::npos &&
+                log.find("0x14 OK sense 0/0/0 C2 pointers 0 summary 0x0 bitmap OR 0x0")!=std::string::npos,
                 "two successful forms preserve the first bitmap without timing the retry");
         } else {
             const bool failedCheck=response==Reply::FailedAlternate;
