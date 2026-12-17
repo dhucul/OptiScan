@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.57 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.58 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.57-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.58-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.58**
+
+- [Disc Balance](#disc-balance-check) accounts for normal CLV and CAV speed changes and lowers the score for abrupt high-speed slowdowns.
+- Failed reads across multiple passes and conflicting audio now reduce the remaining score. Extra confirmation reads around suspect addresses can no longer dilute earlier failures.
+- The console and saved reports show each deduction, identify slowdowns and read errors by track, time and LBA, and distinguish prepared comparisons from other audio disagreements.
 
 **New in 3.57**
 
@@ -569,10 +575,11 @@ The result describes **sampled read performance for this disc and drive**. It ca
 | Wider range | Same timing, with additional verified error measurements. N/A means the extra error coverage was unavailable. |
 | Timing speeds | Rounded drive readbacks or labeled outer-equivalent rates for drives reporting local CAV speed. A request can be adjusted or skipped when it repeats an earlier usable setting. |
 | Timed site/speed pairs | Locations with at least two usable timings across every started pass. The denominator includes failed passes. A duplicate or rejected request with no pass adds no locations. Failed commands are counted separately. |
-| Error limit | Maximum points after combining the relative error scores, coverage and absolute limits. A poor pass can lower both results. |
+| Limit before read deductions | The ceiling from relative read and hardware signals, sample coverage, C1 and C2. |
+| Read deductions | The points remaining after the worst pass, failures in other passes, preparation or probe faults, and distinct audio mismatch addresses. |
 | Stability, scaling and jitter | Consistency of repeated reads, speed gain and variation between locations. These are points out of 100. |
 | Peak repeat delay | Highest per-speed RMS delay after setting aside one extreme location per speed. The other stability checks retain that location. |
-| Audio comparisons | Prepared reads that agreed with a sampled reference. One mismatch warrants investigation even when the score is high. |
+| Prepared audio comparisons | How many prepared comparisons agreed. A separate line identifies addresses where only fingerprinting, warm-ups or other unqualified reads exposed differences. |
 | Sample C2 pointers | Successful sample reads including warm-ups, retries, retest and confirmation. Preliminary probe pointers appear separately. |
 | Checks | COMPLETE describes the measurement procedure. LIMITED flags missing or inconsistent evidence. Neither label certifies the audio. |
 | Suggested rip setting | A manual request for other tools when supported. OptiScan Copy and Rip Tracks automatically use the drive minimum. |
@@ -587,7 +594,11 @@ The result describes **sampled read performance for this disc and drive**. It ca
 
 **High-speed slowdowns.** A drop between two outward site readings can invalidate the entire pass for timing comparisons. Version 6 keeps the drop itself. For 24×, 32× and 40× requests it deducts the root mean square of the fractional speed losses beyond the 5% allowance from both ranges’ timing base. Startup commands, a missing poll and normal CLV/CAV behavior supply no loss. The saved report shows each drop, its location and the calculation. In a recorded scan, 24× → 16×, 32× → 16× and 40× → 32× lowered 96 to **64/100**.
 
-**Scoring v6** uses the lower of the read and qualified hardware scores for each range. The worst fraction of failed commands in any pass limits both results, even if successful retries made every site measurable. A pass with 50 failures in 150 commands limits both scores to **18/100**. A qualified target C1 rate of at least 220/s limits both to **49/100** and blocks speed advice. The saved calculation shows the applicable limits. Version 6 starts a new comparison history and keeps older reports intact.
+**Scoring v8** uses the lower of the read and qualified hardware scores for each range. A qualified target C1 rate of at least 220/s limits both scores to **49/100** and blocks speed advice. The worst pass and the combined failures from the remaining passes each reduce the points left. With otherwise perfect timing, 50 failed reads in one pass score **18/100**. The same pattern across six passes totals 300 failures and scores **3/100**.
+
+Each confirmation speed uses a fixed scale of three reads at each of eight routine locations plus one warm-up. Additional reads around suspects can reveal more failures without watering down earlier ones. A mismatch at one address counts once, including when the only evidence came from a retry. The console and saved report separate prepared comparisons from other disagreements.
+
+With 50 planned sites, one failed cache read leaves 90% of the points. A mismatch at one address leaves 90% of that result. In a saved scan, slowdowns left 54 points, the failed cache read lowered that to 49, and the mismatch lowered it to **44/100**. Both the console and the saved report show the steps. Version 8 starts a separate history baseline and preserves older reports. See the [scoring audit](docs/disc-balance-audit.md#11-combine-the-points) for the formulas and limits.
 
 **C2 evidence.** Disc Balance prefers the 294-byte MMC pointer bitmap. The extended 296-byte form carries a summary byte, a pad and the bitmap. A summary mismatch limits confidence. The scan keeps vendor counters separate. Both scores include a limit for the number of distinct addresses with C2 pointers and another for the highest number of pointers per successful read in any pass. A single probe pointer limits a 50-site scan to 90. In a simulation, 62,000 pointers across 156 addresses at a peak of 100 per read limited both scores to **35/100** and blocked speed advice. Repeated reads contribute to the total and density but count only once toward the number of affected addresses.
 

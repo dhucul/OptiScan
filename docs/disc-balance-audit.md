@@ -1,8 +1,20 @@
 # Disc Balance algorithm audit
 
-**OptiScan · Menu 26 · Full scan · Scoring method v6 · 17 December 2026**
+**OptiScan · Menu 26 · Full scan · Scoring method v8 · 17 December 2026**
 
 ## What the score can tell you
+
+**Failures across multiple passes now accumulate.** With identical timing, 50 failures on one pass score 18. The same failure pattern on all six passes scores 3. Additional confirmation reads around suspect addresses cannot dilute the failure fraction. Successful audio from an earlier visit can expose a disagreement even if the drive had to retry and no prepared reference was available.
+
+**Replaying the three saved scans** produced the same numbers as version 7. The stored records show no failed sample commands. They include two cache failures across the scans and one conflicting audio address. The raw audio payloads were never saved, so a replay cannot check for additional cross-speed disagreements that the previous version might have missed.
+
+| Saved scan (UTC) | Recorded | After speed loss | After cache failure | After audio mismatch | Final grade |
+|---|---:|---:|---:|---:|---|
+| 20:08:14 | 96 | 64 | — | — | 64 FAIR |
+| 21:17:47 | 66 | 66 | 59 | — | 59 FAIR |
+| 21:40:35 | 54 | 54 | 49 | 44 | 44 POOR |
+
+All three scans came from 17 December 2026 and have limited coverage. The replay used 614, 318 and 324 saved sample rows respectively, including retests and confirmation. In the latest scan the drive reported a cache eviction error on track 29 at 00:58.107 (LBA 325606). The audio differed on track 26 at 02:21.133 (LBA 297446). That 24× pass later slowed down. Its timing exclusion preserves both the speed loss and the earlier audio evidence. These are sampled read-performance scores. None establishes a safe rip setting.
 
 **The recorded 96 becomes 64/100 (FAIR) in a timing replay.** Three abrupt drops occurred during the outward sweep. Version 6 still excludes the affected timings from comparisons, while charging the speed losses against both scores. The replay used the 292 primary rows in the saved 345,426-sector scan and the original pointer evidence. It cannot decode C2 bytes that the file did not save. Step 11 explains the arithmetic.
 
@@ -25,9 +37,9 @@ The distinction matters physically. For example, [ECMA-74, Annex C, optical driv
 | Absolute score or grade | An engineering rule for summarizing several signals. Differences of one or two points have no demonstrated statistical meaning. |
 | Physical cause, remaining life or bit-perfect extraction | Unresolved by this test. A separate measurement or verification method is required. |
 
-**Why 300 failed reads once scored 100.** Two good attempts let a location qualify for timing. One failure at every location produced the same error signal at every speed. Dividing by that already poor baseline made the relative change look harmless. Starting with version 3, the program separately checks the fraction of commands that failed in each pass. The same simulated scan now scores **18/100** and receives no speed advice.
+**Why 300 failed reads once scored 100.** Two good attempts let a location qualify for timing. One failure at every location produced the same error signal at every speed. Dividing by that already poor baseline made the relative change look harmless. Starting with version 3, the program separately checks the fraction of commands that failed in each pass. Version 8 also counts failures outside the worst pass. The same simulated scan now scores **3/100** and receives no speed advice.
 
-**Other changes.** Menu 26 runs Full directly. When two error sources qualify, the lower score wins. A qualified POOR target C1 rate limits the result to 49 and blocks speed advice. The summary includes failed passes in the timing denominator and separates sample C2 pointers from the preliminary probe. Older reports remain available. Comparisons start a new baseline for version 6.
+**Other changes.** Menu 26 runs Full directly. When two error sources qualify, the lower score wins. A qualified POOR target C1 rate limits the result to 49 and blocks speed advice. The summary includes failed passes in the timing denominator and separates sample C2 pointers from the preliminary probe. Older reports remain available. Comparisons start a new baseline for version 8.
 
 ## Reproducing the 90
 
@@ -130,9 +142,11 @@ The on-screen timing denominator counts the planned sites of every started pass.
 
 ### 5. Compare audio and revisit questionable results
 
-**Procedure.** Keep two matching prepared blocks as a reference. A 2-to-1 split retains the dissent. Compare later prepared blocks at the same address with the reference. Preserve raw disagreements, C2 and failed commands separately. Retest up to ten evenly indexed primary sites at the lowest usable speed. Compare the fastest times on matching, fully prepared pairs. Require five pairs and take the median of their ratios. A change outside ±30% limits timing checks, advice and history matching.
+**Procedure.** Keep the first successful audio block at each LBA until two prepared blocks agree. Use that provisional block only to detect disagreement across visits, including fingerprint reads, warm-ups and successful retries. Failed transfers contribute no audio. Once a prepared consensus exists, replace the provisional block so a dissenting first read cannot falsely flag later good reads as repeated trouble. A 2-to-1 split retains one dissent. Report prepared comparisons separately and identify additional addresses with disagreement outside those comparisons.
 
-For confirmation, revisit suspect addresses and adjacent audio sectors, plus the midpoints of eight equal intervals of playable radial distance. This gives independent coverage of the interior as well as the outside. Use up to three distinct verified settings, normally low, lower-middle and high. Require matching speed evidence. Distinguish recurrence at the same setting from a repeated issue only at a different setting. Command failures in retest and confirmation each enter the absolute limit. Other issues such as a timing drift can prevent speed advice independently.
+Retest up to ten evenly indexed primary sites at the lowest usable speed. Compare the fastest times on matching, fully prepared pairs. Require five pairs and take the median of their ratios. A change outside ±30% limits timing checks, advice and history matching.
+
+For confirmation, revisit suspect addresses and adjacent audio sectors, plus the midpoints of eight equal intervals of playable radial distance. This gives independent coverage of the interior as well as the outside. Use up to three distinct verified settings, normally low, lower-middle and high. Require matching speed evidence. Distinguish recurrence at the same setting from a repeated issue only at a different setting. Retest and confirmation failures enter the sample deductions in step 11. Other issues such as a timing drift can prevent speed advice independently.
 
 **Rationale and limit.** Repetition is a useful test of consistency. The median tolerates an isolated delay. With only ten pairs it can miss localized drift. Identical bytes can be consistently wrong. Targeted confirmation is intentionally biased toward suspected problems and cannot estimate a disc-wide failure rate.
 
@@ -181,7 +195,7 @@ Compare qualified rows in ascending verified speed order. Let `T` be the outer f
 
 ### 9. Keep error sources separate
 
-**READ CD signal.** At each attempted address, the code takes the average C2 pointer count over successful raw responses, adds `100 × failed attempts / total attempts` and adds 50 if the prepared worst/best ratio exceeds 3. It averages these contributions over attempted addresses in the pass. When C2 is unavailable the failure and timing terms remain. Failed commands supply no valid C2 buffer. Replaced successful buffers can contribute raw pointers without becoming timing samples. The displayed count and the composite signal have different units. Sample C2 pointers include successful raw responses in the primary, retest and confirmation passes, including warm-ups and replaced buffers. The preliminary C2 probe has its own count. A positive probe and a zero in the sample column can both be correct.
+**READ CD signal.** At each attempted address, the code takes the average C2 pointer count over successful raw responses and adds 50 if the prepared worst/best ratio exceeds 3. It averages these contributions over attempted addresses in the pass. When C2 is unavailable only the timing term remains in this signal. Failed commands supply no valid C2 buffer. Replaced successful buffers can contribute raw pointers without becoming timing samples. The displayed count and the composite signal have different units. Sample C2 pointers include successful raw responses in the primary, retest and confirmation passes, including warm-ups and replaced buffers. The preliminary C2 probe has its own count. A positive probe and a zero in the sample column can both be correct.
 
 **Hardware signal.** When supported, choose an aligned 1,125-sector target near three quarters of the highest audio LBA, in one contiguous audio extent. Protect the whole range during cache preparation. Scan 750 startup sectors and then the 1,125 target sectors without restarting. The target is 15 seconds of disc audio, regardless of elapsed wall time. Validate interval order, coverage, speed, cleanup and counter activity. A verified run normally has ten startup and fifteen target observations. Unknown durations, incomplete or overlapping ranges, and unsupported counters cannot be treated as clean measured zeros. Keep the raw evidence. A failed stop gets another cleanup attempt, then the drive is closed if cleanup fails.
 
@@ -209,16 +223,25 @@ Each entry is **input → points**. Between anchors the code interpolates linear
 | C1 later/earlier trend | 1 → 100, 3 → 90, 6 → 65, 12 → 35, 24 → 0 |
 | LiteOn C2 ratio | 1 → 100, 4 → 90, 10 → 70, 25 → 45, 60 → 15, 120 → 0 |
 | Read signal ratio | 1 → 100, 3 → 100, 6 → 80, 15 → 55, 40 → 25, 80 → 0 |
-| Missing locations or failed commands as a fraction | 0 → 100, 0.02 → 90, 0.10 → 60, 0.25 → 30, 0.50 → 0 |
+| Loss fraction for missing sites, failed reads or mismatching addresses | 0 → 100, 0.02 → 90, 0.10 → 60, 0.25 → 30, 0.50 → 0 |
 
 Multiplicative changes suit ratios spanning several orders of magnitude. Applying the same log interpolation to coverage is a policy choice with a steep initial drop. One missing location out of 50 immediately limits the error score to 90. The old discontinuity at an error score of 60 has been removed. Other threshold effects remain.
 
 ### 11. Combine the points
 
-Order stability, scaling and jitter from lowest to highest as A, B and C. Let E be the lower relative error score after coverage and range constraints. Let L be the lowest of the following limits, starting at 100. They apply across both ranges, even above 16×.
+Order stability, scaling and jitter from lowest to highest as A, B and C. Let E be the lower relative error score after coverage and range constraints. Let L be the lowest of the C2 and C1 limits below, starting at 100. Those limits and the following three read deductions apply to both ranges, even for observations above 16×.
 
-- **Failed sample commands.** Count each failed target read command once. For each primary speed, the baseline retest and each confirmation speed, divide failures by all successful and failed target commands in that pass, including warm-ups and retries. Apply the loss curve in step 10 to the largest fraction, including passes excluded from timing. A zero-attempt pass supplies no command rate. Preserve missing coverage separately. This prevents successful follow-up reads from diluting earlier failures.
-- **Probe and preparation failures.** Setup does not record a full denominator for command reliability. Charge each recorded fault the same weight as one missing site in the planned grid and apply the loss curve. This is a conservative scoring convention. A fault may be a drive or transport problem.
+**Read deductions in order**
+
+- **Worst sample pass.** For each primary speed and the baseline retest, divide failed commands by attempted commands. Include warm-ups, retries and passes excluded from timing. A zero-attempt pass supplies no failure rate. For each confirmation speed, count all failed commands against three reads per routine location and one warm-up, normally 25. A grid with fewer than eight unique sites uses its actual planned size. Keep the actual attempt count for reporting and C2 density. A confirmation failure fraction saturates at 1. Apply the step 10 curve to the largest failure fraction.
+- **Cumulative sample failures.** Remove one instance of the largest fraction, add all remaining fractions and divide by five. Six planned primary speeds leave five other passes after the maximum. This fixed scale keeps the cumulative penalty comparable across different numbers of usable speeds. Retest and confirmation faults also contribute. A successful pass contributes zero. When a different pass becomes the worst, the old maximum moves into this sum. Each failure contributes to only one of the two deductions.
+- **Probe and preparation failures.** Setup lacks a complete count of successful commands. Divide the number of recorded faults by the planned site count. This includes failed cache, positioning, probe and fingerprint reads. A fingerprint fault already captured in a command trace counts once. A missing preparation opportunity alone supplies no command failure.
+- **Audio mismatches.** Divide the number of distinct LBAs with conflicting audio by the planned site count. Keep evidence from fingerprinting, warm-ups, excluded passes, retests and confirmation. Repeated visits to the same LBA add no extra weight. This prevents selecting a suspect address for confirmation from inflating its penalty. Different returned bytes establish disagreement. They cannot identify the correct version.
+
+Convert each of these four fractions to a percentage of points retained using the step 10 curve. Apply them in the order above after timing, the error limits and the agreement penalty. Round each result to the nearest point, rounding halves up. Each nonzero deduction removes at least one point while points remain. A clean category keeps 100%. At 50 planned sites, one setup fault or one affected LBA keeps 90%, five keep 60%, and 25 or more leave zero. These are policy weights. The fractions for setup and audio use the grid as a scale, so they do not estimate a disc-wide defect rate.
+
+**Limits applied before read deductions**
+
 - **C2 spread.** Count distinct physical addresses with positive C2 in the probe, primary reads, retest or confirmation. Repeated visits to a location count once. Apply the loss curve to the count scaled by the size of the planned primary grid, saturating at the grid size. This is a severity scale. Adaptive confirmation can visit extra addresses, so this count does not estimate the percentage of the disc with damage. One address among 50 gives 90 and five give 60.
 - **C2 density.** For each primary, retest and confirmation pass divide the pointer total by successful raw responses. Use the highest such density, even for an excluded speed or duplicate. Apply the READ CD curve from step 10 with a reference of one pointer per successful read. A failed command never supplies a pointer count or dilutes the denominator. Probe pointers contribute to spread separately. Both C2 limits have a 35-point floor for a returned read. The lower limit applies across both scores. These are engineering judgments and do not establish how many audio bytes were unrecoverable.
 - **Aggregate-only inputs.** A live scan records each pass. When the scorer has only an aggregate pointer count, one 294-byte bitmap holds at most 2,352 set bits. The scorer applies the loss scale to at least `ceil(total / 2352)` positive reads, using the grid size as reference and keeping the C2 floor. This fallback makes no claim about distinct addresses.
@@ -238,7 +261,15 @@ These readings give 33.72% RMS loss. Stability 95, scaling 100 and jitter 100 gi
 
 **Worked C2 case.** The 16× pass returned 15,100 pointers in 151 successful reads. Confirmation added 46,900 in 469 reads. That is 62,000 pointers in 620 positive responses covering 156 distinct addresses. The peak density was 100 per successful read. Both the site limit and the rate limit are 35. Both final scores are **35/100** even with perfect timing. All 2,178 sampled audio comparisons matched. A drive can flag a read and return the same data on multiple attempts. Positive C2 withholds speed advice.
 
-**Worked failure case.** All 300 site/speed pairs have two successful timings. Each also has one failed attempt. The initial pass has 50 failures in 150 commands. Each later pass has 50 in 151 including a successful warm-up. Overall the primary sweep has 300 failures in 905 commands. The largest fraction is 1/3. Log interpolation between 25% loss at 30 points and 50% at zero gives `round(30 × (1 − log((1/3)/0.25) / log(2))) = 18`. Even perfect fastest times leave both scores at 18. A completely failed pass gives a limit of zero when enough other passes exist to calculate a score.
+**Worked failure case.** One failed attempt per primary site gives 50 failures in 150 commands on the first pass. The other five passes each have 50 failures in 151 commands, including one successful warm-up. The first fraction is 1/3. Log interpolation gives `round(30 × (1 − log((1/3)/0.25) / log(2))) = 18` percent retained. The five remaining fractions sum to 1.65563. Dividing by five gives 0.33113, which also retains 18%. Starting at 100 gives 18 points and then `round(18 × 0.18) = 3`. A fully failed primary pass leaves zero when enough other passes exist to produce a score.
+
+| Primary command failures | 50 | 100 | 150 | 200 | 250 | 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Passes with 50 failures each | 1 | 2 | 3 | 4 | 5 | 6 |
+| Score before v8 | 18 | 18 | 18 | 18 | 18 | 18 |
+| Score with v8 | 18 | 12 | 9 | 7 | 5 | 3 |
+
+**Why freeze the confirmation denominator?** Four failures among 25 routine reads retain 45%. One new mismatch can trigger nine more successful reads at the suspect LBA and its neighbors. Scoring 4/34 used to improve the result even after the mismatch deduction. Version 8 displays 4/34 actual failures and keeps 4/25 for the calculation. The mismatch then lowers 45 to 41. With slow repeats the same change lowers 27 to 24.
 
 ```text
 Timing base  = min(A + 10, floor((7A + 3B) / 10))
@@ -246,14 +277,19 @@ Speed factor = 1 − RMS(loss at 24×, loss at 32×, loss at 40×)
 Timing       = round(timing base × speed factor)
 Error limit  = min(L, max(35, E))
 Penalty      = 5 × max(0, number of timing scores below 75 − 1)
-Final score  = max(0, min(timing, error limit) − penalty)
+Before reads = max(0, min(timing, error limit) − penalty)
+Keep(s, p)   = s if s = 0 or p = 100, otherwise min(s − 1, round(s × p / 100))
+After worst   = Keep(before reads, worst pass retention)
+After targets = Keep(after worst, cumulative retention)
+After setup   = Keep(after targets, preparation and probe retention)
+Final score   = Keep(after setup, audio retention)
 ```
 
-The blend prevents one perfect metric from canceling a poor one. Its ten-point ceiling limits how far the second metric can lift the worst. The relative score and both C2 limits have 35-point floors. Failed reads, a lower timing base or the combined penalty can put the result below 35. A limit is a ceiling, so the same evidence is never subtracted twice as separate error penalties. The 70/30 split, 35-point floor, five-point penalty, and grade boundaries of 50 and 75 have no demonstrated physical calibration. The three timing components share data and are correlated. This is a design judgment, not a probability model.
+The blend prevents one perfect metric from canceling a poor one. Its ten-point ceiling limits how far the second metric can lift the worst. The relative score and both C2 limits have 35-point floors. Timing, the combined penalty and read deductions can push the final score lower. Charging command failures separately keeps them visible even when the timing score is already low. Removing the old failed-attempt term from the relative read signal avoids charging that fraction twice. Missing timed sites still reduce coverage independently. The weights and grade boundaries are heuristic and have no demonstrated physical calibration.
 
 **Reading the result.** Below 50 is POOR and 50–74 is FAIR. From 75 upward the default grade is GOOD. REVIEW replaces GOOD for limited checks, audio differences, follow-up problems, withheld speed advice or a hardware C2 warning. The score already includes the numerical limits. The grade warns about any remaining uncertainty.
 
-**Limits of this policy.** Reusing the coverage curve gives a consistent scale for missing evidence and failed commands. It does not prove they have equal consequences. A short confirmation pass can be sensitive to one failure. The C1 band has a sharp cutoff at 220/s. A rate just below it does not establish that a disc is healthy. Recheck borderline measurements on the same hardware.
+**Limits of this policy.** Reusing the coverage curve gives a consistent scale for missing evidence and failed commands. It does not prove they have equal consequences. The five-pass scale and the fixed confirmation basis are scoring choices. Many faults on a large adaptive grid can exhaust the score. Actual attempt counts remain available. Rounding can give nearby failure counts the same score. The C1 band has a sharp cutoff at 220/s. A rate just below it does not establish that a disc is healthy. Recheck borderline measurements on the same hardware.
 
 ### 12. Decide whether to suggest a speed
 
@@ -269,7 +305,11 @@ The saved file keeps the human summary, calculation, timings, technical details,
 
 ## Stress tests and unresolved risks
 
-**Regression review.** All 34 original review simulations retained their scores. Ten further workflow runs on a simulated 345,426-sector disc covered a clean drive (100), individual drops at 24×, 32× and 40× (83, 73, 91), the first two drops together (68) and all three (66). An abrupt decrease during local CAV scored 92. A missing speed reading retained 100 with limited coverage and no advice. The remaining cases reproduced 18 for 300 failed commands and 60 for slow repeats.
+**Version 8 regression review.** The 56 earlier simulations, 18 review scenarios and four intermediate failure counts exercised the full scan workflow. With slow repeats and four failed confirmation commands, an additional mismatch lowered 27 to 24 and a separate sample failure lowered 27 to 25. A cross-speed disagreement after retries lowered 81 to 73, even though all 958 prepared comparisons matched. The report identifies the additional mismatch outside prepared comparisons.
+
+**Version 7 regression review.** All 44 previous workflow simulations retained their scores. Twelve more runs compared versions 6 and 7 on identical simulated inputs. A failed sample read after three slowdowns reduced 66 to 60. Adding a cache failure and one audio mismatch took it to 54 and then 49. A mismatch alone reduced a C2-limited 35 to 32. Adding a preparation failure gave 29. A mismatch with 300 failed reads took 18 to 16. Eighteen disagreeing comparisons at one LBA cost the same as one mismatch at that LBA. Conflicts across all 50 sites scored zero.
+
+**Earlier regression review.** All 34 original review simulations retained their scores. Ten further workflow runs on a simulated 345,426-sector disc covered a clean drive (100), individual drops at 24×, 32× and 40× (83, 73, 91), the first two drops together (68) and all three (66). An abrupt decrease during local CAV scored 92. A missing speed reading retained 100 with limited coverage and no advice. The remaining cases reproduced 18 for 300 failed commands and 60 for slow repeats.
 
 **Earlier rotation tests.** The previously skipped 16× pass now measures the faults. Fixed and local reporting both give 35 for the 62,000-pointer case. Six runs near the 85% threshold all give 85, including the pair that previously scored 85 and 55. The startup seek, 8,400-sector confirmation, duplicate 10× floor and independent 1.20 and 1.40 m/s geometry tests all completed successfully with full timing confidence. These simulated results test consistency, without calibrating a score against real media.
 
@@ -289,7 +329,7 @@ I passed controlled inputs to the compiled production scorer. Except where speci
 | Mean time 25% above ideal at 16× | 88 | The proportional speed rule lowers scaling to 84. |
 | Add 3 ms to all ideal times of 160 ms divided by speed | 75 | A constant overhead alone lowers scaling to 65. This is a sensitivity example, not an estimate of actual host latency. |
 | C1 fixed at 250/s at every speed | **49** | The POOR C1 limit applies despite a flat trend. No speed is suggested. |
-| One failed attempt at each primary site and speed, two successes | **18** | The worst pass has 50 failures in 150 commands. All 300 failures remain visible. |
+| One failed attempt at each primary site and speed, two successes | **3** | The first 50 failures leave 18 points. The other 250 leave 3. |
 | All 151 commands fail at 8× or 40× | **0** | The missing 50 pairs remain in the denominator. The report identifies the excluded speed. |
 | Preliminary probe has one pointer and all sampled reads are clean | **90** | Probe and sample counts are separately labeled. No speed is suggested. |
 | Severe read errors at 16×, target C1 rises from 67 to 68 counts in 15 seconds | **35 → 35** | A newly eligible hardware score of 100 cannot override a read score of zero. |
@@ -312,7 +352,7 @@ For validation, compare the reported rates with independently measured spindle s
 
 ## Implementation and verification
 
-The observations above refer to the local Full-only build based on Git commit `0b728c0` plus the version 6 Disc Balance changes. The 90-point replay is archived version 3 evidence. Source locations are relative to the OptiScan repository.
+The observations above refer to the local Full-only build based on Git commit `5bec731` plus the version 8 Disc Balance changes. The 90-point replay is archived version 3 evidence. Source locations are relative to the OptiScan repository.
 
 | Area | Source |
 |---|---|
@@ -326,4 +366,4 @@ The observations above refer to the local Full-only build based on Git commit `0
 | Compatibility and history | `DiagnosticHistory.cpp` · `CandidateKey`, `CompatibleSpeeds`, `CompareBalance` |
 | Regression coverage | `tests/BalanceAssessmentTests.cpp`, `tests/BalanceTransportTests.cpp`, `tests/DiagnosticEvidenceTests.cpp`, `tests/QCheckWorkflowTests.cpp` |
 
-The Release x64 solution built with zero warnings and zero errors. All six test executables passed with 2,867 checks. A simulated run using the 30-track TOC reproduced all three speed drops and the cache command warning. All 318 primary, retest and confirmation sample positions matched the track starts and pregaps. The transport tests exercised the two MMC formats, an undefined pad byte, a last-byte 0x20 pointer, inconsistent summaries and restoration of the previous format. The simulated workflow verified three reads per location, duplicate suppression, the overspeed stop at 7,058 kB/s, incomplete coverage, C2 and CU warnings, source selection, absolute limits, failed-pass coverage, separate probe evidence, and agreement between screen, file and stored score. The earlier version 3 replay consumed 860 recorded primary, retest and confirmation read events and 125 hardware observations in the recorded request and address order. Independent arithmetic reproduced the 90-point result. These checks establish software behavior on these inputs. They do not calibrate the score against a population of physical discs.
+The Release x64 solution built with zero warnings and zero errors. All six test executables passed with 2,899 checks. A simulated run using the 30-track TOC reproduced all three speed drops and the cache command warning. All 318 primary, retest and confirmation sample positions matched the track starts and pregaps. The transport tests exercised the two MMC formats, an undefined pad byte, a last-byte 0x20 pointer, inconsistent summaries and restoration of the previous format. The simulated workflow verified three reads per location, duplicate suppression, the overspeed stop at 7,058 kB/s, incomplete coverage, C2 and CU warnings, source selection, absolute limits, failed-pass coverage, separate probe evidence, and agreement between screen, file and stored score. The earlier version 3 replay consumed 860 recorded primary, retest and confirmation read events and 125 hardware observations in the recorded request and address order. Independent arithmetic reproduced the 90-point result. These checks establish software behavior on these inputs. They do not calibrate the score against a population of physical discs.

@@ -48,8 +48,9 @@ struct DriveState {
     bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false;
     int cdPolls=0, cdCheckErrors=9;
     bool rot=false, noC2=false, balance=false, failBalanceRepeats=false, failBalanceRetest=false;
+    bool oneBadPass=false, confirmationFaults=false, oneTargetFault=false, warmupDissent=false, recoveredDissent=false;
     bool slowBalanceRepeats=false;
-    bool radialTimes=false,localRates=false,allCav=false,rateJump=false,edgeDrops=false;
+    bool radialTimes=false,localRates=false,allCav=false,rateJump=false,edgeDrops=false,edgeMismatch=false;
     DWORD lastTarget=MAXDWORD;
     bool probeMovesHead=false,initialInnerRate=false;
     WORD outer16=0;
@@ -147,7 +148,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& c2,BYTE*,
     const C2ReadOptions& options,BYTE*,BYTE*,BYTE*,int*,int*) {
     if (state.balance) {
         if (!options.trace) Unexpected();
-        if (state.mmcRetry) {
+        if (state.mmcRetry || (state.recoveredDissent && state.requested==4 && state.requests[4]==1 && lba==0)) {
             options.trace->Record({0xfc,false,3,0x11,0});
             options.trace->Record({0xfa,true,0,0,0});
         }
@@ -166,8 +167,13 @@ bool ScsiDrive::ReadSectorWithC2(DWORD lba,BYTE* audio,BYTE*,int& c2) {
     // New passes begin after two polls. Startup has additional probe checks.
     const bool warmup=state.speedPolls==2;
     if (retest) ++(warmup ? state.retestWarmups : state.retestTimed);
+    if (state.oneTargetFault && primary && state.requested==24 && lba==297446) {
+        state.oneTargetFault=false;
+        return false;
+    }
     const bool failed=(primary && state.failWholePass==state.requested) ||
-        (state.failBalanceRepeats && primary && !warmup &&
+        (state.confirmationFaults && !primary && state.requested==24 && lba==13447) ||
+        ((state.failBalanceRepeats || (state.oneBadPass && state.requested==4)) && primary && !warmup &&
         (state.balanceReadsByRequest[state.requested]-(state.requested==4 ? 1 : 2))%3==0) ||
         (state.failBalanceRetest && retest);
     c2=failed ? 999 : 0; // A failed transfer's buffer is deliberately invalid.
@@ -196,7 +202,14 @@ bool ScsiDrive::ReadSectorWithC2(DWORD lba,BYTE* audio,BYTE*,int& c2) {
 #else
     Sleep(1);
 #endif
-    return !failed && ReadSectorAudioOnly(lba,audio);
+    if (failed || !ReadSectorAudioOnly(lba,audio)) return false;
+    if (primary && ((state.warmupDissent && state.requested==24 && warmup) ||
+        (state.recoveredDissent && state.requested==4 && lba==0))) audio[1]^=1;
+    if (state.edgeMismatch && primary && state.requested==24 && lba==297446) {
+        audio[0]^=1;
+        state.edgeMismatch=false;
+    }
+    return true;
 }
 bool ScsiDrive::CheckC2Support() {
     if (state.balance) Unexpected();
@@ -1136,7 +1149,7 @@ int main() {
     check(resultStart!=std::string::npos &&
         std::count(output.begin()+resultStart,output.end(),'\n')<=12 &&
         output.find("Timed site/speed pairs: 250/250")!=std::string::npos &&
-        output.find("Audio comparisons: ")!=std::string::npos &&
+        output.find("Prepared audio comparisons: ")!=std::string::npos &&
         output.find("Technical evidence")==std::string::npos &&
         output.find("Raw hardware samples")==std::string::npos &&
         output.find("Read timing ---")==std::string::npos &&
@@ -1230,6 +1243,10 @@ int main() {
     check(!runBalance(balanceReport) && state.balanceReads==0 && state.probes==1 &&
         output.find("requires READ CD C2")!=std::string::npos,
         "26: a negative capability probe prevents stale C2 attempts on a drive without vendor scanning");
+    state={};state.balance=state.oneBadPass=true;
+    check(runBalance(balanceReport) && balanceScore==18 && balanceHistory.score==18 &&
+        inBoth("Failed read attempts: 50 ") && inBoth("Primary read deductions: 100 -> 18 (worst pass)"),
+        "26: 50 failures in one pass are counted once");
     state={};state.balance=true;state.failBalanceRepeats=true;
     check(runBalance(balanceReport) && state.balanceReads>930 && state.probes==1 &&
         balanceReport.find("Failed read attempts: 300")!=std::string::npos &&
@@ -1238,12 +1255,12 @@ int main() {
         "26: one failed repeat at every sample survives production aggregation and blocks extraction advice");
     check(balanceReport.find("READ CD C2 observed")==std::string::npos &&
         output.find("Failed read attempts: 300")!=std::string::npos &&
-        balanceScore==18 && balanceHistory.score==18 &&
-        output.find("18 / 100 (POOR)")!=std::string::npos &&
+        balanceScore==3 && balanceHistory.score==3 &&
+        output.find("3 / 100 (POOR)")!=std::string::npos &&
         output.find("Timed site/speed pairs: 300/300  |  Primary read failures: 300/905")!=std::string::npos &&
         output.find("Worst pass: 50/150 reads failed")!=std::string::npos &&
-        balanceReport.find("Primary score = max(0, min(100, 18) - 0) = 18")!=std::string::npos &&
-        balanceReport.find("Wider score = max(0, min(100, 18) - 0) = 18")!=std::string::npos,
+        inBoth("Primary read deductions: 100 -> 18 (worst pass) -> 3 (250 more failed reads)") &&
+        balanceReport.find("Wider read deductions: 100 -> 18 (worst pass) -> 3 (250 more failed reads)")!=std::string::npos,
         "26: failed-transfer C2 buffers are excluded while failure counts reach both reports");
     for (int speed:{8,40}) {
         state={};state.balance=true;state.failWholePass=speed;
@@ -1374,6 +1391,27 @@ int main() {
         state.cdStops>100 && speedRow("CD Check 4x ~4x"),
         "26: CAV at every setting qualifies the startup, ten paired retests and Pioneer radial checks");
     setLength(345426);
+    for (int extra:{0,1,2}) {
+        radialDisc();
+        state.plextorFloor=state.audioRateReadback=state.confirmationFaults=state.slowBalanceRepeats=true;
+        state.edgeMismatch=extra==1;
+        state.oneTargetFault=extra==2;
+        check(runBalance(balanceReport) && balanceScore==(extra==0 ? 27 : extra==1 ? 24 : 25) &&
+            balanceHistory.score==balanceScore && inBoth(extra ? "Worst pass: 4/34" : "Worst pass: 4/25") &&
+            inBoth("scored against 25 planned reads"),
+            "26: expanding confirmation after an extra mismatch or failed read lowers an already low score");
+    }
+    for (bool warmup:{true,false}) {
+        radialDisc();
+        state.plextorFloor=state.audioRateReadback=true;
+        state.warmupDissent=warmup;
+        state.recoveredDissent=!warmup;
+        check(runBalance(balanceReport) && balanceScore==(warmup ? 90 : 73) &&
+            inBoth("Prepared audio comparisons: ") && inBoth("Audio differed outside prepared comparisons at 1 additional LBA") &&
+            inBoth("audio mismatch at 1 LBA") && inBoth("LBA 0 (Track 1, 00:00.000)"),
+            "26: warm-up and recovered cross-speed mismatches remain separate from prepared comparisons");
+    }
+    radialDisc();
     state.plextorFloor=state.audioRateReadback=state.edgeDrops=true;
     check(runBalance(balanceReport) && balanceScore==66 && balanceHistory.score==66 &&
         !balanceHistory.comparable && balanceReport.find("Timed site/speed pairs: 150/300")!=std::string::npos &&
@@ -1398,7 +1436,8 @@ int main() {
         }
         radialDisc();
         state.plextorFloor=state.audioRateReadback=state.edgeDrops=state.edgeCacheError=true;
-        check(runBalance(balanceReport) && balanceScore==66 &&
+        check(runBalance(balanceReport) && balanceScore==59 && balanceHistory.score==59 &&
+            inBoth("Primary read deductions: 66 -> 59 (preparation/probe failures)") &&
             inBoth("speed dropped ~24x to ~16x at LBA 306810 (Track 27, 01:35.960)") &&
             inBoth("speed dropped ~32x to ~16x at LBA 325886 (Track 29, 01:01.840)") &&
             inBoth("speed dropped ~40x to ~32x at LBA 325886 (Track 29, 01:01.840)") &&
@@ -1407,6 +1446,15 @@ int main() {
             balanceReport.find("EndKBps,Track,TrackTime")!=std::string::npos &&
             balanceReport.find(",5645,29,01:01.840")!=std::string::npos,
             "26: display each drop and the actual failed cache LBA with track-relative times in both outputs");
+        radialDisc();
+        state.plextorFloor=state.audioRateReadback=state.edgeDrops=state.edgeCacheError=state.edgeMismatch=true;
+        check(runBalance(balanceReport) && balanceScore==53 && balanceHistory.score==53 &&
+            inBoth("Primary read deductions: 66 -> 59 (preparation/probe failures) -> 53 (audio mismatch at 1 LBA)") &&
+            inBoth("LBA 297446") && inBoth("primary 24x audio differed") &&
+            balanceReport.find("Distinct audio mismatch LBAs: 1 | keep 90%")!=std::string::npos &&
+            balanceReport.find("Primary score = 53")!=std::string::npos &&
+            inBoth("Suggested rip setting: NOT ESTABLISHED"),
+            "26: a mismatch on an excluded speed further reduces the score after slowdowns and a failed cache read");
         disc=singleTrack;
     }
     setLength(299110);
@@ -1442,7 +1490,7 @@ int main() {
         "26: CAV correction never erases slow repeats at a single location");
     radialDisc();
     state.localRates=state.failBalanceRepeats=true;
-    check(runBalance(balanceReport) && balanceScore==18 &&
+    check(runBalance(balanceReport) && balanceScore==3 &&
         output.find("Primary read failures: 300/905")!=std::string::npos,
         "26: 300 failed reads still reduce the score on a smooth radial sweep");
     state={};state.balance=state.hardwareBalance=state.plextorFloor=state.audioRateReadback=true;
@@ -1541,7 +1589,8 @@ int main() {
         state.fingerprintFailure=!conflict;state.fingerprintConflict=conflict;
         check(runBalance(balanceReport) && withheld() && balanceReport.find(conflict ?
             "Fingerprint audio differed at LBA 125" : "Fingerprint read failed at LBA 125")!=std::string::npos &&
-            balanceReport.find("confirm,4,125,")!=std::string::npos,
+            balanceReport.find("confirm,4,125,")!=std::string::npos &&
+            inBoth("Audio differed outside prepared comparisons at 1 additional LBA")==conflict,
             "26: fingerprint I/O failure or disagreement targets the LBA for confirmation and blocks advice");
     }
     state={};state.balance=state.fingerprintFailure=true;state.lostStartupPoll=5;
@@ -1577,7 +1626,7 @@ int main() {
     {
         state={};state.balance=state.slowBalanceRepeats=true;
         check(runBalance(balanceReport) && balanceScore==60 && balanceHistory.score==60 &&
-            balanceHistory.method.find("balance scoring v6")!=std::string::npos &&
+            balanceHistory.method.find("balance scoring v8")!=std::string::npos &&
             speedRow("16x ~16x 4.0 0.000 2.00 50.0") &&
             output.find("Peak repeat delay (RMS): 50.0% at ~16x")!=std::string::npos &&
             balanceReport.find("Primary score = max(0, min(60, 100) - 0) = 60")!=std::string::npos &&

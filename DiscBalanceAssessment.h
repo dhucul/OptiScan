@@ -25,10 +25,6 @@ struct BalanceReadRepeats {
     double AverageC2() const {
         return successfulReads > 0 ? static_cast<double>(c2Total) / successfulReads : 0.0;
     }
-    double FailurePenalty() const {
-        const int attempts = successfulReads + failedReads;
-        return attempts > 0 ? 100.0 * failedReads / attempts : 0.0;
-    }
 };
 
 // Retain the mean ratio for reporting and the original outlier checks. For
@@ -108,10 +104,18 @@ struct BalanceReadPass {
         attempted += raw.failedReads + raw.successfulReads;
         pointers += raw.c2Total;
     }
-    double FailureRate() const { return attempted ? double(failed)/attempted : 0.0; }
+    // Confirmation adds diagnostic reads around suspects. Their successes
+    // must not dilute faults on the planned grid. Keep actual attempts for
+    // reporting and pointer density, and use a fixed scale for failures.
+    int failureBasis = 0;
+    double FailureRate() const {
+        const int basis=failureBasis ? failureBasis : attempted;
+        return basis ? std::min(1.0,double(failed)/basis) : 0.0;
+    }
 };
 
 inline constexpr std::array<int,6> kBalanceRequests{4,8,16,24,32,40};
+inline constexpr int kOtherBalancePasses=static_cast<int>(kBalanceRequests.size())-1;
 inline constexpr int kHighSpeedPasses=static_cast<int>(std::count_if(
     kBalanceRequests.begin(),kBalanceRequests.end(),[](int request){return request>16;}));
 
@@ -141,6 +145,8 @@ struct BalanceReadEvidence {
     int worstRequest = 0;
     int targetFailures = 0;
     std::vector<BalanceSpeedDrop> speedDrops;
+    int mismatchSites = 0; // Distinct audio LBAs across all phases and speeds.
+    double otherFailureRates = 0; // Sum of all pass fractions except the maximum.
     // The outward sweep stops at the first disqualifying poll. Record
     // only a downward step between completed site polls in that sweep.
     // Startup, settling, unlocated polls and missing data have no vote.
@@ -167,11 +173,20 @@ struct BalanceReadEvidence {
         readCdC2Total+=pass.pointers;
         targetFailures += pass.failed;
         failedReads += pass.failed;
+        // Each pass contributes once. If a new worst pass takes over,
+        // the previous maximum still contributes to the cumulative loss.
         if (pass.FailureRate() > worstPass.FailureRate()) {
+            otherFailureRates += worstPass.FailureRate();
             worstPass = pass;
             worstPhase = phase;
             worstRequest = request;
+        } else {
+            otherFailureRates += pass.FailureRate();
         }
+    }
+    void RecordConfirmation(int request,BalanceReadPass pass,int routineSites) {
+        pass.failureBasis=3*routineSites+1; // three repeats and one warm-up
+        RecordPass("confirmation",request,pass);
     }
     bool HasUncorrectable() const { return hardwareCuTotal>0 || pioneerUncorrectableBytes>0; }
 };
@@ -213,14 +228,34 @@ struct BalanceAssessment {
     int primaryCoverageCap = 0, widerCoverageCap = 0;
     int primaryReadScore = 0, widerReadScore = 0;
     std::optional<int> primaryHardwareScore, widerHardwareScore;
-    int failureCap = 100, otherFailureCap = 100, pointerCap = 100;
+    int targetKeep = 100, cumulativeKeep = 100, preparationKeep = 100, audioKeep = 100;
+    int pointerCap = 100;
     int pointerSiteCap = 100, pointerRateCap = 100;
     long long minimumPositiveReads = 0;
     static constexpr int poorC1Cap = 49; // Top of the POOR range.
     double highestPoorC1 = 0;
     int poorC1Speed = 0;
     int AbsoluteLimit() const {
-        return std::min({failureCap,otherFailureCap,pointerCap,highestPoorC1>0 ? poorC1Cap : 100});
+        return std::min(pointerCap,highestPoorC1>0 ? poorC1Cap : 100);
+    }
+
+    struct ReadSteps {
+        int before, afterWorst, afterTargets, afterPreparation, finalScore;
+    };
+    ReadSteps ApplyReadDeductions(int cap) const {
+        // A positive deduction must survive rounding even near zero.
+        auto retain=[](int points,int percent) {
+            if (points==0 || percent==100) return points;
+            return std::min(points-1,(points*percent+50)/100);
+        };
+        const int before=std::max(0,std::min(adjustedTiming,cap)-agreementPenalty);
+        const int worst=retain(before,targetKeep);
+        const int targets=retain(worst,cumulativeKeep);
+        const int setup=retain(targets,preparationKeep);
+        return {before,worst,targets,setup,retain(setup,audioKeep)};
+    }
+    bool HasReadDeductions() const {
+        return targetKeep<100 || cumulativeKeep<100 || preparationKeep<100 || audioKeep<100;
     }
     int jitterScore = 0, stabilityScore = 0, scalingScore = 0;
     int suggestedSpeed = 0, suggestedActualSpeed = 0, maximumMeasuredSpeed = 0, primaryMaximumSpeed = 0;
@@ -313,11 +348,17 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
             result.poorC1Speed=r.hardwareActualSpeed;
         }
     }
-    result.failureCap=BalanceLossCap(readEvidence.worstPass.FailureRate());
+    // Use the existing severity curve as a percentage of the points left.
+    // A timing, coverage or C2 limit must not hide a failed read or mismatch.
+    result.targetKeep=BalanceLossCap(readEvidence.worstPass.FailureRate());
+    // Six planned settings leave five after the worst. Use the same scale
+    // for every scan. Follow-up faults add weight, clean follow-ups add none.
+    result.cumulativeKeep=BalanceLossCap(readEvidence.otherFailureRates/kOtherBalancePasses);
     // Setup faults have no complete count of successful commands. Charge one
     // grid location per fault, never a fabricated command failure percentage.
     const int otherFailures=readEvidence.failedReads-readEvidence.targetFailures;
-    if (otherFailures>0) result.otherFailureCap=BalanceLossCap(double(otherFailures)/requestedSamples);
+    result.preparationKeep=BalanceLossCap(double(otherFailures)/requestedSamples);
+    result.audioKeep=BalanceLossCap(double(readEvidence.mismatchSites)/requestedSamples);
     // Count affected addresses once, even when confirmation revisits them.
     // Also evaluate absolute pointer density in each pass, before speed,
     // timing or hardware filtering. Preserve the existing 35-point floor
@@ -531,7 +572,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
 		else {
 			// READ CD/timing path (no usable hardware ECC speed comparison).
 			// This composite contains C2 pointer counts when supported plus explicit
-			// unstable/failed-read penalties; it is a balance signal, not a claim of
+			// unstable-read penalties; it is a balance signal, not a claim of
 			// measured C2 or copy corruption.
 			double baseline = std::max(avgReadErrorSignalPerSpeed[baselineIdx], 1.0);
 			double peakReadErrorRatio = 0.0;
@@ -732,11 +773,8 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     result.agreementPenalty=concordancePenalty;
     result.primaryCap=std::min(result.AbsoluteLimit(),std::max(35,errorScore));
     result.widerCap=std::min(result.AbsoluteLimit(),std::max(35,errorScoreFull));
-    auto finalize=[&](int cap) {
-        return std::max(0,std::min(result.adjustedTiming,cap)-result.agreementPenalty);
-    };
-    balanceScore=finalize(result.primaryCap);
-    const int balanceScoreFull=finalize(result.widerCap);
+    balanceScore=result.ApplyReadDeductions(result.primaryCap).finalScore;
+    const int balanceScoreFull=result.ApplyReadDeductions(result.widerCap).finalScore;
 
 	// Determine the highest request that passes the independent speed checks.
 	// Walk up from baseline; stop at the first speed with a regression,
@@ -807,6 +845,8 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     // Safety checks remain independent of the score and the source that set it.
     if (result.highestPoorC1>0)
         result.recommendationLimitation="target C1 reached the POOR range";
+    else if (readEvidence.mismatchSites>0)
+        result.recommendationLimitation="audio bytes differed";
     else if (readEvidence.probePointers>0)
         result.recommendationLimitation="preliminary C2 evidence needs confirmation";
     if (result.recommendationLimitation || readEvidence.HasUncorrectable() ||
@@ -827,6 +867,24 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
     }
     return result;
 }
+inline void PrintBalanceReadDeductions(std::ostream& out,const BalanceAssessment& a,
+                                       const char* label,int cap) {
+    if (!a.available || !a.HasReadDeductions()) return;
+    const auto steps=a.ApplyReadDeductions(cap);
+    out<<"  "<<label<<" read deductions: "<<steps.before;
+    if (a.targetKeep<100)
+        out<<" -> "<<steps.afterWorst<<" (worst pass)";
+    if (a.cumulativeKeep<100) {
+        const int more=a.readEvidence.targetFailures-a.readEvidence.worstPass.failed;
+        out<<" -> "<<steps.afterTargets<<" ("<<more<<(more==1 ? " more failed read)" : " more failed reads)");
+    }
+    if (a.preparationKeep<100)
+        out<<" -> "<<steps.afterPreparation<<" (preparation/probe failures)";
+    if (a.audioKeep<100)
+        out<<" -> "<<steps.finalScore<<" (audio mismatch at "<<a.readEvidence.mismatchSites
+           <<(a.readEvidence.mismatchSites==1 ? " LBA)" : " LBAs)");
+    out<<"\n";
+}
 inline void PrintBalanceCalculation(std::ostream& out, const BalanceAssessment& a, bool showWider,
                                     const BalanceLocations& locations={}) {
     if (!a.available) return;
@@ -843,14 +901,25 @@ inline void PrintBalanceCalculation(std::ostream& out, const BalanceAssessment& 
     }
     if (a.agreementPenalty)
         out<<"  Multiple timing scores below 75 cost "<<a.agreementPenalty<<" points.\n";
-    if (a.failureCap<100) {
+    if (a.targetKeep<100) {
         const auto& evidence=a.readEvidence;
-        out<<"  Worst failed-read fraction: "<<evidence.worstPass.failed<<"/"<<evidence.worstPass.attempted
-           <<" ("<<evidence.worstPhase<<", request "<<evidence.worstRequest<<"x) | limit "<<a.failureCap<<"\n";
+        const auto& pass=evidence.worstPass;
+        out<<"  Worst pass: "<<pass.failed<<"/"<<pass.attempted<<" reads failed ("
+           <<evidence.worstPhase<<", request "<<evidence.worstRequest<<"x)";
+        if (pass.failureBasis) out<<" | fixed basis "<<pass.failureBasis;
+        out<<" | keep "<<a.targetKeep<<"%\n";
+        if (a.cumulativeKeep<100)
+            out<<"  Other sample failures: "<<evidence.targetFailures-pass.failed
+               <<" | sum of other failure fractions "<<evidence.otherFailureRates
+               <<" / "<<kOtherBalancePasses<<" | keep "<<a.cumulativeKeep<<"%\n";
     }
-    if (a.otherFailureCap<100)
+    if (a.preparationKeep<100)
         out<<"  Preparation and probe failures: "<<a.readEvidence.failedReads-a.readEvidence.targetFailures
-           <<" | limit "<<a.otherFailureCap<<"\n";
+           <<" | keep "<<a.preparationKeep<<"%\n";
+    if (a.audioKeep<100)
+        out<<"  Distinct audio mismatch LBAs: "<<a.readEvidence.mismatchSites<<" | keep "<<a.audioKeep<<"%\n";
+    if (a.HasReadDeductions())
+        out<<"  Apply each percentage to the remaining points, rounding to nearest with a minimum loss of one point until zero.\n";
     if (a.pointerCap<100) {
         const auto& evidence=a.readEvidence;
         if (evidence.pointerSites)
@@ -875,19 +944,26 @@ inline void PrintBalanceCalculation(std::ostream& out, const BalanceAssessment& 
     auto range=[&](const char* label,int signal,int coverage,int cap,int score) {
         out<<"  "<<label<<" relative score "<<signal<<"  |  coverage limit "<<coverage
            <<"  |  applied limit "<<cap<<"\n"
-           <<"  "<<label<<" score = max(0, min("<<a.adjustedTiming<<", "<<cap<<") - "
-           <<a.agreementPenalty<<") = "<<score<<"\n";
+           <<"  "<<label<<(a.HasReadDeductions() ? " before read deductions" : " score")
+           <<" = max(0, min("<<a.adjustedTiming<<", "<<cap<<") - "
+           <<a.agreementPenalty<<") = "<<a.ApplyReadDeductions(cap).before<<"\n";
+        if (a.HasReadDeductions()) {
+            PrintBalanceReadDeductions(out,a,label,cap);
+            out<<"  "<<label<<" score = "<<score<<"\n";
+        }
     };
     range("Primary",a.errorScore,a.primaryCoverageCap,a.primaryCap,a.score);
     if (showWider) range("Wider",a.fullErrorScore,a.widerCoverageCap,a.widerCap,a.fullScore);
     if (a.errorScore<35 || (showWider && a.fullErrorScore<35))
-        out<<"  Relative errors and C2 have a 35-point floor. Failed reads can score lower.\n";
+        out<<"  Relative errors and C2 have a 35-point floor. Read deductions can lower the final score further.\n";
 }
 inline std::string BalanceExtractionGuidance(const BalanceAssessment& assessment) {
     if (assessment.readEvidence.HasUncorrectable())
         return "Uncorrectable data observed - use recovery and verify independently";
     if (assessment.readEvidence.failedReads>0)
         return "Caution - failed read attempts observed; use secure extraction and verify independently";
+    if (assessment.readEvidence.mismatchSites>0)
+        return "Caution - audio bytes differed. Verify with secure extraction";
     if (assessment.highestPoorC1>0)
         return "Caution - POOR target C1. Verify with secure extraction";
     if (assessment.readEvidence.probePointers>0)

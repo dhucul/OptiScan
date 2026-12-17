@@ -71,8 +71,23 @@ int RunBalanceAssessmentTests() {
             adjusted.fullScore==64 && adjusted.timingBase==96 && adjusted.partial &&
             !adjusted.compared[4],"26: successive outer-edge drops lower both scores without qualifying excluded timings");
         evidence.RecordPass("primary",24,{50,150,0});
-        check(replay().score==18 && replay().fullScore==18,
-            "26: the stricter failed-read limit still wins after speed loss");
+        check(replay().score==12 && replay().fullScore==12,
+            "26: a third of sample reads failing retains 18 percent of the 64 remaining points");
+
+        // A later scan dropped to 10x on the 32x pass. The 24x mismatch
+        // and the failed cache read are independent of the three slowdowns.
+        evidence={};
+        sample[2].sustainedDelay=0.0720815;
+        evidence.RecordSpeedDrop(24,297446,306810,4234,2823);
+        evidence.RecordSpeedDrop(32,316290,325886,5645,1764);
+        evidence.RecordSpeedDrop(40,316290,325886,7057,5645);
+        const int timingOnly=replay().score;
+        evidence.failedReads=1;
+        const int withCacheFailure=replay().score;
+        evidence.mismatchSites=1;
+        const auto last=replay();
+        check(timingOnly==54 && withCacheFailure==49 && last.score==44 && last.fullScore==44 &&
+            !last.recommendationAvailable,"26: a cache failure and a mismatch lower 54 to 49 and then 44");
     }
     {
         // A clean fastest read at every address must not hide slower repeats.
@@ -139,7 +154,7 @@ int RunBalanceAssessmentTests() {
     const auto failedRepeat=Diagnostics::AssessBalance(rows,50,25,false,false,failures);
     std::ostringstream failedReport;
     Diagnostics::PrintBalanceRipRecommendation(failedReport,failedRepeat);
-    check(recovered.c2Total==0 && recovered.FailurePenalty()>0 &&
+    check(recovered.c2Total==0 && recovered.failedReads==1 &&
         failedRepeat.available && failedRepeat.score==18 && failedRepeat.fullScore==18 &&
         !failedRepeat.recommendationAvailable && failedRepeat.suggestedSpeed==0 &&
         failedReport.str().find("Failed read attempts: 1")!=std::string::npos &&
@@ -151,19 +166,80 @@ int RunBalanceAssessmentTests() {
         mixed.RecordPass("retest",4,{3,30});
         mixed.RecordPass("confirmation",40,{0,600});
         const auto failedRetest=Diagnostics::AssessBalance(rows,50,25,false,false,mixed);
-        check(failedRetest.score==60 && failedRetest.readEvidence.failedReads==4 &&
+        check(failedRetest.score==55 && failedRetest.cumulativeKeep==92 && failedRetest.readEvidence.failedReads==4 &&
             failedRetest.readEvidence.worstPass.attempted==30 && !failedRetest.recommendationAvailable,
             "26: later good confirmations do not dilute a failing retest");
         mixed.RecordPass("confirmation",16,{6,24});
         const auto failedConfirm=Diagnostics::AssessBalance(rows,50,25,false,false,mixed);
-        check(failedConfirm.score==30 && failedConfirm.fullScore==30 &&
+        check(failedConfirm.score==27 && failedConfirm.fullScore==27 &&
             failedConfirm.readEvidence.worstRequest==16 && failedConfirm.readEvidence.failedReads==10,
-            "26: an absolute command failure limit can fall below the relative score floor");
+            "26: command failures can drive the score below the relative score floor");
         Diagnostics::BalanceReadEvidence equal;
-        for (auto& row:rows) equal.RecordPass("primary",row.requestedSpeed,{50,150});
-        auto same=Diagnostics::AssessBalance(rows,50,25,false,false,equal);
-        check(same.score==18 && same.fullScore==18 && same.readEvidence.failedReads==300,
-            "26: 300 failed commands cannot normalize to a clean score");
+        std::vector<int> scores;
+        for (const auto& row:rows) {
+            equal.RecordPass("primary",row.requestedSpeed,{50,scores.empty() ? 150 : 151});
+            const auto result=Diagnostics::AssessBalance(rows,50,25,false,false,equal);
+            scores.push_back(result.score);
+            check(result.score==result.fullScore && result.readEvidence.targetFailures==int(scores.size())*50,
+                "26: both ranges retain the cumulative failures from every pass");
+        }
+        check(scores==std::vector<int>{18,12,9,7,5,3},
+            "26: 50 through 300 failures at a constant worst-pass rate strictly lower the score");
+        Diagnostics::BalanceReadEvidence reversePasses;
+        reversePasses.RecordConfirmation(16,{6,24},8);
+        reversePasses.RecordPass("retest",4,{3,30});
+        reversePasses.RecordPass("primary",4,{1,150});
+        mixed={};
+        mixed.RecordPass("primary",4,{1,150});
+        mixed.RecordPass("retest",4,{3,30});
+        mixed.RecordConfirmation(16,{6,249},8);
+        auto evaluate=[&](const auto& e){return Diagnostics::AssessBalance(rows,50,25,false,false,e);};
+        check(evaluate(mixed).score==evaluate(reversePasses).score &&
+            evaluate(mixed).cumulativeKeep==evaluate(reversePasses).cumulativeKeep &&
+            mixed.worstPass.attempted==249 && mixed.worstPass.failureBasis==25,
+            "26: pass order and extra successful confirmations cannot change the penalty");
+        for (int failedCount:{4,13}) {
+            Diagnostics::BalanceReadEvidence normal,expanded;
+            normal.RecordConfirmation(24,{failedCount,25},8);
+            expanded.RecordConfirmation(24,{failedCount,34},8);
+            const int prior=evaluate(normal).score;
+            check(prior==(failedCount==4 ? 45 : 0) && evaluate(expanded).score==prior,
+                "26: confirmation rates keep their original scale when the suspect list expands");
+            expanded.mismatchSites=1;
+            const auto mismatch=evaluate(expanded);
+            expanded.mismatchSites=0;
+            expanded.RecordPass("primary",24,{1,151});
+            const auto extraFailure=evaluate(expanded);
+            check(mismatch.score==(prior ? 41 : 0) && extraFailure.score==(prior ? 41 : 0),
+                "26: neither a mismatch nor an additional failed sample can improve the score");
+        }
+    }
+    {
+        Diagnostics::BalanceReadEvidence evidence;
+        auto score=[&] {return Diagnostics::AssessBalance(rows,50,25,false,false,evidence);};
+        evidence.mismatchSites=1;
+        const auto mismatch=score();
+        check(mismatch.score==90 && mismatch.fullScore==90 && !mismatch.recommendationAvailable &&
+            Diagnostics::BalanceExtractionGuidance(mismatch).find("audio bytes differed")!=std::string::npos,
+            "26: a single mismatching LBA reduces both scores and blocks extraction advice");
+        evidence.readCdC2Total=62000;
+        check(score().score==32,"26: disagreement lowers the 35-point C2 floor");
+        evidence.failedReads=1;
+        check(score().score==29,"26: a preparation failure and mismatch both cost points after C2");
+        evidence.RecordPass("retest",4,{1,50});
+        const auto combined=score();
+        check(combined.score==26 && combined.fullScore==26 &&
+            combined.ApplyReadDeductions(2).finalScore==0 && combined.ApplyReadDeductions(0).finalScore==0,
+            "26: target, setup and audio deductions each cost at least one remaining point and stop at zero");
+        bool monotone=true;
+        int previous=combined.score;
+        for (int sites=2;sites<=50;++sites) {
+            evidence.mismatchSites=sites;
+            const auto next=score();
+            monotone &= next.score<=previous && next.score>=0 && next.fullScore==next.score;
+            previous=next.score;
+        }
+        check(monotone && previous==0,"26: more affected audio addresses cannot improve the score");
     }
     failures.hardwareCuTotal=2;
     const auto both=Diagnostics::AssessBalance(rows,50,25,false,false,failures);

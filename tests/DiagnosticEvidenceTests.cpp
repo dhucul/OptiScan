@@ -98,6 +98,14 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         problem.different=true;
         events.Record(problem,1121,{{1000,6000}},16,"retest",history,false,true,true);
         events.Record(problem,1121,{{1000,6000}},24,"confirm",history,false,true);
+        check(events.mismatchSites.size()==1 && events.mismatchSites.count(1121),
+            "26: repeated audio differences across speeds and phases count as one affected address");
+        events.SetIdentification({FingerprintStatus::Different,1121});
+        check(events.mismatchSites.size()==1,"26: the fingerprint cannot charge a mismatching address twice");
+        events.SetIdentification({FingerprintStatus::Failed,1120});
+        check(events.PreparationFailures()==1,"26: a failed fingerprint read counts without a command trace");
+        events.probe.Failure(BalanceProbeEvidence::Phase::Fingerprint,1120,3,0x11,5);
+        check(events.PreparationFailures()==1,"26: the same fingerprint command fault counts once");
         events.probe.Failure(BalanceProbeEvidence::Phase::Positioning,1120,3,0x11,5);
         std::ostringstream log;
         events.IncompleteWarnings(log);
@@ -227,7 +235,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     followUp.Record(slow,200,ranges,4,"primary",followUpHistory,true,true);
     followUp.Record(slow,0,ranges,4,"retest",followUpHistory,false,true,true);
     followUp.Record(slow,100,ranges,16,"confirm",followUpHistory,false,true);
-    check(followUp.followUpOutliers==2 && followUp.firstFollowUpOutlier==0UL && !followUp.anyDifference,
+    check(followUp.followUpOutliers==2 && followUp.firstFollowUpOutlier==0UL && followUp.mismatchSites.empty(),
         "26: follow-up timing outliers retain LBA zero independently of primary faults and audio mismatches");
     check((followUpHistory.sites.at(0)&FollowUpTiming) && !(followUpHistory.sites.at(0)&Timing) &&
         (followUpHistory.sites.at(200)&Timing) && !(followUpHistory.sites.at(200)&FollowUpTiming),
@@ -272,7 +280,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     retained.Record(slow,0,ranges,4,"confirm",faults,false,true);
     std::ostringstream mixedSummary;
     retained.FollowUpSummary(mixedSummary);
-    check(bad.raw.c2Total==7 && bad.different && bad.timed.c2Total==0 && bad.timed.successfulReads==3 &&
+    check(bad.raw.c2Total==7 && bad.different && !bad.preparedDifferent && bad.timed.c2Total==0 && bad.timed.successfulReads==3 &&
         faults.sites.at(0)==(FollowUpIssue|FollowUpC2|FollowUpDifferent|FollowUpFailure|FollowUpTiming) &&
         mixedSummary.str().find("Failed follow-up reads: 1")!=std::string::npos &&
         mixedSummary.str().find("with C2 errors: 1")!=std::string::npos &&
@@ -302,8 +310,8 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         "26: retain last-byte disagreement and C2 from a non-winning repeat");
     History history;
     m.Record(p,200,ranges,4,"primary",history,true,true);
-    auto extra=m.Extras(ranges);
     const auto routine=BalanceGrid(ranges,8,true);
+    auto extra=m.Extras(ranges,routine);
     check(extra.count(199) && extra.count(201) && routine.size()==8 && routine.front()<100 &&
         routine.back()>1400 && std::all_of(routine.begin(),routine.end(),[&](DWORD at){return extra.count(at);}) &&
         m.zones[0].unstable==1,
@@ -365,6 +373,24 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     check(firstPoint.different && !retry.different && consensus.differences==1 && consensus.comparisons==5 &&
         (firstHistory.sites[200]&Different) && !(firstHistory.sites[200]&Persistent),
         "26: an initial outlier survives as a warning without contaminating clean confirmations");
+    for (int valid:{0,1}) {
+        BalanceMeasurements pending;
+        Simulated early;
+        early.dissent=0;
+        int preparations=0;
+        auto initial=pending.Measure<ReadClock>(early,200,ranges,true,[&](DWORD){return ++preparations<=valid;},stop,[]{});
+        check(!initial.different && pending.references.empty() && pending.pendingAudio.count(200) &&
+            !pending.comparisons,"26: an unconfirmed successful read is retained without a prepared vote");
+        early.speed=40;
+        auto next=pending.Measure<ReadClock>(early,200,ranges,true,clear,stop,[]{});
+        History h;
+        pending.Record(next,200,ranges,40,"primary",h,true,true);
+        auto clean=pending.Measure<ReadClock>(early,200,ranges,true,clear,stop,[]{});
+        check(next.different && !next.preparedDifferent && !clean.different && pending.pendingAudio.empty() &&
+            pending.references.count(200) && pending.mismatchSites.count(200) && pending.preparedMismatchSites.empty() &&
+            pending.comparisons==5 && !pending.differences,
+            "26: cross-speed raw dissent survives while a later clean consensus can still be established");
+    }
     Simulated split;
     BalanceMeasurements undecided;
     int count=0;

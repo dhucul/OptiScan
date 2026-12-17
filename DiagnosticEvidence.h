@@ -4,7 +4,9 @@
 #include "ScanTelemetry.h"
 #include "ScsiTypes.h"
 #include "BurnFidelity.h"
+#include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <set>
 
@@ -169,14 +171,22 @@ std::string Fingerprint(const Ranges& ranges,Read read,Stop stop,FingerprintResu
     return out.str();
 }
 template<class Drive,class Caps,class Stop>
-void Identify(History& h,Drive& drive,const Caps& caps,const Ranges& ranges,Stop stop,FingerprintResult* result=nullptr) {
+void Identify(History& h,Drive& drive,const Caps& caps,const Ranges& ranges,Stop stop,
+              FingerprintResult* result=nullptr,std::map<DWORD,PCM>* rawAudio=nullptr) {
     h.coverage=SectorCount(ranges);
     // The TOC alone does not encode the exact audio extents used by the scan.
     for (auto [first,last]:ranges)
         h.layout+=" "+std::to_string(first)+"-"+std::to_string(last);
     if (!caps.model.empty() && !caps.firmware.empty())
         h.drive=caps.vendor+" "+caps.model+" firmware "+caps.firmware+" "+caps.serialNumber;
-    h.fingerprint=Fingerprint(ranges,[&](DWORD at,BYTE* b){return drive.ReadSectorAudioOnly(at,b);},stop,result);
+    h.fingerprint=Fingerprint(ranges,[&](DWORD at,BYTE* b) {
+        if (!drive.ReadSectorAudioOnly(at,b)) return false;
+        if (rawAudio) {
+            auto [entry,first]=rawAudio->try_emplace(at);
+            if (first) std::copy_n(b,entry->second.size(),entry->second.begin());
+        }
+        return true;
+    },stop,result);
 }
 
 struct Vote {

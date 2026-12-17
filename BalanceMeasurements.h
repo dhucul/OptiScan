@@ -131,7 +131,7 @@ struct BalancePoint {
     bool UnverifiedC2() const {return unverifiedBlocks || summaryConflict;}
     bool warmupRead=false;
     WORD endKB=0, unscoredDropFromKB=0;
-    bool different=false;
+    bool different=false, preparedDifferent=false;
     bool Unstable() const {return timed.successfulReads>=2 && timed.bestMs>0.001 && timed.worstMs>3*timed.bestMs;}
     unsigned Flags() const {
         unsigned flags=Sampled;
@@ -151,6 +151,9 @@ struct BalanceMeasurements {
     std::map<DWORD,std::ostringstream> siteIssues;
     struct RegionStats {int points=0, unstable=0, incomplete=0;};
     std::map<DWORD,PCM> references;
+    // Keep the first successful payload across visits until a prepared
+    // consensus replaces it. This can expose dissent but never casts a vote.
+    std::map<DWORD,PCM> pendingAudio;
     std::array<RegionStats,3> zones{};
     std::set<DWORD> suspects;
     int evictionFailures=0, approachFailures=0, comparisons=0, differences=0;
@@ -162,7 +165,7 @@ struct BalanceMeasurements {
     bool incompleteFollowUp=false;
     long long extraC2=0;
     long long recordedPointers=0;
-    std::set<DWORD> pointerSites;
+    std::set<DWORD> pointerSites, mismatchSites, preparedMismatchSites;
     DWORD firstPointerLBA=0;
     std::string firstPointerPhase;
     bool confirmedSpeeds=false, extraProblems=false;
@@ -179,8 +182,18 @@ struct BalanceMeasurements {
         identification=result;
         if (result.ReadProblem()) {
             suspects.insert(result.at);
-            anyDifference |= result.status==FingerprintStatus::Different;
+            if (result.status==FingerprintStatus::Different) mismatchSites.insert(result.at);
         }
+    }
+    int PreparationFailures() const {
+        int failures=probe.mediumErrors+static_cast<int>(probe.faults.size());
+        // An unsuccessful fingerprint read can also be reported by the
+        // command trace. Charge the read itself only if no fault captured it.
+        if (identification.status==FingerprintStatus::Failed &&
+            std::none_of(probe.faults.begin(),probe.faults.end(),[&](const auto& f) {
+                return f.phase==BalanceProbeEvidence::Phase::Fingerprint && f.at==identification.at;
+            })) ++failures;
+        return failures;
     }
     void FinishConfirmation(History& h,bool qualified) {
         confirmedSpeeds=qualified;
@@ -203,7 +216,8 @@ struct BalanceMeasurements {
                          const std::function<bool()>& afterWarmup={}) {
         BalancePoint point;
         const auto position=Approach(at,ranges);
-        PCM bytes{},firstRaw{};
+        PCM bytes{};
+        const int priorDifferences=differences;
         Vote prepared;
         const auto reference=references.find(at);
         // A drive can still be changing speed after reporting its new setting.
@@ -230,7 +244,6 @@ struct BalanceMeasurements {
                              : drive.ReadSectorAudioOnly(at,bytes.data(),&trace);
             const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             const bool timed=!warmup && cleared && positioned && trace.attempts<=1;
-            const bool firstResponse=!point.raw.successfulReads;
             // The final successful command supplies PCM. Earlier successful
             // buffers contribute raw counters only, never another timing or vote.
             for (int i=0;i<trace.attempts;++i) {
@@ -279,9 +292,9 @@ struct BalanceMeasurements {
             }
             if (timed) point.timed.Record(ok,ms,rawC2);
             if (ok) {
-                if (firstResponse) firstRaw=bytes;
-                else if (bytes!=firstRaw) point.different=true;
-                const bool differs=reference!=references.end() && bytes!=reference->second;
+                const bool differs=reference!=references.end()
+                    ? bytes!=reference->second
+                    : bytes!=pendingAudio.try_emplace(at,bytes).first->second;
                 point.different|=differs;
                 if (timed) {
                     if (reference==references.end()) prepared.Record(bytes,true);
@@ -304,9 +317,12 @@ struct BalanceMeasurements {
         if (prepared.reads>=2) {
             comparisons+=prepared.reads-1;
             differences+=prepared.reads-(std::max)(prepared.firstVotes,prepared.secondVotes);
-            if (prepared.Consensus())
+            if (prepared.Consensus()) {
                 references.emplace(at,prepared.firstVotes>=2 ? prepared.first : prepared.second);
+                pendingAudio.erase(at);
+            }
         }
+        point.preparedDifferent=differences!=priorDifferences;
         return point;
     }
 
@@ -320,7 +336,8 @@ struct BalanceMeasurements {
             recordedPointers+=p.raw.c2Total;
             pointerSites.insert(at);
         }
-        anyDifference|=p.different;
+        if (p.different) mismatchSites.insert(at);
+        if (p.preparedDifferent) preparedMismatchSites.insert(at);
         const unsigned region=BalanceRegion(at,ranges);
         const auto faults=p.Flags()&~Sampled;
         if (faults || p.UnverifiedC2() || p.unscoredDropFromKB) {
@@ -480,10 +497,9 @@ struct BalanceMeasurements {
         if (incompleteFollowUp) out<<"  Follow-up timing coverage incomplete.\n";
     }
 
-    std::set<DWORD> Extras(const Ranges& ranges) const {
-        std::set<DWORD> grid;
+    std::set<DWORD> Extras(const Ranges& ranges,const std::vector<DWORD>& routine) const {
+        std::set<DWORD> grid(routine.begin(),routine.end());
         for (DWORD at:suspects) AddWindow(grid,at,1,ranges);
-        for (DWORD at:BalanceGrid(ranges,8,true)) grid.insert(at);
         return grid;
     }
     void Summary(std::ostream& out,bool limited) const {
@@ -496,13 +512,12 @@ struct BalanceMeasurements {
         if (comparisons) out<<comparisons-differences<<" / "<<comparisons<<" matched ("
             <<std::fixed<<std::setprecision(2)<<100.0*(comparisons-differences)/comparisons<<"%)";
         else out<<"unmeasured";
-        out<<"\nRepeat or cross-speed audio disagreement observed: "<<(differences || anyDifference ? "YES" : "no")<<'\n';
+        out<<"\nRepeat or cross-speed audio disagreement observed: "<<(differences || !mismatchSites.empty() ? "YES" : "no")<<'\n';
         for (unsigned z=0;z<zones.size();++z) {
             const auto& row=zones[z];
             out<<"  "<<RegionName(z)<<" region: "<<row.unstable<<" flagged / "<<row.points
                <<" samples across speeds, "<<row.incomplete<<" incomplete\n";
         }
     }
-    bool anyDifference=false;
 };
 }
