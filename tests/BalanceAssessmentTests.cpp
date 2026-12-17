@@ -200,6 +200,40 @@ int RunBalanceAssessmentTests() {
         }
         return data;
     };
+    {
+        auto samples=warningSweep();
+        auto coverageFor=[&]() {
+            auto result=Diagnostics::AssessBalance(samples,50,25,true,false);
+            return Diagnostics::ScoreCoverage(result,samples,true,true);
+        };
+        auto partial=coverageFor();
+        check(partial.WiderVerified() && *partial.primaryErrors.rbegin()==16 &&
+            *partial.allErrors.rbegin()==24 && partial.missingHardware==std::set<int>{32,40},
+            "26: hardware errors through 24x do not extend to the 40x timing ceiling");
+        samples[3].hardwareVerified=false;
+        auto lowerOnly=coverageFor();
+        check(!lowerOnly.WiderVerified() && lowerOnly.primaryErrors==lowerOnly.allErrors &&
+            lowerOnly.missingHardware==std::set<int>{24,32,40},
+            "26: no higher hardware measurements cannot support a wider score");
+        samples[4].hardwareVerified=true;
+        samples[4].hardwareActualSpeed=31;
+        samples[4].hardwareMatchesTiming=true;
+        samples[5].hardwareVerified=true;
+        samples[5].hardwareMatchesTiming=false;
+        auto gapCoverage=coverageFor();
+        check(gapCoverage.WiderVerified() && gapCoverage.allErrors==std::set<int>{4,8,16,31} &&
+            gapCoverage.missingHardware==std::set<int>{24,40},
+            "26: report the measured hardware speed, flag interior gaps and exclude mismatches");
+        samples[4].hardwareSamples=0;
+        check(!coverageFor().WiderVerified(),"26: a matching speed without hardware samples adds no coverage");
+        samples[0].hardwareVerified=false;
+        auto read=Diagnostics::AssessBalance(samples,50,25,true,false);
+        const auto c2=Diagnostics::ScoreCoverage(read,samples,true,true);
+        const auto timing=Diagnostics::ScoreCoverage(read,samples,true,false);
+        check(!read.usingHwEcc && c2.WiderVerified() && *c2.allErrors.rbegin()==40 &&
+            !timing.WiderVerified() && timing.allErrors.empty(),
+            "26: READ CD C2 has its own coverage and timing alone cannot claim error measurements");
+    }
     rows=warningSweep();
     auto verifiedBaseline=Diagnostics::AssessBalance(rows,50,25,true,false);
     rows[0].hardwareVerified=false;

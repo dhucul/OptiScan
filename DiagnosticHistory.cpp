@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "DiagnosticEvidence.h"
 #include <fstream>
+#include <charconv>
 #include <cstdio>
 #include <iomanip>
 #include <sstream>
@@ -19,7 +20,47 @@ std::string Encode(const History& h) {
     for (auto [lba,flags]:h.sites) out<<lba<<' '<<flags<<'\n';
     return out.str();
 }
-bool Load(const fs::path& path,const std::string& key,History& h) {
+constexpr unsigned followUpTypes=FollowUpTiming|FollowUpFailure|FollowUpC2|FollowUpDifferent;
+// Legacy balance maps identify flagged locations but omit the reason. Use only
+// positive observations from their detailed rows, and only as display labels
+// for existing flags. Never infer failed reads from a count of successful reads.
+void LegacyFollowUpLabels(std::ifstream& in,std::streamoff summaryStart,History& h) {
+    if (std::none_of(h.sites.begin(),h.sites.end(),[](const auto& site) {
+        return (site.second&FollowUpIssue) && !(site.second&followUpTypes);
+    })) return;
+    const auto length=(std::min)(summaryStart,std::streamoff{128*1024});
+    std::string tail(static_cast<size_t>(length),' ');
+    in.seekg(summaryStart-length);
+    if (!in.read(tail.data(),length)) return;
+    constexpr std::string_view header="\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier\n";
+    const auto start=tail.rfind(header);
+    const auto end=tail.rfind("\n--- Diagnostic history (UTC) ---\n");
+    if (start==std::string::npos || end==std::string::npos || end<start+header.size()) return;
+    std::istringstream rows(tail.substr(start+header.size(),end-start-header.size()));
+    auto number=[](std::string_view field,DWORD& value) {
+        const auto last=field.data()+field.size();
+        const auto result=std::from_chars(field.data(),last,value);
+        return result.ec==std::errc{} && result.ptr==last;
+    };
+    std::string line;
+    while (std::getline(rows,line)) {
+        if (!line.starts_with("retest,") && !line.starts_with("confirm,")) continue;
+        if (std::count(line.begin(),line.end(),',')!=10) continue;
+        std::istringstream fields(line);
+        std::array<std::string,11> row;
+        for (auto& field:row) std::getline(fields,field,',');
+        DWORD at=0,c2=0;
+        if (!number(row[2],at) || (!row[8].empty() && !number(row[8],c2)) ||
+            (row[9]!="0" && row[9]!="1") || (row[10]!="0" && row[10]!="1")) continue;
+        auto it=h.sites.find(at);
+        if (it==h.sites.end() || !(it->second&FollowUpIssue)) continue;
+        if (row[10]=="1") it->second|=FollowUpTiming;
+        if (row[9]=="1") it->second|=FollowUpDifferent;
+        if (c2) it->second|=FollowUpC2;
+    }
+}
+
+bool Load(const fs::path& path,const std::string& key,History& h,bool balance=false) {
     std::ifstream in(path,std::ios::binary|std::ios::ate);
     if (!in || in.tellg()<32) return false;
     const auto size=in.tellg();
@@ -36,13 +77,161 @@ bool Load(const fs::path& path,const std::string& key,History& h) {
     std::string stored;
     unsigned count=0;
     if (!(rows>>stored>>h.score>>h.clusters>>std::quoted(h.confirmation)>>count) || stored!=key || count>450000) return false;
+    const unsigned allowed=balance ? 4095u|followUpTypes : h.method.starts_with("MultiPass ") ? 32767u : 4095u;
     for (unsigned n=0;n<count;++n) {
         DWORD at; unsigned bits;
-        if (!(rows>>at>>bits) || at>=450000 || bits>=(h.method.starts_with("MultiPass ") ? 32768u : 4096u) ||
+        if (!(rows>>at>>bits) || at>=450000 || (bits&~allowed) ||
+            ((bits&followUpTypes) && !(bits&FollowUpIssue)) ||
             !h.sites.emplace(at,bits).second)
             return false;
     }
-    return (rows>>std::ws).eof();
+    if (!(rows>>std::ws).eof()) return false;
+    if (balance) LegacyFollowUpLabels(in,std::streamoff(size)-32-length,h);
+    return true;
+}
+
+// Use the UTC report stamp, which survives copying or syncing the report.
+std::string LocalScanTime(const std::string& suffix) {
+    constexpr auto unavailable="date and time unavailable";
+    constexpr char pattern[]="########_######_###Z_####.txt";
+    if (suffix.size()!=sizeof(pattern)-1) return unavailable;
+    for (size_t i=0;i<suffix.size();++i) {
+        if (pattern[i]=='#' ? suffix[i]<'0' || suffix[i]>'9' : suffix[i]!=pattern[i]) return unavailable;
+    }
+    SYSTEMTIME utc{},local{};
+    FILETIME checked{};
+    if (sscanf_s(suffix.c_str(),"%4hu%2hu%2hu_%2hu%2hu%2hu_%3huZ",
+            &utc.wYear,&utc.wMonth,&utc.wDay,&utc.wHour,&utc.wMinute,&utc.wSecond,&utc.wMilliseconds)!=7 ||
+        !SystemTimeToFileTime(&utc,&checked) || !SystemTimeToTzSpecificLocalTimeEx(nullptr,&utc,&local))
+        return unavailable;
+    constexpr const char* months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    char formatted[64]{};
+    std::snprintf(formatted,sizeof formatted,"%s %d, %d at %d:%02d:%02d %s (local)",
+        months[local.wMonth-1],local.wDay,local.wYear,(local.wHour+11)%12+1,
+        local.wMinute,local.wSecond,local.wHour<12 ? "AM" : "PM");
+    return formatted;
+}
+
+bool MeasuresC2(const History& h) {
+    return h.method.find("READ-CD-C2")!=std::string::npos || h.method.find("Plextor D8 C2")!=std::string::npos;
+}
+
+std::string FollowUpReason(unsigned flags) {
+    std::string text;
+    auto add=[&](unsigned flag,const char* label) {
+        if (!(flags&flag)) return;
+        if (!text.empty()) text+=", ";
+        text+=label;
+    };
+    add(FollowUpTiming,"timing variation");
+    add(FollowUpFailure,"failed read");
+    add(FollowUpC2,"C2 error");
+    add(FollowUpDifferent,"audio mismatch");
+    return text.empty() ? "flagged (type unknown)" : text;
+}
+
+void CompareFollowUps(std::ostream& out,const History& old,const History& now) {
+    // Follow-up targets can change. A missing flag does not establish recovery.
+    std::set<DWORD> locations;
+    size_t before=0,after=0;
+    for (auto [at,bits]:old.sites) if (bits&FollowUpIssue) {locations.insert(at);++before;}
+    for (auto [at,bits]:now.sites) if (bits&FollowUpIssue) {locations.insert(at);++after;}
+    if (locations.empty()) return;
+    const size_t shared=before+after-locations.size();
+    out<<(after ? "  [WARN] " : "  ")<<"Follow-up checks: ";
+    if (shared && shared==locations.size())
+        out<<(shared==1 ? "same location" : "same "+std::to_string(shared)+" locations")<<" flagged in both scans";
+    else if (!after) out<<"only the previous scan had flags";
+    else if (!before) out<<"only the current scan had flags";
+    else if (!shared) out<<"different locations flagged in each scan";
+    else out<<before<<" flagged previously, "<<after<<" now, "<<shared<<" in both";
+    out<<".\n";
+    auto reason=[](const History& h,DWORD at) {
+        const auto it=h.sites.find(at);
+        return it!=h.sites.end() && (it->second&FollowUpIssue) ? FollowUpReason(it->second) : std::string{};
+    };
+    size_t shown=0;
+    // Show recurring locations first, even if there are many one-off flags.
+    for (bool common:{true,false}) {
+        if (shown>=5) break;
+        for (DWORD at:locations) {
+            const auto previous=reason(old,at),current=reason(now,at);
+            if (common!=(!previous.empty() && !current.empty())) continue;
+            out<<"    LBA "<<at;
+            if (at==0) out<<" (first sector)";
+            if (previous==current) out<<": "<<current<<" in both scans";
+            else if (previous.empty()) out<<": "<<current<<" (current scan only)";
+            else if (current.empty()) out<<": "<<previous<<" (previous scan only)";
+            else out<<": previously "<<previous<<", now "<<current;
+            out<<'\n';
+            if (++shown==5) break;
+        }
+    }
+    if (locations.size()>shown) out<<"    Plus "<<locations.size()-shown<<" other flagged locations.\n";
+}
+
+std::string CompareBalance(const History& old,const History& now) {
+    std::ostringstream out;
+    const int change=now.score-old.score;
+    out<<"  Primary balance score: "<<old.score<<" previously, "<<now.score<<" now (";
+    if (change) out<<(change>0 ? "+" : "")<<change<<(std::abs(change)==1 ? " point" : " points");
+    else out<<"unchanged";
+    out<<")\n";
+
+    struct Counts {
+        unsigned before=0,after=0,both=0;
+        void add(unsigned prior,unsigned current,unsigned mask) {
+            before+=bool(prior&mask);
+            after+=bool(current&mask);
+            both+=bool(prior&mask) && bool(current&mask);
+        }
+    };
+    const bool c2=MeasuresC2(now);
+    unsigned primary=0,confirmed=0;
+    Counts failed,pointers,timing,audio,repeated;
+    for (auto [at,bits]:now.sites) {
+        const auto it=old.sites.find(at);
+        if (it==old.sites.end()) continue;
+        const auto prior=it->second;
+        if (prior&bits&Sampled) {
+            ++primary;
+            failed.add(prior,bits,Failure);
+            if (c2) pointers.add(prior,bits,C2);
+            timing.add(prior,bits,Timing);
+            audio.add(prior,bits,Different);
+        }
+        if (prior&bits&Confirmed) {
+            ++confirmed;
+            repeated.add(prior,bits,Persistent);
+        }
+    }
+    out<<"  Shared test locations: "<<primary<<" primary, "<<confirmed<<" confirmation\n";
+    auto describe=[&](const char* label,const Counts& count) {
+        if (!count.before && !count.after) return;
+        out<<"  "<<label<<": "<<count.before<<" previously, "<<count.after<<" now";
+        if (count.after>count.both) out<<" ("<<count.after-count.both<<" new)";
+        out<<'\n';
+    };
+    if (!primary) out<<"  [WARN] No shared primary locations to compare.\n";
+    else if (!failed.before && !failed.after && !pointers.before && !pointers.after &&
+             !timing.before && !timing.after && !audio.before && !audio.after) {
+        out<<"  [OK] Shared primary locations: no failed reads, "<<(c2 ? "C2 errors, " : "")
+           <<"unstable timing or audio differences.\n";
+    } else {
+        out<<(failed.after>failed.both || audio.after>audio.both ? "  [ERROR] New read failures or audio differences.\n" :
+            "  [WARN] Primary checks flagged issues at shared locations.\n");
+        describe("Failed reads",failed);
+        describe("C2 errors",pointers);
+        describe("Unstable timing",timing);
+        describe("Audio differences",audio);
+    }
+    if (!c2) out<<"  C2 errors: not measured.\n";
+    if (!confirmed) out<<"  Repeated faults: no shared confirmation locations.\n";
+    else if (!repeated.before && !repeated.after) out<<"  Repeated faults at shared locations: none in either scan.\n";
+    else describe("Faults repeated during confirmation",repeated);
+
+    CompareFollowUps(out,old,now);
+    return out.str();
 }
 }
 
@@ -59,12 +248,16 @@ std::string HistoryKey(const History& h) {
 std::string CompareHistory(const History& old,const History& now) {
     const auto key=HistoryKey(now);
     if (key.empty() || key!=HistoryKey(old)) return "History unavailable: incompatible or incomplete scans.\n";
+    if (now.score>=0 || old.score>=0) {
+        if (old.score<0 || old.score>100 || now.score<0 || now.score>100)
+            return "History unavailable: missing or invalid balance score.\n";
+        return CompareBalance(old,now);
+    }
     std::ostringstream out;
-    const bool balance=now.score>=0;
     const bool multi=now.method.starts_with("MultiPass ");
     unsigned newIssues=0,repeat=0,cleared=0;
     std::ostringstream added,recurring,absent;
-    const unsigned issues=C2|Failure|Recovered|(balance ? Timing|Different : multi ? Different : 0u);
+    const unsigned issues=C2|Failure|Recovered|(multi ? Different : 0u);
     auto flags=[](const History& h,DWORD at) {
         const auto it=h.sites.find(at);
         return it==h.sites.end() ? 0u : it->second;
@@ -99,27 +292,24 @@ std::string CompareHistory(const History& old,const History& now) {
         }
         out<<'\n';
     };
-    if (balance) {
-        out<<"Balance score: "<<old.score<<" -> "<<now.score<<'\n';
-        metric("Unstable timing",Timing,0);
-    } else if (multi) {
+    if (multi) {
         out<<"Shared addresses only. Unvisited sectors are excluded.\n";
         metric("Primary unresolved audio",PrimaryUnresolved,Sampled);
         metric("Unresolved audio",SampleFailure,Sampled);
     } else out<<"Error clusters: "<<old.clusters<<" -> "<<now.clusters<<'\n';
-    if (now.method.find("READ-CD-C2")!=std::string::npos || now.method.find("Plextor D8 C2")!=std::string::npos)
+    if (MeasuresC2(now))
         metric("C2 sectors",C2,multi ? Sampled : 0u);
     metric(multi ? "Primary failed reads" : "Failed reads",Failure,multi ? Sampled : 0u);
-    if (balance || (!now.confirmation.empty() && now.confirmation==old.confirmation)) {
+    if (!now.confirmation.empty() && now.confirmation==old.confirmation) {
         metric("Repeated faults",Persistent,Confirmed);
         if (multi) {
             metric("Confirmation failed reads",ConfirmationFailure,Confirmed);
             metric("Confirmation audio differences",ConfirmationDifference,Confirmed);
         }
     } else out<<"Repeated faults: no matching confirmation speeds\n";
-    if (!balance && !multi) metric("Sample read failures",SampleFailure,Sampled);
+    if (!multi) metric("Sample read failures",SampleFailure,Sampled);
     metric(multi ? "Primary audio differences" : "Audio differences",Different,Sampled);
-    if (!balance) metric("Raw Q anomalies",QError,QChecked);
+    metric("Raw Q anomalies",QError,QChecked);
     out<<(multi ? "Affected shared LBAs: " : "Affected primary LBAs: ")<<newIssues<<" new, "<<repeat<<" repeated, "<<cleared<<" no longer seen.\n"
        <<"Trend: "<<(newIssues>cleared ? "more affected addresses" : newIssues<cleared ? "fewer affected addresses" :
             newIssues ? "changed locations" : "unchanged affected addresses")
@@ -143,6 +333,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
         (key.empty() ? "limited" : key)+"_";
     comparison=key.empty() ? "History unavailable: fingerprint, drive identity, speed or coverage unconfirmed.\n" :
         "History: first compatible measurement.\n";
+    std::string reportBaseline;
     if (!key.empty()) {
         std::vector<fs::path> candidates;
         for (fs::directory_iterator it(folder,ec),end; !ec && it!=end;it.increment(ec)) {
@@ -156,9 +347,15 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
         for (const auto& candidate:candidates) {
             History prior=h;
             prior.sites.clear();
-            if (Load(candidate,key,prior)) {
+            if (Load(candidate,key,prior,balance)) {
                 const auto name=candidate.filename().u8string();
-                comparison="Baseline: "+std::string(name.begin(),name.end())+"\n"+CompareHistory(prior,h);
+                const std::string filename(name.begin(),name.end());
+                const auto baseline="Baseline: "+filename+"\n";
+                if (balance) {
+                    reportBaseline=baseline;
+                    comparison="=== Previous scan - "+LocalScanTime(filename.substr(prefix.size()))+" ===\n";
+                } else comparison=baseline;
+                comparison+=CompareHistory(prior,h);
                 break;
             }
         }
@@ -180,7 +377,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
         out<<"\n--- Diagnostic history (UTC) ---\n"<<date<<"\nDrive: "<<(h.drive.empty() ? "unconfirmed" : h.drive)
            <<"\nAudio fingerprint: "<<(h.fingerprint.empty() ? "unconfirmed" : h.fingerprint)
            <<"\nMethod: "<<h.method<<"\nSpeed settings and readbacks: "<<h.speeds
-           <<"\nAudio sectors: "<<h.coverage<<'\n'<<comparison;
+           <<"\nAudio sectors: "<<h.coverage<<'\n'<<reportBaseline<<comparison;
         if (!key.empty()) {
             const auto data=Encode(h);
             out<<"\n# Machine-readable comparison data\n"<<data<<"OSD1 "

@@ -4,6 +4,7 @@
 #include <numeric>
 #include <ostream>
 #include <limits>
+#include <set>
 
 namespace Diagnostics {
 // Select the fastest read only for timing. Every successful repeat contributes
@@ -46,6 +47,10 @@ struct BalanceSpeedSample {
     bool MatchingHardware() const {
         return hardwareVerified && hardwareActualSpeed>0 && actualSpeed>0 &&
             hardwareMatchesTiming.value_or(hardwareActualSpeed==actualSpeed);
+    }
+    bool UsableHardware() const {
+        return MatchingHardware() && hardwareSamples>0 &&
+            std::isfinite(c1Rate) && std::isfinite(secondStageRate);
     }
 };
 
@@ -98,6 +103,38 @@ struct BalanceAssessment {
         suggestedRow=-1;
     }
 };
+
+// A timed row can lack a comparable hardware pass. Report the readbacks
+// from the selected error source, separately from the timing range.
+struct BalanceScoreCoverage {
+    std::set<int> timing, primaryErrors, allErrors, missingHardware;
+    bool WiderVerified() const {
+        return allErrors.size()>=2 && !primaryErrors.empty() &&
+            *allErrors.rbegin()>*primaryErrors.rbegin();
+    }
+};
+
+inline BalanceScoreCoverage ScoreCoverage(const BalanceAssessment& assessment,
+    const std::vector<BalanceSpeedSample>& rows,bool hasHardware,bool hasReadCdC2) {
+    BalanceScoreCoverage coverage;
+    std::set<int> matched;
+    for (size_t i=0;i<rows.size();++i) {
+        if (!assessment.compared[i]) continue;
+        const auto& row=rows[i];
+        coverage.timing.insert(row.actualSpeed);
+        const bool usable=row.UsableHardware();
+        if (usable) matched.insert(row.actualSpeed);
+        if (assessment.usingHwEcc ? !usable : !hasReadCdC2) continue;
+        const int speed=assessment.usingHwEcc ? row.hardwareActualSpeed : row.actualSpeed;
+        coverage.allErrors.insert(speed);
+        if (assessment.primaryCompared[i]) coverage.primaryErrors.insert(speed);
+    }
+    if (hasHardware) {
+        for (int speed:coverage.timing)
+            if (!matched.count(speed)) coverage.missingHardware.insert(speed);
+    }
+    return coverage;
+}
 
 // This is the production balance policy, shared with regression tests. Unknown
 // speed rows never enter a comparison or recommendation. Known-speed failures
@@ -164,8 +201,7 @@ inline BalanceAssessment AssessBalance(const std::vector<BalanceSpeedSample>& in
         result.compared[i]=true;
         speeds.push_back(r.actualSpeed);
         validReadSamplesPerSpeed.push_back(r.validReads);
-        const bool hwUsable=r.MatchingHardware() &&
-            r.hardwareSamples>0 && std::isfinite(r.c1Rate) && std::isfinite(r.secondStageRate);
+        const bool hwUsable=r.UsableHardware();
         hwSamplesPerSpeed.push_back(hwUsable ? r.hardwareSamples : 0);
         avgReadTimeMs.push_back(r.readTimeMs);
         jitterCoeffVar.push_back(r.jitterCV);

@@ -4,9 +4,10 @@
 #include <chrono>
 
 namespace Diagnostics {
+inline constexpr size_t kMinBalanceRetestPairs=5;
 inline std::optional<double> Drift(std::vector<double> ratios,const HardwareSpeedEvidence& baseline,
                                    const HardwareSpeedEvidence& actual) {
-    if (!BalanceSpeedsMatch(baseline,actual) || ratios.size()<5) return {};
+    if (!BalanceSpeedsMatch(baseline,actual) || ratios.size()<kMinBalanceRetestPairs) return {};
     std::sort(ratios.begin(),ratios.end());
     return (ratios[(ratios.size()-1)/2]+ratios[ratios.size()/2])/2;
 }
@@ -19,33 +20,52 @@ struct BalanceSpeedCheck {
     int requested=0;
     bool accepted=false;
     HardwareSpeedEvidence evidence;
-    bool OverLimit() const {return evidence.maximumKB>limitX*CD_SPEED_1X;}
+    WORD latestKB=0;
+    // Progress follows the last poll. Scoring and limits still use the entire pass.
+    template<class Drive>
+    bool Capture(Drive& drive) {
+        WORD write=0;
+        latestKB=0;
+        const bool ok=drive.GetActualSpeed(latestKB,write);
+        evidence.Record(ok,latestKB);
+        return ok;
+    }
+    std::string LiveSpeed() const {
+        if (OverLimit()) return "over limit";
+        if (evidence.missing || latestKB<CD_SPEED_1X/2) return "speed unavailable";
+        const int x=(latestKB+CD_SPEED_1X/2)/CD_SPEED_1X;
+        return "~"+std::to_string(x)+"x"+(evidence.Stable() ? "" : " (unstable)");
+    }
+    bool OverLimit() const {return evidence.maximumKB>BalanceSpeedLimitKB(limitX);}
     int Actual() const {return accepted && !OverLimit() ? evidence.ActualSpeed() : 0;}
     template<class Drive,class Stop>
     bool Begin(Drive& drive,int setting,Stop stop) {
         requested=setting;
         evidence={};
+        latestKB=0;
         accepted=!stop() && drive.RequestSpeed(setting);
         if (!accepted) return false;
         for (int i=0;i<2;++i) {
             Sleep(i==0 ? 200 : 80);
             if (stop()) return false;
-            CaptureScanSpeed(drive,evidence);
+            Capture(drive);
             if (OverLimit()) return false;
         }
         return !stop() && Actual()>0;
     }
     std::string Description() const {
         std::ostringstream out;
+        const int actual=Actual();
+        if (actual) {
+            out<<"~"<<actual<<"x";
+            if (actual!=requested) out<<" ("<<requested<<"x requested)";
+            return out.str();
+        }
         out<<requested<<"x requested, ";
-        if (!accepted) return out.str()+"speed command failed";
-        out<<"command accepted, ";
-        if (OverLimit()) out<<"peak "<<evidence.maximumKB<<" kB/s exceeds the selected mode limit of "<<limitX<<"x";
-        else if (Actual()) out<<"~"<<Actual()<<"x reported"<<(Actual()==requested ? " (matched)" : " (clamped)");
+        if (!accepted) out<<"speed command failed";
+        else if (OverLimit()) out<<"peak "<<evidence.maximumKB<<" kB/s exceeds the selected mode limit of "<<limitX<<"x ("<<BalanceSpeedLimitKB(limitX)<<" kB/s)";
         else if (evidence.missing || evidence.readbacks<2 || evidence.Stable()) out<<"missing or invalid speed readback";
         else out<<"speed changed by more than 5%";
-        if (evidence.readbacks) out<<" ["<<evidence.minimumKB<<"-"<<evidence.maximumKB<<" kB/s, "
-            <<evidence.readbacks<<" readings]";
         return out.str();
     }
 };
@@ -53,6 +73,7 @@ struct BalanceSpeedCheck {
 struct BalancePoint {
     BalanceReadRepeats raw,timed;
     bool stoppedAfterPair=false;
+    bool warmupRead=false;
     bool different=false;
     bool Unstable() const {return timed.successfulReads>=2 && timed.bestMs>0.001 && timed.worstMs>3*timed.bestMs;}
     unsigned Flags() const {
@@ -75,6 +96,9 @@ struct BalanceMeasurements {
     int unavailable=0, alternativePreparations=0;
     bool PreparationLimited() const {return unavailable || evictionFailures || approachFailures;}
     int extraFailures=0, extraPositive=0;
+    std::optional<DWORD> firstFollowUpOutlier;
+    int followUpOutliers=0, warmupReads=0, followUpDifferences=0;
+    bool incompleteFollowUp=false;
     long long extraC2=0;
     bool confirmedSpeeds=false, extraProblems=false;
     std::map<DWORD,unsigned> confirmationFaults;
@@ -89,20 +113,23 @@ struct BalanceMeasurements {
     }
     std::ostringstream details;
     BalanceMeasurements() {
-        details<<"\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier\n";
+        details<<"\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier,UntimedWarmup,FailedReads\n";
     }
 
     // An unsuccessful preparation cannot contribute timing or a matching
     // audio vote. Always retain failures, differing bytes and C2 evidence.
     template<class Clock=std::chrono::steady_clock,class Drive,class Evict,class Stop,class Progress>
     BalancePoint Measure(Drive& drive,DWORD at,const Ranges& ranges,bool c2,Evict evict,Stop stopped,Progress progress,
-                         bool gentle=false) {
+                         bool gentle=false,const std::function<bool()>& afterWarmup={}) {
         BalancePoint point;
         const auto position=Approach(at,ranges);
         PCM bytes{},firstRaw{};
         Vote prepared;
         const auto reference=references.find(at);
-        for (int repeat=0;repeat<3;++repeat) {
+        // A drive can still be changing speed after reporting its new setting.
+        // The first prepared read under load contributes error evidence only.
+        for (int repeat=afterWarmup ? -1 : 0;repeat<3;++repeat) {
+            const bool warmup=repeat<0;
             if (stopped()) break;
             const bool cleared=evict(at);
             if (stopped()) break;
@@ -116,13 +143,13 @@ struct BalanceMeasurements {
                              : drive.ReadSectorAudioOnly(at,bytes.data());
             const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             point.raw.Record(ok,ms,rawC2);
-            if (cleared && positioned) point.timed.Record(ok,ms,rawC2);
+            if (!warmup && cleared && positioned) point.timed.Record(ok,ms,rawC2);
             if (ok) {
                 if (point.raw.successfulReads==1) firstRaw=bytes;
                 else if (bytes!=firstRaw) point.different=true;
                 const bool differs=reference!=references.end() && bytes!=reference->second;
                 point.different|=differs;
-                if (cleared && positioned) {
+                if (!warmup && cleared && positioned) {
                     if (reference==references.end()) prepared.Record(bytes,true);
                     else {
                         ++comparisons;
@@ -130,9 +157,15 @@ struct BalanceMeasurements {
                     }
                 }
             }
+            if (warmup) {
+                point.warmupRead=true;
+                ++warmupReads;
+                if (stopped() || !afterWarmup()) break;
+                continue;
+            }
             progress();
             if (gentle && repeat==1 && point.timed.successfulReads==2 && !point.different &&
-                !point.raw.c2Total && point.timed.bestMs>0.001 && !point.Unstable()) {
+                !point.raw.failedReads && !point.raw.c2Total && point.timed.bestMs>0.001 && !point.Unstable()) {
                 point.stoppedAfterPair=true;
                 break;
             }
@@ -160,6 +193,12 @@ struct BalanceMeasurements {
             if (faults) {++zone.unstable;suspects.insert(at);}
             if(p.raw.successfulReads || p.raw.failedReads) h.sites[at]|=p.Flags();
         } else {
+            if (p.Unstable()) {
+                if (!firstFollowUpOutlier) firstFollowUpOutlier=at;
+                ++followUpOutliers;
+            }
+            incompleteFollowUp|=!p.FullyTimed();
+            followUpDifferences+=p.different;
             extraFailures+=p.raw.failedReads;
             extraC2+=p.raw.c2Total;
             extraPositive+=p.raw.c2PositiveReads;
@@ -167,7 +206,14 @@ struct BalanceMeasurements {
             if (retest) {
                 if (faults) suspects.insert(at);
             } else confirmationFaults[at]|=faults;
-            if (faults) h.sites[at]|=FollowUpIssue;
+            if (faults) {
+                auto& flags=h.sites[at];
+                flags|=FollowUpIssue;
+                if (faults&Timing) flags|=FollowUpTiming;
+                if (faults&Failure) flags|=FollowUpFailure;
+                if (faults&C2) flags|=FollowUpC2;
+                if (faults&Different) flags|=FollowUpDifferent;
+            }
         }
         details<<phase<<','<<x<<','<<at<<','<<RegionName(region)<<','<<p.raw.successfulReads<<','
             <<p.timed.successfulReads<<',';
@@ -176,7 +222,18 @@ struct BalanceMeasurements {
         if (p.timed.successfulReads) details<<p.timed.worstMs;
         details<<',';
         if (c2 && p.raw.successfulReads) details<<p.raw.c2Total;
-        details<<','<<p.different<<','<<p.Unstable()<<'\n';
+        details<<','<<p.different<<','<<p.Unstable()<<','<<p.warmupRead<<','<<p.raw.failedReads<<'\n';
+    }
+
+    void FollowUpSummary(std::ostream& out) const {
+        if (firstFollowUpOutlier)
+            out<<"  Follow-up timing variations: "<<followUpOutliers<<" (first at LBA "<<*firstFollowUpOutlier<<")\n";
+        if (extraFailures || extraPositive || followUpDifferences) {
+            if (extraFailures) out<<"  [WARN] Failed follow-up reads: "<<extraFailures<<"\n";
+            if (extraPositive) out<<"  [WARN] Follow-up reads with C2 errors: "<<extraPositive<<"\n";
+            if (followUpDifferences) out<<"  [WARN] Follow-up samples with audio differences: "<<followUpDifferences<<"\n";
+        } else if (firstFollowUpOutlier) out<<"  No read errors or audio differences observed during follow-up.\n";
+        if (incompleteFollowUp) out<<"  Follow-up timing coverage incomplete.\n";
     }
 
     std::set<DWORD> Extras(const Ranges& ranges) const {
@@ -189,6 +246,7 @@ struct BalanceMeasurements {
     }
     void Summary(std::ostream& out,bool limited) const {
         out<<"\n--- Measurement confidence: "<<(limited ? "LIMITED" : "HIGH")<<" ---\n"
+           <<"Untimed speed warm-up reads: "<<warmupReads<<" (error evidence retained)\n"
            <<"Cache eviction unconfirmed: "<<evictionFailures<<" attempts | Head positioning failed: "
            <<approachFailures<<"\nSkipped addresses (no safe preparation): "<<unavailable
            <<" | Preparations using other audio ranges: "<<alternativePreparations

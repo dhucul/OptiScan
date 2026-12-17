@@ -4,6 +4,7 @@
 #include "../BalanceMeasurements.h"
 #include "../DiscRotQuality.h"
 #include "../ComprehensiveQuality.h"
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +14,14 @@ using namespace Diagnostics;
 struct ReadClock {
     static inline int tick=0;
     static std::chrono::milliseconds now() {return std::chrono::milliseconds(++tick*20);}
+};
+struct TransitionClock {
+    static inline std::array<int,4> durationUs{};
+    static inline size_t tick=0;
+    static std::chrono::microseconds now() {
+        const size_t n=tick++;
+        return std::chrono::microseconds((n/2)*100000+(n%2 ? durationUs.at(n/2) : 0));
+    }
 };
 struct Simulated {
     int speed=0;
@@ -119,6 +128,73 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     },stop) && consumed==223,"26: local hardware preparation protects both startup and target");
     Simulated quiet;
     quiet.dissent=0;
+    BalanceMeasurements followUp;
+    History followUpHistory;
+    BalancePoint slow;
+    slow.raw.successfulReads=slow.timed.successfulReads=3;
+    slow.timed.bestMs=22.03;
+    slow.timed.worstMs=75.20;
+    followUp.Record(slow,200,ranges,4,"primary",followUpHistory,true,true);
+    followUp.Record(slow,0,ranges,4,"retest",followUpHistory,false,true,true);
+    followUp.Record(slow,100,ranges,16,"confirm",followUpHistory,false,true);
+    check(followUp.followUpOutliers==2 && followUp.firstFollowUpOutlier==0UL && !followUp.anyDifference,
+        "26: follow-up timing outliers retain LBA zero independently of primary faults and audio mismatches");
+    check((followUpHistory.sites.at(0)&FollowUpTiming) && !(followUpHistory.sites.at(0)&Timing) &&
+        (followUpHistory.sites.at(200)&Timing) && !(followUpHistory.sites.at(200)&FollowUpTiming),
+        "26: retest timing variations do not contaminate primary timing evidence");
+    std::ostringstream followUpText;
+    followUp.FollowUpSummary(followUpText);
+    check(followUpText.str().find("timing variations: 2")!=std::string::npos &&
+        followUpText.str().find("No read errors or audio differences")!=std::string::npos,
+        "26: timing alone is distinct from audio errors");
+    for (bool gentle:{true,false}) {
+        BalanceMeasurements settlingReads;
+        Simulated transition;
+        transition.dissent=0;
+        TransitionClock::durationUs=gentle ? std::array<int,4>{22234,74805,75338,75000}
+                                          : std::array<int,4>{22090,75332,75085,75367};
+        TransitionClock::tick=0;
+        int polls=0,prepared=0;
+        const auto settled=settlingReads.Measure<TransitionClock>(transition,0,ranges,true,
+            [&](DWORD){++prepared;return true;},stop,[]{},gentle,[&]{++polls;return transition.calls==1;});
+        History captured;
+        settlingReads.Record(settled,0,ranges,4,"retest",captured,false,true,true);
+        check(settled.FullyTimed() && !settled.Unstable() && settled.warmupRead && polls==1 &&
+            settled.raw.bestMs<23 && settled.timed.bestMs>74 && settled.timed.worstMs<76 &&
+            settled.timed.successfulReads==(gentle ? 2 : 3) && prepared==settled.timed.successfulReads+1 &&
+            !settlingReads.extraProblems && captured.sites.empty() && settlingReads.suspects.empty(),
+            gentle ? "26: Gentle excludes the 22 ms transition and retains a fresh 75 ms retest pair" :
+                     "26: Full excludes the 22 ms transition and keeps all three retest timings");
+    }
+    Simulated stableReads;
+    stableReads.dissent=0;
+    BalanceMeasurements genuine;
+    TransitionClock::durationUs={22000,75000,22000,75000};
+    TransitionClock::tick=0;
+    auto unstable=genuine.Measure<TransitionClock>(stableReads,0,ranges,true,clear,stop,[]{},true,[]{return true;});
+    check(unstable.Unstable() && unstable.timed.successfulReads==3,
+        "26: a 22 ms outlier after warm-up still counts as unstable timing");
+    Simulated badWarmup;
+    badWarmup.dissent=1;
+    BalanceMeasurements retained;
+    auto bad=retained.Measure<ReadClock>(badWarmup,0,ranges,true,clear,stop,[]{},true,[]{return true;});
+    bad.raw.failedReads=1; // A separate failed transfer at this location also needs a label.
+    History faults;
+    retained.Record(bad,0,ranges,4,"retest",faults,false,true,true);
+    retained.Record(slow,0,ranges,4,"confirm",faults,false,true);
+    std::ostringstream mixedSummary;
+    retained.FollowUpSummary(mixedSummary);
+    check(bad.raw.c2Total==7 && bad.different && bad.timed.c2Total==0 && bad.timed.successfulReads==3 &&
+        faults.sites.at(0)==(FollowUpIssue|FollowUpC2|FollowUpDifferent|FollowUpFailure|FollowUpTiming) &&
+        mixedSummary.str().find("Failed follow-up reads: 1")!=std::string::npos &&
+        mixedSummary.str().find("with C2 errors: 1")!=std::string::npos &&
+        mixedSummary.str().find("audio differences: 1")!=std::string::npos && mixedSummary.str().find("No read errors")==std::string::npos,
+        "26: warm-up C2 and dissent survive alongside follow-up timing and failed reads");
+    BalanceMeasurements aborted;
+    auto refused=aborted.Measure<ReadClock>(stableReads,0,ranges,true,clear,stop,[]{},true,[]{return false;});
+    check(refused.warmupRead && refused.raw.successfulReads==1 && !refused.FullyTimed() &&
+        !refused.timed.successfulReads && aborted.references.empty(),
+        "26: failed speed recheck prevents any timed read or consensus");
     BalanceMeasurements adaptive;
     auto pair=adaptive.Measure<ReadClock>(quiet,200,ranges,true,clear,stop,[]{},true);
     check(pair.FullyTimed() && pair.raw.successfulReads==2 && adaptive.references.count(200) &&
@@ -336,13 +412,112 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         summary.find(first.filename().string())!=std::string::npos &&
         summary.find("no matching confirmation speeds")!=std::string::npos,
         "10: skip truncated reports and withhold incompatible confirmation trends");
-    h.score=80;
+    h.score=97;
+    h.sites.clear();
+    for (DWORD n=0;n<24;++n) h.sites[n]=Sampled|(n<10 ? Confirmed : 0u);
+    h.sites[0]|=FollowUpIssue|FollowUpTiming;
     const bool firstBalance=SaveDiagnostic(root,true,h,save,first,summary) &&
-        summary.find("first compatible")!=std::string::npos;
-    h.score=75;
-    check(firstBalance && SaveDiagnostic(root,true,h,save,second,summary) &&
-        summary.find("Balance score: 80 -> 75")!=std::string::npos,
-        "26: compare timestamped scores independently of disc rot history");
+        summary.find("first compatible")!=std::string::npos && summary.find("Previous scan")==std::string::npos;
+    check(firstBalance,"26: first balance scan is independent of disc rot history");
+    if (firstBalance) {
+        SYSTEMTIME previousLocal{2026,12,0,16,20,27,50,337},utc{};
+        const bool converted=TzSpecificLocalTimeToSystemTimeEx(nullptr,&previousLocal,&utc);
+        char stamp[48]{};
+        std::snprintf(stamp,sizeof stamp,"%04d%02d%02d_%02d%02d%02d_337Z_1000.txt",
+            utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond);
+        const auto prefix="Balance_"+HistoryKey(h)+"_";
+        const auto dated=first.parent_path()/(prefix+stamp);
+        std::filesystem::rename(first,dated);
+        std::ofstream(first.parent_path()/(prefix+"20990101_000000_000Z_1000.txt"))<<"damaged";
+        h.score=99;
+        const bool saved=SaveDiagnostic(root,true,h,save,second,summary);
+        check(converted && saved && summary.find("Previous scan - Dec 16, 2026 at 8:27:50 PM (local)")!=std::string::npos &&
+            summary.find("Balance_")==std::string::npos && summary.find("97 previously, 99 now (+2 points)")!=std::string::npos,
+            "26: show the intact baseline's local date and time and signed score change");
+        check(summary.find("24 primary, 10 confirmation")!=std::string::npos &&
+            summary.find("[OK] Shared primary locations: no failed reads, C2 errors, unstable timing or audio differences.")!=std::string::npos &&
+            summary.find("Repeated faults at shared locations: none in either scan")!=std::string::npos &&
+            summary.find("[WARN] Follow-up checks: same location flagged in both scans.")!=std::string::npos &&
+            summary.find("LBA 0 (first sector): timing variation in both scans")!=std::string::npos &&
+            summary.find("0 -> 0")==std::string::npos && summary.find("LBAs")==std::string::npos,
+            "26: group clean shared checks and separate follow-up observations from repeated faults");
+        std::ifstream savedReport(second,std::ios::binary);
+        std::string contents((std::istreambuf_iterator<char>(savedReport)),{});
+        check(contents.find("Baseline: "+dated.filename().string())!=std::string::npos &&
+            contents.find(summary)!=std::string::npos,"26: saved report retains baseline filename and readable comparison");
+        h.score=97;
+        std::filesystem::rename(dated,dated.parent_path()/(prefix+"20990230_120000_000Z_1000.txt"));
+        check(SaveDiagnostic(root,true,h,save,third,summary) && summary.find("date and time unavailable")!=std::string::npos &&
+            summary.find("(unchanged)")!=std::string::npos,"26: malformed date never displays a fabricated scan time");
+    }
+    auto prior=h;
+    prior.sites[0]=Sampled|FollowUpIssue;
+    summary=CompareHistory(prior,h);
+    check(summary.find("same location flagged in both scans")!=std::string::npos &&
+        summary.find("previously flagged (type unknown), now timing variation")!=std::string::npos,
+        "26: legacy flags identify the same location without guessing the original cause");
+    const auto legacyRoot=(temp/L"legacy-balance").wstring();
+    auto oldReport=[](const auto& path) {
+        std::ofstream out(path,std::ios::binary);
+        out<<"Old report\nPhase,RequestX,LBA,Region,Successful,QualifiedTimings,BestMs,WorstMs,C2,PCMDisagreement,TimingOutlier\n"
+           <<"primary,4,0,inner,3,3,25,76,12,1,1\n"
+           <<"retest,4,0,inner,3,3,22.2342,74.8052,0,0,1\n"
+           <<"confirm,4,0,inner,2,2,75.3378,75.8458,0,0,0\n"
+           <<"confirm,4,1,inner,2,2,75,75,2,1,1\n"
+           <<"confirm,4,0x,inner,2,2,75,75,2,1,1\n"
+           <<"retest,4,0,inner,2,2,75,75,2,1,1,1\n";
+        return bool(out);
+    };
+    check(SaveDiagnostic(legacyRoot,true,prior,oldReport,first,summary) &&
+        SaveDiagnostic(legacyRoot,true,h,save,second,summary) &&
+        summary.find("LBA 0 (first sector): timing variation in both scans")!=std::string::npos &&
+        summary.find("LBA 1:")==std::string::npos && summary.find("audio mismatch")==std::string::npos,
+        "26: recover old LBA 0 timing labels only from matching well-formed follow-up rows");
+    prior.sites[0]|=FollowUpFailure|FollowUpC2;
+    summary=CompareHistory(prior,h);
+    check(summary.find("previously failed read, C2 error, now timing variation")!=std::string::npos,
+        "26: same location can change from a read issue to timing only");
+    prior.sites[0]=Sampled;
+    prior.sites[7]|=FollowUpIssue|FollowUpDifferent;
+    summary=CompareHistory(prior,h);
+    check(summary.find("different locations flagged")!=std::string::npos &&
+        summary.find("LBA 7: audio mismatch (previous scan only)")!=std::string::npos &&
+        summary.find("timing variation (current scan only)")!=std::string::npos,
+        "26: equal totals at different locations are not recurring flags");
+    prior.sites[0]|=FollowUpIssue|FollowUpTiming;
+    summary=CompareHistory(prior,h);
+    check(summary.find("2 flagged previously, 1 now, 1 in both")!=std::string::npos &&
+        summary.find("LBA 0")<summary.find("LBA 7"),"26: report partial overlap with recurring locations first");
+    prior.score=-1;
+    check(CompareHistory(prior,h).find("missing or invalid balance score")!=std::string::npos,
+        "26: incomplete baseline cannot produce a score change");
+    prior.score=99;h.score=98;
+    prior.sites[1]|=Failure;
+    prior.sites[35]=Sampled|Different;
+    h.sites[2]|=Failure|Persistent;
+    h.sites[3]|=C2|Timing;
+    h.sites[36]=Sampled|Different;
+    summary=CompareHistory(prior,h);
+    check(summary.find("(-1 point)")!=std::string::npos && summary.find("[ERROR]")!=std::string::npos &&
+        summary.find("Failed reads: 1 previously, 1 now (1 new)")!=std::string::npos &&
+        summary.find("C2 errors: 0 previously, 1 now")!=std::string::npos &&
+        summary.find("Unstable timing: 0 previously, 1 now")!=std::string::npos &&
+        summary.find("Faults repeated during confirmation: 0 previously, 1 now")!=std::string::npos &&
+        summary.find("Audio differences:")==std::string::npos,
+        "26: distinguish moved faults and new faults while excluding unshared locations");
+    prior.sites={{1,Sampled|Confirmed},{2,Sampled|Failure|Confirmed|Persistent}};
+    h.sites={{1,Sampled|Confirmed},{3,Sampled|Different|Confirmed|Persistent}};
+    summary=CompareHistory(prior,h);
+    check(summary.find("1 primary, 1 confirmation")!=std::string::npos &&
+        summary.find("[OK] Shared primary locations: no failed reads")!=std::string::npos &&
+        summary.find("Repeated faults at shared locations: none")!=std::string::npos,
+        "26: partial overlap limits clean comparisons to locations tested in both scans");
+    prior.method=h.method=ReadMethod(C2Mode::NotSupported);
+    h.sites={{123,Sampled}};
+    summary=CompareHistory(prior,h);
+    check(summary.find("No shared primary")!=std::string::npos && summary.find("no shared confirmation")!=std::string::npos &&
+        summary.find("C2 errors: not measured")!=std::string::npos && summary.find("[OK]")==std::string::npos,
+        "26: do not describe missing coverage or unavailable C2 as clean");
     h.drive.clear();
     check(SaveDiagnostic(root,true,h,save,third,summary) && summary.find("unavailable")!=std::string::npos &&
         HistoryKey(h).empty(),"10/26: retain reports with missing identity without comparing them");

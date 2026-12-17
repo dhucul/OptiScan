@@ -36,7 +36,7 @@ int RunScanPreparationTests() {
         "26: move a centered window to an aligned edge when both guards would consume the remaining audio");
 
     struct RunState {int starts=0,stops=0,polls=0;bool active=false;std::uint64_t clock=0;};
-    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false,int shortAt=-1,int spikeAt=-1) {
+    auto run=[&](RunState& state,int unknownAt=-1,int failAt=-1,bool zeroTarget=false,bool zeroAll=false,int shortAt=-1,int spikeAt=-1,WORD speedKB=16*CD_SPEED_1X,int limitX=32) {
         return Diagnostics::MeasureHardwareSweep(1500,2624,
             [&]{if(state.active)throw std::runtime_error("Eviction during scan");return true;},
             [&](DWORD first,DWORD last){++state.starts;state.active=true;return first==750 && last==2624;},
@@ -51,8 +51,8 @@ int RunScanPreparationTests() {
                 return true;
             },
             [&]{++state.stops;state.active=false;return true;},
-            [&](WORD& speed){if(!state.active)throw std::runtime_error("Readback outside scan");speed=static_cast<WORD>((state.polls==spikeAt ? 33 : 16)*CD_SPEED_1X);return true;},
-            []{return false;},[&]{return state.clock+=100;},{},750,true,32);
+            [&](WORD& speed){if(!state.active)throw std::runtime_error("Readback outside scan");speed=state.polls==spikeAt ? static_cast<WORD>(speedKB+1) : speedKB;return true;},
+            []{return false;},[&]{return state.clock+=100;},{},750,true,limitX);
     };
     bool invalidStarted=false;
     auto invalid=Diagnostics::MeasureHardwareSweep(1500,2699,[]{return true;},
@@ -76,10 +76,18 @@ int RunScanPreparationTests() {
         output.str().find("Total C1 observed: 30")!=std::string::npos &&
         output.str().find("C2 observed total: 1")!=std::string::npos,
         "The report shows both startup observations and the target's independent totals");
-    state={};auto spike=run(state,-1,-1,false,false,-1,2);
+    state={};auto atLimit=run(state,-1,-1,false,false,-1,-1,5645);
+    check(atLimit.Qualified() && atLimit.speed.maximumKB==5645 && state.polls==25 && state.stops==1,
+        "26: hardware accepts a complete pass at the rounded 32x audio rate");
+    state={};auto spike=run(state,-1,-1,false,false,-1,2,5645);
     check(!spike.Qualified() && !spike.complete && state.polls==2 && state.stops==1 && !state.active &&
         spike.startup.cu==3 && spike.startup.secondStage==18 && spike.limitation.find("exceeds")!=std::string::npos,
         "26: a mid-session speed spike preserves CU and C2 from the last poll and stops exactly once");
+    state={};auto fullSpike=run(state,-1,-1,false,false,-1,2,7057,40);
+    check(!fullSpike.Qualified() && !fullSpike.complete && fullSpike.speed.maximumKB==7058 &&
+        state.polls==2 && state.stops==1 && !state.active && fullSpike.startup.cu==3 &&
+        fullSpike.limitation.find("exceeds")!=std::string::npos,
+        "26: Full accepts 7057 but stops on a single 7058 hardware reading even when the average is lower");
     state={};auto partial=run(state,-1,5);
     check(!partial.complete && !partial.Qualified() && partial.startup.secondStage==18 &&
         partial.startup.cu==3 && partial.intervals.empty() && state.stops==1,

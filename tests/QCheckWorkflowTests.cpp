@@ -4,6 +4,7 @@
 #include "../InterruptHandler.h"
 #include "../DiscRotQuality.h"
 #include "../ComprehensiveQuality.h"
+#include "../ConsoleColor.h"
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -37,7 +38,7 @@ struct DriveState {
     bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false;
     int cdPolls=0, cdCheckErrors=9;
     bool rot=false, noC2=false, balance=false, failBalanceRepeats=false, failBalanceRetest=false;
-    int balanceReads=0, probes=0;
+    int balanceReads=0, probes=0, retestWarmups=0, retestTimed=0;
     int metadataQueries=0, firstProbeSpeed=0, firstProbePolls=0, audioReads=0;
     DWORD c2ProbeLBA=MAXDWORD;
     int spikeRequest=0, spikePass=1, spikePoll=1;
@@ -47,8 +48,8 @@ struct DriveState {
     int lostStartupPoll=0, cancelStartupPoll=0, forcedStartupSpeed=0;
     std::vector<int> speedCommands;
     int rejectedSpeed=0,missingSpeed=0,driftSpeed=0,requested=0,speedPolls=0;
-    bool plextorFloor=false;
-    bool unknownBuffer=false, hardwareClamp=false;
+    bool plextorFloor=false, audioRateReadback=false, lowerHardwareOnly=false;
+    bool unknownBuffer=false, hardwareClamp=false, vendorShift=false;
     bool firstPassUnprepared=false, highFloor=false, settling=false;
     int bufferKB=1;
     std::map<int,int> balanceReadsByRequest;
@@ -97,10 +98,17 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& c2,BYTE*,
 }
 bool ScsiDrive::ReadSectorWithC2(DWORD lba,BYTE* audio,BYTE*,int& c2) {
     if (!state.balance) Unexpected();
-    const int attempt=state.balanceReads++;
+    ++state.balanceReads;
     ++state.balanceReadsByRequest[state.requested];
     if (state.requests[state.requested]==1) state.primaryReads[state.requested].push_back(lba);
-    const bool failed=attempt<900 ? state.failBalanceRepeats && attempt%3==0 : state.failBalanceRetest && attempt<930;
+    const bool primary=state.requests[state.requested]==1;
+    const bool retest=state.requested==4 && state.requests[4]==2;
+    // New passes begin after two polls. Startup has additional probe checks.
+    const bool warmup=state.speedPolls==2;
+    if (retest) ++(warmup ? state.retestWarmups : state.retestTimed);
+    const bool failed=(state.failBalanceRepeats && primary && !warmup &&
+        (state.balanceReadsByRequest[state.requested]-(state.requested==4 ? 1 : 2))%3==0) ||
+        (state.failBalanceRetest && retest);
     c2=failed ? 999 : 0; // A failed transfer's buffer is deliberately invalid.
     Sleep(1);
     return !failed && ReadSectorAudioOnly(lba,audio);
@@ -185,8 +193,25 @@ bool ScsiDrive::GetActualSpeed(WORD& read,WORD& write) {
         if (state.speedPolls==state.lostStartupPoll) return false;
         if (state.forcedStartupSpeed) {read=static_cast<WORD>(state.forcedStartupSpeed*CD_SPEED_1X);write=0;return true;}
         if (state.requested==state.missingSpeed) return false;
-        if (state.settling && state.requested==32 && state.requests[32]==1 && state.speedPolls>2) {
+        if (state.lowerHardwareOnly && state.pass>=2 && state.requested>16) return false;
+        if (state.vendorShift && state.active && state.requested==24) {
+            read=16*CD_SPEED_1X;write=0;return true;
+        }
+        if (state.settling && state.requested==32 && !state.active && state.speedPolls>2) {
             read=31*CD_SPEED_1X;write=0;return true;
+        }
+        // Use the PX-891SAF PLUS log values independently of command encoding.
+        if (state.audioRateReadback) {
+            switch (m_currentSpeed/CD_SPEED_1X) {
+            case 10: read=1764; break;
+            case 16: read=2823; break;
+            case 24: read=4234; break;
+            case 32: read=5645; break;
+            case 40: read=state.plextorFloor ? 7057 : 7056; break;
+            default: read=m_currentSpeed; break;
+            }
+            write=0;
+            return true;
         }
         if (state.requested==state.driftSpeed && state.speedPolls>=4) {read=20*CD_SPEED_1X;write=0;return true;}
     }
@@ -212,7 +237,8 @@ bool ScsiDrive::LiteOnScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,DWO
     if (!IsOpen() || !state.active) Unexpected();
     lba=state.invalidSample && state.polls>0 ? 50 : state.scanFirst+state.polls*75;
     ++state.polls;
-    c1=4;c2=(state.primaryC2 && state.pass==1) || (state.recheckC2 && state.pass==2) ? 1 : 0;
+    c1=state.lowerHardwareOnly && state.pass==1 ? 2 : 4;
+    c2=(state.primaryC2 && state.pass==1) || (state.recheckC2 && state.pass==2) ? 1 : 0;
     cu=state.recheckCU && state.pass==2 ? 1 : 0;
     if(state.shiftedC2)c2=state.polls==state.pass?1:0;
     if(state.primaryCU && state.pass==1 && state.polls==1)cu=1;
@@ -754,15 +780,30 @@ int main() {
         rot.followUpSpeeds.find("10x/10x 16x/16x 24x/24x")!=std::string::npos &&
         savedLog(rot).find("Recurring issues by sector")!=std::string::npos,
         "10: production confirmation steps above the drive floor and keeps the detected D8 transport");
+    int balanceScore=0;
     auto runBalance=[&](std::string& report,BalanceMode mode=BalanceMode::Full) {
-        OpticalDrive drive;drive.Open(L'D');int score=0;
+        OpticalDrive drive;drive.Open(L'D');
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
-        try {success=drive.CheckDiscBalance(disc,score,&report,nullptr,mode);}
+        try {success=drive.CheckDiscBalance(disc,balanceScore,&report,nullptr,mode);}
         catch (...) {std::cout.rdbuf(original);throw;}
         std::cout.rdbuf(original);output=log.str();return success;
     };
     std::string balanceReport;
+    // Compare speed table fields independently of column padding.
+    auto speedRow=[&](const std::string& prefix) {
+        std::istringstream rows(balanceReport);
+        for (std::string line;std::getline(rows,line);) {
+            std::istringstream fields(line);
+            std::string row,field;
+            while (fields>>field) {
+                if (!row.empty()) row+=' ';
+                row+=field;
+            }
+            if (row.rfind(prefix,0)==0) return true;
+        }
+        return false;
+    };
     disc.leadOutLBA=3000;disc.tracks.front().endLBA=2999;
     state={};state.balance=state.unknownBuffer=true;
     check(!runBalance(balanceReport,BalanceMode::Gentle) && state.requests.empty() && !state.balanceReads &&
@@ -798,9 +839,16 @@ int main() {
     check(!runBalance(balanceReport,BalanceMode::Gentle) && state.spinDowns==1 && !state.probes && !state.audioReads &&
         balanceReport.find("peak 5808 kB/s exceeds")!=std::string::npos,
         "26: a 32x, 32x, 33x startup stops on the peak before C2 despite a 32x average");
-    state={};state.balance=true;state.spikeRequest=4;state.spikeKB=40*CD_SPEED_1X+1;
+    state={};state.balance=true;state.spikeRequest=4;state.spikeKB=5646;
+    check(!runBalance(balanceReport,BalanceMode::Gentle) && noMediaReads() && state.speedPolls==1 &&
+        balanceReport.find("peak 5646 kB/s exceeds")!=std::string::npos,
+        "26: Gentle rejects the first whole kB/s above the 32x CD audio rate");
+    check(balanceReport.rfind("INCOMPLETE - Startup",0)==0 && output.find("peak 5646 kB/s")!=std::string::npos &&
+        balanceReport.find("Balance Score (")==std::string::npos && output.find("Balance Score (")==std::string::npos,
+        "26: a stopped scan leads with the reason and never presents a numeric score");
+    state={};state.balance=true;state.spikeRequest=4;state.spikeKB=7058;
     check(!runBalance(balanceReport) && noMediaReads() && state.speedPolls==1 && state.requests.size()==1 &&
-        balanceReport.find("peak 7041 kB/s exceeds")!=std::string::npos,
+        balanceReport.find("peak 7058 kB/s exceeds the selected mode limit of 40x (7057 kB/s)")!=std::string::npos,
         "26: Full rejects the first raw reading above 40x before an 8x fallback");
     state={};state.balance=true;state.spikeRequest=8;
     check(!runBalance(balanceReport,BalanceMode::Gentle) && state.balanceReadsByRequest.count(4) &&
@@ -813,8 +861,9 @@ int main() {
         "26: a speed spike at the first timed address stops the sweep");
     state={};state.balance=true;state.spikeRequest=4;state.spikePass=2;state.spikePoll=3;
     check(!runBalance(balanceReport,BalanceMode::Gentle) && state.requests[4]==2 &&
+        state.retestWarmups==1 && state.retestTimed==0 && state.spinDowns==1 &&
         balanceReport.find("INCOMPLETE - Retest")!=std::string::npos,
-        "26: a retest exceeding the limit cannot advance to confirmation");
+        "26: a spike during retest warm-up stops before timing or confirmation");
     state={};state.balance=true;state.spikeRequest=4;state.spikePass=3;state.spikePoll=3;
     check(!runBalance(balanceReport,BalanceMode::Gentle) && !state.pass &&
         balanceReport.find("INCOMPLETE - Confirmation")!=std::string::npos,
@@ -850,7 +899,7 @@ int main() {
         "26: unverified speed after fingerprinting cannot enter the timing sweep");
     state={};state.balance=state.plextorFloor=state.firstPassUnprepared=true;
     check(runBalance(balanceReport,BalanceMode::Gentle) && state.primaryReads[8].size()>=48 &&
-        balanceReport.find("Retest: 8x requested")!=std::string::npos &&
+        speedRow("Retest 8x") &&
         balanceReport.find("Timing confidence: LIMITED")!=std::string::npos,
         "26: an unusable first 10x pass allows the second request to establish a baseline");
     state={};state.balance=state.hardwareBalance=state.highFloor=state.settling=true;state.sectors=3000;
@@ -860,13 +909,77 @@ int main() {
         balanceReport.find("Suggested rip setting: request")==std::string::npos &&
         balanceReport.find("Timing confidence: LIMITED")!=std::string::npos,
         "26: a 20x floor permits scoring with limited low-speed coverage and no extraction advice");
+    check(highScore && balanceReport.starts_with("  Balance Score (lower speeds):") &&
+        balanceReport.find("errors through 24x\n  Balance Score (wider range):")!=std::string::npos &&
+        balanceReport.find("errors through 31x\n")!=std::string::npos,
+        "26: a high drive floor labels the lower pair and uses measured limits for both scores");
     check(highScore && state.pass==3 && state.requests[32]==3 &&
         balanceReport.find("3 distinct readbacks")!=std::string::npos &&
         balanceReport.find("Hardware confidence: HIGH")!=std::string::npos &&
         balanceReport.find("Excluded from speed comparison")==std::string::npos,
         "26: a 32x setting settling at 31x remains comparable for hardware and confirmation");
+    check(highScore && output.find("Timing ~31x [")!=std::string::npos &&
+        output.find("Confirm ~31x [")!=std::string::npos &&
+        output.find("Timing ~32x [")==std::string::npos && output.find("Confirm ~32x [")==std::string::npos,
+        "26: progress follows the first settled reading in timing and confirmation");
+    state={};state.balance=state.hardwareBalance=state.plextorFloor=state.vendorShift=true;state.sectors=3000;
+    state.spikeRequest=4;state.spikePass=2;state.spikePoll=4;state.spikeKB=0;
+    const bool shifted=runBalance(balanceReport,BalanceMode::Gentle);
+    check(shifted && output.find("Hardware ~16x (unstable) |")!=std::string::npos &&
+        output.find("Hardware ~24x |")==std::string::npos &&
+        speedRow("Hardware 24x -- 2816-4224 28") && balanceReport.find("Hardware confidence: LIMITED")!=std::string::npos &&
+        balanceReport.find("speed unavailable or changed after scan start")!=std::string::npos,
+        "26: a 24x to 16x change on entering vendor mode is visible live and the pass remains unrated");
+    const std::string lostRetest="Retest excluded - 4x requested, missing or invalid speed readback";
+    check(shifted && output.find(lostRetest)<output.find("Confirming ") &&
+        output.find(lostRetest)==output.rfind(lostRetest) && speedRow("Retest 4x -- 1760 3") &&
+        balanceReport.find(lostRetest)!=std::string::npos && balanceReport.find("Timing confidence: LIMITED")!=std::string::npos &&
+        balanceReport.find("Suggested rip setting: request")==std::string::npos,
+        "26: a lost retest readback is explained before confirmation and in the saved results");
     state={};state.balance=state.hardwareBalance=state.plextorFloor=true;state.sectors=3000;
+    state.audioRateReadback=true;
     const bool gentleCompleted=runBalance(balanceReport,BalanceMode::Gentle);
+    std::istringstream savedRows(balanceReport);
+    std::string audioRow,wideRow;
+    std::getline(savedRows,audioRow);
+    std::getline(savedRows,wideRow);
+    check(gentleCompleted && audioRow.starts_with("  Balance Score (audio speeds):") &&
+        audioRow.find(" "+std::to_string(balanceScore)+" / 100 (")!=std::string::npos &&
+        audioRow.ends_with("errors through 16x") && wideRow.starts_with("  Balance Score (wider range):") &&
+        wideRow.ends_with("errors through 32x") && balanceReport.find('\x1b')==std::string::npos &&
+        balanceReport.find("Drive speeds compared: 10x, 16x, 24x, 32x")!=std::string::npos,
+        "26: the plain-text report opens with adjacent audio and wider scores and their error limits");
+    auto coloredRow=[](const std::string& row) -> std::string {
+        if (row.empty()) return {};
+        const auto color=row.find("(GOOD)")!=std::string::npos ? Console::Color::Green :
+            row.find("(FAIR)")!=std::string::npos ? Console::Color::Yellow : Console::Color::Red;
+        std::ostringstream colored;
+        auto* original=std::cout.rdbuf(colored.rdbuf());
+        Console::SetColor(color);
+        std::cout<<row<<"\n";
+        Console::Reset();
+        std::cout.rdbuf(original);
+        return colored.str();
+    };
+    const auto pair=coloredRow(audioRow)+coloredRow(wideRow);
+    check(!pair.empty() && output.find(pair)!=std::string::npos && output.find(pair)>output.find("Scaling Sub-Score") &&
+        output.find(audioRow)==output.rfind(audioRow) && output.find(wideRow)==output.rfind(wideRow) &&
+        output.find(pair+"  Drive speeds compared:")!=std::string::npos,
+        "26: grade colors apply to adjacent result lines and reset before the remaining summary");
+    check(output.find("~10x (4x requested)")!=std::string::npos &&
+        output.find("~10x (8x requested) - duplicate, skipped")!=std::string::npos &&
+        output.find("command accepted")==std::string::npos && output.find("Request/reported speeds")==std::string::npos &&
+        output.find("Drive speed checks")==std::string::npos &&
+        balanceReport.find("Drive speed checks")>balanceReport.find("Scaling Sub-Score") &&
+        balanceReport.find("Drive speed checks")!=std::string::npos && balanceReport.find("1764-1764")==std::string::npos,
+        "26: live output identifies adjustments and skipped speeds, with raw readings only in the file");
+    check(gentleCompleted && state.requests[32]==3 && state.pass==4 &&
+        speedRow("Timing 4x ~10x 1764 29 adjusted") &&
+        speedRow("Timing 16x ~16x 2823 27") &&
+        speedRow("Timing 24x ~24x 4234 27") &&
+        speedRow("Timing 32x ~32x 5645 27") &&
+        balanceReport.find("Hardware confidence: HIGH")!=std::string::npos,
+        "26: PX-891SAF PLUS completes Gentle timing, confirmation and hardware at 5645 kB/s");
     check(gentleCompleted && state.pass==4 && state.stops==4 &&
         !state.balanceReadsByRequest.count(8) && state.requests[8]==1 && !state.requests.count(40),
         "26: Gentle skips duplicate 10x timing and hardware sweeps and never requests 40x");
@@ -874,7 +987,7 @@ int main() {
         state.firstProbePolls==2 && !state.primaryReads[4].empty() &&
         !state.speedCommands.empty() && state.speedCommands.back()==0 && std::all_of(state.speedCommands.begin(),state.speedCommands.end()-1,
             [](int speed){return speed>0 && speed<=32;}) &&
-        balanceReport.find("Startup: 4x requested, command accepted, ~10x reported (clamped)")!=std::string::npos,
+        speedRow("Startup 4x ~10x 1764 2 adjusted"),
         "26: Gentle confirms the Plextor floor before media reads, reuses 4x and restores speed once");
     // Confirmation size is adaptive. Check the primary sweeps independently
     // of the host scheduler's effect on the number of timing outliers.
@@ -882,34 +995,41 @@ int main() {
     for(const auto& [setting,reads]:state.primaryReads) {
         std::map<DWORD,int> counts;
         for(DWORD at:reads) ++counts[at];
+        if (setting!=4) --counts[0]; // One additional untimed target at the start of each new speed.
         ordered&=std::is_sorted(reads.begin(),reads.end()) && counts.size()==24 &&
             std::all_of(counts.begin(),counts.end(),[](const auto& entry){return entry.second==2 || entry.second==3;});
     }
-    check(ordered,"26: each distinct speed visits 24 ascending addresses two or three times in Gentle mode");
+    check(ordered && state.retestWarmups==1 && state.retestTimed>=20 && state.retestTimed<=30 &&
+        balanceReport.find("Untimed speed warm-up reads: 7")!=std::string::npos,
+        "26: Gentle preserves 2-3 timed reads per address after a single warm-up per new pass");
     check(balanceReport.find("Disc Balance mode: Gentle")!=std::string::npos &&
-        balanceReport.find("8x requested, command accepted, ~10x reported (clamped)")!=std::string::npos &&
+        speedRow("Timing 8x ~10x 1764 2 adjusted - duplicate, skipped") &&
         balanceReport.find("duplicate, skipped")!=std::string::npos &&
         balanceReport.find("PARTIAL SPEED COVERAGE")==std::string::npos,
         "26: the report distinguishes a skipped duplicate from an unverified speed");
     state={};state.balance=state.hardwareBalance=state.hardwareClamp=true;state.sectors=3000;
     check(runBalance(balanceReport,BalanceMode::Gentle) && state.pass==4 && state.stops==4 &&
-        balanceReport.find("Hardware: 24x requested, command accepted, ~16x reported (clamped)")!=std::string::npos &&
+        speedRow("Hardware 24x ~16x") &&
         balanceReport.find("duplicate, skipped")!=std::string::npos &&
         balanceReport.find("Hardware confidence: LIMITED")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: request")==std::string::npos,
         "26: a duplicate that arises only during hardware checks cannot support extraction advice");
     state={};state.balance=true;state.rejectedSpeed=4;state.missingSpeed=24;state.driftSpeed=32;
     check(runBalance(balanceReport,BalanceMode::Gentle) && !state.balanceReadsByRequest.count(4) &&
-        !state.balanceReadsByRequest.count(24) && state.balanceReadsByRequest[32]>=4 && state.balanceReadsByRequest[32]<=6 &&
+        !state.balanceReadsByRequest.count(24) && state.balanceReadsByRequest[32]>=3 && state.balanceReadsByRequest[32]<=4 &&
         balanceReport.find("4x requested, speed command failed")!=std::string::npos &&
         balanceReport.find("missing or invalid speed readback")!=std::string::npos &&
         balanceReport.find("speed changed by more than 5%")!=std::string::npos &&
-        balanceReport.find("Retest: 8x requested")!=std::string::npos &&
+        speedRow("Retest 8x") &&
         balanceReport.find("Timing confidence: LIMITED")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: request")==std::string::npos,
         "26: rejects failed commands, skips missing speed, stops drift and retests a verified fallback baseline");
+    check(balanceReport.starts_with("  Balance Score (audio speeds):") &&
+        balanceReport.find("Balance Score (wider range)")==std::string::npos &&
+        output.find("Balance Score (wider range)")==std::string::npos,
+        "26: two qualified speeds through 16x do not produce a redundant wider score");
     check(state.firstProbeSpeed==8 && state.firstProbePolls==2 && state.requests[4]==1 &&
-        !state.primaryReads[8].empty() && balanceReport.find("Startup: 8x requested")!=std::string::npos,
+        !state.primaryReads[8].empty() && speedRow("Startup 8x"),
         "26: a rejected 4x starts media probes only after a verified 8x fallback");
     disc.leadOutLBA=1500;disc.tracks.front().endLBA=1499;
     state={};state.balance=true;state.lostC2=true;
@@ -926,16 +1046,21 @@ int main() {
         output.find("Failed read attempts: 300")!=std::string::npos,
         "26: failed-transfer C2 buffers are excluded while failure counts reach both reports");
     state={};state.balance=true;state.failBalanceRetest=true;
-    check(runBalance(balanceReport) && balanceReport.find("Failed read attempts: 30")!=std::string::npos &&
+    check(runBalance(balanceReport) && state.retestWarmups==1 && state.retestTimed==30 &&
+        output.find("Failed follow-up reads: 31")!=std::string::npos && balanceReport.find("Failed read attempts: 31")!=std::string::npos &&
         balanceReport.find("Suggested rip setting: NOT ESTABLISHED - failed read attempts")!=std::string::npos,
         "26: final timing re-test failures also survive a successful initial sweep");
+    check(output.find("Retest excluded - 0 matched address pairs, 5 required")!=std::string::npos &&
+        balanceReport.find("Retest excluded - 0 matched address pairs, 5 required")!=std::string::npos,
+        "26: too few comparable read pairs are distinct from loss of the retest speed");
     state={};state.balance=true;state.failEviction=true;
-    check(!runBalance(balanceReport) && state.balanceReads==900 &&
+    check(!runBalance(balanceReport) && state.balanceReads==905 &&
         balanceReport.find("balance score unavailable")!=std::string::npos &&
-        balanceReport.find("Cache eviction unconfirmed: 900")!=std::string::npos,
+        balanceReport.find("Cache eviction unconfirmed: 905")!=std::string::npos,
         "26: failed cache preparation preserves evidence and withholds a balance grade");
     disc.leadOutLBA=3000;disc.tracks.front().endLBA=2999;
     state={};state.balance=state.hardwareBalance=true;state.sectors=3000;
+    state.audioRateReadback=true;
     state.primaryCU=true;state.missingPoll=12;
     check(runBalance(balanceReport) && state.pass==6 && state.stops==6 &&
         output.find("1800/1875")!=std::string::npos &&
@@ -945,6 +1070,43 @@ int main() {
         balanceReport.find("Hardware coverage: COMPLETE (1875/1875")!=std::string::npos &&
         balanceReport.find("Hardware CU observed: 1")!=std::string::npos,
         "26: a missing Plextor target sample keeps startup CU and permits later independent passes");
+    check(state.pass==6 && state.requests[40]==3 &&
+        speedRow("Hardware 40x ~40x 7056"),
+        "26: Full accepts 7056 kB/s during timing, confirmation and hardware");
+    // Replay the PX-891SAF PLUS Full scan that stopped at its first 40x reading.
+    state={};state.balance=state.hardwareBalance=state.plextorFloor=state.audioRateReadback=true;
+    state.bufferKB=512;state.sectors=299110;
+    disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;
+    const bool fullCompleted=runBalance(balanceReport,BalanceMode::Full);
+    check(fullCompleted && speedRow("Timing 4x ~10x 1764 55") &&
+        speedRow("Timing 8x ~10x 1764 2 adjusted - duplicate, skipped") &&
+        speedRow("Timing 16x ~16x 2823 53") && speedRow("Timing 24x ~24x 4234 53") &&
+        speedRow("Timing 32x ~32x 5645 53") && speedRow("Timing 40x ~40x 7057 53") &&
+        state.primaryReads[40].size()==151 && state.primaryReads.size()==5,
+        "26: Full completes all 50 addresses at the Plextor's reported 7057 kB/s");
+    check(fullCompleted && state.requests[40]==3 && state.pass==5 && state.stops==5 &&
+        speedRow("Confirmation 40x ~40x 7057") && speedRow("Hardware 40x ~40x 7057 28") &&
+        balanceReport.find("Hardware confidence: HIGH")!=std::string::npos &&
+        balanceReport.find("errors through 40x")!=std::string::npos &&
+        output.find("Balance Score (wider range)")!=std::string::npos,
+        "26: Full confirms and hardware-scans 7057 kB/s and publishes the wider score");
+    state={};state.balance=state.hardwareBalance=state.plextorFloor=state.audioRateReadback=true;
+    state.bufferKB=512;state.sectors=disc.leadOutLBA;state.lowerHardwareOnly=true;
+    const bool lowerOnly=runBalance(balanceReport,BalanceMode::Full);
+    check(lowerOnly && state.pass==2 && state.stops==2 && state.primaryReads[40].size()==151 &&
+        speedRow("Timing 40x ~40x 7057 53") &&
+        balanceReport.find("hardware errors through 16x\n  Balance Score (wider range):")!=std::string::npos &&
+        balanceReport.find("Error Sub-Score*:    N/A")!=std::string::npos &&
+        balanceReport.find("errors through 40x")==std::string::npos && output.find("errors through 40x")==std::string::npos,
+        "26: 40x timing with hardware only through 16x never implies 40x error coverage");
+    const std::string missing="Hardware error coverage incomplete at timing speeds: 24x, 32x, 40x";
+    check(lowerOnly && balanceReport.find(missing)!=std::string::npos && output.find(missing)!=std::string::npos &&
+        balanceReport.find("N/A  |  no wider error coverage")!=std::string::npos &&
+        output.find("N/A  |  no wider error coverage")!=std::string::npos &&
+        balanceReport.find("Only the error range changes")==std::string::npos &&
+        balanceReport.find("Suggested rip setting: request")==std::string::npos,
+        "26: the screen and report identify the missing hardware passes and withhold unsupported results");
+    disc.leadOutLBA=3000;disc.tracks.front().endLBA=2999;
     state={};state.balance=state.hardwareBalance=state.pioneer=true;state.sectors=3000;
     state.primaryC2=true;state.missingPoll=10;state.radial=Radial::StartRejected;
     check(runBalance(balanceReport) && state.pass==6 && state.stops==6 &&
@@ -957,7 +1119,7 @@ int main() {
         "26: missing Pioneer startup coverage withholds the target grade and retains E22 separately");
     check(state.metadataQueries==1 && state.firstProbeSpeed==4 && state.firstProbePolls==2 &&
         state.requests.count(40) && state.requests.rbegin()->first==40 &&
-        balanceReport.find("Startup: 4x requested, command accepted, ~4x reported")!=std::string::npos,
+        speedRow("Startup 4x ~4x"),
         "26: Pioneer Full starts at verified 4x and keeps the 40x request limit");
     return failures==0?0:1;
 }

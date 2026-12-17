@@ -54,6 +54,15 @@ inline std::optional<std::pair<DWORD,DWORD>> HardwareSweepRange(
     return best;
 }
 
+// Allow at most one whole kB/s above the exact CD-DA rate. The PX-891SAF
+// PLUS reports 7057 at 40x even though the nominal rate is exactly 7056.
+// Add the allowance before rounding down so 32x still stops above 5645.
+inline constexpr std::int64_t BalanceSpeedLimitKB(int limitX) {
+    if (limitX<=0) return 0;
+    const auto bytesPerSecond=std::int64_t{limitX} * AUDIO_SECTOR_SIZE * 75;
+    return (bytesPerSecond + 1000) / 1000;
+}
+
 // Compare the full spread in kB/s. Rounded multipliers are for display.
 inline bool BalanceSpeedsMatch(const HardwareSpeedEvidence& a,const HardwareSpeedEvidence& b) {
     if(!a.Stable() || !b.Stable()) return false;
@@ -129,7 +138,7 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
         WORD kb=0;
         const bool ok=readSpeed(kb);
         result.speed.Record(ok,kb);
-        if (limitX && (result.speed.missing || result.speed.maximumKB>limitX*CD_SPEED_1X)) {
+        if (limitX && (result.speed.missing || result.speed.maximumKB>BalanceSpeedLimitKB(limitX))) {
             failed=true;
             result.limitation=result.speed.missing ? "hardware speed unavailable" : "hardware speed exceeds the selected mode limit";
         }
