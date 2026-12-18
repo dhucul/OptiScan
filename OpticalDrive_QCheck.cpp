@@ -19,6 +19,7 @@
 #include "InterruptHandler.h"
 #include "ConsoleGraph.h"
 #include "QualityScanSession.h"
+#include "BalanceLocation.h"
 #include "PioneerVendor.h"
 #include <iostream>
 #include <iomanip>
@@ -83,14 +84,16 @@ const char* C2StabilityText(QCheckC2Stability stability, const QCheckResult& res
 
 // Shared observed C1 bands and separate Pioneer E22 diagnostics.
 
-void PrintQualityEvidence(std::ostream& out,const QCheckResult& result,const char* prefix) {
+void PrintQualityEvidence(std::ostream& out,const QCheckResult& result,const char* prefix,bool detailed) {
     result.probe.Print(out,prefix);
     Diagnostics::PrintQualitySpeed(out,prefix,result.requestedSpeed,result.speedDispatched,result.speedAccepted);
     if (result.primaryResetFailed || result.recheckResetFailed)
         out << prefix << (result.primaryResetFailed ? "Primary" : "Verification")
             << " pass incomplete. Counter reset failed after the last recorded sample.\n";
     if (!result.c2RecheckAttempted) return;
-    out << prefix << "Pass comparison: speeds " << (ComparableQCheckSpeeds(result) ? "comparable" : "different or unknown")
+    if (!detailed && (!result.recheckC1.RateAvailable() ||
+        result.recheckC1.Rating()<=result.c1.Rating())) return;
+    if (detailed) out << prefix << "Pass comparison: speeds " << (ComparableQCheckSpeeds(result) ? "comparable" : "different or unknown")
         << ", cache preparation " << (result.startupCacheCleared && result.recheckStartupCacheCleared ?
             "confirmed" : "unverified") << '\n';
     if (!result.recheckC1.RateAvailable()) {
@@ -188,29 +191,102 @@ std::vector<QCheckTrackErrors> MapQCheckTrackErrors(
 // PioneerVendor.h (shared with OpticalDrive_DiscRot.cpp).
 }  // namespace
 
-void C2RecheckEvidence::Capture(const QCheckResult& result) {
+void C2VerificationReport::Build(const QCheckResult& scan, const Diagnostics::BalanceLocations& locations) {
+    text.clear();
+    if (!scan.totalC2) return;
+    const auto coverage=AudioScanCoverage(scan,true);
+    const bool complete=scan.c2RecheckCompleted && coverage.Complete() && !scan.unlocatedC2Windows;
+    const bool primaryComplete=PrimaryCoverageComplete(scan);
+    const auto status=ClassifyQCheckC2Stability(scan);
+    const bool haveRescan=!scan.c2RecheckSamples.empty();
+    const bool critical=scan.totalCU || scan.c2RecheckTotalCU || scan.probe.cu;
+    std::ostringstream out;
+    auto label=[&](const char* name) -> std::ostream& {
+        return out << std::left << std::setw(22) << name;
+    };
+    auto errors=[](int n) { return std::to_string(n)+(n==1 ? " C2 error" : " C2 errors"); };
+
+    // Totals cover all ranges. Bound the list on badly damaged discs. The
+    // saved observation rows still contain every original and repeated LBA.
+    constexpr size_t maxRanges=6;
+    const size_t shown=(std::min)(maxRanges,scan.recheckRanges.size());
+    for (size_t i=0;i<shown;++i) {
+        const auto [first,last]=scan.recheckRanges[i];
+        locations.PrintInterval(out,first,last);
+        out << '\n';
+    }
+    if (scan.recheckRanges.size()>shown)
+        out << "Showing " << shown << " of " << scan.recheckRanges.size()
+            << " flagged ranges. Totals include all ranges.\n";
+    label("Original scan") << errors(scan.totalC2) << (primaryComplete ? "" : " (partial)") << '\n';
+    label("Targeted rescan");
+    if (!scan.c2RecheckAttempted) out << "Not performed\n";
+    else if (!haveRescan) out << "No usable readings\n";
+    else out << errors(scan.c2RecheckTotal) << (complete ? "" : " (partial)") << '\n';
+    label("Uncorrectable errors");
+    if (!scan.cuMeasured) out << "Not measured\n";
+    else if (scan.totalCU || scan.c2RecheckTotalCU) {
+        out << scan.totalCU << " original";
+        if (haveRescan) out << ", " << scan.c2RecheckTotalCU << " on rescan";
+        out << '\n';
+    } else out << (complete && primaryComplete ? "0\n" : "0 reported (partial)\n");
+    if (scan.probe.cu) label("Preliminary check") << scan.probe.cu << " uncorrectable\n";
+    if (scan.c2RecheckAttempted && (!complete || scan.recheckRanges.size()>1))
+        label("Sectors rechecked") << coverage.covered << '/' << scan.recheckSectors << '\n';
+
+    out << '\n';
+    if (critical)
+        out << "[BAD] Uncorrectable errors were detected.\n"
+            << "Back up the audio and verify the rip.\n";
+    if (!complete) {
+        if (scan.recheckResetFailed || scan.primaryResetFailed) out << "Counter reset failed.\n";
+        if (scan.unlocatedC2Windows)
+            out << "Skipped " << scan.unlocatedC2Windows
+                << (scan.unlocatedC2Windows==1 ? " interval" : " intervals") << " of unknown length.\n";
+        if (scan.c2RecheckTotal)
+            out << "[CAUTION] The partial rescan also found C2 errors.\n";
+        else
+            out << "[CAUTION] C2 verification is incomplete.\n";
+        out << "The original errors remain on record.\n";
+    } else if (scan.c2RecheckTotal) {
+        if (status==QCheckC2Stability::Reproducible)
+            out << "[CAUTION] C2 errors recurred in the same area.\n"
+                << "The exact sectors are unknown.\n";
+        else if (status==QCheckC2Stability::DifferentWindows)
+            out << "[CAUTION] C2 errors appeared in different areas.\n";
+        else if (!critical)
+            out << "[CAUTION] Both scans reported C2 errors.\n"
+                << "Repeatability could not be confirmed.\n";
+    } else if (!critical) {
+        out << "[CAUTION] C2 errors were not reproduced.\n";
+        if (scan.cuMeasured && primaryComplete)
+            out << "No uncorrectable errors were detected.\n";
+        if (status==QCheckC2Stability::RecheckCountersUnverified)
+            out << "Counter activity during the recheck was\n"
+                << "insufficient to confirm repeatability.\n";
+        else if (status==QCheckC2Stability::Intermittent)
+            out << "The original C2 activity appears intermittent.\n";
+        else
+            out << "Repeatability could not be confirmed.\n";
+    }
+    if (complete && scan.silentRecheckRanges && scan.c2RecheckTotal)
+        out << "Some ranges had no counter activity.\n"
+            << "Those ranges remain unverified.\n";
+    if (complete && !primaryComplete) out << "Original scan coverage was incomplete.\n";
+    if (complete && (!scan.startupCacheCleared || !scan.recheckStartupCacheCleared))
+        out << "A fresh read from the disc could not be confirmed.\n";
+    if (complete && !ComparableQCheckSpeeds(scan))
+        out << "Scan speeds differed or could not be verified.\n";
+    text=out.str();
+}
+
+void C2RecheckEvidence::Capture(const QCheckResult& result, const Diagnostics::BalanceLocations& locations) {
     samples=result.c2RecheckSamples;
     speedX=result.recheckSpeed.ActualSpeed();
     c2=result.c2RecheckTotal;
     cu=result.c2RecheckTotalCU;
-    const auto status=ClassifyQCheckC2Stability(result);
     limited=!ComparableQCheckPasses(result) || result.silentRecheckRanges;
-    std::ostringstream text;
-    if (result.c2RecheckAttempted)
-        text << AudioScanCoverage(result,true).covered << "/" << result.recheckSectors
-             << " targeted sectors in " << result.recheckRanges.size() << " range(s), C2 "
-             << c2 << ", CU " << cu << ". ";
-    if (result.unlocatedC2Windows)
-        text << result.unlocatedC2Windows << " window(s) of unknown size skipped. ";
-    if (result.c2RecheckAttempted) {
-        if (!ComparableQCheckSpeeds(result)) text << "Speed comparison unverified. ";
-        if (!result.startupCacheCleared || !result.recheckStartupCacheCleared)
-            text << "Cache preparation unverified. ";
-    }
-    if (result.recheckResetFailed) text << "Counter reset failed. ";
-    if (result.silentRecheckRanges) text << "Zero-only ranges: " << result.silentRecheckRanges << ". ";
-    text << C2StabilityText(status,result);
-    summary=text.str();
+    report.Build(result,locations);
 }
 
 // Only a host-driven scan supplies a bounded interval. The asynchronous
@@ -344,11 +420,8 @@ bool OpticalDrive::RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::Qu
     if (!result.c2RecheckCompleted)
         std::cout << "\n  Verification incomplete. Original C2 findings retained.\n";
     if (result.c2RecheckTotalCU)
-        std::cout << "\n  Verification pass ESCALATED: " << result.c2RecheckTotalCU << " CU.\n";
-    else if (ClassifyQCheckC2Stability(result)==QCheckC2Stability::Intermittent)
-        std::cout << "\n  Primary C2 activity retained and flagged as intermittent.\n";
-    else
-        std::cout << "\n  " << C2StabilityText(ClassifyQCheckC2Stability(result),result) << "\n";
+        std::cout << "\n  [BAD] The rescan found uncorrectable errors.\n";
+    else std::cout << '\n';
     return true;
 }
 
@@ -841,6 +914,8 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 
     if (!usePioneer && !result.primaryResetFailed && result.totalC2 &&
         !RecheckC2(result,scanBufferKB,medium,evidence,scanAudio)) return false;
+    if (!usePioneer && result.totalC2)
+        result.verification.Build(result,Diagnostics::BalanceLocations(disc));
 
 	// Bucket both passes independently so the report and CSV retain where the
 	// drive observed trouble, including a different location on the recheck.
@@ -1592,8 +1667,6 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	const auto c2Graph = BuildQCheckCounterGraph(result, &QCheckSample::c2);
 	const auto cuGraph = BuildQCheckCounterGraph(result, &QCheckSample::cu);
 	const auto e22Graph = BuildQCheckCounterGraph(result, &QCheckSample::pioneerE22);
-	const auto recheckGraph = BuildQCheckCounterGraph(result, &QCheckSample::c2, 60, true);
-
 
 	std::cout << "\n" << std::string(60, '=') << "\n";
 	std::cout << "              CD QUALITY SCAN REPORT\n";
@@ -1609,19 +1682,13 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		<< std::setfill('0') << std::setw(2) << (result.totalSeconds % 60)
 		<< std::setfill(' ') << " (mm:ss)\n";
 	std::cout << "  Requested sectors: " << result.totalSectors << "\n";
-	PrintQCheckCoverage(std::cout, result, "  ");
+    std::cout << "  Primary coverage: " << AudioScanCoverage(result).Describe() << '\n';
     std::cout << "  Disc layout: " << result.discIdentity << "\n";
-    PrintQualityEvidence(std::cout,result,"  ");
+    PrintQualityEvidence(std::cout,result,"  ",false);
     Diagnostics::PrintScanTelemetry(std::cout,result.speed,result.throughput);
     std::cout << "  Sample grid: 75 sectors, origin LBA " << result.graphStartLba << "\n"
         << "  Startup cache preparation: " << (result.startupCacheCleared?"completed before scan start":"UNVERIFIED") << "\n";
     Diagnostics::PrintQualityStartup(std::cout,result.startup,pioneerScan?"E22":"C2",result.cuMeasured,true);
-    if (result.c2RecheckAttempted) {
-        std::cout << "  Verification pass speed measurements:\n";
-        Diagnostics::PrintScanTelemetry(std::cout,result.recheckSpeed,result.recheckThroughput,"    ");
-        std::cout << "    Startup cache preparation: " << (result.recheckStartupCacheCleared?"completed":"UNVERIFIED") << "\n";
-        Diagnostics::PrintQualityStartup(std::cout,result.recheckStartup,"C2",result.cuMeasured,true,"    ");
-    }
 	std::cout << "  Peak confidence:   "
 		<< ScanQuality::ConfidenceLabel(result.peaks.PeakConfidence()) << "\n";
 	ScanQuality::PrintConfidenceCaveat(std::cout, result.peaks.PeakConfidence(), "    ");
@@ -1695,92 +1762,14 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		}
 		std::cout << "\n";
 
-		if (result.c2RecheckAttempted) {
-			if (result.c2RecheckCompleted) {
-				std::cout << "  Verification pass:   C1 " << result.c2RecheckTotalC1
-					<< ", C2 " << result.c2RecheckTotal
-					<< ", CU " << (cuMeasured ? std::to_string(result.c2RecheckTotalCU) : "NOT MEASURED")
-					<< " (C2 avg " << std::fixed << std::setprecision(2)
-					<< ScanQuality::CounterAverageText(recheckGraph) << ", max "
-					<< ScanQuality::CounterPeakText(recheckGraph) << ")";
-				if (recheckGraph.valid)
-					std::cout << "  (at LBA " << recheckGraph.peakLba << ")";
-				std::cout << "\n";
-			}
-			else {
-				std::cout << "  Verification pass:   INCOMPLETE - partial C1 "
-					<< result.c2RecheckTotalC1 << ", C2 " << result.c2RecheckTotal
-					<< ", CU " << (cuMeasured ? std::to_string(result.c2RecheckTotalCU) : "NOT MEASURED")
-					<< ", " << result.c2RecheckSamples.size()
-					<< " usable sample(s); primary evidence retained\n";
-			}
-		}
-
-		if (c2Stability == QCheckC2Stability::Intermittent)
-            std::cout << "  C2 Assessment: CAUTION - intermittent activity. No C2 on verification.\n";
-        else if (c2Stability==QCheckC2Stability::OverlapUnverified ||
-                 c2Stability==QCheckC2Stability::ConditionsUnverified)
-            std::cout << "  C2 Assessment: " << C2StabilityText(c2Stability,result) << "\n";
-		else if (c2Stability == QCheckC2Stability::Unrecoverable)
-			std::cout << "  C2 Assessment: BAD - verification pass reported uncorrectable activity\n";
-		else if (c2Stability == QCheckC2Stability::Reproducible)
-			std::cout << "  C2 Assessment: Both passes reported C2 in overlapping windows. Exact sectors are unknown.\n";
-		else if (c2Stability == QCheckC2Stability::DifferentWindows)
-			std::cout << "  C2 Assessment: Both passes reported C2, but the measured windows did not overlap.\n";
-		else if (c2Stability == QCheckC2Stability::LocationUnknown)
-			std::cout << "  C2 Assessment: Both passes reported C2. Window lengths could not be verified.\n";
-		else if (c2Stability == QCheckC2Stability::RecheckCountersUnverified)
-			std::cout << "  C2 Assessment: At least one recheck range had only zero counters. Repeatability remains unverified.\n";
-		else if (c2Stability == QCheckC2Stability::RecheckIncomplete)
-			std::cout << "  C2 Assessment: CAUTION - C2 observed; verification pass incomplete\n";
-		else if (c2Stability == QCheckC2Stability::RecheckUnverified)
-			std::cout << "  C2 Assessment: CAUTION - C2 observed; recheck freshness unverified\n"
-				<< "  Cache eviction was not established; zero counters cannot establish a clean recheck.\n";
-		else if (result.c1Unverified || result.samples.empty())
-			std::cout << "  C2 Assessment: UNVERIFIED - counter reporting was not confirmed\n";
-		else if (result.totalC2 == 0)
-			std::cout << "  C2 Assessment: No C2 activity observed in this pass\n";
-		else if (!c2Graph.RateAvailable())
-			std::cout << "  C2 Assessment: CAUTION - C2 observed; rate unavailable\n";
-		else if (c2Graph.average < 1.0)
-			std::cout << "  C2 Assessment: ACCEPTABLE - few C2 corrections (C1 fallthrough)\n";
-		else if (c2Graph.average < 10.0)
-			std::cout << "  C2 Assessment: FAIR - moderate C2 correction load\n";
-		else
-			std::cout << "  C2 Assessment: POOR - heavy C2 correction load\n";
-	}
-
-	// List which track(s) the C2 errors fell in.  Useful for narrowing
-	// damage to a specific song so the user can re-rip / replace just that
-	// portion of the disc.
-	if (!pioneerScan && result.totalC2 > 0) {
-		bool first = true;
-		std::cout << "  Primary affected tracks:";
-		for (const auto& te : result.errorTracks) {
-			if (te.c2Count == 0) continue;
-			std::cout << (first ? " " : ", ") << te.Label()
-				<< " (" << te.c2Count << " C2)";
-			first = false;
-		}
-		if (first) std::cout << " (none mapped - sample LBAs outside any track range)";
-		std::cout << "\n";
-	}
-	if (!pioneerScan &&
-		(result.c2RecheckTotal > 0 || result.c2RecheckTotalCU > 0)) {
-		bool first = true;
-		std::cout << "  Verification affected tracks:";
-		for (const auto& te : result.c2RecheckErrorTracks) {
-			if (te.c2Count == 0 && te.cuCount == 0) continue;
-			std::cout << (first ? " " : ", ") << te.Label() << " (";
-			if (te.c2Count > 0) std::cout << te.c2Count << " C2";
-			if (te.c2Count > 0 && te.cuCount > 0) std::cout << ", ";
-			if (te.cuCount > 0) std::cout << te.cuCount << " CU";
-			std::cout << ")";
-			first = false;
-		}
-		if (first) std::cout << " (none mapped - sample LBAs outside any track range)";
-		std::cout << "\n";
-	}
+        if (!result.verification.text.empty()) {
+            result.verification.Print(std::cout,"  ");
+        } else if (result.c1Unverified || result.samples.empty()) {
+            std::cout << "  C2 Assessment: UNVERIFIED - counter reporting was not confirmed\n";
+        } else {
+            std::cout << "  C2 Assessment: " << C2StabilityText(c2Stability,result) << '\n';
+        }
+    }
 
 	// ── Section 6: CU (uncorrectable errors) ─────────────────
 	// CU means both C1 and C2 correction failed — the original data is
@@ -2086,7 +2075,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		std::cout << " (" << result.totalC2 << " total, peak "
 			<< ScanQuality::CounterPeakText(c2Graph) << ")\n";
 	}
-	if (!pioneerScan) {
+	if (!pioneerScan && result.verification.text.empty()) {
 		std::cout << "  C2 Stability:   ";
 		if (c2Stability == QCheckC2Stability::Unrecoverable ||
 			c2Stability == QCheckC2Stability::Reproducible)
@@ -2233,7 +2222,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 	ScanQuality::PrintC1Summary(log, result.c1, result.totalSectors, "# ");
 	ScanQuality::PrintC1Policy(log, "# ");
     log << "# Disc layout: " << result.discIdentity << "\n";
-    PrintQualityEvidence(log,result,"# ");
+    PrintQualityEvidence(log,result,"# ",true);
     Diagnostics::PrintScanTelemetry(log,result.speed,result.throughput,"# ");
     log << "# Sample grid: 75 sectors, origin LBA " << result.graphStartLba << "\n"
         << "# Startup cache preparation: " << (result.startupCacheCleared?"completed before scan start":"UNVERIFIED") << "\n";
@@ -2250,6 +2239,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 		log << "# Verified C2:           Not checked by Pioneer Q-Check vendor scan\n";
 	}
 	else {
+        result.verification.Print(log,"# ");
 		log << "# Primary Pass Total C2: " << result.totalC2 << "\n";
 		ScanQuality::PrintCounterSummary(log, "Primary C2", c2Graph, "# ");
 

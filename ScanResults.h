@@ -100,6 +100,27 @@ struct QCheckTrackErrors {
 	int cuCount = 0;        // Sum of CU errors observed in samples within this track
 };
 
+namespace Diagnostics { class BalanceLocations; }
+struct QCheckResult;
+
+// Capture the track clock while the original TOC is still available. The same
+// lines go to the console, CSV comments and each balance speed's saved report.
+struct C2VerificationReport {
+    std::string text;
+    void Build(const QCheckResult& scan, const Diagnostics::BalanceLocations& locations);
+    void Print(std::ostream& out, const std::string& prefix, int requestX=0) const {
+        if (text.empty()) return;
+        out << prefix << '\n' << prefix << "C2 VERIFICATION";
+        if (requestX>0) out << " (" << requestX << "x requested)";
+        const std::string rule(48,'-');
+        out << '\n' << prefix << rule << '\n';
+        std::istringstream lines(text);
+        for (std::string line; std::getline(lines,line);)
+            out << prefix << (line.empty() ? "" : "  ") << line << '\n';
+        out << prefix << rule << '\n';
+    }
+};
+
 // ── Hardware quality scan result ────────────────────────────────────────────
 // Populated by the hardware-driven quality scan using Plextor Q-Check
 // (0xE9/0xEB), Pioneer (0x3B/0x3C), or LiteOn/MediaTek (0xDF/0xF3)
@@ -142,6 +163,7 @@ struct QCheckResult {
     // Only primary windows with C2 and a known extent can be requested again.
     // Keep verification coverage and rates separate from full audio coverage.
     DiscRot::AudioRanges recheckRanges;
+    C2VerificationReport verification;
     DWORD recheckSectors = 0;
     size_t unlocatedC2Windows = 0;
     size_t silentRecheckRanges = 0;
@@ -455,12 +477,9 @@ struct C2RecheckEvidence {
     int c2=0, cu=0;
     bool limited=false;
     int speedX=0;
-    std::string summary;
+    C2VerificationReport report;
     std::vector<QCheckSample> samples;
-    void Capture(const QCheckResult& result);
-    void Print(std::ostream& out, const std::string& prefix) const {
-        if (!summary.empty()) out << prefix << "C2 recheck: " << summary << '\n';
-    }
+    void Capture(const QCheckResult& result, const Diagnostics::BalanceLocations& locations);
 };
 
 inline bool ComparableQCheckSpeeds(const QCheckResult& scan) {

@@ -148,7 +148,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             const int timing=pass.timingReadbacks ? pass.timingReadbacks->ActualSpeed() : 0;
             Diagnostics::PrintHardwareSweepEvidence(evidence,pass,speeds[i],timing,
                 isPioneerDrive ? "E22" : "C2");
-            pass.recheck.Print(evidence,"    ");
+            pass.recheck.report.Print(evidence,"    ",speeds[i]);
             if (pass.cuMeasured && pass.cuTotal+pass.startup.cu+pass.recheck.cu>0)
                 evidence<<"[WARN] Hardware CU observed: "<<pass.cuTotal+pass.startup.cu+pass.recheck.cu<<"\n";
         }
@@ -756,13 +756,15 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                     scan.speed=observed.speed;
                     scan.startupCacheCleared=observed.cacheCleared;
                     scan.cuMeasured=observed.cuMeasured;
+                    scan.probe.Capture(observations.probe);
                     for (const auto& row:observed.observations) {
                         scan.samples.push_back({row.lba,row.c1,row.secondStage,row.cu,0,row.sectors,0,row.requestedSectors});
                         scan.totalC2+=row.secondStage;
+                        scan.totalCU+=row.cu;
                     }
                     const bool ok=RecheckC2(scan,bufferKB,medium,observations.probe,audioRanges,
                         static_cast<int>(Diagnostics::BalanceSpeedLimitKB(limitX)));
-                    observed.recheck.Capture(scan);
+                    observed.recheck.Capture(scan,observations.locations);
                     if (!ok) {
                         if (!m_drive.IsOpen()) {
                             if (restoreSpeed) restoreSpeed->Dismiss();
@@ -1030,7 +1032,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     }
     for (int i=0;i<NUM_SPEEDS;++i) {
         const auto& pass=hwPasses[i];
-        pass.recheck.Print(summary,"  Hardware "+std::to_string(speeds[i])+"x request, ");
+        pass.recheck.report.Print(summary,"  ",speeds[i]);
         if (pass.coverage.requested && !pass.coverage.Complete())
             summary<<"  [WARN] Hardware at request "<<speeds[i]<<"x: "<<pass.coverage.covered
                    <<"/"<<pass.coverage.requested<<" sectors confirmed.\n";

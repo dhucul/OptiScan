@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BalanceLocation.h"
 #include "InterruptHandler.h"
 #include "ConsoleColor.h"
 #include "ConsoleGraph.h"
@@ -392,10 +393,11 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 			if (covered) DiscRot::RecordQualityEvidence(c1Result, true, result);
             if (!usePioneer && c1Result.totalC2 && !c1Failed) {
                 const bool ok=RecheckC2(c1Result,cacheCaps.bufferSizeKB,medium,evidence,audioRanges);
-                result.qualityRecheck.Capture(c1Result);
+                c1Result.probe=result.qualityProbe;
+                result.qualityRecheck.Capture(c1Result,Diagnostics::BalanceLocations(disc));
                 if (!ok) {
                     if (evidence.mediumChanged) sameDisc();
-                    result.qualityRecheck.Print(std::cout,"  ");
+                    result.qualityRecheck.report.Print(std::cout,"  ");
                     return false;
                 }
             }

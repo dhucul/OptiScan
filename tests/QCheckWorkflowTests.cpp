@@ -42,6 +42,7 @@ struct DriveState {
     bool balanceC2=false, extremeRecheck=false, swapOnRecheck=false, failRecheckReset=false;
     int silentPass=0;
     std::vector<DWORD> c2Locations;
+    int c2PerWindow=1;
     DiscRot::AudioRanges recheckCacheReads;
     bool missingTarget=false;
     int missingPoll=0;
@@ -440,7 +441,7 @@ bool ScsiDrive::LiteOnScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,DWO
     c2=(state.primaryC2 && state.pass==1) || (state.recheckC2 && state.pass==2) ? 1 : 0;
     cu=state.recheckCU && state.pass==2 ? 1 : 0;
     if (!state.c2Locations.empty() && state.pass==1)
-        c2=std::find(state.c2Locations.begin(),state.c2Locations.end(),lba)!=state.c2Locations.end() ? 1 : 0;
+        c2=std::find(state.c2Locations.begin(),state.c2Locations.end(),lba)!=state.c2Locations.end() ? state.c2PerWindow : 0;
     if(state.primaryCU && state.pass==1 && state.polls==1)cu=1;
     if ((state.silentRecheck && state.pass==2) || state.silentPass==state.pass) c1=c2=cu=0;
     if (state.balanceC2 && state.pass==1 && state.polls==12) c2=1;
@@ -608,7 +609,7 @@ int main() {
     auto check=[&](bool ok,const char* text) {std::cout<<(ok?"[PASS] ":"[FAIL] ")<<text<<'\n';if(!ok)++failures;};
     DiscInfo disc;disc.leadOutLBA=150;TrackInfo track;track.trackNumber=1;track.endLBA=149;disc.tracks.push_back(track);
     auto run=[&](QCheckResult& result,std::string& output) {
-        if(!state.mixed) {disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;}
+        if(!state.mixed && disc.tracks.size()==1) {disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;}
         OpticalDrive drive;drive.Open(L'D');
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
@@ -804,7 +805,8 @@ int main() {
     check(!run(result,output) && state.closes==1 && state.stops==2 && state.vendorCommandsAfterClose==0,
         "Final-readback cancellation combined with cleanup failure still closes safely");
     state={};g_interrupt.SetInterrupted(false);
-    check(run(result,output) && result.totalC2==0 && result.totalC1==8 && !result.c2RecheckAttempted,
+    check(run(result,output) && result.totalC2==0 && result.totalC1==8 && !result.c2RecheckAttempted &&
+        output.find("C2 VERIFICATION")==std::string::npos,
         "A fresh run clears cancellation, partial observations and verification state");
 
     state={};state.sectors=151;
@@ -821,6 +823,44 @@ int main() {
     check(run(result,output) && result.qualityRating=="BAD" && result.totalCU==1 &&
         output.find("Primary coverage: INCOMPLETE")!=std::string::npos,
         "7: primary CU stays critical even when the last measurement is missing");
+    {
+        // One second starting 14 frames into track 24. The final clock
+        // position is exclusive, so the displayed length is exactly 1 s.
+        const auto original=disc;
+        state={};state.sectors=345426;state.c2Locations={262050};state.c2PerWindow=4;state.silentRecheck=true;
+        disc.leadOutLBA=state.sectors;
+        disc.tracks.front().endLBA=261913;
+        TrackInfo audio;
+        audio.trackNumber=24;audio.startLBA=262036;audio.pregapLBA=261914;audio.endLBA=345425;
+        disc.tracks.push_back(audio);
+        check(run(result,output) && result.qualityRating=="FAIR" && result.recheckSectors==75 &&
+            output.find("C2 VERIFICATION")!=std::string::npos &&
+            output.find("Track 24              00:00.187 - 00:01.187")!=std::string::npos &&
+            output.find("Original scan         4 C2 errors")!=std::string::npos &&
+            output.find("Targeted rescan       0 C2 errors")!=std::string::npos &&
+            output.find("Uncorrectable errors  0")!=std::string::npos &&
+            output.find("[CAUTION] C2 errors were not reproduced.")!=std::string::npos &&
+            output.find("No uncorrectable errors were detected.")!=std::string::npos &&
+            output.find("insufficient to confirm repeatability.")!=std::string::npos &&
+            output.find("RECHECK COUNTERS UNVERIFIED")==std::string::npos &&
+            output.find("Verification pass speed measurements")==std::string::npos,
+            "7: track 24 shows the exact one-second interval, before/after counts and a cautious zero result");
+        const auto csv=savedLog(result);
+        check(csv.find("# C2 VERIFICATION")!=std::string::npos &&
+            csv.find("#   Track 24              00:00.187 - 00:01.187")!=std::string::npos &&
+            csv.find("#   insufficient to confirm repeatability.")!=std::string::npos &&
+            csv.find("Verification,58:14,3494,262050,0,0,0,75,")!=std::string::npos,
+            "7: readable verification comments preserve the absolute position and raw CSV fields");
+        std::ostringstream intervals;
+        const Diagnostics::BalanceLocations locations(disc);
+        locations.PrintInterval(intervals,261900,261974);
+        intervals << '\n';
+        locations.PrintInterval(intervals,261914,262035);
+        check(intervals.str().find(" - Track 24 -00:00.813 (includes pregap)")!=std::string::npos &&
+            intervals.str().find("-00:01.627 - 00:00.000 (includes pregap)")!=std::string::npos,
+            "7/10/26: shared windows name both tracks and signed pregap times are rounded to milliseconds");
+        disc=original;
+    }
     state={};state.sectors=300000;state.c2Locations={123450};
     check(run(result,output) && state.sessions==DiscRot::AudioRanges{{0,299999},{123450,123524}} &&
         result.samples.size()==4000 && result.c2RecheckSamples.size()==1 && result.recheckSectors==75 &&
@@ -837,6 +877,7 @@ int main() {
         AudioScanCoverage(result,true).covered==225 && result.c2RecheckSamples[2].lba==900 &&
         result.totalC2==3 && result.c2RecheckTotal==2 &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::Reproducible &&
+        output.find("C2 errors recurred in the same area.")!=std::string::npos &&
         output.find("225 of 1500 audio sectors in 2 flagged range")!=std::string::npos &&
         savedLog(result).find("Verification,0:12,12,900,")!=std::string::npos,
         "7: adjacent C2 windows merge and a distant flagged range keeps its original disc address");
@@ -847,10 +888,13 @@ int main() {
     state={};state.sectors=1501;state.c2Locations={1500};state.recheckCU=true;
     check(run(result,output) && state.sessions==DiscRot::AudioRanges{{0,1500},{1500,1500}} &&
         result.recheckSectors==1 && result.c2RecheckCompleted && result.c2RecheckTotalCU==1 &&
-        result.qualityRating=="BAD","7: a one-sector tail is not extended into lead-out and verification CU remains critical");
+        result.qualityRating=="BAD" && output.find("00:20.000 - 00:20.013")!=std::string::npos,
+        "7: a one-sector tail is not extended into lead-out and verification CU remains critical");
     state={};state.sectors=1500;state.c2Locations={75};state.unknownWidth=true;
     check(run(result,output) && state.pass==1 && result.unlocatedC2Windows==1 && !result.c2RecheckAttempted &&
         result.totalC2==1 && result.qualityRating=="NOT RATED" &&
+        output.find("Targeted rescan       Not performed")!=std::string::npos &&
+        output.find("C2 errors were not reproduced.")==std::string::npos &&
         savedLog(result).find("without a measured extent: 1")!=std::string::npos,
         "7: an unknown C2 extent keeps the warning and never starts a guessed or full-disc recheck");
     state={};state.sectors=1500;state.c2Locations={75,600};state.unknownWidth=true;
@@ -883,6 +927,9 @@ int main() {
     state={};state.sectors=1500;state.c2Locations={225,900};state.missingTarget=true;
     check(run(result,output) && !result.c2RecheckCompleted && result.totalC2==2 &&
         AudioScanCoverage(result,true).gapStart==900 &&
+        output.find("Sectors rechecked     75/150")!=std::string::npos &&
+        output.find("[CAUTION] C2 verification is incomplete.")!=std::string::npos &&
+        output.find("C2 errors were not reproduced.")==std::string::npos &&
         savedLog(result).find("first unverified LBA 900-974")!=std::string::npos,
         "7: a missed target leaves the recheck incomplete without treating clean gaps as missing");
     state={};state.sectors=1500;state.c2Locations={900};state.c1Spike=true;
@@ -909,9 +956,9 @@ int main() {
         result.totalC2==2 && result.c2RecheckTotal==0 &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::RecheckUnverified,
         "A completed zero recheck on a disc too short for cache eviction retains unverified freshness");
-    check(output.find("RECHECK FRESHNESS UNVERIFIED")!=std::string::npos &&
+    check(output.find("A fresh read from the disc could not be confirmed.")!=std::string::npos &&
         output.find("verification pass was clean")==std::string::npos &&
-        output.find("flagged as intermittent")==std::string::npos,
+        output.find("The original C2 activity appears intermittent.")==std::string::npos,
         "Live Q-Check reporting cannot describe an unverified zero recheck as clean or intermittent");
     auto exported=savedLog(result);
     check(exported.find("Verification Pass:     COMPLETE")!=std::string::npos &&
@@ -923,7 +970,7 @@ int main() {
     state={};state.primaryC2=true;state.sectors=1500;state.silentRecheck=true;
     check(run(result,output) && result.c2RecheckCompleted && result.recheckStartupCacheCleared &&
         result.totalC2==20 && ClassifyQCheckC2Stability(result)==QCheckC2Stability::RecheckCountersUnverified &&
-        output.find("RECHECK COUNTERS UNVERIFIED")!=std::string::npos &&
+        output.find("insufficient to confirm repeatability.")!=std::string::npos &&
         output.find("verification pass was clean")==std::string::npos &&
         savedLog(result).find("RECHECK COUNTERS UNVERIFIED")!=std::string::npos,
         "7: a fully covered but silent second pass cannot establish intermittent activity");
@@ -934,7 +981,7 @@ int main() {
     state={};state.primaryC2=true;state.sectors=1500;
     check(run(result,output) && result.c2RecheckCompleted && result.recheckStartupCacheCleared &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::Intermittent &&
-        output.find("flagged as intermittent")!=std::string::npos &&
+        output.find("The original C2 activity appears intermittent.")!=std::string::npos &&
         savedLog(result).find("INTERMITTENT READ INSTABILITY")!=std::string::npos,
         "Full coverage with successful cache eviction still classifies a zero recheck as intermittent");
 
@@ -946,7 +993,7 @@ int main() {
     state={};state.primaryC2=true;state.recheckC2=true;state.recheckCU=true;
     check(run(result,output) && !result.recheckStartupCacheCleared && result.c2RecheckTotalCU==2 &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::Unrecoverable &&
-        output.find("Verification pass ESCALATED")!=std::string::npos &&
+        output.find("[BAD] Uncorrectable errors were detected.")!=std::string::npos &&
         savedLog(result).find("UNRECOVERABLE ACTIVITY ON VERIFICATION PASS")!=std::string::npos,
         "Positive CU keeps highest severity regardless of cache confidence");
     state={};state.pioneer=true;g_interrupt.SetInterrupted(false);
@@ -1012,6 +1059,7 @@ int main() {
     state={};state.sectors=1500;state.primaryC2=state.c1Spike=true;
     check(run(result,output) && result.qualityRating=="POOR" && result.recheckC1.average==800 &&
         output.find("verification pass was clean")==std::string::npos &&
+        output.find("Verification C1 average: 800")!=std::string::npos &&
         savedLog(result).find("Verification C1 average: 800")!=std::string::npos,
         "7: severe C1 on a C2-free verification pass is rated and reported separately");
     state={};state.tenC2=true;
@@ -1087,12 +1135,23 @@ int main() {
         savedLog(rot).find("preliminary probe: C2 0, CU 2")!=std::string::npos,
         "10: Disc Rot retains the same separate preliminary probe warning");
     state={};state.sectors=1500;disc.leadOutLBA=1500;disc.tracks.front().endLBA=1499;
+    state.c2Locations={75};state.silentRecheck=true;
+    check(runRot(rot) && rot.qualityC2Count==1 && rot.qualityRecheck.limited &&
+        output.find("Track 1               00:01.000 - 00:02.000")!=std::string::npos &&
+        output.find("[CAUTION] C2 errors were not reproduced.")!=std::string::npos &&
+        savedLog(rot).find("#   insufficient to confirm repeatability.")!=std::string::npos,
+        "10: a silent targeted rescan shows the same track times and caution on screen and in CSV");
+    state={};state.sectors=1500;
     state.c2Locations={75,150,900};state.recheckCU=true;
     check(runRot(rot) && state.sessions==DiscRot::AudioRanges{{0,1499},{75,224},{900,974}} &&
         rot.qualityC2Count==3 && rot.qualityCUCount==0 && rot.qualityRecheck.cu==2 &&
         rot.qualityRecheck.samples.size()==3 && rot.qualitySamples.size()==20 &&
         rot.qualityCoverage.covered==1500 && DiscRot::HasConfirmedFailure(rot) &&
-        rot.rotRiskLevel=="HIGH" && savedLog(rot).find("C2 recheck: 225/225")!=std::string::npos &&
+        rot.rotRiskLevel=="HIGH" && output.find("C2 VERIFICATION")!=std::string::npos &&
+        output.find("00:01.000 - 00:03.000")!=std::string::npos &&
+        output.find("00:12.000 - 00:13.000")!=std::string::npos &&
+        savedLog(rot).find("#   Sectors rechecked     225/225")!=std::string::npos &&
+        savedLog(rot).find("#   [BAD] Uncorrectable errors were detected.")!=std::string::npos &&
         savedLog(rot).find(",Verification")!=std::string::npos,
         "10: Disc Rot shares the sparse C2 plan and retains critical recheck CU outside primary counts");
     state={};state.sectors=1500;state.c2Locations={75};state.unknownWidth=true;
@@ -1858,11 +1917,19 @@ int main() {
         balanceReport.find("Pioneer C1 activity unverified")!=std::string::npos &&
         balanceReport.find("Score basis: READ CD")!=std::string::npos,
         "26: E22 alone cannot qualify a quiet baseline, ordinary unsupported CD Check remains optional");
+    setup();state.pioneer=false;state.balanceC2=state.silentRecheck=true;
+    check(runBalance(balanceReport) && inBoth("C2 VERIFICATION (4x requested)") &&
+        inBoth("Track 1               ") && inBoth("Targeted rescan       0 C2 errors") &&
+        inBoth("[CAUTION] C2 errors were not reproduced.") &&
+        inBoth("insufficient to confirm repeatability.") && withheld(),
+        "26: an all-zero verification keeps its speed and the same caution in both reports");
     setup();state.pioneer=false;state.balanceC2=state.recheckCU=true;
     check(runBalance(balanceReport) && state.sessions.size()>2 &&
         state.sessions[1].first==state.sessions[0].first+825 &&
         state.sessions[1].second==state.sessions[1].first+74 &&
-        inBoth("C2 recheck: 75/75") && inBoth("Hardware CU observed: 1") && withheld() &&
+        inBoth("C2 VERIFICATION (4x requested)") && inBoth("Original scan         1 C2 error") &&
+        inBoth("Targeted rescan       0 C2 errors") && inBoth("0 original, 1 on rescan") &&
+        inBoth("[BAD] Uncorrectable errors were detected.") && inBoth("Hardware CU observed: 1") && withheld() &&
         balanceReport.find(",Verification,1,")!=std::string::npos,
         "26: Disc Balance rechecks only the flagged interval at that speed and retains CU separately");
     setup();state.pioneer=false;state.balanceC2=state.failRecheckReset=true;

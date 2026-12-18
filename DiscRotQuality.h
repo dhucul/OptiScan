@@ -194,7 +194,6 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << " | unavailable " << result.rawQMissing << " | coincident audio/C2 issues " << result.correlatedQ << '\n'
         << prefix << "Q observations are diagnostic only and never increase the preservation risk.\n";
     result.qualityProbe.Print(out,prefix);
-    result.qualityRecheck.Print(out,prefix);
     if (result.qualityCoverage.requested)
         out << prefix << "Phase 0 coverage: " << result.qualityCoverage.Describe() << '\n';
     if (result.qualityCoverage.requested && !result.qualityCountersRecorded)
@@ -211,6 +210,7 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
             else out << "NOT MEASURED\n";
         }
     }
+    result.qualityRecheck.report.Print(out,prefix);
     out << prefix << kCaveat << '\n';
 }
 } // namespace DiscRot
