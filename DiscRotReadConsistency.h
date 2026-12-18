@@ -13,7 +13,6 @@ using AudioRanges = std::vector<std::pair<DWORD, DWORD>>;
 
 struct Phase1SectorResult {
     bool readable = false;
-    bool cancelled = false;
     bool observedC2 = false;
     bool recoveredReadFailure = false;
     bool verificationReadFailure = false;
@@ -23,45 +22,6 @@ struct Phase1SectorResult {
 
     bool HasUnrecoveredFailure() const { return !readable || verificationReadFailure; }
 };
-
-// Keep initial/retry/verification outcomes distinct. The caller records this
-// result once, only after checking cancellation. Read callbacks fill one audio
-// sector plus its C2 count; failed commands do not supply valid C2 evidence.
-template<class ReadC2, class Evict, class Cancelled>
-Phase1SectorResult ReadPhase1Sector(DWORD lba, bool pioneer,
-    ReadC2 readC2, Evict evict, Cancelled cancelled) {
-    Phase1SectorResult result;
-    auto stop = [&]() { result.cancelled = cancelled(); return result.cancelled; };
-    if (stop()) return result;
-    std::array<BYTE, AUDIO_SECTOR_SIZE> audio{}, verify{};
-    result.readable = readC2(lba, audio.data(), result.c2Errors);
-    if (stop()) return result;
-    if (!result.readable && pioneer) {
-        evict(lba);
-        if (stop()) return result;
-        result.c2Errors = 0;
-        result.readable = readC2(lba, audio.data(), result.c2Errors);
-        if (stop()) return result;
-        result.recoveredReadFailure = result.readable;
-    }
-    if (!result.readable) { result.c2Errors = 0; return result; }
-    result.observedC2 = result.c2Errors > 0;
-    if (pioneer && result.observedC2) {
-        const bool cacheCleared = evict(lba);
-        if (stop()) return result;
-        int verifyC2 = 0;
-        const bool verified = readC2(lba, verify.data(), verifyC2);
-        if (stop()) return result;
-        result.differingAudio = verified && audio != verify;
-        if (!verified) result.verificationReadFailure = true;
-        else if (verifyC2 == 0 && cacheCleared && audio == verify) {
-            result.c2Errors = 0;
-            result.transientC2 = true;
-        }
-        else result.c2Errors = (std::max)(result.c2Errors, verifyC2);
-    }
-    return result;
-}
 
 inline AudioRanges NormalizeAudioRanges(AudioRanges ranges) {
     std::sort(ranges.begin(), ranges.end());
@@ -75,32 +35,42 @@ inline AudioRanges NormalizeAudioRanges(AudioRanges ranges) {
     return merged;
 }
 
-// Read more unique audio bytes than the drive's reported buffer holds. A seek
-// alone does not evict audio. Accurate Stream says nothing about caching.
-// Unknown capacity, insufficient audio, failed reads and cancellation must not
-// qualify matching rereads as independent. Keep away from target read-ahead.
-template<class ReadBlock, class Cancelled>
-bool EvictAudioCacheRange(DWORD first, DWORD last, const AudioRanges& ranges, int bufferSizeKB,
-    ReadBlock readBlock, Cancelled cancelled) {
-    if (bufferSizeKB <= 0 || last < first) return false;
-    const std::uint64_t required = std::uint64_t{static_cast<unsigned>(bufferSizeKB)} * 1024 / AUDIO_SECTOR_SIZE + 1;
-    const std::uint64_t excludedStart = first > 75 ? first - 75 : 0;
-    const std::uint64_t excludedEnd = std::uint64_t{last} + 76;
+inline std::uint64_t EvictionSectors(int bufferSizeKB) {
+    return bufferSizeKB > 0 ? std::uint64_t(bufferSizeKB) * 1024 / AUDIO_SECTOR_SIZE + 1 : 0;
+}
+
+// Half-open intervals from normalized audio ranges. Exclude the entire group
+// and 75 sectors of possible read-ahead on either side, even across data gaps.
+struct EvictionSpace {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     std::uint64_t available = 0;
+};
+
+inline EvictionSpace OutsideAudio(DWORD first, DWORD last, const AudioRanges& ranges) {
+    EvictionSpace space;
+    const std::uint64_t excludedStart = first > 75 ? first - 75 : 0;
+    const std::uint64_t excludedEnd = std::uint64_t{last} + 76;
     for (const auto& range : ranges) {
         const std::uint64_t begin = range.first, end = std::uint64_t{range.second} + 1;
         auto add = [&](std::uint64_t lo, std::uint64_t hi) {
-            if (hi > lo) { spans.emplace_back(lo, hi); available += hi - lo; }
+            if (hi > lo) { space.spans.emplace_back(lo, hi); space.available += hi - lo; }
         };
         add(begin, (std::min)(end, excludedStart));
         add((std::max)(begin, excludedEnd), end);
     }
-    if (available < required) return false;
+    return space;
+}
+
+// Read more unique audio bytes than the drive's reported buffer holds. A seek
+// alone does not evict audio. Accurate Stream says nothing about caching.
+template<class ReadBlock, class Cancelled>
+bool ReadEvictionSpace(const EvictionSpace& space, std::uint64_t required,
+    ReadBlock readBlock, Cancelled cancelled) {
+    if (!required || space.available < required) return false;
     constexpr DWORD blockSize = 24;
     std::array<BYTE, blockSize * AUDIO_SECTOR_SIZE> discard{};
     std::uint64_t remaining = required;
-    for (const auto& span : spans) {
+    for (const auto& span : space.spans) {
         for (auto lba = span.first; lba < span.second && remaining > 0;) {
             if (cancelled()) return false;
             const DWORD count = static_cast<DWORD>(std::min<std::uint64_t>(blockSize,
@@ -109,15 +79,134 @@ bool EvictAudioCacheRange(DWORD first, DWORD last, const AudioRanges& ranges, in
             remaining -= count;
             lba += count;
         }
-        if (remaining == 0) return true;
+        if (remaining == 0) return !cancelled();
     }
     return false;
 }
 
 template<class ReadBlock, class Cancelled>
+bool EvictAudioCacheRange(DWORD first, DWORD last, const AudioRanges& ranges, int bufferSizeKB,
+    ReadBlock readBlock, Cancelled cancelled) {
+    if (bufferSizeKB <= 0 || last < first) return false;
+    return ReadEvictionSpace(OutsideAudio(first, last, ranges), EvictionSectors(bufferSizeKB),
+        readBlock, cancelled);
+}
+
+// Sorted, distinct targets. Keep full sector bytes in bounded groups and
+// prepare once between sweeps. On short discs shrink the group *before* I/O.
+// A failed command must never trigger a cascade of per-sector flush attempts.
+inline constexpr size_t kMaxBatch = 256;
+struct RereadBatch {
+    size_t count;
+    std::uint64_t required;
+    EvictionSpace space;
+
+    RereadBatch(const std::vector<DWORD>& sites, size_t begin, const AudioRanges& ranges, int bufferKB,
+        size_t remaining = kMaxBatch)
+        : count((std::min)({kMaxBatch, remaining, sites.size() - begin})), required(EvictionSectors(bufferKB)) {
+        if (!required || count == 0) return;
+        const size_t limit = count;
+        const DWORD first = sites[begin];
+        for (;;) {
+            const DWORD last = sites[begin + count - 1];
+            space = OutsideAudio(first, last, ranges);
+            if (space.available >= required || count == 1) break;
+            count /= 2;
+        }
+        if (space.available < required) {
+            // Keep consecutive unverifiable sites together without skipping
+            // a later site that has enough room for cache preparation.
+            while (count < limit) {
+                const DWORD next = sites[begin + count];
+                if (OutsideAudio(next, next, ranges).available >= required) break;
+                ++count;
+            }
+            return;
+        }
+        // Prefer the end of the preceding audio extent over repeatedly
+        // seeking to LBA 0. Otherwise use the following extent or combine runs.
+        const DWORD last = sites[begin + count - 1];
+        for (auto [lo, hi] : space.spans) {
+            if (hi - lo >= required && (hi + 75 == first || lo == std::uint64_t{last} + 76)) {
+                const auto start = hi <= first ? hi - required : lo;
+                space.spans = {{start, start + required}};
+                space.available = required;
+                return;
+            }
+        }
+    }
+
+    template<class ReadBlock, class Cancelled>
+    bool Prepare(ReadBlock readBlock, Cancelled cancelled) const {
+        return ReadEvictionSpace(space, required, readBlock, cancelled);
+    }
+};
+
+template<class ReadBlock, class Cancelled>
 bool EvictAudioCache(DWORD target, const AudioRanges& ranges, int bufferSizeKB,
     ReadBlock readBlock, Cancelled cancelled) {
     return EvictAudioCacheRange(target, target, ranges, bufferSizeKB, readBlock, cancelled);
+}
+
+// Process one contiguous audio window. Pioneer retries and C2 verification
+// are separate sweeps so a recovered, C2-positive sector gets a fresh third
+// read. Cancellation discards the unfinished window, including partial counts.
+template<class ReadC2, class ReadBlock, class Cancelled>
+std::vector<Phase1SectorResult> ReadPhase1Group(DWORD first, DWORD count, bool pioneer,
+    const AudioRanges& ranges, int bufferKB, ReadC2 read, ReadBlock readBlock, Cancelled cancelled) {
+    using Audio = std::array<BYTE, AUDIO_SECTOR_SIZE>;
+    std::vector<Phase1SectorResult> rows(count);
+    std::vector<Audio> reference(pioneer ? count : 0);
+    Audio scratch{};
+    auto primary = [&](DWORD at) {
+        const auto i = at - first;
+        auto& row = rows[i];
+        row.readable = read(at, pioneer ? reference[i].data() : scratch.data(), row.c2Errors);
+        if (!row.readable) row.c2Errors = 0;
+        row.observedC2 = row.c2Errors > 0;
+    };
+    for (DWORD i = 0; i < count; ++i) {
+        if (cancelled()) return {};
+        primary(first + i);
+        if (cancelled()) return {};
+    }
+    if (!pioneer) return rows;
+
+    auto sweep = [&](bool verify) {
+        std::vector<DWORD> sites;
+        for (DWORD i = 0; i < count; ++i)
+            if (verify ? rows[i].observedC2 : !rows[i].readable) sites.push_back(first + i);
+        for (size_t begin = 0; begin < sites.size();) {
+            const RereadBatch batch(sites, begin, ranges, bufferKB);
+            const bool cleared = batch.Prepare(readBlock, cancelled);
+            for (size_t j = 0; j < batch.count; ++j) {
+                if (cancelled()) return false;
+                const DWORD at = sites[begin + j];
+                auto& row = rows[at - first];
+                if (!verify) {
+                    primary(at);
+                    row.recoveredReadFailure = row.readable;
+                }
+                else {
+                    int c2 = 0;
+                    if (!read(at, scratch.data(), c2)) row.verificationReadFailure = true;
+                    else {
+                        row.differingAudio = reference[at - first] != scratch;
+                        if (cleared && c2 == 0 && !row.differingAudio) {
+                            row.c2Errors = 0;
+                            row.transientC2 = true;
+                        }
+                        else row.c2Errors = (std::max)(row.c2Errors, c2);
+                    }
+                }
+                if (cancelled()) return false;
+            }
+            begin += batch.count;
+        }
+        return true;
+    };
+    if (!sweep(false) || !sweep(true)) return {};
+    return rows;
 }
 
 struct ConsistencyResult {

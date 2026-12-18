@@ -24,12 +24,12 @@ struct TransitionClock {
     }
 };
 struct Simulated {
-    int speed=0;
+    int speed=0, speedCommands=0;
     bool noSpeed=false;
     bool clamp=false, approach=true, missingQ=false;
     int calls=0, dissent=2;
     DWORD badQ=MAXDWORD;
-    void SetSpeed(int x) {speed=x;}
+    void SetSpeed(int x) {speed=x;++speedCommands;}
     bool GetActualSpeed(WORD& x,WORD&) {x=WORD((clamp?8:speed)*CD_SPEED_1X);return !noSpeed;}
     bool ReadSectorAudioOnly(DWORD at,BYTE* data, C2ReadTrace* = nullptr) {
         if (!approach) return false;
@@ -56,6 +56,30 @@ struct Simulated {
         BurnFidelity::Overlay(raw,q);
         std::copy(raw.begin(),raw.end(),sub);
         return true;
+    }
+};
+
+// Simulate READ CD with and without raw P-W. Only a full transfer may
+// contribute audio, and a missing subchannel alone must not count as damage.
+struct AdaptiveDrive : Simulated {
+    std::map<DWORD,int> visits;
+    int qRequests=0;
+    bool rejectQ=false, inject=false, failRetry=false;
+    BYTE rejectionKey=5;
+    bool GetLastReadSense(BYTE& key,BYTE& asc,BYTE& ascq) const {
+        key=rejectionKey;asc=key==5 ? 0x24 : 0;ascq=0;
+        return rejectQ;
+    }
+    bool ReadSectorAudioOnly(DWORD at,BYTE* data) {
+        const int visit=++visits[at];
+        std::fill_n(data,AUDIO_SECTOR_SIZE,BYTE(at));
+        if (inject && visit==3 && at==400) data[AUDIO_SECTOR_SIZE-1]^=1;
+        return !(inject && visit==2 && at==400) && !(failRetry && visit==3);
+    }
+    bool ReadSector(DWORD at,BYTE* data,BYTE* pw) {
+        ++qRequests;
+        if (rejectQ) {data[0]=255;return false;}
+        return Simulated::ReadSector(at,data,pw) && ReadSectorAudioOnly(at,data);
     }
 };
 }
@@ -407,6 +431,93 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     disc.tracks.push_back(t);
     t.trackNumber=2;t.pregapLBA=t.startLBA=1000;t.endLBA=1499;
     disc.tracks.push_back(t);
+    {
+        auto sites=DiscRot::AdaptiveSites(disc,ranges,{});
+        check(sites==std::vector<DWORD>{0,200,400,1000,1200,1400} &&
+            DiscRot::SampleInterval(0.1)==200 && DiscRot::SampleInterval(0.5)==100 &&
+            DiscRot::SampleInterval(2.0)==50 && DiscRot::SampleInterval(2.01)==20,
+            "10: adaptive spacing preserves track origins, thresholds and data gaps");
+        AdaptiveDrive drive;
+        HardwareSpeedEvidence speed;
+        drive.speed=10;
+        drive.inject=true;
+        drive.badQ=400;
+        DiscRotAnalysis observed;
+        int cacheBlocks=0;
+        bool safe=true;
+        auto cache=[&](DWORD at,DWORD count,BYTE*) {
+            ++cacheBlocks;
+            for (DWORD i=0;i<count;++i) {
+                safe &= InAudio(ranges,at+i);
+                for (DWORD target:sites) safe &= at+i+75<target || at+i>target+75;
+            }
+            return true;
+        };
+        check(DiscRot::AdaptiveCheck(drive,observed,ranges,sites,8,speed,cache,stop,[](size_t){}) &&
+            safe && cacheBlocks==2 && observed.totalRereadTests==6 && !observed.consistencyUnverifiedSamples &&
+            observed.inconsistentSectors==1 && observed.consistencyReadFailures==1 &&
+            observed.rawQChecked==6 && observed.rawQErrors==1 && drive.visits[400]==3 &&
+            observed.history.sites[400]==(Sampled|SampleFailure|Different|QChecked|QError),
+            "10: retain a read failure, later audio disagreement and Q anomaly at a single address");
+        drive={};drive.speed=10;drive.rejectQ=true;
+        observed={};
+        cacheBlocks=0;
+        check(DiscRot::AdaptiveCheck(drive,observed,ranges,sites,8,speed,
+            [&](DWORD,DWORD,BYTE*){return ++cacheBlocks!=1;},stop,[](size_t){}) &&
+            cacheBlocks==2 && observed.consistencyUnverifiedSamples==6 && !observed.inconsistentSectors &&
+            observed.rawQMissing==6 && drive.visits[400]==3 && drive.qRequests==6 &&
+            !DiscRot::HasRecoveredReadFailure(observed) && DiscRot::Targets(observed,ranges).empty() &&
+            std::string(DiscRot::InstabilityStatus(observed))=="UNKNOWN",
+            "10: one failed flush limits the whole group and rejected raw Q falls back to audio alone");
+        for (bool failRetry:{false,true}) {
+            observed={};drive={};drive.speed=10;drive.rejectQ=true;
+            drive.rejectionKey=4;drive.failRetry=failRetry;
+            bool ran=DiscRot::AdaptiveCheck(drive,observed,ranges,{400},8,speed,cache,stop,[](size_t){});
+            DiscRot::Finalize(observed);
+            check(ran && observed.rawQMissing==1 && drive.visits[400]==3 &&
+                observed.history.sites[400]==(Sampled|(failRetry ? SampleFailure : Recovered)) &&
+                observed.consistencyReadFailures==int(failRetry) &&
+                observed.consistencyRecoveredReadFailures==int(!failRetry) &&
+                observed.rotRiskLevel==(failRetry ? "HIGH" : "LOW"),
+                "10: hardware errors on combined reads distinguish a recovered retry from a failed retry");
+        }
+        bool cancelled=false;
+        observed={};drive={};drive.speed=10;
+        check(!DiscRot::AdaptiveCheck(drive,observed,ranges,sites,8,speed,
+            [&](DWORD,DWORD,BYTE*){cancelled=true;return true;},[&]{return cancelled;},[](size_t){}) &&
+            drive.visits.size()==6 && drive.visits[0]==1 && !drive.qRequests && !observed.totalRereadTests,
+            "10: cancellation during the final cache block prevents subsequent reads and completion");
+
+        for (const auto [length,bufferKB,dense] : {std::tuple{299110UL,512,false},
+                std::tuple{360000UL,2048,false},std::tuple{360000UL,2048,true}}) {
+            DiscInfo album;
+            TrackInfo audio;
+            audio.isAudio=true;audio.trackNumber=1;audio.endLBA=length-1;
+            album.tracks.push_back(audio);
+            const Ranges extent{{0,length-1}};
+            DiscZoneStats zones;
+            zones.innerSectors=zones.middleSectors=zones.outerSectors=100;
+            if (dense) zones.innerErrors=zones.middleErrors=zones.outerErrors=3;
+            sites=DiscRot::AdaptiveSites(album,extent,zones);
+            drive={};drive.speed=10;observed={};speed={};
+            size_t completed=0;
+            std::uint64_t sectors=0;
+            const auto needed=std::uint64_t(bufferKB)*1024/AUDIO_SECTOR_SIZE+1;
+            const auto groups=(sites.size()+255)/256;
+            const bool ran=DiscRot::AdaptiveCheck(drive,observed,extent,sites,bufferKB,speed,
+                [&](DWORD at,DWORD count,BYTE*){sectors+=count;return at+count<=length && count<=24;},
+                stop,[&](size_t n){completed=n;});
+            check(ran && sites.size()==(dense ? 18000u : length==360000 ? 1800u : 1496u) &&
+                drive.visits.size()==sites.size() && completed==3*sites.size() &&
+                std::all_of(drive.visits.begin(),drive.visits.end(),[](auto& p){return p.second==3;}) &&
+                observed.rawQChecked==int(sites.size()) && !observed.rawQErrors && !observed.inconsistentSectors &&
+                observed.totalRereadTests==int(sites.size()) && !observed.consistencyUnverifiedSamples &&
+                sectors==2*groups*needed && speed.ActualSpeed()==10,
+                "10: full-disc adaptive sweeps compare all PCM three times with bounded cache reads");
+            std::cout<<"  Adaptive samples "<<sites.size()<<", buffer "<<bufferKB
+                     <<" KiB, cache sectors "<<2*sites.size()*needed<<" -> "<<sectors<<'\n';
+        }
+    }
     DiscRotAnalysis r;
     r.history.sites[497]=C2;
     r.history.sites[499]=Failure;
@@ -435,8 +546,54 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         FollowUpSpeeds(8,{8*CD_SPEED_1X,16*CD_SPEED_1X})==std::array<int,3>{8,16,8} &&
         FollowUpSpeeds(8,{})==settings,
         "10: select distinct speeds above the floor, deduplicate and handle sparse speed tables");
+    {
+        // With 892 sectors needed and a 75-sector guard either side,
+        // most sites on this disc require individual cache preparations.
+        constexpr DWORD length=1043;
+        DiscInfo shortDisc;
+        TrackInfo track;
+        track.trackNumber=1;track.isAudio=true;track.endLBA=length-1;
+        shortDisc.tracks.push_back(track);
+        std::vector<DWORD> targets;
+        for (DWORD i=0;i<length;++i) targets.push_back(i);
+        for (bool failedPreparation:{false,true}) {
+            Simulated drive;
+            DiscRotAnalysis result;
+            std::array<int,length> visits{};
+            size_t completed=0;
+            bool valid=true, injectedFailure=false;
+            std::uint64_t cacheSectors=0;
+            auto confirm=[&](DWORD at,BYTE*,int&) {
+                valid &= drive.speed==settings.at(visits.at(at)++);
+                return true;
+            };
+            auto prepareCache=[&](DWORD at,DWORD count,BYTE*) {
+                valid &= at+count<=length && count<=24;
+                if (failedPreparation && completed==100 && !injectedFailure) {
+                    injectedFailure=true;
+                    return false;
+                }
+                cacheSectors+=count;
+                return true;
+            };
+            const bool ran=DiscRot::FollowUp(drive,shortDisc,result,{{0,length-1}},targets,settings,
+                confirm,2048,prepareCache,stop,[&](size_t n){completed=n;});
+            check(ran && valid && injectedFailure==failedPreparation &&
+                drive.speedCommands==15 && completed==3*length &&
+                std::all_of(visits.begin(),visits.end(),[](int n){return n==3;}) &&
+                cacheSectors>800*3*DiscRot::EvictionSectors(2048) &&
+                result.targeted==int(length) && result.indeterminate==int(failedPreparation) &&
+                result.confirmedAudio==int(length)-int(failedPreparation) &&
+                result.followUpLimited==failedPreparation &&
+                bool(result.history.sites[100]&Confirmed)==!failedPreparation,
+                "10: 1043 targets use 15 speed commands and isolate an individual failed cache preparation");
+        }
+    }
     d.badQ=497;
-    bool ok=DiscRot::FollowUp(d,disc,r,ranges,plan,settings,read,clear,stop,[](size_t){});
+    int preparations=0;
+    auto prepare=[&](DWORD,DWORD,BYTE*){++preparations;return true;};
+    bool ok=DiscRot::FollowUp(d,disc,r,ranges,plan,settings,read,8,prepare,stop,[](size_t){});
+    check(preparations==3,"10: a whole confirmation group shares one cache preparation per speed pass");
     check(ok && r.targeted==int(plan.size()) && seen[497]==3 && seen[1001]==3 &&
         r.persistent==3 && r.transient==1 && r.targetFailures==1 && r.targetC2==1,
         "10: independent confirmations separate recurring failures and C2 from non-reproduced faults");
@@ -449,7 +606,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     DiscRotAnalysis mixed;
     mixed.history.sites[1101]=C2|Different;
     auto overlap=[&](DWORD at,BYTE* data,int& c2){c2=3;return read(at,data,c2);};
-    ok=DiscRot::FollowUp(d,disc,mixed,ranges,{1101},settings,overlap,clear,stop,[](size_t){});
+    ok=DiscRot::FollowUp(d,disc,mixed,ranges,{1101},settings,overlap,8,prepare,stop,[](size_t){});
     check(ok && mixed.recurringAudio==1 && mixed.recurringC2==1 && mixed.persistent==1 &&
         mixed.confirmedAudio==1,"10: overlapping repeated symptoms count one persistent address");
     check(r.correlatedQ==1 && r.rawQErrors==1 && r.rawQChecked==int(plan.size()),
@@ -457,7 +614,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     DiscRotAnalysis limited;
     limited.c2Unavailable=true;limited.totalRereadTests=10;
     d.clamp=true;d.missingQ=true;
-    ok=DiscRot::FollowUp(d,disc,limited,ranges,{1001},settings,read,clear,stop,[](size_t){});
+    ok=DiscRot::FollowUp(d,disc,limited,ranges,{1001},settings,read,8,prepare,stop,[](size_t){});
     DiscRot::Finalize(limited);
     check(ok && limited.rawQMissing==1 && !limited.rawQErrors && limited.indeterminate==1 &&
         limited.followUpLimited && DiscRot::HasLimitedReadConfidence(limited),
@@ -465,17 +622,17 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     DiscRotAnalysis missingSpeed;
     d.noSpeed=true;
     missingSpeed.history.sites[497]=C2|Sampled;
-    ok=DiscRot::FollowUp(d,disc,missingSpeed,ranges,{497},settings,read,clear,stop,[](size_t){});
+    ok=DiscRot::FollowUp(d,disc,missingSpeed,ranges,{497},settings,read,8,prepare,stop,[](size_t){});
     check(ok && missingSpeed.targetC2==1 && !missingSpeed.persistent && missingSpeed.indeterminate==1 &&
         !missingSpeed.rawQMissing,"10: missing speed evidence preserves C2 and avoids counting a sampled Q address twice");
     d.noSpeed=false;
     DiscRotAnalysis cached;
     cached.history.sites[1001]=Failure;
-    ok=DiscRot::FollowUp(d,disc,cached,ranges,{1001},settings,read,[](DWORD){return false;},stop,[](size_t){});
+    ok=DiscRot::FollowUp(d,disc,cached,ranges,{1001},settings,read,8,[](DWORD,DWORD,BYTE*){return false;},stop,[](size_t){});
     check(ok && cached.confirmedAudio==0 && cached.transient==0 && cached.indeterminate==1,
         "10: cached agreement cannot establish recovery");
     bool cancel=false;
-    ok=DiscRot::FollowUp(d,disc,cached,ranges,{1001},settings,read,clear,[&]{return cancel;},[&](size_t){cancel=true;});
+    ok=DiscRot::FollowUp(d,disc,cached,ranges,{1001},settings,read,8,prepare,[&]{return cancel;},[&](size_t){cancel=true;});
     check(!ok,"10: interrupt confirmation before another speed pass");
     DiscRotAnalysis qOnly;
     qOnly.totalRereadTests=1;

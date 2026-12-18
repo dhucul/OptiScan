@@ -640,6 +640,10 @@ struct BlerResult {
 // cluster data, and heuristic indicators for various rot patterns.
 struct DiscRotAnalysis {
     Diagnostics::History history;
+    struct PhaseStats {
+        std::uint64_t elapsedMs=0, cacheSectors=0;
+    };
+    PhaseStats primary, adaptive, confirmation;
     bool c2Unavailable=false, followUpLimited=false;
     int targeted=0, persistent=0, transient=0, indeterminate=0;
     int recurringAudio=0, recurringFailures=0, recurringC2=0;
@@ -658,6 +662,7 @@ struct DiscRotAnalysis {
 	int verificationReadFailures = 0;          // C2-positive sector's verification read failed
 	int phase1C2Sectors = 0;                    // Positive C2 observations, retained across retries
 	int consistencyReadFailures = 0;           // Failed sampled reads, not byte mismatches
+	int consistencyRecoveredReadFailures = 0;  // Audio-only retry after a medium or hardware error
 	int consistencyUnverifiedSamples = 0;      // Cache eviction could not be established
 	int qualityC2Count = 0;                    // Non-Pioneer Phase 0 observations
 	int qualityCUCount = 0;

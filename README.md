@@ -152,7 +152,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Hardware quality scan** — Plextor Q-Check, Pioneer, or LiteOn/MediaTek scanning with backend-accurate graphs (Pioneer reports C1/BLER plus diagnostic E22, not verified C2/CU)
 - **C2 error scan** — quick pass/fail quality check
 - **BLER scan** — detailed observed error rates with shared C1 rating bands
-- **Disc rot detection** — two-phase spatial degradation pattern analysis
+- **Disc rot detection** — vendor quality measurements, audio and C2 coverage, adaptive rereads and targeted confirmation
 - **Surface map** — per-sector C2 error CSV for external visualization
 - [**Multi-pass verification**](#multi-pass-verification) — compares audio bytes, C2 activity and Q integrity over 2–10 read passes
 
@@ -479,18 +479,24 @@ This scan combines read evidence with a heuristic preservation-risk assessment. 
 **Phase 0 — Optional vendor quality scan**
 Records C1 observations and, where supported, C2/CU counts. Pioneer E22 remains a separate diagnostic; it is not treated as C2/CU. Positive Plextor/LiteOn C2/CU observations remain in the final report even when the quality scan later fails or subsequent reads are clean. Partial scans do not establish clean coverage. A separate Pioneer CD Check measures uncorrectable errors when supported.
 
+If the drive cannot stop the quality scan, Disc Rot retains the raw samples, withholds the quality grade and stops before further audio reads. If Pioneer CD Check cleanup fails, the console reports any measured data loss and the worst observed byte count before asking you to reopen the drive.
+
 **Phase 1 — Readability and C2 distribution**
 
 If the drive lacks READ CD C2, the diagnostic continues with audio reads, marks C2 unavailable and limits its confidence.
 
-Reads the audio tracks and classifies sectors into thirds of the scanned LBA span: inner (0–33%), middle (33–66%) and outer (66–100%). These are logical positions within recorded audio, not calibrated physical radial thirds. Failed sector reads are counted separately from C2 observations. Positive C2 observations remain warning evidence even when a Pioneer verification read succeeds.
+Reads the audio tracks and classifies sectors into the inner (0–33%), middle (33–66%) and outer (66–100%) thirds of the scanned LBA span. These zones describe logical positions in the recorded audio. Failed sector reads are counted separately from C2 observations. Pioneer drives retry failed reads in groups and verify C2-positive sectors in a separate pass. A successful verification leaves the original C2 warning in the report.
 
 **Phase 2 — Adaptive read consistency**
-Reads each sampled sector three times. Sampling varies from every 200th sector in low-error zones to every 20th sector in higher-error zones. Before comparisons, the scan reads more unique audio bytes elsewhere than the drive's reported buffer capacity, avoiding the target and non-audio gaps. Accurate Stream does not exempt a drive from this cache-eviction step. This can substantially increase scan time. Unknown buffer capacity, insufficient audio to evict the buffer, or failed eviction reads leave reread confidence explicitly limited; cached matches cannot establish consistency. The method depends on the drive accurately reporting its buffer capacity.
+Reads each sampled sector three times. Sampling starts at each audio track's pregap and varies from every 200th sector in low-error zones to every 20th sector in higher-error zones. Each group of up to 256 addresses is read in ascending order on all three passes. Where supported, the third read supplies both audio and raw Q. If the drive rejects that command, the scan retries audio alone and records Q as unavailable. If the drive reports a medium or hardware error and the retry succeeds, the scan records a recovered read warning and checks the sector and its neighbors in Phase 3.
+
+Between passes, the scan reads more unique audio bytes than the reported drive buffer holds. It excludes the entire group, 75 sectors on each side and all data tracks. On short discs it reduces the group size before issuing reads. This also applies to Accurate Stream drives. Unknown buffer size, insufficient audio or failed cache preparation limits confidence for the affected samples. A cached match cannot establish consistency. This method depends on the drive reporting its buffer capacity accurately.
 
 **Phase 3 — Targeted confirmation**
 
-The scan revisits each affected audio sector, including recovered reads, differing audio, C2 observations and vendor C2/CU intervals, with up to two neighbors on each side. Three passes begin at the drive’s lowest honored speed and use the next distinct reported settings when available. Without a speed table the scan tries higher requests and checks the readbacks. At least two distinct readbacks are required to classify a recurring fault. Two byte-identical reads after cache preparation establish agreement. A dissenting read stays in the report. Recurring audio disagreement, C2 activity and read failures are counted separately. A sector with several recurring symptoms contributes once to the persistent total. If cache preparation or speed differentiation fails, the report withholds a persistence verdict. A transient result means the warning did not recur during confirmation.
+The drive receives one speed request per pass for up to 256 targets. Short discs may need several smaller cache preparations at that same speed.
+
+The scan revisits each affected audio sector, including recovered reads, differing audio, C2 observations and vendor C2/CU intervals, with up to two neighbors on each side. It prepares the cache for each group before all three confirmation passes, including the first. Passes begin at the drive’s lowest honored speed and use the next distinct reported settings when available. Without a speed table the scan tries higher requests and checks the readbacks. At least two distinct readbacks are required to classify a recurring fault. Two byte-identical reads after cache preparation establish agreement. A dissenting read stays in the report. Recurring audio disagreement, C2 activity and read failures are counted separately. A sector with several recurring symptoms contributes once to the persistent total. If cache preparation or speed differentiation fails, the report withholds a persistence verdict. A transient result means the warning did not recur during confirmation.
 
 When the drive supplies raw subchannels, sampled Q packets are checked for CRC and address anomalies. The log identifies Q and audio issues at the same address. Q alone never raises preservation risk. Both diagnostics leave the disc and source packets unchanged.
 
@@ -513,7 +519,7 @@ Read evidence then applies minimum warnings independently of these patterns:
 - Initial reads that succeed on retry remain recorded separately, with at least a **LOW** warning and a comprehensive score capped at 89; recovery is not classified as uncorrectable data loss.
 - Missing reread confidence or unavailable Pioneer CU remains an independent limitation even when C2 activity, differing rereads or recovered failures are also observed. The comprehensive grade stays **INCOMPLETE** unless a confirmed failure takes precedence as **F**; incomplete measurements cap the score at 79. **NONE** means no qualifying pattern was observed, not that the disc is healthy.
 
-The saved report includes an LBA map with track, region, original issue, three follow-up outcomes, audio agreement and raw Q status. The console summarizes recurring, unconfirmed and non-reproduced faults. The same failure evidence reaches the comprehensive assessment.
+The console and saved report show elapsed time and the number of sectors successfully read for cache preparation in phases 1–3. The saved report includes an LBA map with track, region, original issue, three follow-up outcomes, audio agreement and raw Q status. The same failure evidence reaches the comprehensive assessment. Automatic history comparisons use runs with the same reread method, so the first grouped run starts a new baseline. Older reports remain available.
 
 **When to use:** To investigate suspected deterioration or read problems and prioritize verified backups. Compare repeat measurements under consistent conditions and inspect visible damage separately.
 

@@ -111,7 +111,7 @@ inline int CalculateScore(const ComprehensiveScanResult& result) {
 	}
 	if (!result.bler.CanAssessC2() || DiscRot::HasLimitedReadConfidence(result.rot)) score = std::min(score, 79);
 	// A recovered failure remains a warning, without claiming uncorrectable loss.
-	if (result.rot.recoveredReadFailures > 0) score = std::min(score, 89);
+	if (DiscRot::HasRecoveredReadFailure(result.rot)) score = std::min(score, 89);
 	// Missing channels cannot turn known failures into an incomplete/clean grade.
 	if (HasConfirmedFailure(result)) score = std::min(score, 59);
 

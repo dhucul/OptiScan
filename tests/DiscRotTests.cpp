@@ -51,6 +51,13 @@ int RunDiscRotTests() {
                 "Console/log evidence retains limited confidence alongside errors and recovery");
         }
     }
+    auto recoveredSample = goodComposite();
+    recoveredSample.rot.consistencyRecoveredReadFailures = 1;
+    DiscRot::Finalize(recoveredSample.rot);
+    ComprehensiveQuality::Finalize(recoveredSample);
+    check(recoveredSample.rot.rotRiskLevel == "LOW" && !DiscRot::HasConfirmedFailure(recoveredSample.rot) &&
+        recoveredSample.overallRating == "B" && recoveredSample.overallScore == 89,
+        "A recovered adaptive read limits the composite grade without claiming uncorrectable loss");
     auto transition = goodComposite();
     transition.rot.consistencyUnverifiedSamples = 1;
     DiscRot::Finalize(transition.rot);
@@ -87,14 +94,15 @@ int RunDiscRotTests() {
         const char* risk, const char* grade, const char* expectedCalls) {
         size_t next = 0;
         std::string calls;
-        const auto sector = DiscRot::ReadPhase1Sector(999, pioneer,
+        const auto rows = DiscRot::ReadPhase1Group(999, 1, pioneer, {{0,1999}}, 8,
             [&](DWORD, BYTE* audio, int& c2) {
                 calls += 'R';
                 const auto& outcome = reads.at(next++);
                 c2 = outcome.c2;
                 std::memset(audio, outcome.audio, AUDIO_SECTOR_SIZE);
                 return outcome.ok;
-            }, [&](DWORD) { calls += 'E'; return cacheCleared; }, [] { return false; });
+            }, [&](DWORD, DWORD, BYTE*) { calls += 'E'; return cacheCleared; }, [] { return false; });
+        const auto& sector = rows.at(0);
         auto c = goodComposite();
         DiscRot::RecordPhase1Evidence(sector, c.rot);
         c.rot.maxC2InSingleSector = sector.c2Errors;
@@ -126,21 +134,42 @@ int RunDiscRotTests() {
     for (int cancelAt = 0; cancelAt < 4; ++cancelAt) {
         bool cancelled = cancelAt == 0;
         int reads = 0, evictions = 0;
-        const auto sector = DiscRot::ReadPhase1Sector(999, true,
+        const auto rows = DiscRot::ReadPhase1Group(999, 1, true, {{0,1999}}, 8,
             [&](DWORD, BYTE* audio, int& c2) {
                 ++reads;
                 std::memset(audio, 0, AUDIO_SECTOR_SIZE);
                 c2 = 1;
                 if ((cancelAt == 1 && reads == 1) || (cancelAt == 3 && reads == 2)) cancelled = true;
                 return true;
-            }, [&](DWORD) { ++evictions; if (cancelAt == 2) cancelled = true; return true; },
+            }, [&](DWORD, DWORD, BYTE*) { ++evictions; if (cancelAt == 2) cancelled = true; return true; },
             [&] { return cancelled; });
         auto result = base();
-        DiscRot::RecordPhase1Evidence(sector, result);
-        check(sector.cancelled && reads == (cancelAt == 0 ? 0 : cancelAt == 3 ? 2 : 1) &&
+        for (const auto& sector : rows) DiscRot::RecordPhase1Evidence(sector, result);
+        check(rows.empty() && reads == (cancelAt == 0 ? 0 : cancelAt == 3 ? 2 : 1) &&
             evictions == (cancelAt < 2 ? 0 : 1) && result.phase1C2Sectors == 0 &&
             result.totalReadFailures == 0 && result.verificationReadFailures == 0,
             "Cancelled Phase 1 transitions stop subsequent I/O and do not publish partial sector outcomes");
+    }
+    {
+        std::array<int,6> visits{};
+        int preparations=0;
+        const auto rows=DiscRot::ReadPhase1Group(500,6,true,{{0,999}},8,
+            [&](DWORD at,BYTE* pcm,int& c2) {
+                const auto i=at-500;
+                const int pass=++visits.at(i);
+                std::memset(pcm,i==2 && pass==2 ? 42 : 0,AUDIO_SECTOR_SIZE);
+                c2=pass==1 || (i==0 && pass==2) ? 1 : 0;
+                return !((i==0 && pass==1) || i==1 || (i==3 && pass==2));
+            },[&](DWORD at,DWORD n,BYTE*) {
+                ++preparations;
+                return at+n<=425 || at>=581;
+            },[]{return false;});
+        check(rows.size()==6 && preparations==2 && visits==std::array<int,6>{3,2,2,2,2,2} &&
+            rows[0].recoveredReadFailure && rows[0].observedC2 && rows[0].transientC2 &&
+            rows[1].HasUnrecoveredFailure() && !rows[1].observedC2 &&
+            rows[2].differingAudio && rows[2].c2Errors==1 && rows[3].verificationReadFailure &&
+            rows[4].transientC2 && rows[5].transientC2,
+            "Pioneer groups preserve retry, failed verification, disagreement and transient C2 at separate LBAs");
     }
     auto unreadable = base();
     unreadable.totalReadFailures = 100;
@@ -281,6 +310,18 @@ int RunDiscRotTests() {
         "An eviction read failure is not accepted as a cache flush");
     check(!DiscRot::EvictAudioCache(150, ranges, 8, readBlock, [] { return true; }) && readCount == 0,
         "Cache eviction honors cancellation before reading");
+    const std::vector<DWORD> ends{0,199,400,499};
+    const DiscRot::RereadBatch shortBatch(ends,0,ranges,128);
+    readCount=0;
+    check(shortBatch.count==2 && shortBatch.Prepare([&](DWORD at,DWORD count,BYTE*) {
+        readCount+=int(count);
+        return at>=400 && at+count<=500;
+    },noCancel) && readCount==56,
+        "Short mixed discs split batches before I/O and keep the entire group clear");
+    const DiscRot::RereadBatch impossible(ends,0,ranges,8192);
+    readCount=0;
+    check(!impossible.Prepare(readBlock,noCancel) && !readCount,
+        "A batch without sufficient unrelated audio cannot fabricate independence");
 
     // A finite LRU audio cache with changing media data. Matching cached reads
     // would hide the changes; the production eviction/consistency helpers must
@@ -307,6 +348,19 @@ int RunDiscRotTests() {
     auto checked = DiscRot::CheckReadConsistency(300, 3, cachedRead, eviction, noCancel);
     check(checked.readable && checked.cacheCleared && checked.mismatches == 2,
         "Independent rereads expose changing audio hidden by an Accurate Stream drive's cache");
+    const DiscRot::RereadBatch group({300,301,302},0,{{0,999}},8);
+    bool changed=true;
+    const BYTE prior=generation;
+    for(int pass=0;pass<2;++pass) {
+        changed &= group.Prepare([&](DWORD at,DWORD count,BYTE* data) {
+            for (DWORD j=0;j<count;++j) cachedRead(at+j,data+j*AUDIO_SECTOR_SIZE);
+            return at+count<=225 || at>=378;
+        },noCancel);
+        std::array<BYTE,AUDIO_SECTOR_SIZE> pcm{};
+        for (DWORD at=300;at<=302;++at) cachedRead(at,pcm.data());
+    }
+    check(changed && generation==prior+2,
+        "Grouped sweeps expose changed audio even when all targets fit together in the drive cache");
     checked = DiscRot::CheckReadConsistency(300, 3, cachedRead, [](DWORD) { return false; }, noCancel);
     check(checked.readable && !checked.cacheCleared && checked.mismatches == 0,
         "Matching cached rereads remain unverified after eviction fails");

@@ -64,35 +64,128 @@ struct TargetReads {
 };
 
 template<class Drive>
-void CheckQ(Drive& drive,DWORD at,DiscRotAnalysis& r) {
+bool ReadWithQ(Drive& drive,DWORD at,DiscRotAnalysis& r,Diagnostics::PCM& bytes) {
     using namespace Diagnostics;
-    PCM discard{};
     BurnFidelity::PW pw{};
-    if (!drive.ReadSector(at,discard.data(),pw.data()) ||
-        std::none_of(pw.begin(),pw.end(),[](BYTE b){return b!=0;})) {
+    const bool read=drive.ReadSector(at,bytes.data(),pw.data());
+    if (!read || std::none_of(pw.begin(),pw.end(),[](BYTE b){return b!=0;})) {
         ++r.rawQMissing;
-        return;
+        return read;
     }
     ++r.rawQChecked;
     auto& flags=r.history.sites[at];
     flags|=QChecked;
     if (!RawQValid(pw,at)) {flags|=QError;++r.rawQErrors;}
+    return true;
 }
 
-template<class Drive,class Disc,class Read,class Evict,class Stop,class Progress>
+template<class Drive>
+void CheckQ(Drive& drive,DWORD at,DiscRotAnalysis& r) {
+    Diagnostics::PCM discard{};
+    ReadWithQ(drive,at,r,discard);
+}
+
+inline DWORD SampleInterval(double errorRate) {
+    if (errorRate > 2.0) return 20;
+    if (errorRate > 0.5) return 50;
+    if (errorRate > 0.1) return 100;
+    return 200;
+}
+
+template<class Disc>
+std::vector<DWORD> AdaptiveSites(const Disc& disc, const AudioRanges& ranges, const DiscZoneStats& zones) {
+    const DWORD intervals[] = {SampleInterval(zones.InnerErrorRate()),
+        SampleInterval(zones.MiddleErrorRate()), SampleInterval(zones.OuterErrorRate())};
+    std::vector<DWORD> sites;
+    for (const auto& track : disc.tracks) {
+        if (!track.isAudio) continue;
+        // Anchor each grid at the original track start, even across a zone boundary.
+        const DWORD first = track.trackNumber == 1 ? 0 : track.pregapLBA;
+        for (DWORD at = first; at <= track.endLBA; ++at)
+            if ((at - first) % intervals[Diagnostics::Region(at, ranges)] == 0)
+                sites.push_back(at);
+    }
+    return sites;
+}
+
+template<class Drive, class ReadBlock, class Stop, class Progress>
+bool AdaptiveCheck(Drive& drive, DiscRotAnalysis& r, const AudioRanges& ranges,
+    const std::vector<DWORD>& sites, int bufferKB, Diagnostics::HardwareSpeedEvidence& speed,
+    ReadBlock readBlock, Stop stopped, Progress update) {
+    using namespace Diagnostics;
+    struct Sample {
+        PCM reference{};
+        bool haveReference = false, failed = false, different = false;
+    };
+    size_t done = 0;
+    for (size_t start = 0; start < sites.size();) {
+        const RereadBatch batch(sites, start, ranges, bufferKB);
+        std::vector<Sample> samples(batch.count);
+        bool independent = true;
+        for (int pass = 0; pass < 3; ++pass) {
+            if (stopped()) return false;
+            if (pass > 0 && !batch.Prepare(readBlock, stopped)) independent = false;
+            for (size_t j = 0; j < batch.count; ++j) {
+                if (stopped()) return false;
+                const DWORD at = sites[start + j];
+                auto& sample = samples[j];
+                PCM bytes{};
+                // READ CD with raw P-W already returns a complete audio sector.
+                // Capture sense before the audio-only retry can replace it. A
+                // rejected raw P-W format alone is not a failed audio read.
+                const bool withQ = pass == 2 && ReadWithQ(drive, at, r, bytes);
+                BYTE key = 0, asc = 0, ascq = 0;
+                const bool readError = pass == 2 && !withQ && drive.GetLastReadSense(key, asc, ascq)
+                    && (key == 0x03 || key == 0x04); // Medium or hardware error
+                if (stopped()) return false;
+                const bool audioOk = withQ || drive.ReadSectorAudioOnly(at, bytes.data());
+                if (!audioOk) sample.failed = true;
+                else if (!sample.haveReference) {
+                    sample.reference = bytes;
+                    sample.haveReference = true;
+                }
+                else if (bytes != sample.reference) sample.different = true;
+                if (stopped()) return false;
+                if (done % 64 == 0 && !CaptureScanSpeedChecked(drive, speed, stopped)) return false;
+                if (pass == 2) {
+                    auto& flags = r.history.sites[at];
+                    flags |= Sampled;
+                    if (readError && audioOk) { ++r.consistencyRecoveredReadFailures; flags |= Recovered; }
+                    if (sample.failed) { ++r.consistencyReadFailures; flags |= SampleFailure; }
+                    if (sample.different) flags |= Different;
+                    if (!independent) ++r.consistencyUnverifiedSamples;
+                    if (sample.failed || sample.different) ++r.inconsistentSectors;
+                    ++r.totalRereadTests;
+                }
+                update(++done);
+            }
+        }
+        start += batch.count;
+    }
+    r.inconsistencyRate = r.totalRereadTests ? 100.0 * r.inconsistentSectors / r.totalRereadTests : 0;
+    return CaptureScanSpeedChecked(drive, speed, stopped);
+}
+
+template<class Drive,class Disc,class Read,class ReadBlock,class Stop,class Progress>
 bool FollowUp(Drive& drive,const Disc& disc,DiscRotAnalysis& r,const AudioRanges& ranges,
     const std::vector<DWORD>& targets,const std::array<int,3>& requests,
-    Read read,Evict evict,Stop stopped,Progress update) {
+    Read read,int bufferKB,ReadBlock readBlock,Stop stopped,Progress update) {
     using namespace Diagnostics;
     std::ostringstream map;
     map<<"\n# Sector map. Each triplet records C2 counts or audio-only success (ok), with ! for failed reads.\n"
        <<"LBA,Track,Zone,Primary,ThreeReads,Audio,Q,Status\n";
     // Bound memory even for severe damage. Keep full PCM until the vote.
-    constexpr size_t batch=256;
     size_t done=0;
     std::array<HardwareSpeedEvidence,3> allSpeeds{};
-    for (size_t start=0;start<targets.size();start+=batch) {
-        const size_t n=(std::min)(batch,targets.size()-start);
+    for (size_t start=0;start<targets.size();) {
+        // A short disc may allow only one target per cache preparation.
+        // Keep the same speed across those preparations for the entire pass.
+        const size_t n=(std::min)(kMaxBatch,targets.size()-start);
+        std::vector<RereadBatch> batches;
+        for (size_t j=0;j<n;) {
+            batches.emplace_back(targets,start+j,ranges,bufferKB,n-j);
+            j+=batches.back().count;
+        }
         std::vector<TargetReads> observations(n);
         std::set<int> measured;
         bool allReported=true;
@@ -106,23 +199,30 @@ bool FollowUp(Drive& drive,const Disc& disc,DiscRotAnalysis& r,const AudioRanges
                 actual.Record(ok,kb);
                 allSpeeds[pass].Record(ok,kb);
             };
-            for (size_t j=0;j<n;++j) {
-                const auto at=targets[start+j];
+            size_t j=0;
+            for (const auto& batch:batches) {
                 if (stopped()) return false;
-                const bool independent=evict(at);
-                if (stopped()) return false;
-                PCM bytes{};
-                int c2=0;
-                const bool ok=read(at,bytes.data(),c2);
-                if (stopped()) return false;
-                observations[j].Record(pass,ok,bytes,c2,independent);
-                if (j%32==0) poll();
-                if (stopped()) return false;
-                if (pass==0 && !(r.history.sites[at]&(Sampled|QChecked))) CheckQ(drive,at,r);
-                update(++done);
+                // Even pass zero must be independent of earlier scan phases.
+                const bool independent=batch.Prepare(readBlock,stopped);
+                const size_t end=j+batch.count;
+                for (;j<end;++j) {
+                    if (stopped()) return false;
+                    const auto at=targets[start+j];
+                    PCM bytes{};
+                    int c2=0;
+                    const bool ok=read(at,bytes.data(),c2);
+                    if (stopped()) return false;
+                    observations[j].Record(pass,ok,bytes,c2,independent);
+                    if (j%32==0) poll();
+                    if (stopped()) return false;
+                    if (pass==0 && !(r.history.sites[at]&(Sampled|QChecked))) CheckQ(drive,at,r);
+                    if (stopped()) return false;
+                    update(++done);
+                }
             }
             if (stopped()) return false;
             poll();
+            if (stopped()) return false;
             if (actual.ActualSpeed()>0) measured.insert(actual.ActualSpeed());
             else allReported=false;
         }
@@ -140,6 +240,7 @@ bool FollowUp(Drive& drive,const Disc& disc,DiscRotAnalysis& r,const AudioRanges
                <<(o.audio.Differs() ? " with disagreement" : "")<<','
                <<(!(flags&QChecked) ? "unavailable" : flags&QError ? "anomaly" : "pass")<<','<<state<<'\n';
         }
+        start+=n;
     }
     if (!targets.empty()) {
         std::ostringstream speeds;

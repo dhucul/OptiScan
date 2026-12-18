@@ -45,7 +45,8 @@ struct DriveState {
     DiscRot::AudioRanges sessions;
     bool hardwareBalance=false, failVendorStart=false;
     DWORD scanFirst=0,scanLast=0;
-    bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false;
+    bool pioneer=false, cdCheckComplete=false, cdCheckUnsupported=false, cancelCdCheck=false, failCdStop=false;
+    bool failCdRestore=false, rawMediumError=false;
     int cdPolls=0, cdCheckErrors=9;
     bool rot=false, noC2=false, balance=false, failBalanceRepeats=false, failBalanceRetest=false;
     bool oneBadPass=false, confirmationFaults=false, oneTargetFault=false, warmupDissent=false, recoveredDissent=false;
@@ -127,8 +128,12 @@ bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD,BYTE*) {
     if(state.firstPassUnprepared && state.requested==4 && state.requests[4]==1) return false;
     if(state.active)Unexpected();return !state.failEviction;
 }
-bool ScsiDrive::ReadSector(DWORD,BYTE*,BYTE*) {
+bool ScsiDrive::ReadSector(DWORD at,BYTE*,BYTE*) {
     if (!state.rot || state.active) Unexpected();
+    const bool medium=state.rawMediumError && at==0;
+    m_lastReadSenseKey=medium ? 3 : 5;
+    m_lastReadASC=medium ? 0x11 : 0x24;
+    m_lastReadASCQ=0;
     return false;
 }
 bool ScsiDrive::ReadSectorAudioOnly(DWORD at,BYTE* audio,C2ReadTrace* trace) {
@@ -448,7 +453,9 @@ PioneerPerformanceModeGuard::PioneerPerformanceModeGuard(ScsiDrive& drive,bool a
 }
 PioneerPerformanceModeGuard::~PioneerPerformanceModeGuard()=default;
 PioneerCdInspectionGuard::PioneerCdInspectionGuard(ScsiDrive& drive,bool active):m_pioneer(drive) {if(active && !state.pioneer)Unexpected();}
-PioneerCdInspectionGuard::~PioneerCdInspectionGuard()=default;
+PioneerCdInspectionGuard::~PioneerCdInspectionGuard() {
+    if (state.failCdRestore && m_cleanupFailed) *m_cleanupFailed=true;
+}
 static ScsiCommandSense FixedSense(BYTE response,BYTE key,BYTE asc,BYTE ascq=0) {
     BYTE raw[18]={response,0,key,0,0,0,0,10,0,0,0,0,asc,ascq};
     return ScsiCommandSense::Decode(raw,sizeof raw);
@@ -539,7 +546,7 @@ bool PioneerVendor::CdCheckStop(uint32_t address,uint32_t unit) {
     if (state.radial!=Radial::Off && (!state.cdPending || address!=state.cdFrame+0x6000 || unit!=38)) Unexpected();
     state.cdPending=false;
     ++state.cdStops;
-    return state.radial!=Radial::StopFailure;
+    return state.radial!=Radial::StopFailure && !state.failCdStop;
 }
 bool PioneerVendor::GetCdPhysicalTrackParameters(uint32_t,double& velocity,double& pitch) {
     if (state.radial==Radial::Off) Unexpected();
@@ -903,9 +910,60 @@ int main() {
     state={};state.mixed=true;
     check(runRot(rot) && rot.qualityScanComplete && rot.c1RequestedSectors==200 &&
         state.sessions==DiscRot::AudioRanges{{0,99},{250,349}} && state.stops==2 &&
+        rot.totalRereadTests==2 && rot.adaptive.cacheSectors==2 && !rot.consistencyUnverifiedSamples &&
         savedLog(rot).find("Phase 0 coverage: COMPLETE (200/200")!=std::string::npos,
         "10: Disc Rot excludes the intervening data track from hardware reads and coverage");
+    state={};state.mixed=true;state.failStopPass=2;
+    check(!runRot(rot) && state.closes==1 && state.stops==3 && !state.vendorCommandsAfterClose &&
+        !rot.totalRereadTests,"10: stop retries are bounded and no vendor command follows a closed handle");
+    state={};state.mixed=state.pioneer=state.cdCheckUnsupported=state.recheckC2=true;
+    check(runRot(rot) && rot.qualityScanComplete && rot.pioneerE22Total==2 &&
+        output.find("E22 elevated near end")==std::string::npos &&
+        output.find("Middle avg E22/sec: unavailable")!=std::string::npos &&
+        savedLog(rot).find("Middle (33-66%),,0,0")!=std::string::npos &&
+        output.find("No audio in this zone")!=std::string::npos,
+        "10: a missing audio zone cannot be treated as a zero-rate zone");
+    state={};disc.tracks.back().pregapLBA=99;
+    check(!runRot(rot) && !state.probes && !state.pass && rot.qualitySamples.empty() &&
+        rot.history.sites.empty() && !rot.totalRereadTests,
+        "10: invalid overlapping tracks clear prior evidence and stop before probing the drive");
     disc=originalDisc;
+    state={};state.rawMediumError=true;
+    check(runRot(rot) && rot.consistencyRecoveredReadFailures==1 && !rot.consistencyReadFailures &&
+        !rot.recoveredReadFailures && !DiscRot::HasConfirmedFailure(rot) &&
+        (rot.history.sites[0]&Diagnostics::Recovered) && rot.targeted==3 && rot.transient==1 &&
+        rot.rotRiskLevel=="LOW" && rot.readabilityStatus=="RECOVERED READ FAILURES OBSERVED" &&
+        output.find("RECOVERED READ FAILURES OBSERVED")!=std::string::npos &&
+        savedLog(rot).find("Reread errors recovered on audio-only retry: 1")!=std::string::npos,
+        "10: recovered medium errors trigger confirmation and remain in the live and saved assessment");
+    state={};state.primaryCU=true;state.failStopPass=1;
+    check(!runRot(rot) && state.closes==1 && !state.vendorCommandsAfterClose &&
+        rot.qualitySamples.size()==2 && rot.qualityStartup.cu==1 && rot.qualityCUCount==1 &&
+        rot.c1.total==8 && !rot.qualityScanComplete && !rot.c1.RateAvailable() &&
+        DiscRot::QualityPhaseLimited(rot) && DiscRot::HasConfirmedFailure(rot) &&
+        output.find("CU=1")!=std::string::npos && output.find("Phase 1:")==std::string::npos,
+        "10: a failed quality stop retains both samples and the startup CU warning without a grade");
+    state={};state.primaryC2=state.cancelOnStop=true;
+    check(!runRot(rot) && rot.qualitySamples.size()==2 && rot.qualityC2Count==2 &&
+        !rot.qualityScanComplete && !rot.c1.RateAvailable() && output.find("Phase 1:")==std::string::npos,
+        "10: cancellation during quality cleanup retains C2 counts without grading or starting audio reads");
+    g_interrupt.SetInterrupted(false);
+    state={};state.pioneer=state.cdCheckComplete=state.failCdRestore=true;
+    check(!runRot(rot) && state.closes==1 && rot.pioneerCdCheckPartial && !rot.pioneerCdCheckRun &&
+        rot.pioneerCdCheckC2Bytes==9 && output.find("Phase 1:")==std::string::npos &&
+        output.find("Pioneer CD Check cleanup failed")!=std::string::npos &&
+        output.find("DATA LOSS DETECTED")<output.find("Pioneer CD Check cleanup failed") &&
+        output.find("9 uncorrectable bytes")<output.find("Pioneer CD Check cleanup failed"),
+        "10: Pioneer restoration failure reports measured loss and byte count before the cleanup error");
+    state={};state.pioneer=state.cdCheckComplete=state.failCdRestore=true;state.cdCheckErrors=0;
+    check(!runRot(rot) && state.closes==1 && rot.pioneerCdCheckPartial && !HasPioneerCdCheckLoss(rot) &&
+        output.find("DATA LOSS DETECTED")==std::string::npos && output.find("Phase 1:")==std::string::npos,
+        "10: Pioneer restoration failure after zero bytes withholds completion without a false loss warning");
+    state={};state.pioneer=state.cdCheckComplete=state.failCdStop=true;
+    check(!runRot(rot) && state.closes==1 && rot.pioneerCdCheckPartial &&
+        HasPioneerCdCheckLoss(rot) && output.find("Phase 1:")==std::string::npos &&
+        output.find("Pioneer CD Check cleanup failed")!=std::string::npos,
+        "10: failed Pioneer CD Check cleanup retains loss evidence and prevents any subsequent audio phase");
     state={};state.pioneer=true;state.rejectE1=true;
     check(runRot(rot) && state.liteOnProbes==0 && !rot.qualityCountersRecorded &&
         DiscRot::HasConfirmedFailure(rot) && rot.pioneerCdCheckPartial,
@@ -954,14 +1012,28 @@ int main() {
     check(runRot(rot) && rot.c2Unavailable && rot.totalRereadTests>0 && rot.rawQMissing>0 &&
         !rot.rawQErrors && DiscRot::HasLimitedReadConfidence(rot),
         "10: drives without C2 still run audio consistency checks with limited confidence");
+    state={};state.unknownBuffer=true;
+    check(runRot(rot) && rot.consistencyUnverifiedSamples==rot.totalRereadTests &&
+        rot.adaptive.cacheSectors==0 && !rot.history.comparable &&
+        savedLog(rot).find("Read Instability:      UNKNOWN")!=std::string::npos,
+        "10: unknown drive cache cannot yield a negative instability finding in the file");
 
     disc.leadOutLBA=1500;disc.tracks.front().endLBA=1499;
     state={};state.floorDrive=true;
     check(runRot(rot) && !state.probes && rot.persistent==1 && rot.recurringC2==1 &&
+        rot.adaptive.cacheSectors==2 && rot.confirmation.cacheSectors==3 &&
+        rot.totalRereadTests==11 && rot.targeted==5 &&
+        savedLog(rot).find("Phase 2 adaptive elapsed:")!=std::string::npos &&
+        savedLog(rot).find("Phase 3 confirmation elapsed:")!=std::string::npos &&
         !rot.followUpLimited && rot.history.method.find("Plextor D8 C2")!=std::string::npos &&
         rot.followUpSpeeds.find("10x/10x 16x/16x 24x/24x")!=std::string::npos &&
         savedLog(rot).find("Recurring issues by sector")!=std::string::npos,
         "10: production confirmation steps above the drive floor and keeps the detected D8 transport");
+    std::vector<DWORD> sampled;
+    for (auto [at,flags]:rot.history.sites)
+        if (flags&Diagnostics::Sampled) sampled.push_back(at);
+    check(sampled==std::vector<DWORD>{0,200,400,500,600,700,800,900,1000,1200,1400},
+        "10: C2 at LBA 771 increases sampling only in the middle third");
     int balanceScore=0;
     int closesAtReturn=0;
     Diagnostics::History balanceHistory;

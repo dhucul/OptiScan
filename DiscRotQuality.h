@@ -54,6 +54,10 @@ inline bool QualityPhaseLimited(const DiscRotAnalysis& result) {
     return result.qualityCoverage.requested && (!result.qualityScanComplete || !result.c1.RateAvailable());
 }
 
+inline bool HasRecoveredReadFailure(const DiscRotAnalysis& result) {
+    return result.recoveredReadFailures > 0 || result.consistencyRecoveredReadFailures > 0;
+}
+
 inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
     return result.targetFailures > 0 || result.totalReadFailures > 0 || result.verificationReadFailures > 0 || result.consistencyReadFailures > 0 ||
         result.qualityCUCount > 0 ||
@@ -67,8 +71,13 @@ inline bool HasLimitedReadConfidence(const DiscRotAnalysis& result) {
         (result.pioneerDrive && !result.pioneerCdCheckRun);
 }
 
+inline const char* InstabilityStatus(const DiscRotAnalysis& result) {
+    if (result.readInstability) return "YES";
+    if (!result.totalRereadTests || result.consistencyUnverifiedSamples) return "UNKNOWN";
+    return "NO";
+}
+
 inline void RecordPhase1Evidence(const Phase1SectorResult& sector, DiscRotAnalysis& result) {
-    if (sector.cancelled) return;
     if (!sector.readable) ++result.totalReadFailures;
     if (sector.recoveredReadFailure) ++result.recoveredReadFailures;
     if (sector.verificationReadFailure) ++result.verificationReadFailures;
@@ -123,11 +132,10 @@ inline void Finalize(DiscRotAnalysis& result) {
         result.recommendation = "Back up promptly using secure extraction and independent verification. "
             "Some rereads differed; the cause is unconfirmed.";
     }
-    else if (result.recoveredReadFailures > 0) {
+    else if (HasRecoveredReadFailure(result)) {
         atLeast("LOW");
         result.readabilityStatus = "RECOVERED READ FAILURES OBSERVED";
-        result.recommendation = "Some initial reads failed but succeeded on retry. Make a verified backup; "
-            "recovery does not erase the earlier read problems.";
+        result.recommendation = "Some reads failed but succeeded on retry. Make a verified backup.";
     }
     else {
         result.readabilityStatus = HasLimitedReadConfidence(result) ? "INCOMPLETE - READ CONFIDENCE LIMITED" : "NO READ PROBLEMS OBSERVED";
@@ -153,14 +161,24 @@ inline void Finalize(DiscRotAnalysis& result) {
 inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, const char* prefix = "") {
     out << prefix << "Read assessment: " << result.readabilityStatus << '\n'
         << prefix << "Read confidence: " << (HasLimitedReadConfidence(result) ? "LIMITED" : "REQUIRED READ CHECKS AVAILABLE") << '\n'
-        << prefix << "Phase 1 primary reads still failed after retry: " << result.totalReadFailures << '\n'
+        << prefix << "Phase 1 failed primary reads (after any retry): " << result.totalReadFailures << '\n'
         << prefix << "Phase 1 initial failures recovered on retry: " << result.recoveredReadFailures << '\n'
         << prefix << "Phase 1 failed C2 verification reads: " << result.verificationReadFailures << '\n'
         << prefix << "Phase 1 sectors with observed C2: "
         << (result.c2Unavailable ? "NOT MEASURED (audio-only mode)" : std::to_string(result.phase1C2Sectors)) << '\n'
         << prefix << "Reread samples with failed reads: " << result.consistencyReadFailures << '\n'
+        << prefix << "Reread errors recovered on audio-only retry: " << result.consistencyRecoveredReadFailures << '\n'
         << prefix << "Reread samples without established cache eviction: " << result.consistencyUnverifiedSamples
         << " / " << result.totalRereadTests << '\n';
+    auto printPhase = [&](const char* label, const DiscRotAnalysis::PhaseStats& stats) {
+        out << prefix << label << " elapsed: " << stats.elapsedMs
+            << " ms | audio sectors read for cache preparation: " << stats.cacheSectors << '\n';
+    };
+    if (result.totalRereadTests) {
+        printPhase("Phase 1 primary", result.primary);
+        printPhase("Phase 2 adaptive", result.adaptive);
+        if (result.targeted) printPhase("Phase 3 confirmation", result.confirmation);
+    }
     out << prefix << "Follow-up sectors including neighbors: " << result.targeted
         << " | persistent " << result.persistent << " | not reproduced " << result.transient
         << " | indeterminate " << result.indeterminate << '\n'

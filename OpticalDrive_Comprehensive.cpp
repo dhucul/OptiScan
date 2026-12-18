@@ -101,12 +101,14 @@ void OpticalDrive::PrintComprehensiveReport(const ComprehensiveScanResult& resul
 	std::cout << "  Risk Level:        " << result.rot.rotRiskLevel << "\n";
 	std::cout << "  Edge conc.:        " << (result.rot.edgeConcentration ? "YES" : "NO") << "\n";
 	std::cout << "  Progressive:       " << (result.rot.progressivePattern ? "YES" : "NO") << "\n";
-	std::cout << "  Instability:       " << (result.rot.readInstability ? "YES" : "NO") 
+	std::cout << "  Instability:       " << DiscRot::InstabilityStatus(result.rot)
 		<< " (" << std::fixed << std::setprecision(1) << result.rot.inconsistencyRate << "%)\n";
 	std::cout << "  Error clusters:    " << result.rot.clusters.size() << "\n";
 	if (result.rot.pioneerQualityScanRun) {
 		std::cout << "  Pioneer E22:       " << result.rot.pioneerE22Total << " total, "
 			<< ScanQuality::CounterPeakText(result.rot.pioneerE22Observations) << " peak (diagnostic)\n";
+	}
+	if (result.rot.pioneerDrive) {
 		std::cout << "  CU cross-check:    "
 			<< PioneerCdCheckStatus(result.rot) << "\n";
 	}
@@ -231,13 +233,15 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 	file << "Risk Level:      " << result.rot.rotRiskLevel << "\n";
 	file << "Edge conc.:      " << (result.rot.edgeConcentration ? "YES" : "NO") << "\n";
 	file << "Progressive:     " << (result.rot.progressivePattern ? "YES" : "NO") << "\n";
-	file << "Instability:     " << (result.rot.readInstability ? "YES" : "NO") 
+	file << "Instability:     " << DiscRot::InstabilityStatus(result.rot)
 		<< " (" << result.rot.inconsistencyRate << "%)\n";
 	file << "Error clusters:  " << result.rot.clusters.size() << "\n\n";
 	if (result.rot.pioneerQualityScanRun) {
 		file << "Pioneer E22:     " << result.rot.pioneerE22Total << " total, "
 			<< ScanQuality::CounterAverageText(result.rot.pioneerE22Observations) << " avg, "
 			<< ScanQuality::CounterPeakText(result.rot.pioneerE22Observations) << " peak (diagnostic only)\n";
+	}
+	if (result.rot.pioneerDrive) {
 		file << "CU cross-check:  "
 			<< PioneerCdCheckStatus(result.rot) << "\n\n";
 	}
