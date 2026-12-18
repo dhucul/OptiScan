@@ -62,6 +62,8 @@
     <ClInclude Include="GuiSink.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="GuiWorker.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="OutputControl.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SurfaceMapPlot.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SurfaceMapView.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="InterruptHandler.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="MainMenu.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="MenuHelpers.h"><Filter>Header Files</Filter></ClInclude>
@@ -185,6 +187,7 @@
     <ClCompile Include="GuiSink.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="GuiWorker.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OutputControl.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SurfaceMapView.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="Theme.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="MainMenu.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="MenuUI.cpp"><Filter>Source Files</Filter></ClCompile>

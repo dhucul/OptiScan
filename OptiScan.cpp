@@ -281,7 +281,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
             if (focused && IsChild(g_hMainWnd, focused))
             {
                 const int ctrlId = GetDlgCtrlID(focused);
-                if (ctrlId >= IDC_INFO_BUTTON1 && ctrlId <= IDC_INFO_BUTTON1 + COMMAND_BUTTON_COUNT - 1)
+                if (ctrlId == IDC_MAP_SIZE ||
+                    (ctrlId >= IDC_INFO_BUTTON1 && ctrlId <= IDC_INFO_BUTTON1 + COMMAND_BUTTON_COUNT - 1))
                 {
                     SendMessageW(g_hMainWnd, WM_COMMAND,
                                  MAKEWPARAM(ctrlId, BN_CLICKED), (LPARAM)focused);
@@ -305,6 +306,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
             HWND focused = GetFocus();
             if (focused && (focused == g_hMainWnd || IsChild(g_hMainWnd, focused)))
             {
+                if (GetSurfaceMapMode() == SurfaceMapMode::Expanded)
+                    SetSurfaceMapMode(g_hMainWnd, SurfaceMapMode::Inline);
                 continue;
             }
         }
@@ -661,6 +664,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             // Parse the menu selections:
             switch (wmId)
             {
+            case IDC_MAP_SIZE:
+                if (HIWORD(wParam) == BN_CLICKED && GetSurfaceMapMode() != SurfaceMapMode::None)
+                    SetSurfaceMapMode(hWnd, GetSurfaceMapMode() == SurfaceMapMode::Expanded
+                        ? SurfaceMapMode::Inline : SurfaceMapMode::Expanded);
+                return 0;
             case IDC_DISABLE_ISRC:
                 if (HIWORD(wParam) == BN_CLICKED && !GuiWorker::IsRunning())
                 {
@@ -711,6 +719,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     // the synthesized click is redundant noise in that mode.
                     if (!IsAccessibleMode()) UiSound::PlayMenuClickSound();
                     const int commandIndex = wmId - IDC_INFO_BUTTON1;
+                    // Commands can also arrive from the Operations menu while enlarged.
+                    SetSurfaceMapMode(hWnd, SurfaceMapMode::None);
                     if (commandIndex == kClearButtonIndex)
                     {
                         // While a workflow is running, the Clear button acts
@@ -840,7 +850,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         int stepStatus =
                                             DispatchMenuChoice(g_copier, g_disc, g_workDir,
                                                                g_audioDrive, g_hasTOC,
-                                                               batchOpId, /*batch=*/true);
+                                                               batchOpId);
                                         AppendBatchBoundary(i + 1, choices.size(), choice,
                                             CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2 ? L"CANCELLED"
                                                 : (stepStatus == 0 ? L"COMPLETED" : stepStatus == 3 ? L"RECORDED WITH DIFFERENCES" :
@@ -1084,6 +1094,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         SetMenuButtonsEnabled(true);
+        if (completed.outcome == 0) ShowCompletedSurfaceMap(hWnd);
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
             completed.outcome == 2 ? L"Operation cancelled." :
             completed.outcome == 3 ? L"Disc recorded with verification differences." :

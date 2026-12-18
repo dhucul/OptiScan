@@ -552,7 +552,9 @@ The console and saved report show elapsed time and the number of sectors success
 
 ## Disc surface map
 
-Choose **11. Generate surface map** with a drive that reports C2 errors. OptiScan reads each audio sector once, including pregaps, and offers to open `surface_map.html` after restoring the drive settings. The offline map and `surface_map.csv` share the working folder. Batch scans skip the browser prompt.
+Choose **11. Generate surface map** with a drive that reports C2 errors. OptiScan reads each audio sector once, including pregaps. The completed scan appears directly in the console as a disc with concentric rings and clock divisions. The console and HTML report use the same estimated radii on a 120 mm disc. The dark outer area lies beyond the recording. The legend counts individual sectors. Gray bands mark unscanned gaps separately from the worst measured read in each cell. A dashed gray line marks a gap narrower than a pixel. The console expands to show the whole disc when the scan finishes. Press **Esc** or choose **Show controls** to return to the command buttons. Choose **Enlarge map** to expand it again. If you scroll up during a scan, the console leaves your reading position alone.
+
+Open `surface_map.html` in the working folder for the interactive view, photo comparison and PNG export. The folder also contains `surface_map.csv` with the sector log.
 
 OptiScan requests a tray lock and checks the disc before publishing both reports together. If you cancel or the drive reports a disc change or removal, the previous reports stay in place. On drives without a media change counter, OptiScan relies on readiness checks and change notifications from the drive.
 

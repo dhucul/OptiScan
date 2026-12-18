@@ -1,5 +1,8 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../GuiSink.h"
+#include "../SurfaceMapPlot.h"
+#include "../SurfaceMapView.h"
 #include "../MultiPassVerification.h"
 #include "../ComprehensiveQuality.h"
 #include "../Preservation.h"
@@ -50,6 +53,7 @@ bool allowNegative=false;
 std::function<void(BalanceProbeEvidence&)> onLeadProbe;
 std::function<void(int,C2ReadTrace::Command&,C2ReadTrace&)> onLeadRead;
 std::function<bool(DWORD,int&)> surfaceRead;
+std::shared_ptr<const SurfaceMapPlot> consolePlot;
 bool surfacePioneer=false, surfaceC2=true;
 DWORD geometryAddress=0;
 std::optional<MediaIdentity> surfaceMedia;
@@ -83,6 +87,7 @@ void Reset(Mode next) {
     plainOverreads.clear();onPlainOverread={};
     leadProbes.clear();leadMode=C2Mode::ErrorBlock;probeStartedWithDefaultForm=false;
     leadReads.clear();leadProbe=MAXDWORD;allowNegative=false;onLeadProbe={};onLeadRead={};
+    consolePlot.reset();
     surfaceRead={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
     surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
     trayDepth=lockCalls=unlockCalls=identityQueries=0;
@@ -99,6 +104,9 @@ std::string Capture(const std::function<void()>& run) {
 }
 }
 
+void GuiSink::AppendSurfaceMap(std::shared_ptr<const SurfaceMapPlot> plot) {
+    consolePlot=std::move(plot);
+}
 std::wstring GetWorkingDirectory() { return logRoot.wstring(); }
 bool ReadPlainLeadOut(const BYTE* cdb,DWORD size,BYTE* sk,BYTE* asc,DWORD* transferred) {
     if (!sk || !asc || !transferred || size!=AUDIO_SECTOR_SIZE || trayDepth!=1 ||
@@ -731,6 +739,18 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             "11: a clean disc produces a compact all-good radial map and the clean CSV summary");
         check(locked && released() && identityQueries==2,
             "11: the tray stays locked for every read and identity checks are bounded");
+        using Cell=SurfaceMapPlot::Cell;
+        auto hasCell=[](Cell state) {
+            if (!consolePlot) return false;
+            for (const auto& ring : consolePlot->cells)
+                if (std::find(ring.begin(),ring.end(),state)!=ring.end()) return true;
+            return false;
+        };
+        check(consolePlot && consolePlot->good==1000 && !hasCell(Cell::Weak) &&
+            !hasCell(Cell::Bad) && consolePlot->gaps.empty() &&
+            std::ranges::all_of(consolePlot->cells.front(),[](Cell c){return c==Cell::Good;}) &&
+            consolePlot->cells.back()[0]==Cell::Empty,
+            "11: the console fills the clean recorded band and leaves the unwritten area empty");
         sample.tracks.front().endLBA=2;
         TrackInfo data;data.trackNumber=2;data.isAudio=false;data.pregapLBA=data.startLBA=3;data.endLBA=5;
         TrackInfo final;final.trackNumber=3;final.pregapLBA=6;final.startLBA=7;final.endLBA=8;
@@ -739,6 +759,11 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         surfaceRead=[](DWORD at,int& c2){c2=at==6?13:at==1?1:at==7?999:0;return at!=7;};
         run();
         const auto view=contents(html), rows=contents(csv);
+        check(consolePlot && consolePlot->good==3 && consolePlot->weak==2 &&
+            consolePlot->bad==1 && consolePlot->skipped==4 && hasCell(Cell::Good) &&
+            hasCell(Cell::Weak) && hasCell(Cell::Bad) && consolePlot->gaps.size()==2 &&
+            std::abs(consolePlot->recordedMm-std::sqrt(625+1.25*1.55*10/(75*std::numbers::pi)))<1e-9,
+            "11: console legend counts and colours distinguish C2, failed reads and data gaps");
         check(ok && boundaryReads==std::vector<DWORD>{0,1,2,6,7,8} && geometryAddress==8+150+0x6000 &&
             view.find("\"velocity\":1.25,\"pitch\":1.55,\"tracks\":[[1,0,0,2],[3,6,7,8]]")!=std::string::npos &&
             view.find("\"runs\":[[1,0],[1,1],[1,0],[3,-2],[1,13],[1,-1],[1,0],[1,-2]]")!=std::string::npos &&
@@ -751,9 +776,9 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         Reset(Mode::Good);
         surfaceRead=[](DWORD at,int&){if(at==8)g_interrupt.SetInterrupted(true);return true;};
         run();
-        check(!ok && released() && contents(html)==view && contents(csv)==rows,
+        check(!ok && !consolePlot && released() && contents(html)==view && contents(csv)==rows,
             "11: cancellation during the final read keeps both previous reports intact");
-        auto unchanged=[&] {return !ok && released() && contents(html)==view && contents(csv)==rows;};
+        auto unchanged=[&] {return !ok && !consolePlot && released() && contents(html)==view && contents(csv)==rows;};
         Reset(Mode::Good);
         sample.mediaIdentity=MediaIdentity{1,6};
         run();
@@ -784,14 +809,14 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             "11: an empty tray at completion preserves prior reports on a counterless drive");
         Reset(Mode::Good);surfaceC2=false;
         run();
-        check(!ok && boundaryReads.empty() && contents(html)==view && contents(csv)==rows,
+        check(!ok && !consolePlot && boundaryReads.empty() && contents(html)==view && contents(csv)==rows,
             "11: a drive without C2 cannot overwrite prior measurements with unmeasured green sectors");
         Reset(Mode::Good);
         const auto blocked=folder/L"blocked.html", original=folder/L"blocked.csv";
         std::filesystem::create_directory(blocked);
         std::ofstream(original)<<"Previous scan";
         Capture([&]{ok=drive.GenerateSurfaceMap(sample,original.wstring(),4);});
-        check(!ok && std::filesystem::is_directory(blocked) && contents(original)=="Previous scan",
+        check(!ok && !consolePlot && std::filesystem::is_directory(blocked) && contents(original)=="Previous scan",
             "11: a blocked HTML destination cannot leave a mismatched CSV from the new scan");
         Reset(Mode::Good);
         sample.tracks.back().pregapLBA=5;
@@ -805,6 +830,76 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         run();
         check(ok && released() && contents(html).find("[1,-1]")!=std::string::npos,
             "11: a ready counterless drive can still report a genuine bad sector");
+        Reset(Mode::Good);
+        // At nominal geometry the first revolution ends within sector 9.
+        // Its tail overlaps the very first cells of the next revolution.
+        surfaceRead=[](DWORD at,int& c2){c2=at==0?4:0;return at!=9;};
+        Capture([&]{ok=drive.GenerateSurfaceMap(disc,L"",8);});
+        check(ok && consolePlot && consolePlot->good==998 && consolePlot->weak==1 &&
+            consolePlot->bad==1 && consolePlot->cells.front().front()==Cell::Bad &&
+            consolePlot->cells.front().back()==Cell::Bad && consolePlot->cells.front()[8]==Cell::Weak &&
+            consolePlot->cells.front()[40]==Cell::Good && boundaryReads.size()==1000,
+            "11: the console map wraps at twelve and keeps failed then weak reads over later clean turns");
+
+        // The same coarse display cell can contain hundreds of turns of
+        // unscanned data and audio. Keep the gap and every measured result.
+        std::vector<int> readings(300000, SurfaceMapPlot::unscanned);
+        std::fill_n(readings.begin()+290000,10000,0);
+        auto plot=[&] { consolePlot=std::make_shared<SurfaceMapPlot>(readings,0,0); };
+        auto nearMm=[](double a,double b){return std::abs(a-b)<.001;};
+        plot();
+        check(consolePlot->good==10000 && consolePlot->skipped==290000 &&
+            consolePlot->gaps.size()==1 && nearMm(consolePlot->gaps[0].startMm,25) &&
+            nearMm(consolePlot->gaps[0].endMm,54.66381) && nearMm(consolePlot->recordedMm,55.40415) &&
+            consolePlot->cells[129][0]==Cell::Good && consolePlot->cells[128][0]==Cell::Empty,
+            "11: a short clean outer audio track remains visible after a large data track");
+        std::fill(readings.begin(),readings.end(),SurfaceMapPlot::unscanned);
+        std::fill_n(readings.begin()+142000,10000,0);
+        plot();
+        check(consolePlot->good==10000 && consolePlot->gaps.size()==2 &&
+            nearMm(consolePlot->gaps[0].endMm,42.21516) && nearMm(consolePlot->gaps[1].startMm,43.16952) &&
+            consolePlot->cells[75][0]==Cell::Good && consolePlot->cells[79][0]==Cell::Good,
+            "11: clean audio between two data tracks retains both measured edges");
+        std::fill(readings.begin(),readings.end(),0);
+        std::fill_n(readings.begin()+150000,150,SurfaceMapPlot::unscanned);
+        plot();
+        check(consolePlot->good==299850 && consolePlot->skipped==150 && consolePlot->gaps.size()==1 &&
+            nearMm(consolePlot->gaps[0].startMm,42.98034) && nearMm(consolePlot->gaps[0].endMm,42.99456) &&
+            std::ranges::all_of(consolePlot->cells[78],[](Cell c){return c==Cell::Good;}),
+            "11: a 150-sector gap keeps its own bounds without erasing a clean ring");
+        readings[149999]=1;
+        readings[150150]=SurfaceMapPlot::failed;
+        plot();
+        check(hasCell(Cell::Weak) && hasCell(Cell::Bad) && consolePlot->gaps.size()==1,
+            "11: C2 and failed reads remain visible on either side of an unscanned gap");
+
+        readings.assign(90000,0);
+        readings[85000]=SurfaceMapPlot::failed;
+        plot();
+        check(nearMm(consolePlot->recordedMm,36.85629) &&
+            std::ranges::find(consolePlot->cells[49],Cell::Bad)!=consolePlot->cells[49].end() &&
+            consolePlot->cells[52][0]==Cell::Empty && consolePlot->cells.back()[0]==Cell::Empty,
+            "11: LBA 85000 on a 20-minute disc falls in the HTML band at 36.3 mm with an unwritten rim");
+        readings.assign(450000,0);
+        readings.back()=SurfaceMapPlot::failed;
+        plot();
+        check(nearMm(consolePlot->recordedMm,58) &&
+            std::ranges::find(consolePlot->cells.back(),Cell::Bad)!=consolePlot->cells.back().end(),
+            "11: fitted pitch keeps the last sector of a long disc inside 58 mm");
+
+        bool fits=true;
+        for (UINT dpi : {96u,144u,192u})
+            for (int height : {59,66,116,225,480,900})
+                for (int width : {280,390,990}) {
+                    const int mapRows=SurfaceMapView::Rows(width,height,21,dpi);
+                    fits &= mapRows>=1 && mapRows*21<=height;
+                }
+        check(fits && SurfaceMapView::Rows(976,66,21,96)==3,
+            "11: the whole disc fits in the 70-pixel console and resizes within the available rows");
+        check(SurfaceMapView::Rows(1344,740,20,96)==37 &&
+            SurfaceMapView::Rows(2400,1440,30,192)==48 &&
+            SurfaceMapView::Rows(400,900,20,96)==24,
+            "11: a large map fills the console vertically until the width limits the disc");
         Reset(Mode::Good);
     }
     verificationFixture=true;

@@ -86,8 +86,12 @@ bool HandleSidebarClick(HWND hWnd, int x, int y)
         if (y < top || y >= top + ScalePx(kNavItemHeight)) continue;
 
         gProfessionalNavIndex = i;
-        LayoutMainControls(hWnd);
-        InvalidateRect(hWnd, nullptr, TRUE);
+        if (GetSurfaceMapMode() == SurfaceMapMode::Expanded) {
+            SetSurfaceMapMode(hWnd, SurfaceMapMode::Inline);
+        } else {
+            LayoutMainControls(hWnd);
+            InvalidateRect(hWnd, nullptr, TRUE);
+        }
 
         const int focusIndices[] = { 0, 0, 5, 12, 18, 25 };
         const int focusIndex = focusIndices[i];

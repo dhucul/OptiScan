@@ -8,4 +8,4 @@
 // operation ID; the GUI maps displayed button numbers onto these IDs.
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                        const std::wstring& workDir, wchar_t& audioDrive,
-                       bool& hasTOC, int choice, bool batch = false);
+                       bool& hasTOC, int choice);

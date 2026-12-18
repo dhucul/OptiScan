@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "LeadAreaToc.h"
+#include "GuiSink.h"
+#include "SurfaceMapPlot.h"
 #include "ArtifactTransaction.h"
 #include "InterruptHandler.h"
 #include "PioneerVendor.h"
@@ -470,7 +472,6 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 }
 
 namespace {
-constexpr int kUnscanned = -2, kReadFailed = -1;
 
 // The embedded view receives numeric values only. Each run is [length, reading]
 // in absolute LBA order, including data tracks and other unmeasured gaps.
@@ -562,6 +563,13 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	std::filesystem::path htmlPath(filename);
 	std::ofstream mapFile, html;
 	std::vector<int> readings;
+	try {
+		readings.assign(length, SurfaceMapPlot::unscanned);
+	}
+	catch (const std::bad_alloc&) {
+		Console::Error("Could not allocate the sector map.\n");
+		return false;
+	}
 	double velocity = 0, pitch = 0;
 	if (!filename.empty()) {
 		htmlPath.replace_extension(L".html");
@@ -574,13 +582,6 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 		html.open(reports->Stage(htmlPath), std::ios::binary);
 		if (!mapFile || !html) {
 			Console::Error("Cannot create surface map reports.\n");
-			return false;
-		}
-		try {
-			readings.assign(length, kUnscanned);
-		}
-		catch (const std::bad_alloc&) {
-			Console::Error("Could not allocate the sector map.\n");
 			return false;
 		}
 		// Same inner address convention as Pioneer CD Check. No inspection
@@ -633,7 +634,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 				++failedReads;
 				c2Errors = 0; // The failed command did not supply a valid counter.
 			}
-			if (reports) readings[lba] = readOk ? c2Errors : kReadFailed;
+			readings[lba] = readOk ? c2Errors : SurfaceMapPlot::failed;
 			if (c2Errors > 0) {
 				errorSectors++;
 				totalC2Errors += c2Errors;
@@ -731,7 +732,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	std::cout << "  Unscanned:         " << length - scannedSectors << "\n";
 
 	if (!filename.empty()) {
-		std::wcout << L"  Radial map:       " << htmlPath.wstring() << L"\n";
+		std::wcout << L"  Interactive HTML: " << htmlPath.wstring() << L"\n";
 		std::cout << "  Estimated positions from " << (velocity ? "Pioneer" : "nominal CD")
 			<< " geometry. Inspect the disc to verify scratches.\n";
 		std::wcout << L"  Sector log:       " << filename << L"\n";
@@ -741,5 +742,13 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 			std::cout << "  (No C2 activity or failed reads in this pass)\n";
 	}
 	std::cout << std::string(60, '=') << "\n";
+	// Queue the picture after the reports and identity checks have succeeded.
+	// Never rescan the disc or reopen a file on the UI thread.
+	try {
+		GuiSink::AppendSurfaceMap(std::make_shared<SurfaceMapPlot>(readings, velocity, pitch));
+	}
+	catch (const std::bad_alloc&) {
+		Console::Warning("Insufficient memory to display the disc in the console.\n");
+	}
 	return true;
 }

@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OutputControl.h"
+#include "SurfaceMapView.h"
 #include "Theme.h"
 
 #include <windows.h>
@@ -97,6 +98,7 @@ namespace {
         int charCount = 0;             // total characters across all segments
         int visualLines = 1;           // wrapped rows this line occupies
         COLORREF heuristicColor = LogDefault;
+        std::shared_ptr<const SurfaceMapPlot> plot;
     };
 
     struct State {
@@ -193,16 +195,29 @@ namespace {
     // Recompute per-line cached values (visualLines, heuristicColor).
     // The closed-line versions are otherwise frozen at commit time.
     void RecacheLine(Line& line, int maxChars) {
+        if (line.plot) return;
         line.charCount = 0;
         for (auto& seg : line.segments) line.charCount += (int)seg.text.size();
         line.visualLines = ComputeVisualLines(line.charCount, maxChars);
         line.heuristicColor = HeuristicColor(JoinLine(line));
     }
 
+    int ScrollbarWidth(const State& s) {
+        return std::max(14, MulDiv(14, GetDpiForWindow(s.hwnd), 96));
+    }
+
+    int MapRows(const State& s) {
+        RECT rc{};
+        GetClientRect(s.hwnd, &rc);
+        return SurfaceMapView::Rows(rc.right - ScrollbarWidth(s), rc.bottom - 4,
+                                    s.lineHeight, GetDpiForWindow(s.hwnd));
+    }
+
     void RelayoutAllLines(State& s) {
         int total = 0;
+        const int mapRows = MapRows(s);
         for (auto& line : s.closedLines) {
-            line.visualLines = (line.segments.empty())
+            line.visualLines = line.plot ? mapRows : (line.segments.empty())
                 ? 1
                 : ComputeVisualLines(line.charCount, s.maxCharsPerLine);
             total += line.visualLines;
@@ -215,10 +230,6 @@ namespace {
             s.currentLine.visualLines = 0;
         }
         s.totalVisualLines = total;
-    }
-
-    int ScrollbarWidth(const State& s) {
-        return std::max(14, MulDiv(14, GetDpiForWindow(s.hwnd), 96));
     }
 
     void ComputeMetrics(State& s, HDC referenceDc) {
@@ -696,6 +707,18 @@ namespace {
 
             // Selection highlight band for this visual row.
             const bool selected = selStart >= 0 && logicalIdx >= selStart && logicalIdx <= selEnd;
+            if (line->plot) {
+                // A scrolled-off portion of this logical line shifts the entire
+                // chart up. The paint DC clips it to the viewport.
+                const int hiddenRows = charOffset / maxCharsPerLine;
+                SurfaceMapView::Draw(paintDc, *line->plot, y - hiddenRows * s.lineHeight,
+                                     width - ScrollbarWidth(s), line->visualLines * s.lineHeight,
+                                     GetDpiForWindow(s.hwnd), selected);
+                visualRowsRendered += line->visualLines - hiddenRows;
+                charOffset = 0;
+                ++logicalIdx;
+                continue;
+            }
             if (selected) {
                 RECT hl{ 0, y, width, y + s.lineHeight };
                 HBRUSH br = CreateSolidBrush(SelectionBg);
@@ -805,7 +828,7 @@ namespace {
     // Append.
     // ------------------------------------------------------------------------
     void AppendImpl(State& s, const wchar_t* text, size_t len,
-                    COLORREF color, bool isExplicit) {
+                    COLORREF color, bool isExplicit, std::shared_ptr<const SurfaceMapPlot> plot = {}) {
         if (!text || len == 0) return;
 
         // Track how much currentLine was contributing to the visual total
@@ -859,6 +882,10 @@ namespace {
                         HeuristicColor(JoinLine(s.currentLine));
                 }
 
+                if (plot) {
+                    s.currentLine.plot = std::move(plot);
+                    s.currentLine.visualLines = MapRows(s);
+                }
                 const int contributionGained = s.currentLine.visualLines;
                 totalDelta += contributionGained - oldCurrentContribution;
                 oldCurrentContribution = 0;   // new currentLine starts empty
@@ -1278,6 +1305,21 @@ namespace OutputControl {
         size_t len = 0;
         while (text[len]) ++len;
         Append(hCtrl, text, len, color, isExplicit);
+    }
+
+    void AppendSurfaceMap(HWND hCtrl, std::shared_ptr<const SurfaceMapPlot> plot,
+                          const wchar_t* caption, size_t length) {
+        State* s = GetState(hCtrl);
+        if (!s || !plot) return;
+        if (!s->currentLine.segments.empty()) AppendImpl(*s, L"\n", 1, 0, false);
+        AppendImpl(*s, caption, length, 0, false, std::move(plot));
+    }
+
+    bool EndsWithSurfaceMap(HWND hCtrl, bool& following) {
+        const State* s = GetState(hCtrl);
+        following = s && s->followBottom;
+        return s && s->currentLine.segments.empty() && !s->closedLines.empty()
+            && s->closedLines.back().plot;
     }
 
     void Clear(HWND hCtrl) {

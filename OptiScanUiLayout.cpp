@@ -24,6 +24,35 @@
 #define min(a, b) (((a) < (b)) ? (a) : (b))
 #define max(a, b) (((a) < (b)) ? (b) : (a))
 
+static HWND hMapSize = nullptr;
+static SurfaceMapMode mapMode = SurfaceMapMode::None;
+
+SurfaceMapMode GetSurfaceMapMode() { return mapMode; }
+
+void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode)
+{
+    if (mode == mapMode || !hMapSize) return;
+    const bool wasExpanded = mapMode == SurfaceMapMode::Expanded;
+    mapMode = mode;
+    const bool expanded = mode == SurfaceMapMode::Expanded;
+    SetWindowTextW(hMapSize, expanded ? L"Show controls" : L"Enlarge map");
+    LayoutMainControls(hWnd);
+    if (expanded) {
+        SendMessageW(hInfoEdit, WM_VSCROLL, SB_BOTTOM, 0);
+        SetFocus(hInfoEdit);
+    } else if (wasExpanded && mode == SurfaceMapMode::Inline) {
+        SetFocus(hMapSize);
+    }
+    InvalidateRect(hWnd, nullptr, TRUE);
+}
+
+void ShowCompletedSurfaceMap(HWND hWnd)
+{
+    bool following = false;
+    if (!g_accessibleMode && OutputControl::EndsWithSurfaceMap(hInfoEdit, following))
+        SetSurfaceMapMode(hWnd, following ? SurfaceMapMode::Expanded : SurfaceMapMode::Inline);
+}
+
 void CreateUiFonts()
 {
     if (hCommandFont) DeleteObject(hCommandFont);
@@ -49,6 +78,7 @@ void CreateUiFonts()
 
 void ApplyUiFonts()
 {
+    if (hMapSize) SendMessageW(hMapSize, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
     if (hDisableIsrc) SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
     if (hInfoEdit) OutputControl::SetFont(hInfoEdit, hOutputFont);
     if (hProgressText) SendMessageW(hProgressText, WM_SETFONT, (WPARAM)hOutputFont, TRUE);
@@ -182,6 +212,13 @@ void CreateMainControls(HWND hWnd)
         }
     }
 
+    hMapSize = CreateWindowW(L"BUTTON", L"Enlarge map", buttonStyle,
+        0, 0, 0, 0, hWnd, (HMENU)IDC_MAP_SIZE, hInst, nullptr);
+    if (hMapSize) {
+        InstallButtonFeedback(hMapSize);
+        SendMessageW(hMapSize, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
+    }
+
     // Open the waveOut device and warm the audio session now so the very
     // first menu-button click plays in full instead of being eaten by
     // session-startup latency.
@@ -205,7 +242,7 @@ void LayoutMainControls(HWND hWnd)
     bool buttonVisible[COMMAND_BUTTON_COUNT]{};
     HWND priorFocus = GetFocus();
 
-    HDWP hdwp = BeginDeferWindowPos(COMMAND_BUTTON_COUNT + 6);
+    HDWP hdwp = BeginDeferWindowPos(COMMAND_BUTTON_COUNT + 7);
     auto move = [&](HWND h, int x, int y, int w, int hgt) {
         if (!h) return;
         for (int i = 0; i < COMMAND_BUTTON_COUNT; ++i) {
@@ -231,10 +268,23 @@ void LayoutMainControls(HWND hWnd)
             sidebarWidth - ScalePx(72), ScalePx(90));
         const int contentLeft = sidebarWidth + ScalePx(60);
         const int contentRight = rc.right - ScalePx(40);
-        const int contentWidth = max(ScalePx(900), contentRight - contentLeft);
+        const bool expanded = mapMode == SurfaceMapMode::Expanded;
+        const int contentWidth = max(ScalePx(expanded ? 1 : 900), contentRight - contentLeft);
+        if (mapMode != SurfaceMapMode::None) {
+            const int buttonWidth = ScalePx(256);
+            move(hMapSize, contentRight - buttonWidth, ScalePx(32), buttonWidth, ScalePx(60));
+        } else if (hMapSize) {
+            ShowWindow(hMapSize, SW_HIDE);
+        }
         const int navIndex = GetNavIndex();
         int outputTop = rc.bottom - ScalePx(650);
-        if (navIndex == 0)
+        if (expanded)
+        {
+            // Keep the same output control and scrollback. The command grid
+            // returns when the user restores the view or starts another job.
+            outputTop = ScalePx(120);
+        }
+        else if (navIndex == 0)
         {
             const int columnGap = ScalePx(18);
             const int overviewColumns = 6;
@@ -319,15 +369,23 @@ void LayoutMainControls(HWND hWnd)
         const int outputInset = ScalePx(22);
         const int progressTop = outputTop + ScalePx(54);
         const int progressHeight = ScalePx(30);
-        const int editTop = progressTop + progressHeight + ScalePx(10);
-        const int editWidth = max(ScalePx(300), contentWidth - outputInset * 2);
-        const int editHeight = max(ScalePx(140), outputTop + outputHeight - editTop - ScalePx(18));
+        const int editTop = expanded ? outputTop + ScalePx(12) : progressTop + progressHeight + ScalePx(10);
+        const int editWidth = max(ScalePx(expanded ? 1 : 300), contentWidth - outputInset * 2);
+        // Keep the console's reported viewport inside the main window. The
+        // minimum edit height can otherwise hide the bottom of a fitted map.
+        const int preferredHeight = max(ScalePx(140), outputTop + outputHeight - editTop - ScalePx(18));
+        const int editHeight = min(preferredHeight, max(1, static_cast<int>(rc.bottom) - editTop));
         const int progressTextWidth = max(ScalePx(220), (editWidth * 62) / 100);
 
-        move(hProgressText, contentLeft + outputInset, progressTop,
-             progressTextWidth, progressHeight);
-        move(hProgressBar, contentLeft + outputInset + progressTextWidth + ScalePx(16),
-             progressTop + ScalePx(5), editWidth - progressTextWidth - ScalePx(16), ScalePx(20));
+        if (expanded) {
+            ShowWindow(hProgressText, SW_HIDE);
+            ShowWindow(hProgressBar, SW_HIDE);
+        } else {
+            move(hProgressText, contentLeft + outputInset, progressTop,
+                 progressTextWidth, progressHeight);
+            move(hProgressBar, contentLeft + outputInset + progressTextWidth + ScalePx(16),
+                 progressTop + ScalePx(5), editWidth - progressTextWidth - ScalePx(16), ScalePx(20));
+        }
         UpdateOutputEditBrush(editWidth, editHeight);
         move(hInfoEdit, contentLeft + outputInset, editTop, editWidth, editHeight);
         move(hAccessibleLabel, contentLeft + outputInset, outputTop + ScalePx(12), editWidth, ScalePx(32));
@@ -376,6 +434,7 @@ void ApplyAccessibleMode(HWND hWnd, bool enabled, bool focusEdit)
 {
     const bool modeChanged = (g_accessibleMode != enabled);
 
+    if (enabled) SetSurfaceMapMode(hWnd, SurfaceMapMode::None);
     g_accessibleMode = enabled;
     Accessibility::SetEnabled(enabled);  // visible to scan worker threads
 

@@ -44,6 +44,11 @@ void ApplyUiVisualTone();
 bool UpdateUiScale(HWND hWnd, UINT dpi);
 void CreateMainControls(HWND hWnd);
 void LayoutMainControls(HWND hWnd);
+
+enum class SurfaceMapMode { None, Inline, Expanded };
+SurfaceMapMode GetSurfaceMapMode();
+void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode);
+void ShowCompletedSurfaceMap(HWND hWnd);
 void ApplyAccessibleVisibility();
 void BuildOperationsMenu(HWND hWnd);
 

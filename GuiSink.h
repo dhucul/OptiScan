@@ -7,7 +7,10 @@
 #pragma once
 
 #include <windows.h>
+#include <memory>
 #include <string>
+
+struct SurfaceMapPlot;
 
 namespace GuiSink {
 
@@ -61,6 +64,9 @@ namespace GuiSink {
     inline void AppendDirectColored(const std::wstring& s, COLORREF color) {
         AppendDirectColored(s.data(), s.size(), color);
     }
+
+    // Submit a completed scan through the same ordered queue as the log.
+    void AppendSurfaceMap(std::shared_ptr<const SurfaceMapPlot> plot);
 
     // Called on the UI thread (in response to the drain message) to move any
     // queued text into the bound output control.

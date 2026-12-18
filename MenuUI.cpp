@@ -196,7 +196,7 @@ void PrintHelpMenu() {
 		"Investigating repeat read problems and prioritizing verified backups." });
 
 	PrintEntry({ "11. Generate Surface Map",
-		"Maps audio sectors on a disc using the drive's C2 readings.\n"
+		"Draws a radial disc map directly in the console.\n"
 		"   Green = good, amber = weak, red = failed, gray = unscanned.\n"
 		"   Saves an interactive HTML map and CSV. Positions are estimates.",
 		"Comparing read errors with visible scratches on a photo of the disc." });

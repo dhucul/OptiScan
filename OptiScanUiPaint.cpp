@@ -361,6 +361,18 @@ static void DrawUnifiedBackground(Gdiplus::Graphics& graphics, const RECT& rc)
     graphics.DrawString(L"Optical drive connected", -1, &sidebarDetail,
                         Gdiplus::PointF(ScaleReal(34), (Gdiplus::REAL)(height - ScalePx(142))), &muted);
 
+    if (GetSurfaceMapMode() == SurfaceMapMode::Expanded)
+    {
+        graphics.DrawString(L"Surface map", -1, &pageTitle,
+            Gdiplus::PointF((Gdiplus::REAL)contentLeft, ScaleReal(38)), &mainInk);
+        Gdiplus::SolidBrush outputBg(ThemeArgb(255, p.outputBg));
+        Gdiplus::GraphicsPath panel;
+        AddRoundedRectangle(panel, contentLeft, ScalePx(120),
+            max(ScalePx(40), contentRight - contentLeft), max(ScalePx(40), height - ScalePx(160)), ScalePx(16));
+        graphics.FillPath(&outputBg, &panel);
+        return;
+    }
+
     const wchar_t* pageTitles[] = { L"Overview", L"Rip & Copy", L"Disc Quality", L"Analysis", L"Drive Tools", L"Utilities" };
     const wchar_t* pageSubtitles[] = {
         L"Optical media toolkit for copying, ripping, scanning, and analysis.",
@@ -432,9 +444,10 @@ void DrawMainBackground(HWND hWnd, HDC hdc)
 
 void DrawCommandButton(const DRAWITEMSTRUCT* drawItem)
 {
-    if (!drawItem || drawItem->CtlType != ODT_BUTTON ||
-        drawItem->CtlID < IDC_INFO_BUTTON1 ||
-        drawItem->CtlID > IDC_INFO_BUTTON1 + COMMAND_BUTTON_COUNT - 1)
+    if (!drawItem || drawItem->CtlType != ODT_BUTTON) return;
+    const bool mapSize = drawItem->CtlID == IDC_MAP_SIZE;
+    if (!mapSize && (drawItem->CtlID < IDC_INFO_BUTTON1 ||
+        drawItem->CtlID > IDC_INFO_BUTTON1 + COMMAND_BUTTON_COUNT - 1))
     {
         return;
     }
@@ -446,7 +459,7 @@ void DrawCommandButton(const DRAWITEMSTRUCT* drawItem)
     const bool focused = !disabled && (drawItem->itemState & ODS_FOCUS) != 0
         && (drawItem->itemState & ODS_NOFOCUSRECT) == 0;
     const bool hovered = !disabled && GetPropW(drawItem->hwndItem, L"OptiScan.CommandHover") != nullptr;
-    const int commandIndex = drawItem->CtlID - IDC_INFO_BUTTON1;
+    const int commandIndex = mapSize ? -1 : static_cast<int>(drawItem->CtlID) - IDC_INFO_BUTTON1;
     const bool exitCommand = commandIndex == kExitButtonIndex;
 
     const Palette& p = ActiveTheme();
@@ -470,8 +483,10 @@ void DrawCommandButton(const DRAWITEMSTRUCT* drawItem)
         const bool primary = GetNavIndex() == 0 &&
                              (commandIndex == 0 || commandIndex == 1 || commandIndex == 6);
         WCHAR number[8];
-        LPCWSTR rawLabel = CommandLabels[commandIndex];
-        SplitCommandLabel(CommandLabels[commandIndex], number, ARRAYSIZE(number), &rawLabel);
+        WCHAR mapLabel[32]{};
+        if (mapSize) GetWindowTextW(drawItem->hwndItem, mapLabel, ARRAYSIZE(mapLabel));
+        LPCWSTR rawLabel = mapSize ? mapLabel : CommandLabels[commandIndex];
+        SplitCommandLabel(rawLabel, number, ARRAYSIZE(number), &rawLabel);
         WCHAR label[160] = {};
         wcsncpy_s(label, ARRAYSIZE(label), rawLabel ? rawLabel : L"", _TRUNCATE);
         label[ARRAYSIZE(label) - 1] = L'\0';
@@ -622,8 +637,9 @@ void DrawCommandButton(const DRAWITEMSTRUCT* drawItem)
             labelFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             labelFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
             labelFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::RectF labelRect(rc.left + ScaleReal(54), (Gdiplus::REAL)rc.top,
-                                    max(ScaleReal(20), (Gdiplus::REAL)(rc.right - rc.left) - ScaleReal(68)),
+            if (mapSize) labelFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::RectF labelRect(rc.left + ScaleReal(mapSize ? 14 : 54), (Gdiplus::REAL)rc.top,
+                                    max(ScaleReal(20), (Gdiplus::REAL)(rc.right - rc.left) - ScaleReal(mapSize ? 28 : 68)),
                                     (Gdiplus::REAL)(rc.bottom - rc.top));
             graphics.DrawString(displayLabel, -1, &labelFont, labelRect, &labelFormat, &ink);
         }

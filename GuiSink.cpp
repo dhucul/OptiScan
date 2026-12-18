@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "GuiSink.h"
 #include "OutputControl.h"
+#include "SurfaceMapPlot.h"
 #include "AccessibleAnnounce.h"
 #include "Theme.h"
 
@@ -41,6 +42,12 @@ namespace {
         bool         direct = false;
         COLORREF     color  = 0;
         bool themeColor = false;
+        std::shared_ptr<const SurfaceMapPlot> plot;
+        size_t Cost() const {
+            if (!plot) return text.size();
+            const auto bytes = sizeof(SurfaceMapPlot) + plot->gaps.capacity() * sizeof(SurfaceMapPlot::Gap);
+            return text.size() + bytes / sizeof(wchar_t);
+        }
     };
     std::deque<QueueItem> g_queue;      // output waiting for the UI thread
     bool g_drainPending = false;
@@ -385,10 +392,10 @@ namespace {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_hDrainWindow || !g_drainMessage) return;
         if (g_omittedOutput || g_queue.size() >= kQueueItems ||
-            item.text.size() > kQueueChars - g_queuedChars) {
+            item.Cost() > kQueueChars - g_queuedChars) {
             g_omittedOutput = true;
         } else {
-            g_queuedChars += item.text.size();
+            g_queuedChars += item.Cost();
             g_queue.push_back(std::move(item));
         }
         if (!g_drainPending) {
@@ -556,6 +563,14 @@ namespace GuiSink {
         if (text && len) EnqueueItem(QueueItem{std::wstring(text, len), true, 0, true});
     }
 
+    void AppendSurfaceMap(std::shared_ptr<const SurfaceMapPlot> plot) {
+        if (!plot) return;
+        auto caption = L"Radial disc map. Good " + std::to_wstring(plot->good) +
+            L", weak " + std::to_wstring(plot->weak) + L", failed " + std::to_wstring(plot->bad) +
+            L", unscanned " + std::to_wstring(plot->skipped) + L". Positions are estimates.\n";
+        EnqueueItem({std::move(caption), true, 0, false, std::move(plot)});
+    }
+
     void DrainOutputQueue() {
         std::deque<QueueItem> local;
         {
@@ -585,7 +600,10 @@ namespace GuiSink {
         for (auto& item : local) {
             if (item.direct) {
                 flushStream();
-                if (g_hOutput) {
+                if (g_hOutput && item.plot) {
+                    OutputControl::AppendSurfaceMap(g_hOutput, std::move(item.plot),
+                                                    item.text.c_str(), item.text.size());
+                } else if (g_hOutput) {
                     OutputControl::Append(g_hOutput, item.text.c_str(),
                                           item.text.size(), item.themeColor ? ActiveTheme().accentWarm : item.color,
                                           /*isExplicit=*/true);

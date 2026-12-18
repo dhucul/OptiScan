@@ -17,7 +17,10 @@
 #pragma once
 
 #include <windows.h>
+#include <memory>
 #include <cstddef>
+
+struct SurfaceMapPlot;
 
 namespace Gdiplus { class Image; }
 
@@ -44,6 +47,13 @@ namespace OutputControl {
     // Convenience wrapper for null-terminated strings.
     void Append(HWND hCtrl, const wchar_t* text,
                 COLORREF color, bool isExplicit);
+
+    // One logical log entry. Its text equivalent is used for selection and copy.
+    void AppendSurfaceMap(HWND hCtrl, std::shared_ptr<const SurfaceMapPlot> plot,
+                          const wchar_t* caption, size_t length);
+
+    // Only expand a map at the end of the log. Respect users reading earlier output.
+    bool EndsWithSurfaceMap(HWND hCtrl, bool& following);
 
     // Wipe all content. Scroll resets to top and auto-follow re-engages.
     void Clear(HWND hCtrl);

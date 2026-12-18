@@ -136,6 +136,8 @@
     <ClInclude Include="GlobalOptions.h" />
     <ClInclude Include="GuiSink.h" />
     <ClInclude Include="OutputControl.h" />
+    <ClInclude Include="SurfaceMapPlot.h" />
+    <ClInclude Include="SurfaceMapView.h" />
     <ClInclude Include="GuiWorker.h" />
     <ClInclude Include="InterruptHandler.h" />
     <ClInclude Include="MainMenu.h" />
@@ -255,6 +257,7 @@
     <ClCompile Include="GuiInput.cpp" />
     <ClCompile Include="GuiSink.cpp" />
     <ClCompile Include="OutputControl.cpp" />
+    <ClCompile Include="SurfaceMapView.cpp" />
     <ClCompile Include="Theme.cpp" />
     <ClCompile Include="GuiWorker.cpp" />
     <ClCompile Include="MainMenu.cpp" />
