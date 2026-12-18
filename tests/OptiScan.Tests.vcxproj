@@ -89,6 +89,7 @@
     <ClCompile Include="..\SubchannelIntegrity.cpp" />
     <ClCompile Include="..\SubchannelBurnCheck.cpp" />
     <ClCompile Include="..\OpticalDrive_SeekAnalysis.cpp" />
+    <ClCompile Include="..\OpticalDrive_SpeedComparison.cpp" />
     <ClCompile Include="..\ScanQualityRating.cpp" />
     <ClCompile Include="..\DiagnosticHistory.cpp" />
     <ClCompile Include="..\AccessibleAnnounce.cpp" />

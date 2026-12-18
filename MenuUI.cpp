@@ -315,10 +315,10 @@ void PrintHelpMenu() {
 		"Determining if your drive's C2 detection is trustworthy before scanning." });
 
 	PrintEntry({ "23. Speed Comparison Test",
-		"Tests read performance at multiple speeds to find optimal ripping speed.\n"
-		"   Slower speeds often yield better results on damaged discs.\n"
-		"   Compares C2 error counts at each speed to identify the best trade-off.",
-		"Determining the best speed for problematic discs." });
+		"Compares C2 pointers at the same sampled audio sectors in two passes.\n"
+		"   Checks the drive-reported speeds, cache preparation and read failures.\n"
+		"   Use View > Clear output to cancel.",
+		"Checking whether a different read setting helps on this disc." });
 
 	PrintEntry({ "24. Seek Time Analysis",
 		"Times five seek attempts per direction between audio positions.\n"

@@ -45,6 +45,9 @@ bool verificationFixture=false;
 std::function<bool(DWORD,BYTE*)> verifyRead;
 std::function<bool(DWORD,DWORD,BYTE*,C2ReadTrace&)> onAudioBlock;
 int audioBlocks=0;
+int comparisonBufferKB=2048;
+bool rejectMax=false;
+std::vector<int> speedRequests;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 struct SeekFixture {
@@ -94,6 +97,7 @@ void SingleSessionToc() {
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
     seekFixture={};
+    comparisonBufferKB=2048; rejectMax=false; speedRequests.clear();
     onAudioBlock={}; audioBlocks=0;
     fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
     plainOverreads.clear();onPlainOverread={};
@@ -113,6 +117,288 @@ std::string Capture(const std::function<void()>& run) {
     try { run(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return text.str();
+}
+
+int RunSpeedChecks(OpticalDrive& drive) {
+    using Status=SpeedComparisonSummary::Status;
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"23: "<<label<<"\n";
+        if (!ok) ++failures;
+    };
+    std::vector<SpeedComparisonResult> rows;
+    SpeedComparisonSummary summary;
+    auto& device=drive.GetDriveRef();
+    DiscInfo disc;
+    bool ok=false;
+    std::string text;
+    auto add=[&](DWORD lo,DWORD hi) -> TrackInfo& {
+        TrackInfo track;
+        track.trackNumber=static_cast<int>(disc.tracks.size()+1);
+        track.pregapLBA=track.startLBA=lo;
+        track.endLBA=hi;
+        disc.tracks.push_back(track);
+        disc.leadOutLBA=hi+1;
+        return disc.tracks.back();
+    };
+    auto setup=[&] {
+        Reset(Mode::Good);
+        device.SetSpeed(8);
+        disc={};
+        disc.mediaIdentity=surfaceMedia;
+        add(0,299999);
+        rows={{2345,11,12,true}};
+        summary.report="old";
+        seekFixture.speed=[]()->WORD {return WORD((seekFixture.requested ? 4 : 16)*CD_SPEED_1X);};
+    };
+    auto run=[&] {text=Capture([&]{ok=drive.RunSpeedComparisonTest(disc,rows,&summary);});};
+    auto contains=[&](const char* fragment){return text.find(fragment)!=std::string::npos;};
+    auto discarded=[&] {
+        return !ok && rows.empty() && summary.status==Status::Aborted && summary.report.empty() &&
+            !contains("Assessment:") && !trayDepth && device.GetCurrentSpeed()==8*CD_SPEED_1X;
+    };
+    auto grade=[&] {
+        ComprehensiveScanResult result;
+        result.bler.hasC1Data=result.bler.c2PointerDataRecorded=true;
+        result.bler.c1Samples={{0,75,1},{75,75,1},{150,75,1}};
+        result.bler.c1=ScanQuality::SummarizeC1(result.bler.c1Samples,true);
+        result.rot.rotRiskLevel="NONE";
+        result.rot.totalRereadTests=1500;
+        result.speedSummary=summary;
+        result.speedComparison=rows;
+        ComprehensiveQuality::Finalize(result);
+        return result.overallRating;
+    };
+
+    setup();
+    std::array<std::set<DWORD>,2> prep;
+    onAudioBlock=[&](DWORD first,DWORD count,BYTE*,C2ReadTrace&) {
+        for (DWORD i=0;i<count;++i) prep[seekFixture.requested ? 0 : 1].insert(first+i);
+        return true;
+    };
+    run();
+    check(ok && summary.Complete() && summary.paired==100 && rows.size()==100 && grade()=="A" &&
+        contains("1x requested   Drive reported 4x") && contains("Maximum requested   Drive reported 16x") &&
+        contains("No speed preference") && !contains("safe") && contains("View > Clear output"),
+        "a clean comparison describes the actual two speeds and limits the conclusion to samples");
+    check(speedRequests==std::vector<int>{1,0} && !seekCalls && leadReads.size()==200 &&
+        std::equal(leadReads.begin(),leadReads.begin()+100,leadReads.begin()+100) &&
+        std::is_sorted(leadReads.begin(),leadReads.begin()+100) &&
+        std::set<int>(leadReads.begin(),leadReads.end()).size()==100 &&
+        device.GetCurrentSpeed()==8*CD_SPEED_1X && !trayDepth && lockCalls==1 && unlockCalls==1,
+        "two requests cover identical ordered sites, then release the tray and restore 8x");
+    bool guarded=true;
+    for (const auto& sectors:prep) {
+        guarded &= sectors.size()*AUDIO_SECTOR_SIZE > static_cast<size_t>(comparisonBufferKB)*1024;
+        for (auto at:sectors) for (auto& row:rows)
+            guarded &= at+75<row.lba || at>row.lba+75;
+    }
+    check(guarded,"both passes read more than a buffer outside every sample and read-ahead guard");
+    for (int dirty:{0,1,2}) {
+        setup();
+        onLeadRead=[&](int,C2ReadTrace::Command& cmd,C2ReadTrace&) {
+            cmd.pointers=dirty==2 || seekFixture.requested==dirty ? 1 : 0;
+        };
+        run();
+        check(ok && summary.warning && grade()!="A" && !contains("safe") &&
+            contains(dirty==1 ? "Only the maximum request" : dirty==0 ? "Only the 1x request" :
+                     "Both speeds showed C2 activity"),
+            dirty==1 ? "low-only C2 activity favors the higher setting" : dirty==0 ?
+            "high-only C2 activity favors the lower setting" : "equal errors never establish a safe speed");
+    }
+    for (int failed:{0,1,2}) {
+        setup();
+        onLeadRead=[&](int,C2ReadTrace::Command& cmd,C2ReadTrace&) {
+            if (failed==2 || seekFixture.requested==failed) cmd={0x02,false,3,0x11,0};
+        };
+        run();
+        check(!ok && !summary.paired && contains("Failed: 100") && contains("No speed recommendation") &&
+            grade()=="INCOMPLETE" && !contains("Try that setting"),
+            failed==2 ? "two failed passes cannot earn a clean composite grade" :
+            failed==1 ? "a completely failed lower pass cannot be recommended" :
+            "a completely failed upper pass has no valid pairs");
+    }
+    setup();
+    onLeadRead=[](int,C2ReadTrace::Command& cmd,C2ReadTrace&) {
+        if (leadReads.size()==1) cmd={0x02,false,3,0x11,0};
+        if (leadReads.size()==101) cmd.pointers=9;
+    };
+    run();
+    check(!ok && summary.paired==99 && contains("Higher speed: 0") &&
+        !rows.front().paired && rows.front().highSpeedC2==9 && !rows.front().inconsistent,
+        "an unmatched observation stays out of the speed totals and inconsistency rate");
+    for (bool negotiation:{true,false}) {
+        setup();
+        onLeadRead=[&](int,C2ReadTrace::Command&,C2ReadTrace& trace) {
+            if (seekFixture.requested==0) {
+                if (negotiation) trace.Record({0xfc,false,5,0x24,0});
+                else trace.Record({0xfc,false,3,0x11,0});
+            }
+        };
+        run();
+        check(ok && rows.front().highRecovered!=negotiation &&
+            (negotiation ? !summary.warning && grade()=="A" :
+                contains("Recovered: 100") && contains("No speed recommendation") && grade()=="B"),
+            negotiation ? "unsupported fields alone do not count as read faults" :
+            "a working fallback preserves every recovered error and withholds advice");
+    }
+    setup();
+    onLeadRead=[](int,C2ReadTrace::Command& cmd,C2ReadTrace&){cmd.mmc.reported=1;};
+    run();
+    check(!ok && !summary.paired && contains("Unverified C2: 100"),
+        "conflicting MMC summary and pointer data disqualify the comparison");
+    setup();
+    leadMode=C2Mode::PlextorD8;
+    onLeadRead=[](int,C2ReadTrace::Command& cmd,C2ReadTrace&){cmd.blocks=1;};
+    run();
+    check(!ok && !summary.paired,"Plextor block-only evidence cannot masquerade as a clean C2 bitmap");
+    setup();
+    onLeadRead=[](int,C2ReadTrace::Command&,C2ReadTrace& trace) {
+        C2ReadTrace::Command first{0xfa,true,0,0,0};
+        first.pointers=2;
+        trace.Record(first);
+    };
+    run();
+    check(!ok && !summary.paired,"a replacement zero buffer cannot erase earlier C2 activity");
+
+    for (int kind=0;kind<5;++kind) {
+        setup();
+        seekFixture.speed=[&]()->WORD {
+            if (seekFixture.requested) return 4*CD_SPEED_1X;
+            if (!kind) return CD_SPEED_MAX;
+            if (kind==1) return 0;
+            if (kind==2) return 4*CD_SPEED_1X;
+            if (kind==3) return 2*CD_SPEED_1X;
+            return 4*CD_SPEED_1X+10;
+        };
+        run();
+        const char* label[]={"the maximum sentinel never becomes 372x","missing readback is incomplete",
+            "identical speeds have no comparison or complete grade","reversed speeds are excluded",
+            "small differences within the speed tolerance do not qualify"};
+        check(!ok && !summary.paired && grade()=="INCOMPLETE" && !contains("372x") &&
+            contains("No speed recommendation") && device.GetCurrentSpeed()==8*CD_SPEED_1X,label[kind]);
+    }
+    setup();
+    seekFixture.speed=[]()->WORD {
+        return WORD((seekFixture.requested || leadReads.size()>140 ? 4 : 16)*CD_SPEED_1X);
+    };
+    run();
+    check(!ok && !summary.paired && contains("unverified speed"),
+        "drift back to the lower speed invalidates an initially distinct pass");
+    setup();
+    rejectMax=true;
+    run();
+    check(!ok && rows.empty() && contains("rejected the maximum") && leadReads.size()==100 &&
+        device.GetCurrentSpeed()==8*CD_SPEED_1X,"a rejected maximum request cannot inherit low-speed results");
+    setup();
+    seekFixture.acceptSpeed=false;
+    run();
+    check(!ok && rows.empty() && leadReads.empty() && contains("rejected the 1x"),
+        "a rejected low-speed command stops before any target read");
+
+    setup();
+    comparisonBufferKB=0;
+    run();
+    check(!ok && rows.empty() && speedRequests.empty() && leadProbes.empty() &&
+        contains("buffer size unavailable"),"an unknown buffer size cannot prove independent reads");
+    setup();
+    disc.tracks.front().endLBA=99;
+    disc.leadOutLBA=100;
+    run();
+    check(!ok && !audioBlocks && contains("Too little unrelated audio"),
+        "insufficient eviction space is disclosed before requesting a speed");
+    setup();
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){return seekFixture.requested!=0;};
+    run();
+    check(!ok && leadReads.size()==100 && rows.empty() && contains("Cache preparation failed"),
+        "failed eviction between passes withholds the comparison");
+    setup();
+    surfaceC2=false;
+    run();
+    check(!ok && summary.status==Status::Unsupported && rows.empty() && grade()=="INCOMPLETE" &&
+        contains("UNAVAILABLE") && !contains("old"),"unsupported C2 clears stale results and limits the grade");
+    setup();
+    disc.tracks.front().endLBA=999;
+    disc.tracks.front().isAudio=false;
+    add(1000,199999);
+    auto& shortTrack=add(200000,201199);
+    shortTrack.startLBA=200150;
+    shortTrack.qIndexes=QTrackIndexes{200151,200153};
+    add(201200,299999).session=2;
+    disc.sessionCount=2;
+    disc.selectedSession=1;
+    disc.audioLeadOutLBA=201200;
+    bool inside=true;
+    auto program=[](DWORD at){return (at>=1000 && at<=199999) || (at>=200153 && at<=201199);};
+    onAudioBlock=[&](DWORD first,DWORD count,BYTE*,C2ReadTrace&){
+        for (DWORD i=0;i<count;++i) inside &= program(first+i);
+        return true;
+    };
+    run();
+    check(ok && inside && program(leadProbe) &&
+        std::all_of(rows.begin(),rows.end(),[&](const auto& r){return program(r.lba);}) &&
+        rows.back().lba>=200153,"probe, cache and both passes skip data, confirmed pregaps and unselected audio");
+    setup();
+    disc.audioLeadOutLBA=300000;
+    add(300000,301000).isAudio=false;
+    run();
+    check(ok && rows.back().lba<300000,"a trailing data track is outside the audio-specific boundary");
+    setup();
+    onLeadProbe=[](BalanceProbeEvidence& e) {
+        surfaceC2=leadProbes.size()>1;
+        if (!surfaceC2) e.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
+    };
+    run();
+    check(ok && leadProbes.size()==2 && leadProbes.front()!=leadProbes.back() &&
+        summary.warning && contains("No speed recommendation"),
+        "an unreadable probe retries another program address and keeps the warning");
+    for (int kind=0;kind<5;++kind) {
+        setup();
+        if (kind==0) disc.tracks.front().endLBA=MAXDWORD;
+        if (kind==1) disc.leadOutLBA=200000;
+        if (kind==2) add(290000,310000).startLBA=300000;
+        if (kind==3) disc.tracks.front().isAudio=false;
+        if (kind==4) disc.tracks.front().qIndexes=QTrackIndexes{200,100};
+        run();
+        const char* label[]={"overflowing range","track past the lead-out","overlapping pregap",
+            "no audio tracks","inverted confirmed indexes"};
+        check(discarded() && !lockCalls && leadProbes.empty() && speedRequests.empty(),label[kind]);
+    }
+    setup();
+    onLeadRead=[](int,C2ReadTrace::Command&,C2ReadTrace&){if(leadReads.size()==100)++surfaceMedia->changeCount;};
+    run();
+    check(discarded() && leadReads.size()==100 && !disc.mediaIdentity,
+        "a change between passes invalidates the TOC and all samples");
+    setup();
+    signalChange=true;
+    run();
+    check(discarded() && !disc.mediaIdentity && leadReads.empty(),
+        "a medium-change signal during preparation cancels the comparison");
+    setup();
+    seekFixture.changeOnUnlock=true;
+    run();
+    check(discarded() && leadReads.size()==200 && !disc.mediaIdentity,
+        "a media change during tray release discards both passes");
+    setup();
+    disc.mediaIdentity.reset();
+    surfaceMedia.reset();
+    onLeadRead=[](int,C2ReadTrace::Command&,C2ReadTrace&){trayReady=false;};
+    run();
+    check(discarded() && leadReads.size()==1,"loss of readiness stops a drive without a media counter");
+    for (size_t when:{0u,25u,200u}) {
+        setup();
+        if (!when) g_interrupt.SetInterrupted(true);
+        else onLeadRead=[=](int,C2ReadTrace::Command&,C2ReadTrace&){
+            if (leadReads.size()==when) g_interrupt.SetInterrupted(true);
+        };
+        run();
+        check(discarded() && leadReads.size()==when && (when || !lockCalls),
+            !when ? "pending cancellation performs no drive work" :
+            when==25 ? "mid-pass cancellation neither publishes rows nor reads ahead" :
+            "cancelling during the final read suppresses the report");
+    }
+    Reset(Mode::Good);
+    return failures;
 }
 
 int RunAudioChecks(OpticalDrive& drive,const DiscInfo& original) {
@@ -627,9 +913,18 @@ std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(DWORD first,DWORD 
 
 void ScsiDrive::SetSpeed(int speed, int) { m_currentSpeed = speed == 0 ? CD_SPEED_MAX : static_cast<WORD>(speed * CD_SPEED_1X); }
 bool ScsiDrive::RequestSpeed(int speed,int write) {
+    speedRequests.push_back(speed);
+    if (!speed && rejectMax) return false;
     seekFixture.requested=speed;
     if (!seekFixture.acceptSpeed) return false;
     SetSpeed(speed,write);
+    return true;
+}
+bool ScsiDrive::GetModePage2A(std::vector<BYTE>& page) {
+    page.assign(22,0);
+    page[0]=0x2a;
+    page[12]=static_cast<BYTE>(comparisonBufferKB>>8);
+    page[13]=static_cast<BYTE>(comparisonBufferKB);
     return true;
 }
 bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) {
@@ -1756,6 +2051,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     check(ok && audio.complete && audio.analyzedSectors==100 && audio.readFailures==0,
         "14: a reused result becomes complete only after fully readable sampling");
     failures+=RunAudioChecks(drive,disc);
+    failures+=RunSpeedChecks(drive);
     {
         auto sample=disc;
         auto run=[&] {text=Capture([&]{ok=drive.CheckLeadAreas(sample,4);});};

@@ -162,7 +162,8 @@ public:
 	bool SaveDiscRotLog(const DiscRotAnalysis& result, const std::wstring& filename);
 
 	// Additional disc rot detection
-	bool RunSpeedComparisonTest(DiscInfo& disc, std::vector<SpeedComparisonResult>& results);
+	bool RunSpeedComparisonTest(DiscInfo& disc, std::vector<SpeedComparisonResult>& results,
+		SpeedComparisonSummary* summary = nullptr);
 	bool CheckLeadAreas(DiscInfo& disc, int scanSpeed = 4);
 	bool GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed = 8);
 

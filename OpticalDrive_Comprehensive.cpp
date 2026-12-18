@@ -33,7 +33,8 @@ bool OpticalDrive::RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult&
 
 	// Test 3: Speed Comparison
 	std::cout << "\n[3/5] Running speed comparison test...\n";
-	if (!RunSpeedComparisonTest(disc, result.speedComparison)) {
+	if (!RunSpeedComparisonTest(disc, result.speedComparison, &result.speedSummary) &&
+		result.speedSummary.status == SpeedComparisonSummary::Status::Aborted) {
 		std::cout << "Speed comparison test failed or was cancelled.\n";
 		return false;
 	}
@@ -113,24 +114,7 @@ void OpticalDrive::PrintComprehensiveReport(const ComprehensiveScanResult& resul
 			<< PioneerCdCheckStatus(result.rot) << "\n";
 	}
 
-	// Speed Comparison Summary
-	std::cout << "\n--- Speed Stability ---\n";
-	if (!result.speedComparison.empty()) {
-		int inconsistentCount = 0;
-		int lowErrors = 0, highErrors = 0;
-		for (const auto& r : result.speedComparison) {
-			if (r.inconsistent) inconsistentCount++;
-			if (r.lowSpeedC2 > 0) lowErrors += r.lowSpeedC2;
-			if (r.highSpeedC2 > 0) highErrors += r.highSpeedC2;
-		}
-		std::cout << "  Sectors tested:    " << result.speedComparison.size() << "\n";
-		std::cout << "  Inconsistent:      " << inconsistentCount << "\n";
-		std::cout << "  Low speed errors:  " << lowErrors << "\n";
-		std::cout << "  High speed errors: " << highErrors << "\n";
-	}
-	else {
-		std::cout << "  (not tested)\n";
-	}
+	std::cout << result.speedSummary.report << "\n";
 
 	std::cout << result.verification.report << "\n";
 
@@ -251,6 +235,7 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 			<< PioneerCdCheckStatus(result.rot) << "\n\n";
 	}
 
+	file << result.speedSummary.report << "\n";
 	file << result.verification.report << "\n";
 	file << "Audio Content\n";
 	file << "-------------\n";

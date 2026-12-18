@@ -8,13 +8,25 @@
 #include <string>
 
 // ── Speed comparison test result ────────────────────────────────────────────
-// One entry per tested LBA.  Compares C2 error counts at low vs. high speed
-// to detect surface degradation that is speed-sensitive.
+// Only paired rows contribute to the comparison. Negative C2 means the
+// sector was unreadable. Conflicting counters are reported separately.
 struct SpeedComparisonResult {
-	DWORD lba = 0;               // Tested sector address
-	int lowSpeedC2 = 0;          // C2 errors at low speed
-	int highSpeedC2 = 0;         // C2 errors at high speed
-	bool inconsistent = false;   // true if results differ significantly
+	DWORD lba = 0;
+	int lowSpeedC2 = -1, highSpeedC2 = -1;
+	bool inconsistent = false;
+	WORD lowKB = 0, highKB = 0;
+	bool paired = false;
+	bool lowRecovered = false, highRecovered = false;
+	bool lowConflict = false, highConflict = false;
+};
+
+struct SpeedComparisonSummary {
+	enum class Status { NotRun, Aborted, Unsupported, Incomplete, Complete };
+	Status status = Status::NotRun;
+	int planned = 0, paired = 0;
+	bool warning = false;
+	std::string report;
+	bool Complete() const { return status == Status::Complete; }
 };
 
 // ── Multi-pass verification result ──────────────────────────────────────────

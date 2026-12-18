@@ -23,9 +23,16 @@ inline bool LimitedVerification(const ComprehensiveScanResult& result) {
     return v.started && (!v.complete || v.limited);
 }
 
+inline bool LimitedSpeedComparison(const ComprehensiveScanResult& result) {
+	const auto& speed = result.speedSummary;
+	if (speed.status == SpeedComparisonSummary::Status::NotRun && result.speedComparison.empty()) return false;
+	return !speed.Complete() || !speed.planned || speed.paired != speed.planned ||
+		result.speedComparison.size() != static_cast<size_t>(speed.planned);
+}
+
 inline bool IsIncomplete(const ComprehensiveScanResult& result) {
 	return !HasConfirmedFailure(result) &&
-		(LimitedVerification(result) || C1Assessment(result) == ScanQuality::C1Rating::Unrated || !result.bler.CanAssessC2() ||
+		(LimitedVerification(result) || LimitedSpeedComparison(result) || C1Assessment(result) == ScanQuality::C1Rating::Unrated || !result.bler.CanAssessC2() ||
 			DiscRot::HasLimitedReadConfidence(result.rot));
 }
 
@@ -39,6 +46,10 @@ inline std::string MissingMeasurements(const ComprehensiveScanResult& result) {
 		if (!missing.empty()) missing += "; ";
 		missing += "disc rot scan read confidence was limited";
 	}
+    if (LimitedSpeedComparison(result)) {
+        if (!missing.empty()) missing += "; ";
+        missing += "speed comparison was incomplete or unverified";
+    }
     if (LimitedVerification(result)) {
         if (!missing.empty()) missing += "; ";
         missing += "multi-pass evidence was incomplete or unverified";
@@ -74,14 +85,15 @@ inline int CalculateScore(const ComprehensiveScanResult& result) {
 	if (HasConfirmedPioneerLoss(result))
 		score = std::min(score, 35);
 
-	// Speed stability (up to -10 points)
-	int speedInconsistent = 0;
-	for (const auto& r : result.speedComparison) {
-		if (r.inconsistent) speedInconsistent++;
-	}
-	if (!result.speedComparison.empty()) {
-		double inconsistencyRate = (speedInconsistent * 100.0) / result.speedComparison.size();
-		score -= static_cast<int>(inconsistencyRate / 10);
+	// A missing comparison is a coverage limitation. C2 activity or a
+	// recovered command warrants review without asserting data loss.
+	if (LimitedSpeedComparison(result)) score = std::min(score, 79);
+	else if (result.speedSummary.warning) score = std::min(score, 89);
+	if (result.speedSummary.paired > 0) {
+		int different = 0;
+		for (const auto& r : result.speedComparison)
+			if (r.paired && r.inconsistent) ++different;
+		score -= different * 10 / result.speedSummary.paired;
 	}
 
     // One unresolved address matters even on a long disc. A disagreement
