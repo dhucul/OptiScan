@@ -80,9 +80,13 @@ struct AudioAnalysisResult {
 	int analyzedSectors = 0;
 	int readFailures = 0;
 	bool complete = false;
-	int silentSectors = 0;          // Sectors containing all zeros
-	int clippedSectors = 0;         // Sectors with samples at max amplitude (0x7FFF / 0x8000)
-	int lowLevelSectors = 0;        // Suspiciously quiet sectors (below a threshold)
-	int dcOffsetSectors = 0;        // Sectors with a measurable DC bias
+	int unverifiedSectors = 0;      // Subset of readFailures with an unresolved zero-buffer check
+	int retriedWindows = 0;         // Blocks that needed individual sector reads
+	int recoveredWindows = 0;       // Fully recovered after a read fault, excluding format negotiation
+	int silentSectors = 0;          // Peak <= 10 on both channels
+	int clippedSectors = 0;         // Consecutive samples on one channel at the same signed rail
+	int lowLevelSectors = 0;        // Non-silent with RMS below 1000 on both channels
+	int dcAnalyzedSectors = 0;      // Only complete, contiguous windows are eligible
+	int dcOffsetSectors = 0;        // Sectors in windows with persistent per-channel bias
 	std::vector<DWORD> suspiciousLBAs; // LBAs flagged for further inspection
 };

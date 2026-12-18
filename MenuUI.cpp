@@ -229,8 +229,9 @@ void PrintHelpMenu() {
 	PrintSection("Disc Info");
 
 	PrintEntry({ "14. Audio Content Analysis",
-		"Analyzes audio characteristics: silence detection, clipping, DC offset,\n"
-		"   and sampled RMS levels. Failed samples remain unmeasured.\n"
+		"Samples audio windows across tracks for silence, low levels,\n"
+		"   sustained full-scale peaks and persistent DC bias.\n"
+		"   Use View > Clear output to cancel. Unverified samples are excluded.\n"
 		"   (Pre-emphasis is verified separately by the Subchannel Integrity Check,\n"
 		"   option 16, from the Q control field.)",
 		"Understanding the audio mastering of the disc." });

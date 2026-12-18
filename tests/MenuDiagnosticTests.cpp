@@ -17,6 +17,8 @@
 #include <sstream>
 #include <functional>
 #include <cstring>
+#include <cmath>
+#include <set>
 #include <stdexcept>
 
 // Link-time drive double for the actual diagnostic .cpp files. No device is
@@ -41,6 +43,8 @@ Packet Position(DWORD at, BYTE index=1) {
 }
 bool verificationFixture=false;
 std::function<bool(DWORD,BYTE*)> verifyRead;
+std::function<bool(DWORD,DWORD,BYTE*,C2ReadTrace&)> onAudioBlock;
+int audioBlocks=0;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 struct SeekFixture {
@@ -90,6 +94,7 @@ void SingleSessionToc() {
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
     seekFixture={};
+    onAudioBlock={}; audioBlocks=0;
     fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
     plainOverreads.clear();onPlainOverread={};
     leadProbes.clear();leadMode=C2Mode::ErrorBlock;probeStartedWithDefaultForm=false;
@@ -108,6 +113,446 @@ std::string Capture(const std::function<void()>& run) {
     try { run(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return text.str();
+}
+
+int RunAudioChecks(OpticalDrive& drive,const DiscInfo& original) {
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"14: "<<label<<"\n";
+        if (!ok) ++failures;
+    };
+    auto disc=original;
+    auto& device=drive.GetDriveRef();
+    AudioAnalysisResult result;
+    bool ok=false;
+    std::string text;
+    auto run=[&] {text=Capture([&]{ok=drive.AnalyzeAudioContent(disc,result);});};
+    auto discarded=[&] {return !ok && !result.complete && !result.sampledSectors &&
+        result.suspiciousLBAs.empty() && !trayDepth && text.find("AUDIO CONTENT ANALYSIS")==std::string::npos;};
+    auto waveform=[&](auto sample) {
+        Reset(Mode::Good);
+        onAudioBlock=[sample](DWORD first,DWORD count,BYTE* bytes,C2ReadTrace&) {
+            for (DWORD i=0;i<count*588;++i) {
+                for (int ch=0;ch<2;++ch) {
+                    const int16_t value=static_cast<int16_t>(sample(first*588+i,ch));
+                    std::memcpy(bytes+i*4+ch*2,&value,2);
+                }
+            }
+            return true;
+        };
+        run();
+    };
+    waveform([](DWORD f,int){return std::lround(12000*std::sin(6.283185307179586*(f%882)/882.0));});
+    check(ok && result.dcAnalyzedSectors==100 && !result.dcOffsetSectors && result.suspiciousLBAs.empty(),
+        "a balanced 50 Hz tone does not trigger single-sector DC false positives");
+    waveform([](DWORD f,int ch){return (f%2 ? 5000 : -5000)+(ch ? -1400 : 0);});
+    check(ok && result.dcOffsetSectors==100 && result.suspiciousLBAs.size()==100,
+        "persistent negative bias on the right channel survives a balanced left channel");
+    check(text.find("Overall assessment: REVIEW")!=std::string::npos &&
+        text.find("Abnormal DC offset        DETECTED")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "persistent bias calls for review without a clean verdict");
+    waveform([](DWORD f,int){return std::lround(56*std::sin(6.283185307179586*20*(f%588)/588.0));});
+    check(ok && result.lowLevelSectors==100 && !result.silentSectors,
+        "a 1500 Hz tone at RMS 39.6 is quiet rather than missed");
+    waveform([](DWORD f,int){return f%2 ? 10 : -10;});
+    check(ok && result.silentSectors==100 && !result.lowLevelSectors,
+        "a peak of ten is silent and never double counted as quiet");
+    check(text.find("Overall assessment: REVIEW")!=std::string::npos &&
+        text.find("All readable samples were silent")!=std::string::npos,
+        "an entirely silent recording is distinguished from ordinary gaps");
+    waveform([](DWORD f,int ch){return !ch && f%588>=100 && f%588<110 ? 32767 : (f%2 ? 4000 : -4000);});
+    check(ok && result.clippedSectors==100 && !result.dcOffsetSectors,
+        "ten consecutive positive full-scale frames on one channel trigger clipping");
+    check(text.find("Overall assessment: REVIEW")!=std::string::npos &&
+        text.find("Digital clipping          DETECTED")!=std::string::npos &&
+        text.find("Clipped sectors 100 (100.0%)")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "the clipping summary identifies the finding and its extent");
+    waveform([](DWORD f,int){return f%98==0 ? 32767 : (f%2 ? 4000 : -4000);});
+    check(ok && !result.clippedSectors,"twelve isolated full-scale peaks per sector are not a flat top");
+    waveform([](DWORD f,int ch){return (f%588<20 && !ch) ? (f%2 ? 32767 : -32768) : 2000;});
+    check(ok && !result.clippedSectors,"opposite full-scale signs do not form a continuous clipped peak");
+    waveform([](DWORD f,int ch){return ch && (f%588==587 || f%588<2) ? -32768 : (f%2 ? 4000 : -4000);});
+    check(ok && result.clippedSectors==100,"a negative clipped peak spanning a sector boundary flags both sectors");
+
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace& trace) {
+        trace.Record({0xf8,true,0,0,0});
+        trace.Record({0x10,false,3,0x11,0});
+        return true;
+    };
+    run();
+    check(!ok && result.readFailures==100 && result.unverifiedSectors==100 && !result.analyzedSectors &&
+        !result.silentSectors && text.find("NOT MEASURED")!=std::string::npos,
+        "a failed alternate verification of zeros cannot supply silence");
+    check(text.find("Overall assessment: INCOMPLETE")!=std::string::npos &&
+        text.find("Silent passages           NOT MEASURED")!=std::string::npos &&
+        text.find("No audio could be verified")!=std::string::npos &&
+        text.find("EXCELLENT")==std::string::npos,
+        "unverified silence cannot produce a reassuring summary");
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace& trace) {
+        trace.Record({0xf8,false,5,0x24,0});
+        trace.Record({0x10,true,0,0,0});
+        return true;
+    };
+    run();
+    check(ok && result.silentSectors==100,"a working alternate after a rejected format supplies valid audio");
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){return audioBlocks!=1;};
+    verifyRead=[](DWORD,BYTE* bytes){std::memset(bytes,0,AUDIO_SECTOR_SIZE);return audioReads!=4;};
+    run();
+    verifyRead={};
+    check(!ok && result.sampledSectors==100 && result.retriedWindows==1 && result.analyzedSectors==99 &&
+        result.readFailures==1 && result.silentSectors==99 && result.dcAnalyzedSectors==80,
+        "one failed sector excludes only itself from level tests and its entire window from DC analysis");
+    check(text.find("Overall assessment: INCOMPLETE")!=std::string::npos &&
+        text.find("Audio readability         PARTIAL")!=std::string::npos &&
+        text.find("Readable sectors: 99 of 100")!=std::string::npos &&
+        text.find("80 of 99 readable sectors")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "partial audio and DC coverage remain explicit in the summary");
+    Reset(Mode::Good);
+    disc.tracks[0].endLBA=6;
+    disc.leadOutLBA=7;
+    run();
+    check(ok && result.silentSectors==7 && !result.dcAnalyzedSectors && text.find("NOT MEASURED")!=std::string::npos,
+        "a short audio fragment supplies no unsupported DC verdict");
+    waveform([](DWORD f,int){return f%2 ? 4000 : -4000;});
+    check(ok && text.find("Overall assessment: LIMITED")!=std::string::npos &&
+        text.find("Abnormal DC offset        NOT MEASURED")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "a short fragment without DC coverage cannot receive a normal assessment");
+
+    Reset(Mode::Good);
+    disc=original;
+    disc.tracks.clear();
+    for (DWORD i=0;i<20;++i) {
+        TrackInfo t;
+        t.trackNumber=static_cast<int>(i+1);
+        t.pregapLBA=i*15000;
+        t.startLBA=t.pregapLBA+150;
+        t.endLBA=t.pregapLBA+14999;
+        disc.tracks.push_back(t);
+    }
+    disc.leadOutLBA=300000;
+    std::set<DWORD> seen;
+    bool unique=true;
+    int programSamples=0;
+    seekFixture.speed=[]()->WORD{return 10*CD_SPEED_1X;};
+    onAudioBlock=[&](DWORD at,DWORD count,BYTE* bytes,C2ReadTrace&) {
+        for (DWORD i=0;i<count;++i) {
+            unique &= seen.insert(at+i).second;
+            if ((at+i)%15000<150) continue;
+            const int level=programSamples++<96 ? 400 : 4000;
+            for (int frame=0;frame<588;++frame) {
+                const int16_t value=static_cast<int16_t>(frame%2 ? level : -level);
+                auto* p=bytes+i*AUDIO_SECTOR_SIZE+frame*4;
+                std::memcpy(p,&value,2);
+                std::memcpy(p+2,&value,2);
+            }
+        }
+        return true;
+    };
+    run();
+    check(ok && unique && audioBlocks==100 && seen.size()==2000 && result.silentSectors==20,
+        "1 percent silent pregaps occupy 1 percent of 2000 distinct samples in 100 transfers");
+    check(result.lowLevelSectors==96 && result.suspiciousLBAs.size()==96 &&
+        text.find("Overall assessment: NORMAL\n\n"
+                  "  Audio readability         EXCELLENT\n"
+                  "  Digital clipping          NONE DETECTED\n"
+                  "  Abnormal DC offset        NONE DETECTED\n"
+                  "  Quiet passages            NORMAL\n"
+                  "  Silent passages           NORMAL\n\n"
+                  "  All 2,000 sampled sectors were readable.\n"
+                  "  No concerning audio characteristics detected.")!=std::string::npos &&
+        text.find("1x requested, 10x at start and end")!=std::string::npos &&
+        text.find("LBA")==std::string::npos && text.find("RMS")==std::string::npos &&
+        text.find("Flagged sectors")==std::string::npos,
+        "ordinary quiet and silent passages get the concise normal report without a sector list");
+
+    disc=original;
+    disc.tracks[0].endLBA=299999;
+    disc.leadOutLBA=300000;
+    waveform([](DWORD f,int){return std::lround(24000*std::sin(6.283185307179586*((f*16ULL)%44100)/44100.0));});
+    check(ok && result.dcAnalyzedSectors==2000 && !result.dcOffsetSectors,
+        "a balanced 16 Hz sine cannot alias into persistent DC offset");
+    waveform([](DWORD f,int){return (f*57ULL)%88200<44100 ? 24000 : -24000;});
+    check(ok && result.dcAnalyzedSectors==2000 && !result.dcOffsetSectors,
+        "a 28.5 Hz square wave passes the shifted DC checks");
+    waveform([](DWORD f,int){return (f%2 ? 5000 : -5000)+1400;});
+    check(ok && result.dcOffsetSectors==2000,"a persistent positive offset survives shifted DC checks");
+
+    auto tone=[](BYTE* bytes,DWORD sectors) {
+        for (DWORD i=0;i<sectors*588;++i) {
+            const int16_t v=i%2 ? 4000 : -4000;
+            std::memcpy(bytes+i*4,&v,2);
+        }
+    };
+    Reset(Mode::Good);
+    onAudioBlock=[&](DWORD,DWORD,BYTE* bytes,C2ReadTrace&) {
+        if (audioBlocks==1) tone(bytes,1);
+        return true;
+    };
+    run();
+    check(ok && result.silentSectors==1999 && text.find("Overall assessment: REVIEW")!=std::string::npos &&
+        text.find("Silent sectors 1,999 (>99.9%)")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "one ordinary sector cannot hide 1999 silent sectors or round them up to 100 percent");
+    disc.tracks[0].endLBA=299;
+    TrackInfo second;
+    second.trackNumber=2;
+    second.startLBA=second.pregapLBA=300;
+    second.endLBA=299999;
+    disc.tracks.push_back(second);
+    Reset(Mode::Good);
+    onAudioBlock=[&](DWORD,DWORD count,BYTE* bytes,C2ReadTrace&) {
+        tone(bytes,count);
+        const int16_t rail=32767;
+        if (audioBlocks==1) for (int i=0;i<3;++i) std::memcpy(bytes+i*4,&rail,2);
+        return true;
+    };
+    run();
+    check(ok && result.analyzedSectors==2020 && result.clippedSectors==1 &&
+        text.find("Clipped sectors 1 (<0.1%)")!=std::string::npos,
+        "one clipped sector among 2020 reads is never shown as zero percent");
+
+    disc=original;
+    disc.tracks[0].endLBA=99;
+    disc.leadOutLBA=100;
+    for (DWORD quiet:{89u,90u}) {
+        waveform([=](DWORD f,int){return f/588<50 ? 0 : f/588<quiet ? 100 : (f%2 ? 4000 : -4000);});
+        check(ok && result.silentSectors==50 && result.lowLevelSectors==static_cast<int>(quiet)-50 &&
+            text.find(quiet==90 ? "Overall assessment: REVIEW" : "Overall assessment: NORMAL")!=std::string::npos,
+            quiet==90 ? "combined quiet and silent audio at 90 percent warrants review" :
+            "combined quiet and silent audio below 90 percent stays below the review threshold");
+    }
+    auto splitPeak=[](DWORD f,int ch) {
+        return !ch && f>=20*588-1 && f<20*588+2 ? 32767 : (f%2 ? 4000 : -4000);
+    };
+    waveform(splitPeak);
+    check(ok && result.clippedSectors==2 && result.suspiciousLBAs==std::vector<DWORD>{19,20},
+        "a three-frame peak at a transfer boundary flags both consecutive sectors");
+    waveform([](DWORD f,int ch) {
+        return ch && f>=20*588-4 && f<20*588+2 ? -32768 : (f%2 ? 4000 : -4000);
+    });
+    check(ok && result.clippedSectors==2 && result.suspiciousLBAs==std::vector<DWORD>{19,20},
+        "a peak already counted in the prior transfer adds no duplicate count or address");
+    disc.tracks[0].endLBA=19;
+    second.startLBA=second.pregapLBA=20;
+    second.endLBA=39;
+    disc.tracks.push_back(second);
+    disc.leadOutLBA=40;
+    waveform(splitPeak);
+    check(ok && !result.clippedSectors,"clipping history resets at track boundaries");
+
+    disc=original;
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace& trace) {
+        trace.Record({0xf8,false,3,0x11,0});
+        return false;
+    };
+    verifyRead=[&](DWORD,BYTE* bytes){tone(bytes,1);return true;};
+    run();
+    verifyRead={};
+    check(ok && result.retriedWindows==5 && result.recoveredWindows==5 && result.analyzedSectors==100 &&
+        !result.readFailures && text.find("Overall assessment: REVIEW")!=std::string::npos &&
+        text.find("Audio readability         RECOVERED")!=std::string::npos &&
+        text.find("Windows recovered after read errors: 5")!=std::string::npos &&
+        text.find("EXCELLENT")==std::string::npos && text.find("No concerning audio")==std::string::npos,
+        "full sector-by-sector recovery keeps the audio and reports the original read faults");
+    for (bool unsupported:{false,true}) {
+        Reset(Mode::Good);
+        onAudioBlock=[&](DWORD,DWORD count,BYTE* bytes,C2ReadTrace& trace) {
+            if (unsupported) trace.Record({0xf8,false,5,0x24,0});
+            else trace.Record({0xf8,false,3,0x11,0});
+            trace.Record({0x10,true,0,0,0});
+            tone(bytes,count);
+            return true;
+        };
+        run();
+        check(ok && !result.retriedWindows && result.recoveredWindows==(unsupported ? 0 : 5) &&
+            text.find(unsupported ? "Overall assessment: NORMAL" : "Overall assessment: REVIEW")!=std::string::npos,
+            unsupported ? "negotiating a supported format does not signal a read fault" :
+            "an alternate command recovering a medium error still reports the fault");
+    }
+
+    Reset(Mode::Good);
+    bool dataRead=false;
+    disc.audioLeadOutLBA=1000;
+    second.startLBA=second.pregapLBA=1000;
+    second.endLBA=1999;
+    second.isAudio=false;
+    disc.tracks.push_back(second);
+    disc.leadOutLBA=2000;
+    onAudioBlock=[&](DWORD at,DWORD count,BYTE*,C2ReadTrace&) {dataRead |= at+count>1000;return true;};
+    run();
+    check(ok && result.sampledSectors==100 && !dataRead,
+        "trailing session-one data beyond the audio lead-out is valid and never sampled");
+    disc.tracks[1].isAudio=true;
+    Reset(Mode::Good);
+    run();
+    check(discarded() && !audioBlocks,"audio beyond the audio lead-out is still rejected");
+
+    disc=original;
+    disc.tracks[0].endLBA=2999;
+    second.startLBA=second.pregapLBA=second.index01LBA=3000;
+    second.endLBA=3367;
+    second.isAudio=true;
+    second.qIndexes=QTrackIndexes{3001,3003};
+    disc.tracks.push_back(second);
+    disc.leadOutLBA=3368;
+    Reset(Mode::Good);
+    bool crossedIndex=false, sampledProgram=false;
+    onAudioBlock=[&](DWORD at,DWORD count,BYTE*,C2ReadTrace&) {
+        crossedIndex |= (at<3001 && at+count>3001) || (at<3003 && at+count>3003);
+        sampledProgram |= at>=3003 && at+count<=3368;
+        return true;
+    };
+    run();
+    check(ok && !crossedIndex && sampledProgram,"confirmed Q markers after the TOC split bound the sampled program");
+    for (auto indices:{QTrackIndexes{3004,3003},QTrackIndexes{3001,3368}}) {
+        disc.tracks[1].qIndexes=indices;
+        Reset(Mode::Good);
+        run();
+        check(discarded() && !audioBlocks,indices.index01LBA==3368 ?
+            "a confirmed program outside its track is rejected" : "inverted Q indexes are rejected");
+    }
+
+    Reset(Mode::Good);
+    disc=original;
+    disc.tracks[0].endLBA=298799;
+    TrackInfo shortTrack;
+    shortTrack.trackNumber=2;
+    shortTrack.pregapLBA=298800;
+    shortTrack.startLBA=298950;
+    shortTrack.endLBA=299999;
+    disc.tracks.push_back(shortTrack);
+    disc.leadOutLBA=300000;
+    bool program=false;
+    onAudioBlock=[&](DWORD first,DWORD count,BYTE*,C2ReadTrace&) {
+        if (first>=298950 && first+count<=300000) program=true;
+        return true;
+    };
+    run();
+    check(ok && program,"a short track receives a program sample even with a silent pregap");
+    disc.tracks[0].isAudio=false;
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD first,DWORD,BYTE*,C2ReadTrace&){return first>=298800;};
+    run();
+    check(ok && !result.retriedWindows,"a leading data track never supplies audio");
+    const char* invalidCases[]={
+        "overlapping tracks are rejected before drive access",
+        "a track extending past lead-out is rejected before drive access",
+        "reversed track limits are rejected before drive access",
+        "a wrapping sector range is rejected before drive access"
+    };
+    for (int invalid=0;invalid<4;++invalid) {
+        Reset(Mode::Good);
+        disc=original;
+        if (invalid==0) {
+            auto t=disc.tracks[0];
+            t.trackNumber=2; t.startLBA=1000; t.pregapLBA=600; t.endLBA=1599;
+            disc.tracks.push_back(t); disc.leadOutLBA=1600;
+        } else if (invalid==1) disc.leadOutLBA=500;
+        else if (invalid==2) disc.tracks.front().startLBA=1000;
+        else disc.tracks.front().endLBA=MAXDWORD;
+        run();
+        check(discarded() && !lockCalls && !audioBlocks && !seekFixture.requested,
+            invalidCases[invalid]);
+    }
+
+    disc=original;
+    Reset(Mode::Good);
+    device.SetSpeed(8);
+    seekFixture.speed=[]()->WORD{return 4*CD_SPEED_1X;};
+    run();
+    check(ok && seekFixture.requested==1 && device.GetCurrentSpeed()==8*CD_SPEED_1X &&
+        text.find("1x requested, 4x at start and end")!=std::string::npos && lockCalls==1 && unlockCalls==1,
+        "the first speed request preserves the previous 8x setting and reports a measured 4x");
+    Reset(Mode::Good);
+    int polls=0;
+    seekFixture.speed=[&]()->WORD{return ++polls==1 ? CD_SPEED_MAX : 4*CD_SPEED_1X;};
+    run();
+    check(ok && polls==3 && text.find("1x requested, 4x at start and end")!=std::string::npos,
+        "a drive settling at 4x can replace its initial maximum-speed marker");
+    Reset(Mode::Good);
+    polls=0;
+    seekFixture.speed=[&]()->WORD{++polls;g_interrupt.SetInterrupted(true);return CD_SPEED_MAX;};
+    run();
+    check(discarded() && polls==1 && audioBlocks==1 && device.GetCurrentSpeed()==8*CD_SPEED_1X,
+        "cancelling during speed verification prevents subsequent polls and reads");
+    Reset(Mode::Good);
+    seekFixture.speed=[]()->WORD{return CD_SPEED_MAX;};
+    run();
+    check(!ok && result.analyzedSectors==100 && text.find("speed unverified")!=std::string::npos &&
+        text.find("start unavailable")!=std::string::npos && text.find("372x")==std::string::npos,
+        "unknown speed never becomes a confirmed multiplier or erases readable samples");
+    check(text.find("Overall assessment: INCOMPLETE")!=std::string::npos &&
+        text.find("No concerning audio")==std::string::npos,
+        "missing speed confirmation keeps the overall assessment incomplete");
+    Reset(Mode::Good);
+    polls=0;
+    seekFixture.speed=[&]()->WORD{return (++polls==1 ? 4 : 8)*CD_SPEED_1X;};
+    run();
+    check(ok && text.find("start 4x, end 8x")!=std::string::npos,
+        "different start and end speeds remain visible");
+    Reset(Mode::Good);
+    seekFixture.acceptSpeed=false;
+    run();
+    check(!ok && text.find("request rejected")!=std::string::npos && device.GetCurrentSpeed()==8*CD_SPEED_1X,
+        "a rejected speed request leaves the scan incomplete");
+
+    Reset(Mode::Good);
+    disc.mediaIdentity=surfaceMedia;
+    ++surfaceMedia->changeCount;
+    run();
+    check(discarded() && !disc.mediaIdentity && !audioBlocks && !seekFixture.requested,
+        "a stale TOC stops the scan before speed selection");
+    Reset(Mode::Good);
+    disc.mediaIdentity=surfaceMedia;
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){if(audioBlocks==3) ++surfaceMedia->changeCount;return true;};
+    run();
+    check(discarded() && !disc.mediaIdentity && audioBlocks==3 && unlockCalls==1,
+        "a changed media counter discards every earlier sample");
+    Reset(Mode::Good);
+    surfaceMedia.reset();lockAccepted=false;signalChange=true;
+    run();
+    check(discarded() && audioBlocks==1 && !audioReads && unlockCalls==1,
+        "command sense alone can identify a swap when a drive lacks a counter or tray lock");
+    Reset(Mode::Good);
+    surfaceMedia.reset();
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){trayReady=false;return false;};
+    run();
+    check(discarded() && audioBlocks==1 && !audioReads,"loss of readiness prevents retries on an empty drive");
+    Reset(Mode::Good);
+    disc.mediaIdentity=surfaceMedia;
+    seekFixture.changeOnUnlock=true;
+    run();
+    check(discarded() && !disc.mediaIdentity,"a change on tray release suppresses the entire report");
+    Reset(Mode::Good);
+    g_interrupt.SetInterrupted(true);
+    run();
+    check(discarded() && !lockCalls && !seekFixture.requested && !audioBlocks,
+        "a pending cancellation prevents any drive work");
+    for (int at:{1,5}) {
+        Reset(Mode::Good);
+        onAudioBlock=[=](DWORD,DWORD,BYTE*,C2ReadTrace&){if(audioBlocks==at)g_interrupt.SetInterrupted(true);return true;};
+        run();
+        check(discarded() && audioBlocks==at && !audioReads && device.GetCurrentSpeed()==8*CD_SPEED_1X &&
+            unlockCalls==1 && text.find("View > Clear output")!=std::string::npos,
+            at==1 ? "cancelling on the first window releases the drive without reporting results" :
+                    "cancelling on the final window releases the drive without reporting results");
+    }
+    Reset(Mode::Good);
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){return false;};
+    verifyRead=[](DWORD,BYTE*){g_interrupt.SetInterrupted(true);return true;};
+    run();
+    verifyRead={};
+    check(discarded() && audioReads==1 && audioBlocks==1,"cancelling a retry prevents the next individual read");
+    Reset(Mode::Good);
+    return failures;
 }
 }
 
@@ -206,6 +651,16 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
     return true;
 }
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {return true;}
+bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE* data,C2ReadTrace* trace) {
+    if (!trace || !m_balanceReads || trayDepth!=1 || !count || count>27)
+        throw std::runtime_error("Expected a monitored audio window");
+    ++audioBlocks;
+    *trace={};
+    if (signalChange) m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,at,6,0x28,0);
+    if (mode==Mode::NoAudio || mode==Mode::HalfAudio) return false;
+    std::memset(data,0,AUDIO_SECTOR_SIZE*count);
+    return !onAudioBlock || onAudioBlock(at,count,data,*trace);
+}
 bool ScsiDrive::TestOverread(bool) { return false; }
 bool ScsiDrive::GetMediaProfile(WORD& profile, std::string& name) { profile = 0x0009; name = "CD-R"; return true; }
 bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio, C2ReadTrace*) {
@@ -1300,6 +1755,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     Capture([&]{ok=drive.AnalyzeAudioContent(disc,audio,4);});
     check(ok && audio.complete && audio.analyzedSectors==100 && audio.readFailures==0,
         "14: a reused result becomes complete only after fully readable sampling");
+    failures+=RunAudioChecks(drive,disc);
     {
         auto sample=disc;
         auto run=[&] {text=Capture([&]{ok=drive.CheckLeadAreas(sample,4);});};

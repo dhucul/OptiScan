@@ -192,6 +192,7 @@ public:
 	bool ReadSectorWithC2(DWORD lba, BYTE* audio, BYTE* subchannel, int& c2Errors);
 	bool ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace = nullptr);
 	bool ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio);
+	bool ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio, C2ReadTrace* trace);
 	bool ReadDataSector(DWORD lba, BYTE* data);
 	bool ReadDataSectorWithSubchannel(DWORD lba, BYTE* data, BYTE* subchannel);
 	bool ReadSectorQ(DWORD lba, int& qTrack, int& qIndex);

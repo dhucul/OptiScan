@@ -170,7 +170,7 @@ public:
 	bool RunMultiPassVerification(DiscInfo& disc, std::vector<MultiPassResult>& results,
 		int passes = 3, int scanSpeed = 8, MultiPassMode mode = MultiPassMode::Adaptive,
         MultiPassSummary* summary = nullptr, const std::wstring& workDir = {});
-	bool AnalyzeAudioContent(DiscInfo& disc, AudioAnalysisResult& result, int scanSpeed = 16);
+	bool AnalyzeAudioContent(DiscInfo& disc, AudioAnalysisResult& result, int scanSpeed = 1);
 	bool RunSeekTimeAnalysis(DiscInfo& disc, std::vector<SeekTimeResult>& results);
     // Reports affected sectors from the original scan. Analysis is read-only.
     bool VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed = 8);
@@ -379,10 +379,6 @@ private:
 	int CalculateClusterTolerance(int scanSpeed);
 	void DetectErrorClusters(const std::vector<DWORD>& errorLBAs, std::vector<ErrorCluster>& clusters, int scanSpeed = 8);
 	std::string AssessRotRisk(const DiscRotAnalysis& result);
-
-	// Audio analysis helpers
-	bool IsSectorSilent(const BYTE* data);
-	bool IsSectorClipped(const BYTE* data);
 
 	// Fingerprint helpers
 	int CDDBSum(int n);

@@ -139,8 +139,13 @@ void OpticalDrive::PrintComprehensiveReport(const ComprehensiveScanResult& resul
 	std::cout << "  Silent sectors:    " << result.audio.silentSectors << "\n";
 	std::cout << "  Clipped sectors:   " << result.audio.clippedSectors << "\n";
 	std::cout << "  Low-level sectors: " << result.audio.lowLevelSectors << "\n";
-	std::cout << "  DC offset sectors: " << result.audio.dcOffsetSectors << "\n";
-	std::cout << "  Suspicious areas:  " << result.audio.suspiciousLBAs.size() << "\n";
+	std::cout << "  Sectors analyzed:  " << result.audio.analyzedSectors << "\n";
+	std::cout << "  DC bias in sampled windows: ";
+	if (result.audio.dcAnalyzedSectors)
+		std::cout << result.audio.dcOffsetSectors << " / " << result.audio.dcAnalyzedSectors << " sectors\n";
+	else std::cout << "NOT MEASURED\n";
+	if (result.audio.recoveredWindows)
+		std::cout << "  Audio windows recovered after read errors: " << result.audio.recoveredWindows << "\n";
 
 	// Final Recommendation
 	std::cout << "\n--- Recommendation ---\n";
@@ -252,7 +257,13 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 	file << "Silent sectors:  " << result.audio.silentSectors << "\n";
 	file << "Clipped sectors: " << result.audio.clippedSectors << "\n";
 	file << "Low-level:       " << result.audio.lowLevelSectors << "\n";
-	file << "DC offset:       " << result.audio.dcOffsetSectors << "\n\n";
+	file << "Analyzed:        " << result.audio.analyzedSectors << " sectors\n";
+	if (result.audio.recoveredWindows)
+		file << "Audio windows recovered after read errors: " << result.audio.recoveredWindows << "\n";
+	file << "DC bias in sampled windows: ";
+	if (result.audio.dcAnalyzedSectors)
+		file << result.audio.dcOffsetSectors << " / " << result.audio.dcAnalyzedSectors << " sectors\n\n";
+	else file << "NOT MEASURED\n\n";
 
 	file << "Recommendation\n";
 	file << "--------------\n";

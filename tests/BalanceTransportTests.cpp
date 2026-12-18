@@ -3,6 +3,7 @@
 #include "../ScsiFieldPointer.h"
 #include "../BalanceMeasurements.h"
 #include "../DriveCapabilityParsing.h"
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -11,7 +12,8 @@
 namespace {
 enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnly, Positive, Short,
     Silent, FailedAlternate, Replaced, FailedC2Alternate, Hardware, Transport, MediaChange,
-    ShortPrimary, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported };
+    ShortPrimary, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported,
+    MixedBlock, RawSilent, ZeroFallback, FailedZeroFallback };
 bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
 int primary=0, fallback=0;
@@ -53,6 +55,36 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
     if (asc) *asc=0;
     if (ascq) *ascq=0;
     const int form=cdb[0]==0xD8 ? 4 : cdb[9]&6;
+    if (reply==Reply::MixedBlock || reply==Reply::RawSilent) {
+        auto* pcm=static_cast<BYTE*>(data);
+        std::fill_n(pcm,size,BYTE(0));
+        if (reply==Reply::MixedBlock && cdb[9]==0xf8) pcm[size-1]=42;
+        if (reply==Reply::RawSilent) {
+            // Nonzero P-W bytes on every sector, no audio in any sector.
+            for (DWORD i=AUDIO_SECTOR_SIZE;i<size;i+=RAW_SECTOR_SIZE)
+                pcm[i]=cdb[9];
+        }
+        *transferred=size;
+        return true;
+    }
+    if (reply==Reply::ZeroFallback || reply==Reply::FailedZeroFallback) {
+        if (cdb[1]==4) {
+            std::memset(data,0xaa,size);
+            *sk=5; *asc=0x24;
+            return false;
+        }
+        // The any-type 0xF8 command returns GOOD without writing any bytes.
+        if (cdb[9]==0x10) {
+            if (reply==Reply::FailedZeroFallback) {
+                *sk=3; *asc=0x11;
+                return false;
+            }
+            std::memset(data,0,size);
+            static_cast<BYTE*>(data)[size-1]=17;
+        }
+        *transferred=size;
+        return true;
+    }
     if (form==4) ++primary;
     if (form==2) ++fallback;
     if (!form && cdb[9]==0xf8 && (reply==Reply::FormError || reply==Reply::FormChange || reply==Reply::FormUnsupported)) {
@@ -143,6 +175,59 @@ int main() {
     check(drive.GetLowestHonoredSpeed(false)==4 && drive.GetLowestHonoredSpeed(false)==4 &&
         speedRequests==std::vector<int>{1,1,1},
         "an unknown speed is probed again and a measured floor is cached");
+    diagnostic=14;
+    for (auto response:{Reply::Silent, Reply::FailedAlternate, Reply::FormUnsupported, Reply::FormChange}) {
+        ScsiDrive audio;
+        audio.Open(L'X');
+        BalanceProbeEvidence evidence;
+        ScopedBalanceReads monitor(audio,&evidence);
+        reply=response;
+        std::vector<BYTE> buffer(20*AUDIO_SECTOR_SIZE);
+        C2ReadTrace trace;
+        const bool ok=audio.ReadSectorsAudioOnly(100,20,buffer.data(),&trace);
+        if (response==Reply::Silent)
+            check(ok && trace.attempts==2 && !trace.failures && trace.lastSuccess==1,
+                "a verified silent block records the successful alternate");
+        else if (response==Reply::FailedAlternate)
+            check(ok && trace.attempts==2 && trace.failures==1 && trace.lastSuccess==0,
+                "a failed zero-buffer check remains distinguishable from verified silence");
+        else if (response==Reply::FormUnsupported)
+            check(ok && trace.attempts==2 && trace.failures==1 && trace.lastSuccess==1,
+                "a working alternate can supply a block after a rejected primary form");
+        else
+            check(!ok && evidence.mediumChanged && trace.attempts==1,
+                "medium change on the first block prevents alternate reads");
+    }
+    for (auto response:{Reply::MixedBlock,Reply::RawSilent,Reply::ZeroFallback,Reply::FailedZeroFallback}) {
+        ScsiDrive audio;
+        audio.Open(L'X');
+        reply=response;
+        if (response==Reply::RawSilent) {
+            BYTE sub[SUBCHANNEL_SIZE]{};
+            check(audio.ReadRawPWAt(100,2,101,sub) && sub[0]==0x10,
+                "P-W bytes between silent PCM sectors do not skip audio verification");
+            continue;
+        }
+        std::vector<BYTE> buffer(20*AUDIO_SECTOR_SIZE);
+        C2ReadTrace trace;
+        const bool ok=audio.ReadSectorsAudioOnly(100,20,buffer.data(),&trace);
+        if (response==Reply::MixedBlock)
+            check(ok && trace.attempts==1 && buffer.back()==42,
+                "a silent first sector cannot cause the rest of the audio block to be replaced");
+        else if (response==Reply::FailedZeroFallback)
+            check(ok && trace.attempts==4 && trace.lastSuccess==2 && trace.failures==3 &&
+                trace.commands[3].flags==0x10 && !buffer.front(),
+                "a failed any-type zero verification remains visible to the analyzer");
+        else {
+            check(ok && trace.attempts==4 && trace.lastSuccess==3 && trace.commands[3].flags==0x10 &&
+                !buffer.front() && buffer.back()==17,
+                "a good but empty fallback cannot reuse rejected data or hide a working 0x10 form");
+            check(audio.ReadSectorsAudioOnly(120,20,buffer.data(),&trace) && trace.attempts==1 &&
+                trace.commands[0].flags==0x10 && buffer.back()==17,
+                "the verified any-type audio form is reused on the next block");
+        }
+    }
+    reply=Reply::Clean;
     diagnostic=26;
     for (bool extended:{false,true}) {
         extendedOnly=extended;

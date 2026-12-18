@@ -700,9 +700,10 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 			   // ── 12. Audio content analysis ─────────────────────────────
 		case 12: {
-			int speed = copier.SelectScanSpeed();
+			// The minimum-speed probe itself changes the drive setting. Let the
+			// analyzer save it before requesting 1x and reporting the readback.
 			AudioAnalysisResult result;
-			if (!copier.AnalyzeAudioContent(disc, result, speed))
+			if (!copier.AnalyzeAudioContent(disc, result))
 				dispatchStatus = 1;
 			break;
 		}

@@ -20,10 +20,16 @@ bool ReadExact(ScsiDrive& drive, BYTE* cdb, BYTE length, void* data, DWORD wante
     return ok && actual==wanted;
 }
 
-bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize) {
-	if (!buffer || bufferSize < AUDIO_SECTOR_SIZE) return false;
-	for (DWORD i = 0; i < AUDIO_SECTOR_SIZE; i++) {
-		if (buffer[i] != 0) return false;
+// A transfer can span several sectors, each with its own subchannel tail.
+// Only the PCM in each slot is evidence that the audio command worked.
+bool IsAllZeroAudio(const BYTE* buffer, DWORD bufferSize, DWORD count = 1) {
+	if (!buffer || !count || bufferSize % count) return false;
+	const DWORD stride = bufferSize / count;
+	if (stride < AUDIO_SECTOR_SIZE) return false;
+	for (DWORD i = 0; i < count; ++i) {
+		const BYTE* pcm = buffer + i * stride;
+		if (std::any_of(pcm, pcm + AUDIO_SECTOR_SIZE, [](BYTE b) { return b != 0; }))
+			return false;
 	}
 	return true;
 }
@@ -100,6 +106,9 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 	BYTE sk = 0, asc = 0, ascq = 0;
     auto readAudio = [&](BYTE* data) {
         if (BalanceReadStopped()) return false;
+        // Failed commands can leave bytes behind. Do not mistake stale data
+        // for valid PCM when probing a form that may leave the buffer untouched.
+        if (data && cdb[9] == 0xF8 && !m_cddaReadFormProbed) std::memset(data, 0, bufferSize);
         bool shortTransfer=false;
         const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, &sk, &asc, &ascq, 60, &shortTransfer);
         if (!ok && m_balanceReads) {
@@ -110,32 +119,33 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
         if (trace) trace->Record({cdb[9], ok, sk, asc, ascq});
         return ok;
     };
-    if (readAudio(buffer)) {
-		// GOOD status confirms this CDB form (sector type + main channel) is
-		// accepted — enough for the subchannel/pregap/C2 paths to adopt it.
+	// Some drives accept 0xF8 but return an untouched buffer. Apply the
+	// same check whether this was the original form or a fallback. If both
+	// forms are silent, leave discovery open for the next non-silent read.
+	auto acceptAudio = [&] {
 		m_cddaFormDiscovered = true;
-		if (m_cddaReadFormProbed || m_cddaMainChannelFlags != 0xF8 ||
-			!IsAllZeroAudio(buffer, bufferSize)) {
-			m_cddaReadFormProbed = true;  // The current form works on this drive
+		m_cddaSectorType = cdb[1];
+		m_cddaMainChannelFlags = cdb[9];
+		if (m_cddaReadFormProbed || cdb[9] != 0xF8 ||
+			!IsAllZeroAudio(buffer, bufferSize, count)) {
+			m_cddaReadFormProbed = true;
 			return true;
 		}
-
-		// Some HL-DT-ST firmware reports GOOD for 0xF8 but returns an untouched
-		// zeroed data buffer. Probe the canonical CD-DA form before trusting it.
 		cdb[9] = 0x10;
 		std::vector<BYTE> alt(bufferSize, 0);
 		if (readAudio(alt.data())) {
-			memcpy(buffer, alt.data(), bufferSize);
-			if (!IsAllZeroAudio(buffer, bufferSize)) {
+			std::memcpy(buffer, alt.data(), bufferSize);
+			if (!IsAllZeroAudio(buffer, bufferSize, count)) {
 				m_cddaMainChannelFlags = 0x10;
 				m_cddaReadFormProbed = true;
-				OutputDebugStringA("ReadCdAudio: 0xF8 returned zero audio; "
-					"switched to 0x10 (user-data-only) for this session.\n");
+				OutputDebugStringA("ReadCdAudio: verified audio using 0x10 after a silent 0xF8 read.\n");
 			}
-			return true;
 		}
+		// Keep the successful primary for existing callers. The diagnostic
+		// trace distinguishes a failed verification from confirmed silence.
 		return true;
-	}
+	};
+	if (readAudio(buffer)) return acceptAudio();
 
 	// Hard failure (CHECK CONDITION with sense key >= 0x02). Record the reason
 	// so the workflow can report it instead of guessing.
@@ -165,19 +175,7 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
 			}
 			cdb[1] = f.sectorType;
 			cdb[9] = f.mainChannel;
-			if (readAudio(buffer)) {
-				m_cddaSectorType = f.sectorType;
-				m_cddaMainChannelFlags = f.mainChannel;
-				m_cddaReadFormProbed = true;
-				m_cddaFormDiscovered = true;
-				char dbg[160];
-				snprintf(dbg, sizeof(dbg),
-					"ReadCdAudio: drive rejected CD-DA read form; switched to "
-					"sectorType=0x%02X mainChannel=0x%02X for this session.\n",
-					f.sectorType, f.mainChannel);
-				OutputDebugStringA(dbg);
-				return true;
-			}
+			if (readAudio(buffer)) return acceptAudio();
 			m_lastReadSenseKey = sk; m_lastReadASC = asc; m_lastReadASCQ = ascq;
 		}
 	}
@@ -972,9 +970,14 @@ bool ScsiDrive::ReadSectorQAdaptive(DWORD lba, int& qTrack, int& qIndex,
 
 // Read multiple consecutive sectors at once
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio) {
+	return ReadSectorsAudioOnly(startLBA, count, audio, nullptr);
+}
+
+bool ScsiDrive::ReadSectorsAudioOnly(DWORD startLBA, DWORD count, BYTE* audio, C2ReadTrace* trace) {
+	if (trace) *trace = {};
 	constexpr DWORD MAX_BATCH_SECTORS = 0xFFFEu / AUDIO_SECTOR_SIZE;
 	if (count == 0 || count > MAX_BATCH_SECTORS) return false;
-	return ReadCdAudio(startLBA, count, 0x00, audio, AUDIO_SECTOR_SIZE * count);
+	return ReadCdAudio(startLBA, count, 0x00, audio, AUDIO_SECTOR_SIZE * count, trace);
 }
 
 bool ScsiDrive::SeekToLBA(DWORD lba) {
