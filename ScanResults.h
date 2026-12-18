@@ -84,12 +84,19 @@ struct QCheckSample {
 	int pioneerE22 = 0;     // Pioneer vendor E22 diagnostic count, not counted as C2
 	DWORD measuredSectors = 0; // Exact disc coverage of these counters; zero = unknown
 	std::uint64_t elapsedMs = 0; // Elapsed wall time within this pass
+    DWORD requestedSectors = 0; // Host-driven reads only. Never counts as confirmed coverage.
+    DWORD TargetWidth() const { return measuredSectors ? measuredSectors : requestedSectors; }
 };
 
 // ── Per-track aggregation of C2 / CU events for the report ──────────────────
 struct QCheckTrackErrors {
 	int trackNumber = 0;
 	int c2Count = 0;        // Sum of C2 errors observed in samples within this track
+    int lastTrack = 0;
+    std::string Label() const {
+        if (!lastTrack || lastTrack==trackNumber) return std::to_string(trackNumber);
+        return std::to_string(trackNumber)+"-"+std::to_string(lastTrack)+" [shared window]";
+    }
 	int cuCount = 0;        // Sum of CU errors observed in samples within this track
 };
 
@@ -100,6 +107,12 @@ struct QCheckTrackErrors {
 struct QCheckResult {
 	DiscRot::AudioRanges audioRanges;
 	std::string discIdentity;
+    Diagnostics::QualityProbe probe;
+    bool backendUnavailable = false;
+    bool speedDispatched = false;
+    bool speedAccepted = false;
+    bool primaryResetFailed = false, recheckResetFailed = false, partialReportReady = false;
+    ScanQuality::C1Statistics recheckC1;
 	int requestedSpeed = 0;
 	Diagnostics::HardwareSpeedEvidence speed, recheckSpeed;
 	Diagnostics::ScanThroughput throughput, recheckThroughput;
@@ -126,10 +139,14 @@ struct QCheckResult {
 	int maxC2PerSecond = 0;
 	int maxC2SecondIndex = -1;
 
-	// Verification re-scan evidence. When the primary pass reports C2, Q-Check
-	// runs a second full-disc pass. Keep that pass separate instead of replacing
-	// or zeroing the primary measurements: a clean recheck means the activity was
-	// intermittent, not that the first observation never happened.
+    // Only primary windows with C2 and a known extent can be requested again.
+    // Keep verification coverage and rates separate from full audio coverage.
+    DiscRot::AudioRanges recheckRanges;
+    DWORD recheckSectors = 0;
+    size_t unlocatedC2Windows = 0;
+    size_t silentRecheckRanges = 0;
+    bool recheckSpeedStopped = false;
+    bool TargetedRecheck() const { return recheckSectors && recheckSectors < totalSectors; }
 	bool c2RecheckAttempted = false;
 	bool c2RecheckCompleted = false;
 	int c2RecheckTotalC1 = 0;
@@ -203,6 +220,101 @@ struct QCheckResult {
 	bool c1Unverified = false;
 };
 
+// The primary cursor has already validated each interval against one
+// selected audio extent. Never infer a sector count from a poll timestamp.
+inline void PlanC2Recheck(QCheckResult& result) {
+    result.recheckRanges.clear();
+    result.recheckSectors=0;
+    result.unlocatedC2Windows=0;
+    for (const auto& sample : result.samples) {
+        if (sample.c2<=0) continue;
+        const auto width=sample.TargetWidth();
+        const auto end=std::uint64_t{sample.lba}+width;
+        if (!width || std::none_of(result.audioRanges.begin(),result.audioRanges.end(),
+            [&](auto span) { return sample.lba>=span.first && end<=std::uint64_t{span.second}+1; })) {
+            ++result.unlocatedC2Windows;
+            continue;
+        }
+        const DWORD last=static_cast<DWORD>(end-1);
+        auto& ranges=result.recheckRanges;
+        if (!ranges.empty() && ranges.back().second+1==sample.lba)
+            ranges.back().second=last;
+        else
+            ranges.emplace_back(sample.lba,last);
+        result.recheckSectors+=width;
+    }
+}
+
+// A second report for the same address adds no coverage. Preserve a
+// higher error count once, even if the earlier report was zero.
+inline int RetainHigherCounter(int& stored, int observed) {
+    const int increase=(std::max)(stored,observed)-stored;
+    stored+=increase;
+    return increase;
+}
+
+inline void RetainRepeatedErrors(QCheckResult& result, DWORD at, int secondStage, int cu,
+                                 bool pioneer, bool recheck) {
+    auto& samples=recheck ? result.c2RecheckSamples : result.samples;
+    if (samples.empty() || samples.back().lba!=at) return;
+    auto& prior=samples.back();
+    const int extra=RetainHigherCounter(pioneer ? prior.pioneerE22 : prior.c2,secondStage);
+    const int extraCu=RetainHigherCounter(prior.cu,cu);
+    auto& startup=recheck ? result.recheckStartup : result.startup;
+    if (startup.Contains(at)) {
+        startup.secondStage+=extra;
+        startup.cu+=extraCu;
+    }
+    if (recheck) {
+        result.c2RecheckTotal+=extra;
+        result.c2RecheckTotalCU+=extraCu;
+        if (prior.c2>result.c2RecheckMaxPerSecond) {
+            result.c2RecheckMaxPerSecond=prior.c2;
+            result.c2RecheckMaxSecondIndex=int(samples.size())-1;
+        }
+    } else {
+        (pioneer ? result.totalPioneerE22 : result.totalC2)+=extra;
+        result.totalCU+=extraCu;
+    }
+}
+
+// Record the packet before checking speed or cancelling. A failed counter reset
+// still delivers valid evidence, but the caller must stop polling that session.
+inline bool RecordQualityPacket(QCheckResult& result, Diagnostics::QualityRangeCursor& cursor,
+    DWORD at, DWORD sectors, int c1, int c2, int cu, bool recheck, bool resetFailed, DWORD requested=0) {
+    if (cursor.sequence.Observe(at,sectors,c1,c2,cu,true) != Diagnostics::QualitySampleDecision::Accept)
+        return false;
+    QCheckSample sample;
+    sample.lba=at;
+    sample.measuredSectors=sectors;
+    sample.requestedSectors=requested;
+    sample.c1=c1;
+    sample.c2=c2;
+    sample.cu=cu;
+    auto& timing = recheck ? result.recheckThroughput : result.throughput;
+    timing.Observe(sectors,Diagnostics::ScanNowMs());
+    sample.elapsedMs=timing.endMs-timing.startMs;
+    (recheck ? result.recheckStartup : result.startup).Record(at,sectors,c1,c2,cu);
+    if (recheck) {
+        result.recheckResetFailed=resetFailed;
+        result.c2RecheckSamples.push_back(sample);
+        result.c2RecheckTotalC1+=c1;
+        result.c2RecheckTotal+=c2;
+        result.c2RecheckTotalCU+=cu;
+        if (c2 > result.c2RecheckMaxPerSecond) {
+            result.c2RecheckMaxPerSecond=c2;
+            result.c2RecheckMaxSecondIndex=int(result.c2RecheckSamples.size())-1;
+        }
+    } else {
+        result.primaryResetFailed=resetFailed;
+        result.samples.push_back(sample);
+        result.totalC1+=c1;
+        result.totalC2+=c2;
+        result.totalCU+=cu;
+    }
+    return true;
+}
+
 enum class QCheckC2Stability {
 	NoActivity,
 	Intermittent,
@@ -212,6 +324,8 @@ enum class QCheckC2Stability {
 	Unrecoverable,
 	RecheckIncomplete,
 	RecheckCountersUnverified,
+    OverlapUnverified,
+    ConditionsUnverified,
 	RecheckUnverified
 };
 
@@ -275,12 +389,14 @@ inline bool HasCompleteQCheckCoverage(const std::vector<QCheckSample>& samples,
 // Skip data gaps without changing the absolute LBA of an observation.
 inline QCheckCoverage AudioScanCoverage(const QCheckResult& scan, bool recheck=false) {
 	const auto& samples=recheck ? scan.c2RecheckSamples : scan.samples;
-	if (scan.audioRanges.empty())
+    const auto& ranges = recheck && !scan.recheckRanges.empty() ? scan.recheckRanges : scan.audioRanges;
+    if (recheck && scan.recheckRanges.empty() && scan.unlocatedC2Windows) return {};
+    if (ranges.empty())
 		return MeasureQCheckCoverage(samples,scan.graphStartLba,
 			scan.totalSectors ? scan.totalSectors : scan.graphSectors,&QCheckSample::measuredSectors);
 	QCheckCoverage total;
 	auto it=samples.begin();
-	for (auto [first,last] : scan.audioRanges) {
+	for (auto [first,last] : ranges) {
 		const auto begin=it;
 		while (it!=samples.end() && it->lba<=last) ++it;
 		const auto part=MeasureQCheckCoverage(begin,it,first,
@@ -333,20 +449,52 @@ inline QCheckC2Stability CompareQCheckC2Windows(const QCheckResult& result) {
 		? QCheckC2Stability::LocationUnknown : QCheckC2Stability::DifferentWindows;
 }
 
+// The two diagnostic tools keep a separate record of targeted observations.
+// Never include them in the primary scan rates or the balance speed trend.
+struct C2RecheckEvidence {
+    int c2=0, cu=0;
+    bool limited=false;
+    int speedX=0;
+    std::string summary;
+    std::vector<QCheckSample> samples;
+    void Capture(const QCheckResult& result);
+    void Print(std::ostream& out, const std::string& prefix) const {
+        if (!summary.empty()) out << prefix << "C2 recheck: " << summary << '\n';
+    }
+};
+
+inline bool ComparableQCheckSpeeds(const QCheckResult& scan) {
+    const auto& a=scan.speed;
+    const auto& b=scan.recheckSpeed;
+    return a.Stable() && b.Stable() && Diagnostics::WithinSpeedTolerance(
+        (std::min)(a.minimumKB,b.minimumKB),(std::max)(a.maximumKB,b.maximumKB));
+}
+
+inline bool ComparableQCheckPasses(const QCheckResult& scan) {
+    return scan.startupCacheCleared && scan.recheckStartupCacheCleared &&
+        scan.c2RecheckCompleted && !scan.unlocatedC2Windows && !scan.primaryResetFailed &&
+        ComparableQCheckSpeeds(scan) && AudioScanCoverage(scan).Complete() &&
+        AudioScanCoverage(scan,true).Complete();
+}
+
 inline QCheckC2Stability ClassifyQCheckC2Stability(const QCheckResult& result) {
 	// Positive evidence remains valid even if the verification pass was
 	// interrupted or cache eviction was unverified. A zero-error recheck
 	// establishes intermittency only with full coverage and fresh reads.
 	if (result.c2RecheckTotalCU > 0)
 		return QCheckC2Stability::Unrecoverable;
-	if (result.c2RecheckTotal > 0)
-		return CompareQCheckC2Windows(result);
-	if (result.c2RecheckCompleted && AudioScanCoverage(result,true).Complete() && result.totalC2 > 0) {
-		if (!result.c2RecheckTotalC1)
-			return QCheckC2Stability::RecheckCountersUnverified;
-		return result.recheckStartupCacheCleared ? QCheckC2Stability::Intermittent
-			: QCheckC2Stability::RecheckUnverified;
-	}
+    if (result.c2RecheckTotal > 0) {
+        const auto match=CompareQCheckC2Windows(result);
+        return match==QCheckC2Stability::Reproducible && !ComparableQCheckPasses(result)
+            ? QCheckC2Stability::OverlapUnverified : match;
+    }
+    if (result.c2RecheckCompleted && AudioScanCoverage(result,true).Complete() && result.totalC2 > 0) {
+        if (!result.c2RecheckTotalC1 || result.silentRecheckRanges) return QCheckC2Stability::RecheckCountersUnverified;
+        if (!result.startupCacheCleared || !result.recheckStartupCacheCleared)
+            return QCheckC2Stability::RecheckUnverified;
+        return ComparableQCheckPasses(result) ? QCheckC2Stability::Intermittent
+            : QCheckC2Stability::ConditionsUnverified;
+    }
 	if (result.totalC2 > 0)
 		return QCheckC2Stability::RecheckIncomplete;
 	return QCheckC2Stability::NoActivity;
@@ -420,12 +568,12 @@ inline ScanQuality::TimedCounterGraph BuildQCheckCounterGraph(const QCheckResult
 	return ScanQuality::BuildObservedCounterGraph(QCheckCounterIntervals(
 		verificationPass ? result.c2RecheckSamples : result.samples, counter),
 		result.graphStartLba, result.graphSectors, width, verificationPass
-			? (result.c2RecheckTotalC1 || result.c2RecheckTotal || result.c2RecheckTotalCU)
+			? !result.silentRecheckRanges && (result.c2RecheckTotalC1 || result.c2RecheckTotal || result.c2RecheckTotalCU)
 			: !result.c1Unverified);
 }
 
 inline void ComputeTimedC1(QCheckResult& result) {
-	result.c1 = ScanQuality::SummarizeC1(C1Intervals(result.samples), !result.c1Unverified);
+	result.c1 = ScanQuality::SummarizeC1(C1Intervals(result.samples), !result.c1Unverified && !result.primaryResetFailed);
 	result.avgC1PerSecond = result.c1.average;
 	result.peaks.sustainedMeasurable = result.c1.fullSeconds.persistenceMeasurable;
 	result.peaks.sustainedC1PerSecond = result.c1.fullSeconds.sustainedPeak;
@@ -651,12 +799,15 @@ struct DiscRotAnalysis {
     int rawQChecked=0, rawQErrors=0, rawQMissing=0, correlatedQ=0;
     std::string sectorMap, followUpSpeeds;
 	std::string discIdentity;
+    Diagnostics::QualityProbe qualityProbe;
+    bool qualitySpeedAccepted = false;
 	int qualityRequestedSpeed = 0;
 	Diagnostics::HardwareSpeedEvidence qualitySpeed;
 	Diagnostics::ScanThroughput qualityThroughput;
 	Diagnostics::QualityStartupSummary qualityStartup;
 	bool qualityStartupCacheCleared=false;
 	std::vector<QCheckSample> qualitySamples;
+    C2RecheckEvidence qualityRecheck;
 	int totalReadFailures = 0;                  // Phase 1 primary reads still failed after retry
 	int recoveredReadFailures = 0;             // Initial Phase 1 failure, then successful retry
 	int verificationReadFailures = 0;          // C2-positive sector's verification read failed

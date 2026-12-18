@@ -299,6 +299,14 @@ int main() {
 		QCheckC2Stability::RecheckUnverified,
 		"Full coverage without established cache eviction cannot establish a clean recheck");
 	qcheckStability.recheckStartupCacheCleared = true;
+    qcheckStability.startupCacheCleared = true;
+    Check(ClassifyQCheckC2Stability(qcheckStability)==QCheckC2Stability::ConditionsUnverified,
+        "Q-Check requires speed evidence and primary coverage before claiming intermittence");
+    qcheckStability.samples.push_back({0,0,12,0,0,75});
+    for (int i=0;i<2;++i) {
+        qcheckStability.speed.Record(true,1764);
+        qcheckStability.recheckSpeed.Record(true,1764);
+    }
 	Check(ClassifyQCheckC2Stability(qcheckStability) ==
 		QCheckC2Stability::Intermittent,
 		"Q-Check treats a clean verification pass as intermittent");
@@ -306,10 +314,10 @@ int main() {
 	Check(ClassifyQCheckC2Stability(qcheckStability) ==
 		QCheckC2Stability::LocationUnknown,
 		"C2 totals without measured locations cannot establish a repeat in the same window");
-	qcheckStability.samples.push_back({0, 0, 12, 0, 0, 75});
+	// Exercise geometric overlap independently of complete pass coverage.
 	qcheckStability.c2RecheckSamples.front().c2 = 3;
 	qcheckStability.c2RecheckSamples.front().lba = 74;
-	Check(ClassifyQCheckC2Stability(qcheckStability) ==
+	Check(CompareQCheckC2Windows(qcheckStability) ==
 		QCheckC2Stability::Reproducible,
 		"A one-sector intersection counts as overlapping C2 windows");
 	qcheckStability.c2RecheckSamples.front().lba = 75;
@@ -327,8 +335,8 @@ int main() {
 	partialRecheckC2.samples.push_back({75, 0, 4, 0, 0, 10});
 	partialRecheckC2.c2RecheckSamples.push_back({75, 0, 2, 0, 0, 10});
 	Check(ClassifyQCheckC2Stability(partialRecheckC2) ==
-		QCheckC2Stability::Reproducible,
-		"Q-Check retains reproducible C2 from an incomplete verification pass");
+		QCheckC2Stability::OverlapUnverified,
+		"Q-Check retains overlapping C2 without claiming repeatability on an incomplete pass");
 	QCheckResult partialRecheckCU;
 	partialRecheckCU.totalC2 = 4;
 	partialRecheckCU.c2RecheckAttempted = true;

@@ -51,7 +51,8 @@ inline void RecordQualityEvidence(const QCheckResult& scan, bool complete, DiscR
 }
 
 inline bool QualityPhaseLimited(const DiscRotAnalysis& result) {
-    return result.qualityCoverage.requested && (!result.qualityScanComplete || !result.c1.RateAvailable());
+    return result.qualityRecheck.limited ||
+        (result.qualityCoverage.requested && (!result.qualityScanComplete || !result.c1.RateAvailable()));
 }
 
 inline bool HasRecoveredReadFailure(const DiscRotAnalysis& result) {
@@ -60,14 +61,14 @@ inline bool HasRecoveredReadFailure(const DiscRotAnalysis& result) {
 
 inline bool HasConfirmedFailure(const DiscRotAnalysis& result) {
     return result.targetFailures > 0 || result.totalReadFailures > 0 || result.verificationReadFailures > 0 || result.consistencyReadFailures > 0 ||
-        result.qualityCUCount > 0 ||
+        result.qualityCUCount > 0 || result.qualityRecheck.cu > 0 || result.qualityProbe.cu > 0 ||
         HasPioneerCdCheckLoss(result);
 }
 
 // Completeness is independent of observed errors and of display strings.
 // Derive it from current evidence so refinalizing cannot retain a stale state.
 inline bool HasLimitedReadConfidence(const DiscRotAnalysis& result) {
-    return QualityPhaseLimited(result) || result.c2Unavailable || result.followUpLimited || result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
+    return result.qualityProbe.incomplete || QualityPhaseLimited(result) || result.c2Unavailable || result.followUpLimited || result.totalRereadTests == 0 || result.consistencyUnverifiedSamples > 0 ||
         (result.pioneerDrive && !result.pioneerCdCheckRun);
 }
 
@@ -119,7 +120,7 @@ inline void Finalize(DiscRotAnalysis& result) {
         result.recommendation = "Back up immediately using secure extraction and independent verification. "
             "Failed reads or uncorrectable errors were observed; the physical cause is unconfirmed.";
     }
-    else if (result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.qualityC2Count > 0 ||
+    else if (result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.qualityC2Count > 0 || result.qualityProbe.c2 > 0 ||
         result.maxC2InSingleSector > 0) {
         atLeast("MODERATE");
         result.readabilityStatus = "C2 ACTIVITY OBSERVED";
@@ -192,6 +193,8 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << prefix << "Sampled raw Q CRC/address anomalies: " << result.rawQErrors << " / " << result.rawQChecked
         << " | unavailable " << result.rawQMissing << " | coincident audio/C2 issues " << result.correlatedQ << '\n'
         << prefix << "Q observations are diagnostic only and never increase the preservation risk.\n";
+    result.qualityProbe.Print(out,prefix);
+    result.qualityRecheck.Print(out,prefix);
     if (result.qualityCoverage.requested)
         out << prefix << "Phase 0 coverage: " << result.qualityCoverage.Describe() << '\n';
     if (result.qualityCoverage.requested && !result.qualityCountersRecorded)

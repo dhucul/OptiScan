@@ -16,6 +16,10 @@ struct FakeDrive {
     DWORD bytes10=0,bytes6=0,formLBA=MAXDWORD;
     int c1Checks=0;
     std::string vendor="PIONEER";
+    std::deque<std::vector<BYTE>> plexPackets;
+    DWORD plexStart=0, plexEnd=0;
+    int plexStops=0;
+    bool rejectPoll=false, rejectPlex=false;
     std::vector<DWORD> probeAddresses;
     bool cancelProbe=false, shortC2=false, errorBlockOnly=false;
     bool cancelHead=false;
@@ -34,6 +38,7 @@ struct FakeDrive {
     std::vector<std::pair<unsigned,unsigned>> reads;
 };
 static std::map<const ScsiDrive*,FakeDrive> fake;
+bool ScsiDrive::IsPlextor() { return fake[this].vendor=="PLEXTOR"; }
 bool ScsiDrive::Open(wchar_t) {
     m_handle=reinterpret_cast<HANDLE>(1);
     m_balanceRestoreMax=false;
@@ -77,6 +82,28 @@ bool ScsiDrive::SendSCSIWithSense(void* raw,BYTE,void* data,DWORD size,
     auto& state=fake[this];
     const auto* cdb=static_cast<BYTE*>(raw);
     auto* out=static_cast<BYTE*>(data);
+    if (cdb[0]==0xe9) {
+        if (state.rejectPlex) {*sk=5;*asc=0x20;return false;}
+        auto value=[](const BYTE* p) { return (DWORD(p[0])<<24)|(DWORD(p[1])<<16)|(DWORD(p[2])<<8)|p[3]; };
+        if (!value(cdb+2) && !value(cdb+6)) {
+            ++state.plexStops;
+            return !state.failStop;
+        }
+        state.plexStart=value(cdb+2);
+        state.plexEnd=value(cdb+6);
+        return true;
+    }
+    if (cdb[0]==0xeb) {
+        if (state.rejectPoll) {*sk=5;*asc=0x20;return false;}
+        if (!transferredBytes || state.plexPackets.empty())
+            throw std::runtime_error("Missing Plextor packet or transfer length");
+        const auto& packet=state.plexPackets.front();
+        if (packet.size()>size) throw std::runtime_error("Plextor packet too large");
+        *transferredBytes=DWORD(packet.size());
+        std::copy(packet.begin(),packet.end(),out);
+        state.plexPackets.pop_front();
+        return true;
+    }
     if(cdb[0]==0x5A || cdb[0]==0x1A) {
         const bool ten=cdb[0]==0x5A;
         const DWORD n=ten ? state.bytes10 : state.bytes6;
@@ -159,6 +186,56 @@ int main() {
     auto check=[&](bool ok,const char* label) {
         std::cout<<(ok?"[PASS] ":"[FAIL] ")<<label<<"\n"; if(!ok) ++failed;
     };
+    {
+        ScsiDrive drive;
+        drive.Open(L'X');
+        auto& io=fake[&drive];
+        io.vendor="PLEXTOR";
+        check(drive.SupportsQCheck(65000,65037) && io.plexStart==65000 && io.plexEnd==65037 && io.plexStops==1,
+            "7/10: Plextor discovery stays inside the first audio extent");
+        int c1=0,c2=0,cu=0;
+        DWORD lba=0;
+        bool done=false;
+        auto poll=[&] {return drive.PlextorQCheckPoll(c1,c2,cu,lba,done);};
+        io.plexPackets.push_back({0,0,0,75,0,5,0,3});
+        check(drive.PlextorQCheckStart(0,149) && !poll(),"Plextor rejects short transfers before decoding CU");
+        io.rejectPoll=true;
+        check(!poll(),"Plextor command rejection is a transport failure, not an empty sample");
+        io.rejectPoll=false;
+        io.plexPackets.push_back({0,0,0,0,0,1,0,3,0,2,0});
+        check(drive.PlextorQCheckStart(0,149) && poll() && !lba && c1==1 && c2==3 && cu==2,
+            "Plextor accepts address zero without interpreting counters as a position");
+        io.plexPackets.push_back({0,5,0x7e,0x40,0,1,0,3,0,2,1});
+        check(drive.PlextorQCheckStart(360000,374999) && poll() && lba==360000 && cu==2 && done,
+            "Plextor accepts a position above the old 360000-sector cutoff");
+        io.plexPackets.push_back({0,0,0,11,0,0,0,150,0,5,0,3,0,2,0});
+        io.plexPackets.push_back({0,0,0,11,0,0,0,225,0,6,0,2,0,1,1});
+        check(drive.PlextorQCheckStart(0,299999) && poll() && !lba && !c1 && !c2 && !cu && !done &&
+            poll() && lba==150 && c1==5 && c2==3 && cu==2 && !done && drive.PlextorHasBufferedPoll() &&
+            poll() && lba==225 && c1==6 && cu==1 && done,
+            "Plextor uses progress to resolve an ambiguous prefix, then replays both packets once");
+        check(drive.PlextorQCheckStop(),"Plextor test session stops");
+    }
+    {
+        ScsiDrive drive; drive.Open(L'X');
+        auto& io=fake[&drive];io={};io.vendor="PLEXTOR";io.rejectPlex=true;
+        check(!drive.SupportsQCheck() && drive.IsOpen() && !io.plexStops && drive.SupportsLiteOnScan(),
+            "A rejected Plextor opcode keeps the LiteOn backend available without stopping an unstarted session");
+    }
+    {
+        ScsiDrive drive; drive.Open(L'X');
+        auto& io=fake[&drive];io={};io.vendor="PLEXTOR";io.failStop=true;
+        check(!drive.SupportsQCheck() && !drive.IsOpen() && io.plexStops==2,
+            "Plextor capability cleanup is bounded and closes the handle on failure");
+    }
+    {
+        ScsiDrive drive;
+        auto& io=fake[&drive];io={};io.cancelHead=true;
+        check(!drive.SupportsLiteOnScan(0,224) && io.reads.size()==1 && !io.workAfterCancel,
+            "LiteOn cancellation interrupts discovery even without an evidence sink");
+        g_interrupt.SetInterrupted(false);
+        io={};
+    }
     ScsiDrive refresh;
     auto& commands=fake[&refresh].speedCommands;
     {
@@ -338,8 +415,8 @@ int main() {
     ScsiDrive counter; fake[&counter].oldSupported=false;
     BalanceProbeEvidence alternate;
     check(counter.SupportsLiteOnScan(0,224,&alternate) && !counter.LiteOnScanMeasuresCu() &&
-        alternate.liteOnC2==2 && alternate.liteOnCu==0,
-        "Alternate protocol is available only after measured protocol fails and has no CU");
+        alternate.liteOnC2==4 && alternate.liteOnCu==0,
+        "Fallback retains both validated F3 probe positions and has no CU");
     check(measured.LiteOnScanMeasuresCu() && measured.SupportsLiteOnScan(),
         "Probing another drive cannot change a cached drive's protocol");
 
@@ -404,8 +481,9 @@ int main() {
 
     measured.LiteOnScanStart(0,74);
     fake[&measured].failRead=true;
-    check(measured.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid) &&
-        valid && sectors==0 && c1==2 && cu==3,
+    DWORD attempted=0;
+    check(measured.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid,&attempted) &&
+        valid && sectors==0 && attempted==75 && c1==2 && cu==3,
         "Failed head reads retain observed counts without fabricating measured duration");
     fake[&measured].failRead=false;
     measured.LiteOnScanStop();
@@ -447,6 +525,17 @@ int main() {
     check(blank.SupportsLiteOnScan() && !blank.LiteOnScanMeasuresCu(),
         "A failed probe remains retryable and advancing zero-error responses establish support");
 
+    counter.LiteOnScanStart(0,244854);
+    fake[&counter].positions={300,300,300};
+    fake[&counter].zeroCounters=true;
+    DWORD wanted=75;
+    const bool clean=counter.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid,&wanted) && valid && !c2;
+    fake[&counter].zeroCounters=false;
+    check(clean && counter.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid,&wanted) &&
+        valid && c2==2 && !sectors && !wanted && lba==300 &&
+        counter.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid) && !valid,
+        "An increased F3 repeat preserves C2 once without guessing its extent");
+    counter.LiteOnScanStop();
     counter.LiteOnScanStart(0,244854);
     fake[&counter].positions={300,375,450,525,300000};
     for(int i=0;i<4;++i) counter.LiteOnScanPoll(c1,c2,cu,lba,done,&sectors,&valid);

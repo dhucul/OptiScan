@@ -432,6 +432,8 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     t.trackNumber=2;t.pregapLBA=t.startLBA=1000;t.endLBA=1499;
     disc.tracks.push_back(t);
     {
+        check(DiscRot::AdaptiveSites(disc,{{1000,1499}},{})==std::vector<DWORD>{1000,1200,1400},
+            "10: adaptive follow-up stays inside the session selected for the quality scan");
         auto sites=DiscRot::AdaptiveSites(disc,ranges,{});
         check(sites==std::vector<DWORD>{0,200,400,1000,1200,1400} &&
             DiscRot::SampleInterval(0.1)==200 && DiscRot::SampleInterval(0.5)==100 &&

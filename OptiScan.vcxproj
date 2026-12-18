@@ -175,6 +175,7 @@
     <ClInclude Include="PregapCrc.h" />
     <ClInclude Include="PregapBudget.h" />
     <ClInclude Include="ScsiDrive.h" />
+    <ClInclude Include="PlextorScanState.h" />
     <ClInclude Include="ScsiFieldPointer.h" />
     <ClInclude Include="ScsiTypes.h" />
     <ClInclude Include="SecureRipTypes.h" />

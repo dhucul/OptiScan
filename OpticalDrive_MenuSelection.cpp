@@ -22,7 +22,10 @@ int OpticalDrive::SelectSpeed() {
 	// or marginal discs. Probe it, apply it, and report what we got.
 	int lowest = m_drive.GetLowestHonoredSpeed(/*apply=*/true);
 	std::cout << "\n=== Speed ===\n";
-	std::cout << "  Using lowest speed the drive honors: " << lowest << "x\n";
+	if (m_drive.LowestSpeedKnown())
+        std::cout << "  Lowest observed read speed: " << lowest << "x\n";
+    else
+        std::cout << "  Drive speed unknown. Using a 1x target where supported.\n";
 	return lowest;
 }
 
@@ -152,7 +155,10 @@ int OpticalDrive::SelectScanSpeed() {
 	// choose between.
 	int lowest = m_drive.GetLowestHonoredSpeed(/*apply=*/false);
 	std::cout << "\n=== Scan Speed ===\n";
-	std::cout << "  Using lowest speed the drive honors: " << lowest << "x\n";
+	if (m_drive.LowestSpeedKnown())
+        std::cout << "  Lowest observed read speed: " << lowest << "x\n";
+    else
+        std::cout << "  Drive speed unknown. Using a 1x target where supported.\n";
 	return lowest;
 }
 

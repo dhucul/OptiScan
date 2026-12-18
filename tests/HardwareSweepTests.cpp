@@ -67,6 +67,7 @@ struct SweepDrive {
                 if(interval==unknownDurationAt || allDurationsUnknown) {
                     sample.sectors=0;sample.c1=9;sample.secondStage=23;sample.cu=7;
                 }
+                if (repeatPosition && interval>0) sample.cu=2;
                 sample.done=interval==14 && !repeatPosition;
                 if(cancelAt==3) cancelled=true;
                 return true;
@@ -166,10 +167,14 @@ int RunHardwareSweepTests() {
     auto stalled=drive.Run();
     check(!stalled.complete && stalled.limitation=="scan stalled" && drive.pollCount<10 && drive.stopCount==1,
         "Repeated positions cannot keep a hardware pass alive indefinitely");
+    check(stalled.cuTotal==2 && stalled.observations.size()==1,
+        "Balance retains the strongest repeated CU once without extending coverage");
     drive.repeatPosition=false;
     for(int point : {1,2,3}) {
         drive.ResetPass(16);drive.cancelAt=point;
         auto cancelled=drive.Run();
+        if (point==3) check(cancelled.secondStageTotal==1 && cancelled.observations.size()==1,
+            "A positive balance packet survives cancellation before the speed query");
         check(cancelled.cancelled && !cancelled.Qualified() && !drive.active &&
             drive.stopCount==(point==1 ? 0 : 1),
             "Cancellation during eviction, startup or polling preserves scan lifecycle boundaries");

@@ -341,24 +341,26 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 5: {
 			int speed = copier.SelectScanSpeed();
 			QCheckResult qcheckResult;
-			if (copier.RunQCheckScan(disc, qcheckResult, speed)) {
+			const bool scanOk = copier.RunQCheckScan(disc, qcheckResult, speed);
+            if (scanOk || (qcheckResult.primaryResetFailed && qcheckResult.partialReportReady)) {
+                if (!scanOk) dispatchStatus = 1;
 				std::wstring logPath = workDir + L"\\qcheck_scan.csv";
 				if (copier.SaveQCheckLog(qcheckResult, logPath)) {
 					Console::Success("Q-Check scan log saved to: ");
 					std::wcout << logPath << L"\n";
 				}
 				else {
-					Console::Warning("Q-Check scan completed, but its log could not be saved.\n");
+					Console::Warning("The Q-Check scan log could not be saved.\n");
 					Console::Info("Requested path: ");
 					std::wcout << logPath << L"\n";
 				}
 			}
 			else {
-				if (!qcheckResult.supported) {
+				if (qcheckResult.backendUnavailable) {
 					Console::Warning("A hardware quality scan is not available on this drive.\n");
 					Console::Info("Supported backends are Plextor Q-Check, Pioneer 0x3B/0x3C,\n");
 					Console::Info("and LiteOn/MediaTek vendor quality scans.\n");
-					Console::Info("\nOptions 7/8 can use READ CD C2 only when the drive reports a\n");
+					Console::Info("\nOptions 8 (C2) and 9 (BLER) can use READ CD C2 when the drive reports a\n");
 					Console::Info("functional C2 error-pointer bitmap; a zero-only unsupported\n");
 					Console::Info("bitmap must not be interpreted as a clean disc.\n");
 				}

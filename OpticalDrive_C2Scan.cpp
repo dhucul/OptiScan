@@ -395,7 +395,9 @@ OpticalDrive::PioneerQualityFallbackResult OpticalDrive::RunPioneerVendorQuality
 	// RunQCheckScan below is cheap.
 	if (!m_drive.IsPioneer())
 		return PioneerQualityFallbackResult::NotApplicable;
-	if (!m_drive.SupportsPioneerScan()) {
+	const auto ranges=Diagnostics::QualityAudioRanges(disc);
+    if (ranges.empty()) return PioneerQualityFallbackResult::Failed;
+    if (!m_drive.SupportsPioneerScan(ranges)) {
 		std::string vendor, model;
 		m_drive.GetDriveInfo(vendor, model);
 		std::string upperModel = model;
@@ -414,7 +416,7 @@ OpticalDrive::PioneerQualityFallbackResult OpticalDrive::RunPioneerVendorQuality
 	std::cout << (featureLabel ? featureLabel : "This scan")
 		<< ": this drive doesn't populate the per-sector C2 error-pointer\n"
 		<< "            bitmap (it reads all-zero), so switching to the Pioneer vendor\n"
-		<< "            quality scan (option 6 path). It measures BLER plus diagnostic\n"
+		<< "            quality scan (option 7). It measures BLER plus diagnostic\n"
 		<< "            E22; verified C2/E32 remains unavailable unless CD Check succeeds.\n";
 
 	QCheckResult qc;

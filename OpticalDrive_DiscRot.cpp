@@ -75,36 +75,31 @@ void RecalculateQCheckTotals(QCheckResult& result) {
 
 bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int scanSpeed) {
 	result = DiscRotAnalysis{};
-	auto cancelled = []() { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); };
+    BalanceProbeEvidence evidence;
+    ScopedBalanceReads monitor(m_drive,&evidence,true);
+    Diagnostics::QualityMedium medium{disc.mediaIdentity};
+    auto cancelled = [&] { return g_interrupt.IsInterrupted() || evidence.mediumChanged; };
+    auto sameDisc = [&] {
+        if (medium.Check(m_drive,evidence)) return true;
+        std::cout << "\nDisc changed or unavailable. Refresh the disc before scanning again.\n";
+        result.history={};
+        if (evidence.mediumChanged) disc={};
+        return false;
+    };
 	if (cancelled() || !m_drive.IsOpen()) return false;
 	// Lock the tray for the multi-phase scan so an accidental eject can't abort it.
-	DriveDoorLockGuard doorLock(m_drive);
+	std::optional<DriveDoorLockGuard> doorLock(std::in_place,m_drive);
 	std::cout << "\n=== Disc Rot Detection Scan ===\n";
 	std::cout << "This scan checks read reliability and heuristic degradation patterns.\n\n";
 
-	DWORD firstLBA = 0, lastLBA = 0;
-	DWORD totalSectors = 0;
-	DiscRot::AudioRanges audioRanges;
-	for (const auto& t : disc.tracks) {
-		if (t.isAudio) {
-			DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-            if (t.endLBA<start || t.endLBA>=449850 || (totalSectors && start<=lastLBA)) {
-                Console::Warning("Invalid or overlapping audio extent. Scan incomplete.\n");
-                return false;
-            }
-			if (totalSectors == 0) firstLBA = start;
-			lastLBA = t.endLBA;
-			audioRanges.emplace_back(start, t.endLBA);
-			totalSectors += t.endLBA - start + 1;
-		}
-	}
-
-	if (totalSectors == 0) {
-		std::cout << "No audio tracks to scan.\n";
-		return false;
-	}
-
-	audioRanges = DiscRot::NormalizeAudioRanges(std::move(audioRanges));
+    auto audioRanges=Diagnostics::QualityAudioRanges(disc);
+    if (audioRanges.empty() || !sameDisc()) {
+        Console::Warning("No valid audio range for this disc. Scan incomplete.\n");
+        return false;
+    }
+    const auto firstLBA=audioRanges.front().first, lastLBA=audioRanges.back().second;
+    DWORD totalSectors=0;
+    for (auto [first,last]:audioRanges) totalSectors+=last-first+1;
 	DriveCapabilities cacheCaps;
 	DetectDriveCapabilities(cacheCaps);
 	if (cancelled() || !m_drive.IsOpen()) return false;
@@ -122,7 +117,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	};
 	result.discIdentity = Diagnostics::ScanDiscIdentity(disc);
 	result.qualityRequestedSpeed = scanSpeed;
-	ScopedDriveSpeed restoreSpeed(m_drive);
+	std::optional<ScopedDriveSpeed> restoreSpeed(std::in_place,m_drive);
 	std::vector<DWORD> errorLBAs;
 	result.c2Unavailable=!hasC2;
     auto& history=result.history;
@@ -139,18 +134,22 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	PioneerVendor pioneerProbe(m_drive);
 	bool isPioneerDrive = pioneerProbe.IsPioneerDrive();
 	result.pioneerDrive = isPioneerDrive;
-	PioneerPureReadOffGuard pioneerPureReadGuard(m_drive, isPioneerDrive);
-	PioneerPerformanceModeGuard pioneerPerfGuard(m_drive, isPioneerDrive);
+	std::optional<PioneerPureReadOffGuard> pioneerPureReadGuard(std::in_place,m_drive,isPioneerDrive);
+	std::optional<PioneerPerformanceModeGuard> pioneerPerfGuard(std::in_place,m_drive,isPioneerDrive);
 
-	bool usePlextor = m_drive.SupportsQCheck();
+    bool usePlextor = m_drive.SupportsQCheck(firstLBA,audioRanges.front().second);
+    if (cancelled() || !m_drive.IsOpen()) return false;
 	bool usePioneer = false;
 	bool useLiteOn = false;
 
 	if (!usePlextor) {
 		usePioneer = m_drive.SupportsPioneerScan(audioRanges);
-		if (!usePioneer && !isPioneerDrive)
-			useLiteOn = m_drive.SupportsLiteOnScan(audioRanges.front().first,audioRanges.front().second);
-	}
+        if (!cancelled() && !usePioneer && !isPioneerDrive)
+            useLiteOn=m_drive.SupportsLiteOnScan(firstLBA,audioRanges.front().second,&evidence);
+    }
+    result.qualityProbe.Capture(evidence);
+    result.qualityProbe.Print(std::cout,"  ");
+    if (cancelled() || !sameDisc()) return false;
 
 	if (!m_drive.IsOpen()) { std::cout << "ERROR: Drive closed after scan cleanup failed. Reopen it.\n"; return false; }
 	if (usePlextor || usePioneer || useLiteOn) {
@@ -169,7 +168,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 		std::cout << "Phase 0: C1 quality scan (early degradation detection)...\n";
 		std::cout << "  Method: " << c1Result.scanMethod << "\n";
 
-		m_drive.SetSpeed(scanSpeed);
+        result.qualitySpeedAccepted=m_drive.RequestSpeed(scanSpeed);
 
         c1Result.startup.Reset(firstLBA,(std::min)(Diagnostics::kQualityStartupSectors,audioRanges.front().second-firstLBA+1));
         c1Result.startupCacheCleared=Diagnostics::PrepareQualityScanCache(m_drive,audioRanges,
@@ -183,7 +182,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 		});
 		auto startRange = [&](DWORD first,DWORD last) {
 			return usePlextor ? m_drive.PlextorQCheckStart(first,last)
-				: usePioneer ? m_drive.PioneerScanStart(first,last) : m_drive.LiteOnScanStart(first,last);
+				: usePioneer ? m_drive.PioneerScanStart(first,last) : m_drive.LiteOnScanStart(first,last,/*callerOwnsStop=*/true);
 		};
 		bool started = startRange(firstLBA,audioRanges.front().second);
 
@@ -214,34 +213,43 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 					}
 					scanDone=false;
 				}
-				if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+				if (cancelled()) {
 					c1Cancelled = true;
 					break;
 				}
 
-				if (usePlextor)
+                if (usePlextor && !m_drive.PlextorHasBufferedPoll())
 					std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
 				if (cancelled()) { c1Cancelled = true; break; }
 				int c1 = 0, c2 = 0, cu = 0;
 				DWORD currentLBA = 0;
-				DWORD measuredSectors = 0;
-				bool sampleValid = true;
+				DWORD measuredSectors = 0, requestedSectors = 0;
+                bool sampleValid = usePlextor;
 
 				bool pollOk = usePlextor
 					? m_drive.PlextorQCheckPoll(c1, c2, cu, currentLBA, scanDone)
 					: usePioneer
 					? m_drive.PioneerScanPoll(c1, c2, cu, currentLBA, scanDone,
 						&sampleValid, &measuredSectors)
-					: m_drive.LiteOnScanPoll(c1, c2, cu, currentLBA, scanDone, &measuredSectors, &sampleValid);
+					: m_drive.LiteOnScanPoll(c1, c2, cu, currentLBA, scanDone, &measuredSectors, &sampleValid, &requestedSectors);
 
-				if (cancelled()) { c1Cancelled = true; break; }
-				if (!pollOk && (usePlextor || usePioneer)) {
-					std::this_thread::sleep_for(std::chrono::milliseconds(200));
-					if (cancelled()) { c1Cancelled = true; break; }
-					pollOk = usePlextor
-						? m_drive.PlextorQCheckPoll(c1, c2, cu, currentLBA, scanDone)
-						: m_drive.PioneerScanPoll(c1, c2, cu, currentLBA, scanDone,
+                if (!pollOk && useLiteOn && sampleValid && !evidence.mediumChanged &&
+                    RecordQualityPacket(c1Result,cursor,currentLBA,measuredSectors,c1,c2,cu,false,true,requestedSectors)) {
+                    c1Failed=true;
+                    c1FailureReason="counter reset failed after a valid packet";
+                    break;
+                }
+                if (cancelled()) {
+                    if (pollOk && sampleValid && !usePioneer && !evidence.mediumChanged && (cu || c2))
+                        RecordQualityPacket(c1Result,cursor,currentLBA,measuredSectors,c1,c2,cu,false,false,requestedSectors);
+                    c1Cancelled=true;
+                    break;
+                }
+                if (!pollOk && usePioneer) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    if (cancelled()) { c1Cancelled = true; break; }
+                    pollOk=m_drive.PioneerScanPoll(c1,c2,cu,currentLBA,scanDone,
 							&sampleValid, &measuredSectors);
 				}
 				if (cancelled()) { c1Cancelled = true; break; }
@@ -271,19 +279,28 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 						std::to_string(currentLBA);
 					break;
 				}
-                if (!Diagnostics::CaptureScanSpeedChecked(m_drive,c1Result.speed,cancelled)) {c1Cancelled=true;break;}
+                if (!Diagnostics::CaptureScanSpeedChecked(m_drive,c1Result.speed,cancelled)) {
+                    if (!usePioneer && sampleValid && !evidence.mediumChanged && (c2 || cu))
+                        RecordQualityPacket(c1Result,cursor,currentLBA,measuredSectors,c1,c2,cu,false,false,requestedSectors);
+                    c1Cancelled=true;
+                    break;
+                }
                 if (usePlextor && measuredSectors==0 && currentLBA==0 && c1==0 && c2==0 && cu==0 && !scanDone)
                     continue;
                 const auto decision=cursor.sequence.Observe(currentLBA,measuredSectors,c1,c2,cu,sampleValid);
                 if (decision==Diagnostics::QualitySampleDecision::Invalid) {
                     c1Failed=true;c1FailureReason="invalid quality sample range, order or counter";break;
                 }
-                if (decision==Diagnostics::QualitySampleDecision::Ignore) continue;
+                if (decision==Diagnostics::QualitySampleDecision::Ignore) {
+                    if (sampleValid) RetainRepeatedErrors(c1Result,currentLBA,c2,cu,usePioneer,false);
+                    continue;
+                }
                 lastReportedLBA=currentLBA;
                 c1Result.throughput.Observe(measuredSectors,Diagnostics::ScanNowMs());
 				QCheckSample sample;
 				sample.lba = currentLBA;
 				sample.measuredSectors = measuredSectors;
+                sample.requestedSectors = requestedSectors;
 				sample.elapsedMs = c1Result.throughput.endMs-c1Result.throughput.startMs;
 				sample.c1 = c1;
 				// Pioneer reports E22 here, not verified C2/E32. Keep it in the
@@ -331,7 +348,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 			// accepted samples, but only grade them after successful cleanup.
 			DiscRot::RecordQualityEvidence(c1Result, false, result);
 			const bool covered = scanDone && !c1Failed && result.qualityCoverage.Complete();
-			const bool stopped = c1Session.StopOrClose([&] { m_drive.Close(); });
+			const bool stopped = c1Session.StopOrClose([&] { m_drive.CloseAfterScanFailure(); });
 			c1Cancelled = c1Cancelled || cancelled();
 			c1Progress.Finish(stopped && !c1Cancelled && covered, static_cast<int>(c1Result.totalSectors));
 			if (!stopped || c1Cancelled) {
@@ -373,13 +390,22 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 				result.peaks = c1Result.peaks;
 			}
 			if (covered) DiscRot::RecordQualityEvidence(c1Result, true, result);
+            if (!usePioneer && c1Result.totalC2 && !c1Failed) {
+                const bool ok=RecheckC2(c1Result,cacheCaps.bufferSizeKB,medium,evidence,audioRanges);
+                result.qualityRecheck.Capture(c1Result);
+                if (!ok) {
+                    if (evidence.mediumChanged) sameDisc();
+                    result.qualityRecheck.Print(std::cout,"  ");
+                    return false;
+                }
+            }
 			if (hasC1)
 				std::cout << "\r  C1 scan complete: " << c1Result.samples.size()
 				<< " samples, avg C1=" << std::fixed << std::setprecision(1)
 				<< (c1Result.c1.RateAvailable() ? std::to_string(c1Result.avgC1PerSecond) + "/sec" : "unavailable (duration unknown)") << "\n\n";
 		}
 		else {
-			if (!c1Session.StopOrClose([&] { m_drive.Close(); })) {
+			if (!c1Session.StopOrClose([&] { m_drive.CloseAfterScanFailure(); })) {
 				std::cout << "  ERROR: C1 cleanup failed; drive closed before further checks.\n";
 				return false;
 			}
@@ -404,14 +430,15 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	// E22 and E32 are distinct outcomes, so a clean E22/C1 profile cannot prove
 	// that CU is absent. Always attempt the cross-check; unsupported firmware
 	// such as BDR-S13U rejects the start command quickly and remains unmeasured.
-	if (cancelled() || !m_drive.IsOpen()) return false;
+    if (cancelled() || !sameDisc()) return false;
 	if (isPioneerDrive) {
 		// Disc Rot still has audio reads ahead. Require a clean exit from
 		// inspection mode before issuing any of them, even after valid data.
 		PioneerCdCheckSummary summary;
-		const bool complete = RunPioneerCdCheckMeasurement(disc, PioneerCdCheckScanMode::Full, summary);
-		result.pioneerCdCheckRun = complete && !summary.cleanupFailed;
-		result.pioneerCdCheckPartial = !result.pioneerCdCheckRun && summary.validSamples > 0;
+        const bool complete = RunPioneerCdCheckMeasurement(disc,PioneerCdCheckScanMode::Full,summary,"  CD Check",{},true);
+        evidence.mediumChanged |= summary.mediumChanged;
+        result.pioneerCdCheckRun=complete && !summary.cleanupFailed && !summary.mediumChanged;
+        result.pioneerCdCheckPartial=!result.pioneerCdCheckRun && (summary.validSamples || summary.worstC2Bytes);
 		result.pioneerCdCheckC1Frames = summary.worstC1Frames;
 		result.pioneerCdCheckC2Bytes = summary.worstC2Bytes;
 		if (summary.cleanupFailed) {
@@ -557,11 +584,17 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
     if (result.qualityCountersRecorded)
         history.speeds+=", vendor "+std::to_string(result.qualitySpeed.ActualSpeed())+"x";
     history.comparable=primarySpeed.ActualSpeed()>0 && sampleSpeed.ActualSpeed()>0 &&
-        !DiscRot::QualityPhaseLimited(result) && (!result.qualityCountersRecorded || result.qualitySpeed.ActualSpeed()>0) &&
+        !result.qualityProbe.Warning() && !DiscRot::QualityPhaseLimited(result) &&
+        (!result.qualityCountersRecorded || result.qualitySpeed.ActualSpeed()>0) &&
         scannedSectors==totalSectors && size_t(result.totalRereadTests)==sites.size() && !result.consistencyUnverifiedSamples;
     m_drive.SetSpeed(scanSpeed);
     Diagnostics::Identify(history,m_drive,cacheCaps,audioRanges,cancelled);
-    if (cancelled()) return false;
+    // Restoration and unlock can consume the last media-change notification.
+    pioneerPerfGuard.reset();
+    pioneerPureReadGuard.reset();
+    restoreSpeed.reset();
+    doorLock.reset();
+    if (!sameDisc() || cancelled()) return false;
 
 	AnalyzeErrorPatterns(errorLBAs, result);
     history.clusters=int(result.clusters.size());
@@ -827,7 +860,7 @@ void OpticalDrive::PrintDiscRotReport(const DiscRotAnalysis& analysis) {
 	Reset();
 	std::cout << "\n--- C1 Observations ---\n";
 	std::cout << "  Disc layout: " << analysis.discIdentity << "\n";
-	std::cout << "  Phase 0 requested speed: " << (analysis.qualityRequestedSpeed>0 ? std::to_string(analysis.qualityRequestedSpeed)+"x" : "maximum") << "\n";
+    if (!analysis.qualityScanMethod.empty()) Diagnostics::PrintQualitySpeed(std::cout,"  Phase 0 ",analysis.qualityRequestedSpeed,true,analysis.qualitySpeedAccepted);
 	Diagnostics::PrintScanTelemetry(std::cout,analysis.qualitySpeed,analysis.qualityThroughput);
     std::cout << "  Sample grid: 75 sectors, origin LBA " << analysis.qualityStartup.firstLba << "\n"
         << "  Startup cache preparation: " << (analysis.qualityStartupCacheCleared?"completed before scan start":"UNVERIFIED") << "\n";
@@ -1012,7 +1045,7 @@ bool OpticalDrive::SaveDiscRotLog(const DiscRotAnalysis& analysis, const std::ws
 	fprintf(f, "# Disc Rot Analysis Report\n");
 	std::ostringstream c1Summary;
 	c1Summary << "# Disc layout: " << analysis.discIdentity << "\n";
-	c1Summary << "# Phase 0 requested speed: " << (analysis.qualityRequestedSpeed>0 ? std::to_string(analysis.qualityRequestedSpeed)+"x" : "maximum") << "\n";
+    if (!analysis.qualityScanMethod.empty()) Diagnostics::PrintQualitySpeed(c1Summary,"# Phase 0 ",analysis.qualityRequestedSpeed,true,analysis.qualitySpeedAccepted);
 	Diagnostics::PrintScanTelemetry(c1Summary,analysis.qualitySpeed,analysis.qualityThroughput,"# ");
     c1Summary << "# Sample grid: 75 sectors, origin LBA " << analysis.qualityStartup.firstLba << "\n"
         << "# Startup cache preparation: " << (analysis.qualityStartupCacheCleared?"completed before scan start":"UNVERIFIED") << "\n";
@@ -1098,14 +1131,17 @@ bool OpticalDrive::SaveDiscRotLog(const DiscRotAnalysis& analysis, const std::ws
 
     fprintf(f, "\n# Phase 0 raw observations; unknown duration is blank, never discarded.\n");
     fprintf(f, "LBA,C1,C2,CU,PioneerE22,CoveredSectors,ElapsedMilliseconds,Region\n");
-    for (const auto& sample:analysis.qualitySamples) {
+    auto writeSample=[&](const QCheckSample& sample,const char* region) {
         fprintf(f,"%lu,%d,",sample.lba,sample.c1);
         if (analysis.qualityScanMethod.find("Pioneer")==std::string::npos) fprintf(f,"%d",sample.c2);
         fprintf(f,",");if(analysis.qualityCuMeasured) fprintf(f,"%d",sample.cu);
         fprintf(f,",");if(analysis.qualityScanMethod.find("Pioneer")!=std::string::npos) fprintf(f,"%d",sample.pioneerE22);
         fprintf(f,",");if(sample.measuredSectors>0) fprintf(f,"%lu",sample.measuredSectors);
-        fprintf(f,",%llu,%s\n",static_cast<unsigned long long>(sample.elapsedMs),analysis.qualityStartup.Contains(sample.lba)?"Startup":"Main");
-    }
+        fprintf(f,",%llu,%s\n",static_cast<unsigned long long>(sample.elapsedMs),region);
+    };
+    for (const auto& sample:analysis.qualitySamples)
+        writeSample(sample,analysis.qualityStartup.Contains(sample.lba)?"Startup":"Main");
+    for (const auto& sample:analysis.qualityRecheck.samples) writeSample(sample,"Verification");
     fputs(analysis.sectorMap.c_str(),f);
     const bool written=ferror(f)==0;
     return fclose(f)==0 && written;

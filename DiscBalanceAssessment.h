@@ -197,7 +197,7 @@ inline void AccumulateBalanceHardwareEvidence(BalanceReadEvidence& evidence,
     const HardwareSweepPass& pass, bool secondStageIsC2) {
     if (!secondStageIsC2) return;
     evidence.startupC2Total += pass.startup.secondStage;
-    if (pass.cuMeasured) evidence.hardwareCuTotal += pass.cuTotal + pass.startup.cu;
+    if (pass.cuMeasured) evidence.hardwareCuTotal += pass.cuTotal + pass.startup.cu + pass.recheck.cu;
     if (!pass.Qualified()) evidence.unratedTargetC2Total += pass.secondStageTotal;
 }
 

@@ -107,7 +107,8 @@ public:
 	// mirrors the Pioneer utility's 0.05 mm radial sampling mode.
 	bool RunPioneerCdCheckMeasurement(const DiscInfo& disc,
 		PioneerCdCheckScanMode mode, PioneerCdCheckSummary& summary,
-		const char* progressLabel = "  CD Check", const std::function<bool()>& speedAllowed = {});
+		const char* progressLabel = "  CD Check", const std::function<bool()>& speedAllowed = {},
+        bool includePregaps = false);
 	void PrintQCheckReport(const QCheckResult& result);
 	bool SaveQCheckLog(const QCheckResult& result, const std::wstring& filename);
 	bool RunJitterScan(const DiscInfo& disc, JitterResult& result, int scanSpeed = 8);
@@ -329,6 +330,8 @@ public:
         Diagnostics::History* history = nullptr);
 
 private:
+    bool RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::QualityMedium& medium,
+        BalanceProbeEvidence& evidence, const DiscRot::AudioRanges& audio, int speedLimitKB=0);
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
 		SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* multi = nullptr);
 	ScsiDrive m_drive;

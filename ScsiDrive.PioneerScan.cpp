@@ -107,6 +107,7 @@ static DWORD PioneerSliceCount(DWORD lba, DWORD endLBA) {
 bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
 	bool* outValid, bool& rejected) {
 	rejected = false;
+    if (MonitoredReadStopped()) return false;
 	c1 = 0;
 	e22 = 0;
 	if (outValid) *outValid = false;
@@ -127,7 +128,8 @@ bool ScsiDrive::PioneerScanReadSlice(DWORD lba, DWORD count, int& c1, int& e22,
 	}
 	// A short request may leave the previous window latched. Repeat the
 	// pair without consuming data for an unconfirmed address.
-	if (transferred != sizeof(payload)) return true;
+	if (MonitoredReadStopped()) return false;
+    if (transferred != sizeof(payload)) return true;
 
 	BYTE readCdb[10] = {};
 	BuildPioneerCDB(readCdb, 0x3C);
@@ -209,6 +211,7 @@ bool ScsiDrive::SupportsPioneerScan(const std::vector<std::pair<DWORD,DWORD>>& a
 		}
 	}
 	for (auto [at,count] : probes) {
+        if (MonitoredReadStopped()) return false;
 		if (!SeekToLBA(at)) {
 			if (LastSeekFoundNoMedium()) return false;
 			continue;
@@ -241,7 +244,8 @@ bool ScsiDrive::PioneerScanStart(DWORD startLBA, DWORD endLBA) {
 	// QPxTool seeks to the scan start before the first WRITE BUFFER
 	// (cmd_cd_errc_init -> seek(dev, 0)).  Position the head and let the disc
 	// settle so the first slice returns real counters rather than zeroes.
-	if (!SeekToLBA(startLBA)) {
+	if (MonitoredReadStopped()) return false;
+    if (!SeekToLBA(startLBA)) {
 		if (LastSeekFoundNoMedium()) {
 			// The vendor scan CDBs answer GOOD with an empty tray, so this seek
 			// is the first and only place a missing disc shows up. Say so.

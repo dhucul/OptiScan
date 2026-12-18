@@ -92,6 +92,7 @@ struct HardwareSweepSample {
     int c1 = 0, secondStage = 0, cu = 0;
     bool valid = true, done = false;
     bool resetFailed = false;
+    DWORD requestedSectors = 0;
 };
 
 struct HardwareSweepPass {
@@ -115,6 +116,7 @@ struct HardwareSweepPass {
     QualityStartupSummary startup;
     DWORD targetFirst=0,targetLast=0;
     std::vector<HardwareSweepSample> observations;
+    C2RecheckEvidence recheck;
     std::vector<std::uint64_t> elapsedMs;
     std::vector<ScanQuality::C1Interval> intervals;
     ScanQuality::C1Statistics c1;
@@ -184,9 +186,12 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
             }
             result.limitation="counter reset failed after a valid sample";
         }
-        if (cancelled()) { result.cancelled=true; break; }
-        if (!failed) captureSpeed();
-        if (cancelled()) {result.cancelled=true;break;}
+        // A completed packet survives cancellation during the speed query.
+        if (!failed && !cancelled()) captureSpeed();
+        if (cancelled()) {
+            result.cancelled=true;
+            if (!sample.valid || (!sample.cu && !sample.secondStage)) break;
+        }
         const auto now=nowMs();
         if (progress==DWORD(-1) || sample.lba>progress) { progress=sample.lba;lastProgress=now; }
         else if (now-lastProgress >= 30000) { failed=true;result.limitation="scan stalled";break; }
@@ -196,6 +201,18 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
             failed=true;result.limitation="invalid sample range, order or counter";break;
         }
         if (decision==QualitySampleDecision::Ignore) {
+            if (sample.valid && !result.observations.empty() && result.observations.back().lba==sample.lba) {
+                auto& prior=result.observations.back();
+                const int extra=RetainHigherCounter(prior.secondStage,sample.secondStage);
+                const int extraCu=RetainHigherCounter(prior.cu,sample.cu);
+                if (result.startup.Contains(sample.lba)) {
+                    result.startup.secondStage+=extra;
+                    result.startup.cu+=extraCu;
+                } else {
+                    result.secondStageTotal+=extra;
+                    result.cuTotal+=extraCu;
+                }
+            }
             if(sample.done) {result.acquisitionFinished=true;break;}
             continue;
         }
@@ -215,6 +232,7 @@ HardwareSweepPass MeasureHardwareSweep(DWORD first, DWORD last, Evict evict,
             result.cuTotal += sample.cu;
         }
         previousObservationMs=now;
+        if (result.cancelled) break;
         if (progressUpdate) progressUpdate(result);
         if (sample.done) {result.acquisitionFinished=true;break;}
     }

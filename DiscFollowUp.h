@@ -12,7 +12,7 @@ inline std::vector<DWORD> Targets(const DiscRotAnalysis& r,const AudioRanges& ra
     // the vendor's aggregate count to an individual sector.
     for (const auto& row:r.qualitySamples) {
         if (row.c2<=0 && row.cu<=0) continue;
-        const auto n=(std::max)(1UL,row.measuredSectors);
+        const auto n=row.TargetWidth();
         for (DWORD i=0;i<n && std::uint64_t(row.lba)+i<=ranges.back().second;++i)
             AddWindow(grid,row.lba+i,2,ranges);
     }
@@ -101,9 +101,12 @@ std::vector<DWORD> AdaptiveSites(const Disc& disc, const AudioRanges& ranges, co
         if (!track.isAudio) continue;
         // Anchor each grid at the original track start, even across a zone boundary.
         const DWORD first = track.trackNumber == 1 ? 0 : track.pregapLBA;
-        for (DWORD at = first; at <= track.endLBA; ++at)
-            if ((at - first) % intervals[Diagnostics::Region(at, ranges)] == 0)
-                sites.push_back(at);
+        for (const auto& [begin,end]:ranges) {
+            const DWORD last=(std::min)(end,track.endLBA);
+            for (DWORD at=(std::max)(first,begin); at<=last; ++at)
+                if ((at-first)%intervals[Diagnostics::Region(at,ranges)]==0)
+                    sites.push_back(at);
+        }
     }
     return sites;
 }

@@ -31,12 +31,17 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     Diagnostics::BalanceMeasurements observations;
     observations.locations=Diagnostics::BalanceLocations(disc);
     ScopedBalanceReads reads(m_drive,&observations.probe,/*isolateMode=*/true);
+    Diagnostics::QualityMedium medium{disc.mediaIdentity};
     auto invalidateDisc=[&] {
         history={};
         disc={};
         return "Disc changed or removed. Refresh the disc before scanning again.\n";
     };
-	DriveDoorLockGuard doorLock(m_drive);
+    std::optional<DriveDoorLockGuard> doorLock(std::in_place,m_drive);
+    if (g_interrupt.IsInterrupted() || !medium.Check(m_drive,observations.probe)) {
+        if (observations.probe.mediumChanged) std::cout<<invalidateDisc();
+        return false;
+    }
 
 	// Pioneer PureRead interpolates/re-reads to hide errors after retries, which
 	// would mask the per-sector C2 variance this balance check relies on to detect
@@ -47,7 +52,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 	// stay under our control.
 	PioneerVendor pioneerProbe(m_drive);
 	const bool isPioneerDrive = pioneerProbe.IsPioneerDrive();
-	PioneerPureReadOffGuard pioneerPureReadGuard(m_drive, isPioneerDrive);
+	std::optional<PioneerPureReadOffGuard> pioneerPureReadGuard(std::in_place,m_drive,isPioneerDrive);
 	PioneerCdCheckSummary balanceCdCheck;
 	bool balanceCdCheckAttempted = false;
 
@@ -143,8 +148,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             const int timing=pass.timingReadbacks ? pass.timingReadbacks->ActualSpeed() : 0;
             Diagnostics::PrintHardwareSweepEvidence(evidence,pass,speeds[i],timing,
                 isPioneerDrive ? "E22" : "C2");
-            if (pass.cuMeasured && pass.cuTotal+pass.startup.cu>0)
-                evidence<<"[WARN] Hardware CU observed: "<<pass.cuTotal+pass.startup.cu<<"\n";
+            pass.recheck.Print(evidence,"    ");
+            if (pass.cuMeasured && pass.cuTotal+pass.startup.cu+pass.recheck.cu>0)
+                evidence<<"[WARN] Hardware CU observed: "<<pass.cuTotal+pass.startup.cu+pass.recheck.cu<<"\n";
         }
         std::cout<<"\n"<<evidence.str();
         if (savedReport) *savedReport=evidence.str()+speedLog.str()+observations.commands.str()+observations.details.str();
@@ -197,6 +203,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     }
 	bool hasHwC1 = hasPioneerHwC1 || hasLiteOnHwC1;
     if (!stillVerified(std::nullopt,hasHwC1)) return false;
+    if (!medium.Check(m_drive,observations.probe)) return abortWithEvidence("Cannot verify the original disc after discovery.");
     const auto mode=m_drive.CheckBalanceC2Support(audioRanges.front().first,&observations.probe)
         ? m_drive.ActiveC2Mode() : C2Mode::NotSupported;
     if (stopped()) return interrupted();
@@ -660,7 +667,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 						auto poll = [&] {
 							return hasPioneerHwC1
 								? m_drive.PioneerScanPoll(sample.c1,sample.secondStage,sample.cu,sample.lba,sample.done,&sample.valid,&sample.sectors)
-								: m_drive.LiteOnScanPoll(sample.c1,sample.secondStage,sample.cu,sample.lba,sample.done,&sample.sectors,&sample.valid);
+								: m_drive.LiteOnScanPoll(sample.c1,sample.secondStage,sample.cu,sample.lba,sample.done,&sample.sectors,&sample.valid,&sample.requestedSectors);
 						};
 	                    sample.valid=false;
                     bool ok=poll();
@@ -714,7 +721,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                     repeatedHardware=true;
                 }
                 hwPasses[step] = std::move(pass);
-				const auto& observed = hwPasses[step];
+				auto& observed = hwPasses[step];
                 // Hardware counters cover intervals. Identify the start without
                 // attributing every count to a particular sector.
                 for (const auto& sample:observed.observations) {
@@ -739,6 +746,38 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 					hwSecondStagePerSpeed[step]=observed.secondStageTotal/observed.c1.MeasuredSeconds();
 					hwSamplesPerSpeed[step]=static_cast<int>(observed.intervals.size());
 				}
+                if (hasLiteOnHwC1 && observed.acquisitionFinished &&
+                    (observed.startup.secondStage || observed.secondStageTotal)) {
+                    // Verify each speed independently, including the startup region.
+                    // The original 25-second sweep remains the sole rate baseline.
+                    QCheckResult scan;
+                    scan.audioRanges={{scanFirst,window->second}};
+                    scan.totalSectors=window->second-scanFirst+1;
+                    scan.speed=observed.speed;
+                    scan.startupCacheCleared=observed.cacheCleared;
+                    scan.cuMeasured=observed.cuMeasured;
+                    for (const auto& row:observed.observations) {
+                        scan.samples.push_back({row.lba,row.c1,row.secondStage,row.cu,0,row.sectors,0,row.requestedSectors});
+                        scan.totalC2+=row.secondStage;
+                    }
+                    const bool ok=RecheckC2(scan,bufferKB,medium,observations.probe,audioRanges,
+                        static_cast<int>(Diagnostics::BalanceSpeedLimitKB(limitX)));
+                    observed.recheck.Capture(scan);
+                    if (!ok) {
+                        if (!m_drive.IsOpen()) {
+                            if (restoreSpeed) restoreSpeed->Dismiss();
+                            return abortWithEvidence("C2 verification cleanup failed. Reopen the drive.");
+                        }
+                        if (scan.recheckSpeedStopped) {
+                            m_drive.SpinDown();
+                            return abortWithEvidence("C2 verification speed unavailable or above the mode limit.");
+                        }
+                        return abortWithEvidence("C2 verification interrupted or disc unavailable.");
+                    }
+                    if (observed.recheck.limited) hwSweepFailed=true;
+                    // Do not restart vendor scans after an incomplete bounded recheck.
+                    if (scan.c2RecheckAttempted && !scan.c2RecheckCompleted && !scan.unlocatedC2Windows) break;
+                }
 				if (!observed.complete) {
 					hwSweepFailed=true;
 					std::cout << "Hardware pass incomplete at requested " << speeds[step] << "x: " << observed.limitation << "\n";
@@ -802,7 +841,11 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
 		}
 	}
 
-	m_drive.SpinDown();
+    restoreSpeed.reset();
+    pioneerPureReadGuard.reset();
+    doorLock.reset();
+    if (!medium.Check(m_drive,observations.probe)) return abortWithEvidence("Cannot verify the original disc after measurement.");
+    m_drive.SpinDown();
     if (stopped()) return interrupted();
 
 	// ── Scoring: combine error signal, jitter, and scaling ──────────────
@@ -987,6 +1030,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     }
     for (int i=0;i<NUM_SPEEDS;++i) {
         const auto& pass=hwPasses[i];
+        pass.recheck.Print(summary,"  Hardware "+std::to_string(speeds[i])+"x request, ");
         if (pass.coverage.requested && !pass.coverage.Complete())
             summary<<"  [WARN] Hardware at request "<<speeds[i]<<"x: "<<pass.coverage.covered
                    <<"/"<<pass.coverage.requested<<" sectors confirmed.\n";
@@ -1219,6 +1263,16 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
                     report << ',' << sample.c1 << ',' << sample.secondStage << ',';
                     if (hasLiteOnHwC1 && m_drive.LiteOnScanMeasuresCu()) report << sample.cu;
                     report << ',' << pass.elapsedMs[i];
+                    observations.locations.AppendCsv(report,sample.lba);
+                    report << '\n';
+                }
+                for (size_t i=0;i<pass.recheck.samples.size();++i) {
+                    const auto& sample=pass.recheck.samples[i];
+                    report << step+1 << ',' << speeds[step] << ',';
+                    if (pass.recheck.speedX) report << pass.recheck.speedX;
+                    report << ",Verification," << i+1 << ',' << sample.lba << ',';
+                    if (sample.measuredSectors) report << sample.measuredSectors;
+                    report << ',' << sample.c1 << ',' << sample.c2 << ',' << sample.cu << ',' << sample.elapsedMs;
                     observations.locations.AppendCsv(report,sample.lba);
                     report << '\n';
                 }

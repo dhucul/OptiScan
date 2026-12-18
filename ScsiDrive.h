@@ -8,6 +8,7 @@
 #include "Constants.h"
 #include "MediaIdentity.h"
 #include "LiteOnScanState.h"
+#include "PlextorScanState.h"
 #include <windows.h>
 #include "InterruptHandler.h"
 #include <winioctl.h>     // DEVICE_TYPE — required by ntddstor.h
@@ -120,11 +121,13 @@ private:
 	bool m_lastSeekUnsupported = false;
 
 	// ── Cached capability probe results ─────────────────────
-	int m_qcheckProbed = -1;           // -1 = not probed, 0 = unsupported, 1 = supported
+	PlextorScanState m_qcheck;
+    int m_qcheckProbed = -1;           // -1 = not probed, 0 = unsupported, 1 = supported
 	int m_liteonScanProbed = -1;       // -1 = not probed, 0 = unsupported, 1 = supported
 	LiteOnScanMethod m_liteonScanMethod = LiteOnScanMethod::Unknown;
 	DWORD m_liteonLBA = 0, m_liteonEndLBA = 0;
 	LiteOnPositionGuard m_liteonPosition;
+    int m_liteonLastC2 = 0;
 	bool m_liteonScanActive = false;
 	int m_liteonJitterProbed = -1;     // -1 = not probed, 0 = unsupported, 1 = supported
 	int m_liteonFeTeProbed = -1;       // -1 = not probed, 0 = unsupported, 1 = supported
@@ -161,6 +164,7 @@ public:
 	// if the re-Open fails.
 	bool Reopen();
 	bool IsOpen() const { return m_handle != INVALID_HANDLE_VALUE; }
+    bool MonitoredReadStopped() const { return g_interrupt.IsInterrupted() || BalanceReadStopped(); }
 	wchar_t GetDriveLetter() const { return m_driveLetter; }
 
 	// ── Speed control ────────────────────────────────────────
@@ -184,6 +188,7 @@ public:
 	// can't be read back. Only cache a measured floor. Even a probe without
 	// apply can change the speed, so preserve the prior setting when needed.
 	int GetLowestHonoredSpeed(bool apply = false);
+    bool LowestSpeedKnown() const { return m_lowestHonoredSpeed > 0; }
 
 	// ── Sector reading ───────────────────────────────────────
 	bool ReadSector(DWORD lba, BYTE* audio, BYTE* subchannel);
@@ -265,7 +270,8 @@ public:
 	bool PlextorQCheckStart(DWORD startLBA, DWORD endLBA);
 	bool PlextorQCheckPoll(int& c1, int& c2, int& cu, DWORD& currentLBA, bool& scanDone);
 	bool PlextorQCheckStop();
-	bool SupportsQCheck();
+    bool PlextorHasBufferedPoll() const { return m_qcheck.Ready(); }
+	bool SupportsQCheck(DWORD firstAudio = 0, DWORD lastAudio = 149);
 
 	// ── LiteOn/MediaTek quality scan (0xDF vendor command) ───
 	// Used by QPXTool for MediaTek-based LiteOn, ASUS, and Plextor OEM
@@ -275,7 +281,7 @@ public:
 	// A managed sweep owns the stop budget even if initialization fails.
     bool LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop = false);
 	bool LiteOnScanPoll(int& c1, int& c2, int& cu, DWORD& currentLBA, bool& scanDone,
-		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr);
+		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr, DWORD* requestedSectors = nullptr);
 	bool LiteOnScanStop();
 	bool LiteOnScanMeasuresCu() const { return LiteOnMethodMeasuresCu(m_liteonScanMethod); }
 	const char* LiteOnScanMethodName() const {

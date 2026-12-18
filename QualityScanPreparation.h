@@ -2,20 +2,73 @@
 #include "ScanTelemetry.h"
 #include "DiscRotReadConsistency.h"
 #include "QualityScanSession.h"
+#include "MediaIdentity.h"
 
 namespace Diagnostics {
 inline constexpr DWORD kQualityIntervalSectors=75;
 inline constexpr DWORD kQualityStartupSectors=10*kQualityIntervalSectors;
 
+// A prescan identity binds the TOC to a specific insertion. If Windows
+// exposes no generation counter, retain the command-level change monitor.
+struct QualityMedium {
+    std::optional<MediaIdentity> expected;
+    template<class Drive, class Evidence>
+    bool Check(Drive& drive, Evidence& evidence) {
+        if (evidence.mediumChanged || !drive.IsOpen()) return false;
+        const auto current = drive.ReadMediaIdentity();
+        if (expected) evidence.mediumChanged |= current != expected;
+        else if (current) expected = current;
+        else if (!drive.TestUnitReady()) return false;
+        return !evidence.mediumChanged;
+    }
+};
+
+inline void PrintQualitySpeed(std::ostream& out,const char* prefix,int selected,bool dispatched,bool accepted) {
+    out << prefix << "Selected speed: " << (selected>0 ? std::to_string(selected)+"x" : "maximum") << '\n'
+        << prefix << "Scan speed command: " << (!dispatched ? "drive controlled, no target sent" :
+            accepted ? "accepted by drive" : "failed or rejected") << '\n';
+}
+
+struct QualityProbe {
+    int c2 = 0, cu = 0;
+    bool incomplete = false;
+    template<class Evidence>
+    void Capture(const Evidence& e) {
+        c2 = e.liteOnC2;
+        cu = e.liteOnCu;
+        incomplete = e.incompleteHead || e.headReadFailed || e.invalidPosition;
+    }
+    bool Warning() const { return c2 || cu || incomplete; }
+    void Print(std::ostream& out, const char* prefix) const {
+        if (!Warning()) return;
+        out << prefix << "LiteOn preliminary probe: C2 " << c2 << ", CU " << cu
+            << (incomplete ? ", coverage unverified" : "")
+            << " (separate from scan totals).\n";
+        if (cu) out << prefix << "WARNING: Uncorrectable activity during discovery. Verify recovery.\n";
+    }
+};
+
 template<class Disc>
 DiscRot::AudioRanges QualityAudioRanges(const Disc& disc) {
     DiscRot::AudioRanges ranges;
-    for(const auto& track:disc.tracks) {
-        if(!track.isAudio)continue;
-        const DWORD first=track.trackNumber==1?0:track.pregapLBA;
-        if(track.endLBA<first || track.endLBA>=449850 ||
-            (!ranges.empty() && first<=ranges.back().second)) return {};
-        ranges.emplace_back(first,track.endLBA);
+    if (!disc.leadOutLBA || disc.leadOutLBA > 450000 || disc.selectedSession < 0) return {};
+    DWORD next = 0;
+    int previousTrack = 0;
+    for (const auto& track : disc.tracks) {
+        const DWORD first = !track.isAudio ? track.startLBA :
+            track.trackNumber == 1 ? 0 : track.pregapLBA;
+        // Validate the original TOC before dropping data and other sessions.
+        if (track.trackNumber <= previousTrack || track.trackNumber > 99 ||
+            first < next || first > track.startLBA || track.startLBA > track.endLBA ||
+            track.endLBA >= disc.leadOutLBA) return {};
+        next = track.endLBA + 1;
+        previousTrack = track.trackNumber;
+        if (!track.isAudio) continue;
+        if (track.endLBA >= 449850 || track.pregapLBA > track.startLBA ||
+            track.index01LBA > track.endLBA ||
+            (track.session == 1 && disc.audioLeadOutLBA && track.endLBA >= disc.audioLeadOutLBA)) return {};
+        if (!disc.selectedSession || track.session == disc.selectedSession)
+            ranges.emplace_back(first, track.endLBA);
     }
     return DiscRot::NormalizeAudioRanges(std::move(ranges));
 }
@@ -35,7 +88,7 @@ struct QualityRangeCursor {
     }
     template<class Drive,class Start,class Cancelled>
     bool Advance(QualityScanSession& session,Drive& drive,Start start,Cancelled cancelled) {
-        if (!session.StopOrClose([&]{drive.Close();}) || cancelled()) return false;
+        if (!session.StopOrClose([&]{drive.CloseAfterScanFailure();}) || cancelled()) return false;
         previousSectors+=audio[index].second-audio[index].first+1;
         const auto [first,last]=audio[++index];
         sequence=QualitySampleSequence(first,last);
@@ -81,6 +134,31 @@ bool PrepareQualityScanCache(Drive& drive,const DiscRot::AudioRanges& audio,
     DWORD first,DWORD last,int bufferKB,Cancelled cancelled) {
     return DiscRot::EvictAudioCacheRange(first,last,audio,bufferKB,
         [&](DWORD lba,DWORD sectors,BYTE* data) {return drive.ReadSectorsAudioOnly(lba,sectors,data);},cancelled);
+}
+
+// Evict once for the whole targeted pass. Do not accidentally prefetch
+// a later target while preparing an earlier one. Bounds are inclusive.
+template<class Drive,class Cancelled>
+bool PrepareTargetedCache(Drive& drive, const DiscRot::AudioRanges& audio,
+    const DiscRot::AudioRanges& targets, int bufferKB, Cancelled cancelled) {
+    DiscRot::EvictionSpace space;
+    auto add=[&](DWORD begin,DWORD end) {
+        if (end<=begin) return;
+        space.spans.emplace_back(begin,end);
+        space.available+=end-begin;
+    };
+    for (auto [first,last] : audio) {
+        for (auto [lo,hi] : targets) {
+            if (hi+kQualityIntervalSectors<first) continue;
+            if (lo>last+kQualityIntervalSectors) break;
+            if (lo>kQualityIntervalSectors) add(first,lo-kQualityIntervalSectors);
+            first=(std::max)(first,hi+kQualityIntervalSectors+1);
+            if (first>last) break;
+        }
+        add(first,last+1);
+    }
+    return DiscRot::ReadEvictionSpace(space,DiscRot::EvictionSectors(bufferKB),
+        [&](DWORD lba,DWORD count,BYTE* data) {return drive.ReadSectorsAudioOnly(lba,count,data);},cancelled);
 }
 
 inline void PrintQualityStartup(std::ostream& out,const QualityStartupSummary& startup,
