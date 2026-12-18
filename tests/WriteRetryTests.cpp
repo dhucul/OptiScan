@@ -12,10 +12,16 @@ std::vector<BYTE> recorded;
 }
 
 bool ReadDiagnosticLeadOut(void* buffer, DWORD* transferred);
+bool ReadPlainLeadOut(const BYTE* cdb,DWORD size,BYTE* sk,BYTE* asc,DWORD* transferred);
+bool ReadLeadAreaToc(const BYTE* cdb,void* buffer,DWORD size,BYTE* sk,BYTE* asc,DWORD* transferred);
 bool ScsiDrive::SendSCSIWithSense(void* rawCdb, BYTE, void* buffer, DWORD bytes,
     BYTE* sk, BYTE* asc, BYTE* ascq, bool, DWORD, DWORD* transferred) {
     if (sk) *sk = 0; if (asc) *asc = 0; if (ascq) *ascq = 0;
     const auto* cdb = static_cast<const BYTE*>(rawCdb);
+    if (cdb[0]==SCSI_READ_CD && m_balanceReads)
+        return ReadPlainLeadOut(cdb,bytes,sk,asc,transferred);
+    if (cdb[0]==0x43 && m_balanceReads)
+        return ReadLeadAreaToc(cdb,buffer,bytes,sk,asc,transferred);
     if (cdb[0]==0x43 && cdb[6]==0xaa && bytes==12)
         return ReadDiagnosticLeadOut(buffer,transferred);
     if (cdb[0] != 0x2A) throw std::runtime_error("Unexpected command in write retry test");

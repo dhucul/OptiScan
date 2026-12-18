@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "LeadAreaToc.h"
 #include "ArtifactTransaction.h"
 #include "InterruptHandler.h"
 #include "PioneerVendor.h"
@@ -11,7 +12,9 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -19,119 +22,451 @@
 // Surface Mapping & Lead Area Checks
 // ============================================================================
 
-bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
-	std::cout << "\n=== Lead Boundary Sample Check ===\n";
-	ScopedDriveSpeed restoreSpeed(m_drive);
-	if (!m_drive.CheckC2Support()) return false;
+// A command accepted outside the program area can be unusable for ordinary
+// audio. Scope discovery to the whole diagnostic and each overread separately.
+class ScopedLeadAreaReadForm {
+	ScsiDrive& drive;
+	const uint64_t session;
+	const C2Mode mode;
+	const BYTE sectorType, mainChannel;
+	const bool discovered, probed, c1;
+	size_t next = 0;
+public:
+	explicit ScopedLeadAreaReadForm(ScsiDrive& d)
+		: drive(d), session(d.m_openSession), mode(d.m_c2Mode),
+		  sectorType(d.m_cddaSectorType), mainChannel(d.m_cddaMainChannelFlags),
+		  discovered(d.m_cddaFormDiscovered), probed(d.m_cddaReadFormProbed),
+		  c1(d.m_c1BlockErrorsAvailable) {}
+	ScopedLeadAreaReadForm(const ScopedLeadAreaReadForm&) = delete;
+	ScopedLeadAreaReadForm& operator=(const ScopedLeadAreaReadForm&) = delete;
+	~ScopedLeadAreaReadForm() {
+		if (drive.m_openSession != session) return;
+		drive.m_cddaSectorType = sectorType;
+		drive.m_cddaMainChannelFlags = mainChannel;
+		drive.m_cddaFormDiscovered = discovered;
+		drive.m_cddaReadFormProbed = probed;
+		if (drive.m_c2Functional) {
+			drive.m_c2Mode = mode;
+			drive.m_c1BlockErrorsAvailable = c1;
+		}
+	}
 
-	// Validate disc structure
-	if (disc.leadOutLBA == 0) {
-		std::cout << "ERROR: Invalid disc structure (no lead-out defined).\n";
+	// Keep the first working form for this boundary. Reuse the traced C2
+	// reader for both pointer layouts, exact lengths and counter validation.
+	bool NextMmc() {
+		struct Form { BYTE type, channel; C2Mode method; };
+		static constexpr Form forms[] = {
+			{4,0x10,C2Mode::ErrorBlock}, {0,0x10,C2Mode::ErrorBlock},
+			{4,0xf8,C2Mode::ErrorBlock}, {0,0xf8,C2Mode::ErrorBlock},
+			{4,0x10,C2Mode::ErrorPointers}, {0,0x10,C2Mode::ErrorPointers},
+			{4,0xf8,C2Mode::ErrorPointers}, {0,0xf8,C2Mode::ErrorPointers}
+		};
+		while (next < std::size(forms)) {
+			const auto& f = forms[next++];
+			if (f.method == mode && f.type == sectorType && f.channel == mainChannel) continue;
+			drive.m_c2Mode = f.method;
+			drive.m_c1BlockErrorsAvailable = false;
+			drive.m_cddaSectorType = f.type;
+			drive.m_cddaMainChannelFlags = f.channel;
+			drive.m_cddaReadFormProbed = drive.m_cddaFormDiscovered = true;
+			return true;
+		}
+		return false;
+	}
+};
+
+namespace {
+constexpr int kBoundarySectors = 150;
+
+struct BoundaryRange {
+	int first, last; // inclusive, signed for pre-program LBAs
+	int Size() const { return last - first + 1; }
+};
+
+// Stop at data tracks and session gaps, even on discs with very little audio.
+// Validate the entire layout before sending a capability probe to the drive.
+bool PlanAudioBoundaries(const DiscInfo& disc, BoundaryRange& inner, BoundaryRange& outer) {
+	if (!disc.leadOutLBA || disc.leadOutLBA > 450000) return false;
+	std::vector<BoundaryRange> audio;
+	DWORD next = 0;
+	for (const auto& t : disc.tracks) {
+		DWORD first = t.startLBA;
+		if (t.isAudio) {
+			if (t.trackNumber == 1) first = 0;
+			else if (t.pregapLBA) first = t.pregapLBA;
+		}
+		if (first < next || first > t.startLBA || t.startLBA > t.endLBA ||
+			t.endLBA >= disc.leadOutLBA) return false;
+		next = t.endLBA + 1;
+		if (!t.isAudio) continue;
+		if (!audio.empty() && audio.back().last + 1 == static_cast<int>(first))
+			audio.back().last = static_cast<int>(t.endLBA);
+		else
+			audio.push_back({static_cast<int>(first), static_cast<int>(t.endLBA)});
+	}
+	if (audio.empty()) return false;
+	inner = audio.front();
+	outer = audio.back();
+	inner.last = std::min(inner.last, inner.first + kBoundarySectors - 1);
+	outer.first = std::max(outer.first, outer.last - kBoundarySectors + 1);
+	return true;
+}
+
+struct BoundaryReading {
+	bool read = false, pointers = false, blocks = false, conflict = false;
+	bool unavailable = false, failedCommand = false;
+	BYTE rejection = 0;
+};
+
+bool RejectedBoundaryRead(BYTE sense, BYTE code) {
+	return sense == 5 && (code == 0x20 || code == 0x21 || code == 0x24 || code == 0x64);
+}
+
+// READ CD at a lead-out can require the user-data-only form used by
+// TestOverread, even if program sectors accepted 0xF8. Keep negotiation
+// local so the probe never changes the drive's normal CD-DA read form.
+struct PlainLeadOutReader {
+	size_t form = 0;
+	BoundaryReading Read(ScsiDrive& drive, DWORD lba, BYTE* buf, const BalanceProbeEvidence& evidence) {
+		static constexpr BYTE forms[][2] = {{4,0x10}, {0,0x10}, {4,0xf8}, {0,0xf8}};
+		BoundaryReading sample;
+		for (;;) {
+			BYTE cdb[12] = {SCSI_READ_CD, forms[form][0], BYTE(lba >> 24), BYTE(lba >> 16),
+				BYTE(lba >> 8), BYTE(lba), 0, 0, 1, forms[form][1], 0, 0};
+			BYTE key = 0, asc = 0, ascq = 0;
+			DWORD got = 0;
+			if (drive.SendSCSIWithSense(cdb, 12, buf, AUDIO_SECTOR_SIZE,
+				&key, &asc, &ascq, true, 10, &got)) {
+				sample.read = got == AUDIO_SECTOR_SIZE;
+				return sample;
+			}
+			sample.unavailable = RejectedBoundaryRead(key, asc);
+			// Retry only a rejected field or track mode. An out-of-range
+			// address ends the sweep, and a medium error remains a failure.
+			if (!sample.unavailable || (asc != 0x24 && asc != 0x64) ||
+				form + 1 == std::size(forms) || evidence.mediumChanged || g_interrupt.IsInterrupted())
+				return sample;
+			++form;
+		}
+	}
+};
+
+BoundaryReading ReadBoundarySector(ScsiDrive& drive, int lba, BYTE* buf, bool optional) {
+	C2ReadTrace trace;
+	C2ReadOptions options;
+	options.trace = &trace;
+	BYTE key = 0, asc = 0;
+	int pointers = 0;
+	const bool ok = drive.ReadSectorWithC2Ex(static_cast<DWORD>(lba), buf, nullptr,
+		pointers, nullptr, options, &key, &asc);
+	BoundaryReading sample;
+	sample.read = ok && trace.lastSuccess >= 0;
+	sample.conflict = trace.conflictingCounters;
+	for (int i = 0; i < trace.attempts; ++i) {
+		const auto& cmd = trace.commands[i];
+		if (!cmd.ok) {
+			if (!RejectedBoundaryRead(cmd.key, cmd.asc)) sample.failedCommand = true;
+			continue;
+		}
+		// A successful alternate form must not erase the first response.
+		// Count each affected sector only once, even with multiple replies.
+		sample.pointers |= cmd.pointers > 0;
+		sample.blocks |= cmd.blocks > 0;
+	}
+	sample.unavailable = optional && !ok && RejectedBoundaryRead(key, asc) && !sample.failedCommand;
+	if (sample.unavailable) sample.rejection = asc;
+	return sample;
+}
+
+struct BoundaryCounts {
+	int read = 0, failed = 0, pointers = 0, blocks = 0, conflicts = 0;
+	int firstFailure = 0;
+	void Add(const BoundaryReading& sample, int lba) {
+		if (sample.read) ++read;
+		if (sample.failedCommand || (!sample.read && !sample.unavailable)) {
+			if (!failed) firstFailure = lba;
+			++failed;
+		}
+		pointers += sample.pointers;
+		blocks += sample.blocks;
+		conflicts += sample.conflict;
+	}
+	bool Activity() const { return pointers || blocks || conflicts; }
+	// Keep column formatting local. The GUI also uses the leading tag for colour.
+	static void Row(const char* status, const char* area, const std::string& lbas,
+		const std::string& sectors, const std::string& c2) {
+		std::ostringstream row;
+		row << "  " << std::left << std::setw(8) << status << std::setw(14) << area
+			<< std::setw(19) << lbas << std::right << std::setw(8) << sectors
+			<< std::setw(18) << c2 << "\n";
+		std::cout << row.str();
+	}
+	void Print(const char* label, BoundaryRange range, int audioOnly = 0) const {
+		const int measured = read - audioOnly;
+		const char* status = failed ? "[FAIL]" : Activity() ? "[WARN]" :
+			(audioOnly || read < range.Size()) ? "[INFO]" : "[OK]";
+		Row(status, label, std::to_string(range.first) + " to " + std::to_string(range.last),
+			std::to_string(read) + "/" + std::to_string(range.Size()),
+			measured ? std::to_string(pointers) + " of " + std::to_string(measured) : "Not measured");
+	}
+	void Details(const char* label) const {
+		if (blocks) std::cout << "  [WARN] " << label << " - " << blocks
+			<< (blocks == 1 ? " sector" : " sectors") << " with D8 C2 block activity.\n";
+		if (conflicts) std::cout << "  [WARN] " << label << " - " << conflicts
+			<< (conflicts == 1 ? " sector" : " sectors") << " with conflicting C2 counters.\n";
+	}
+};
+}
+
+bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
+	std::cout << "\n=== Lead Area Check ===\n";
+	BoundaryRange inner{}, outer{};
+	if (!PlanAudioBoundaries(disc, inner, outer)) {
+		std::cout << "  [WARN] INCOMPLETE - No valid audio boundaries in the track layout.\n";
 		return false;
 	}
 
-	m_drive.SetSpeed(scanSpeed);
+	auto cancelled = [] { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); };
+	if (cancelled()) return false;
+	BalanceProbeEvidence evidence;
+	ScopedBalanceReads monitor(m_drive, &evidence);
+	ScopedLeadAreaReadForm originalForm(m_drive);
+	DriveDoorLockGuard doorLock(m_drive);
+	const auto media = m_drive.ReadMediaIdentity();
+	auto stopped = [&](bool verifyMedia = false) {
+		if (evidence.mediumChanged || (disc.mediaIdentity && disc.mediaIdentity != media) ||
+			(verifyMedia && !cancelled() && (media ? m_drive.ReadMediaIdentity() != media : !m_drive.TestUnitReady()))) {
+			disc.mediaIdentity.reset();
+			std::cout << "  [WARN] INCOMPLETE - Disc changed, was removed or is no longer ready. Refresh the disc.\n";
+			return true;
+		}
+		if (!cancelled()) return false;
+		std::cout << "Lead area check cancelled.\n";
+		return true;
+	};
+	if (stopped(!media)) return false;
 
-	int leadInErrors = 0, leadOutErrors = 0;
-	int leadInScanned = 0, leadOutScanned = 0;
-    int leadInFailed = 0, leadOutFailed = 0;
-	std::vector<BYTE> buf(AUDIO_SECTOR_SIZE);
-
-	// ── Lead-in check ───────────────────────────────────────────────────────
-	// Sample the accessible pre-program audio boundary at negative LBAs.
-	// If overread is unavailable, use the first 150 program-area sectors as
-	// a proxy. Neither path validates the actual lead-in TOC.
-	bool canOverreadLeadIn = m_drive.TestOverread(/*leadIn=*/true);
-
-	if (canOverreadLeadIn) {
-		std::cout << "  Scanning pre-program boundary samples (LBA -150 to -1)...\n";
-		for (int lba = -150; lba < 0; lba++) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-				m_drive.SetSpeed(0);
+	// Full TOC is a separate read of the lead-in Q descriptors. Never use
+	// program-area C2, or a negative-LBA audio read, as proof of TOC integrity.
+	using LeadArea::TocState;
+	const auto toc = LeadArea::ReadFullToc(m_drive, disc);
+	if (stopped(true)) return false;
+	if (toc.state == TocState::Invalid) {
+		std::cout << "  [WARN] INCOMPLETE - Lead-in TOC validation failed.\n"
+			<< "  [FAIL] " << toc.detail << ".\n  No sectors were sampled.\n";
+		return false;
+	}
+	const bool matched = toc.state == TocState::Matched;
+	const auto audio = std::find_if(disc.tracks.rbegin(), disc.tracks.rend(),
+		[](const TrackInfo& track) { return track.isAudio; });
+	std::optional<BoundaryRange> leadOut;
+	std::string skipped;
+	if (audio == disc.tracks.rbegin()) {
+		// Format 0 AA describes the final session only. A validated format 2
+		// already provided its A2 and matched it to the scanned lead-out.
+		if (!matched) {
+			const auto end = LeadArea::CheckDiscEnd(m_drive, disc);
+			if (stopped(true)) return false;
+			if (end.state == TocState::Invalid || end.state == TocState::ReadFailure) {
+				std::cout << "  [WARN] INCOMPLETE - Could not confirm the lead-out.\n"
+					<< "  [INFO] Lead-in TOC unverified. " << toc.detail << ".\n"
+					<< "  [FAIL] " << end.detail << ".\n";
 				return false;
 			}
-			int c2 = 0;
-			if (m_drive.ReadSectorWithC2(static_cast<DWORD>(lba), buf.data(), nullptr, c2)) {
-				leadInScanned++;
-				if (c2 > 0) leadInErrors++;
-			} else { leadInFailed++; }
+			if (end.state == TocState::Unsupported) skipped = end.detail;
 		}
+		if (skipped.empty()) {
+			const int first = static_cast<int>(disc.leadOutLBA);
+			leadOut = BoundaryRange{first, first + kBoundarySectors - 1};
+		}
+	} else {
+		// Enhanced CDs can have a separate audio session before a data session.
+		// Only use the confirmed audio A2, and never cross into the next track.
+		const auto& next = *audio.base();
+		if (matched && next.session != audio->session && audio->endLBA + 1 < next.startLBA) {
+			const int first = static_cast<int>(audio->endLBA + 1);
+			leadOut = BoundaryRange{first, std::min(first + kBoundarySectors,
+				static_cast<int>(next.startLBA)) - 1};
+		} else skipped = "No verified CD-DA lead-out before the data tracks";
 	}
-	else {
-		std::cout << "  Drive does not support lead-in overread.\n";
-		std::cout << "  Scanning pregap area (LBA 0-149) as inner-edge proxy...\n";
-		for (DWORD lba = 0; lba < 150; lba++) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-				m_drive.SetSpeed(0);
-				return false;
+
+	// A medium error at the first sector says nothing about drive capability.
+	// Only retry a failed media probe, at distinct positions inside audio.
+	bool supported = false;
+	const int candidates[] = {inner.first, inner.last,
+		outer.last == inner.last ? (inner.first + inner.last) / 2 : outer.last};
+	for (auto at = std::begin(candidates); at != std::end(candidates); ++at) {
+		if (std::find(std::begin(candidates), at, *at) != at) continue;
+		const int errors = evidence.mediumErrors;
+		const size_t faults = evidence.faults.size();
+		evidence.lba = *at;
+		supported = m_drive.CheckBalanceC2Support(*at, &evidence) &&
+			m_drive.ActiveC2Mode() != C2Mode::NotSupported;
+		if (stopped(true)) return false;
+		if (supported || (evidence.mediumErrors == errors && evidence.faults.size() == faults)) break;
+		std::cout << "  [WARN] C2 probe failed at audio LBA " << *at
+			<< (evidence.mediumErrors > errors ? " (medium error).\n" : " (command failure).\n");
+	}
+	constexpr BoundaryRange pre{-kBoundarySectors, -1};
+	const bool tryPre = inner.first == 0;
+	BoundaryCounts negative, start, end, overread;
+	int audioOnly = 0;
+	{
+		ScopedDriveSpeed restoreSpeed(m_drive);
+		m_drive.SetSpeed(scanSpeed);
+		if (stopped()) return false;
+		std::array<BYTE, AUDIO_SECTOR_SIZE> buf{};
+		auto overreadC2 = [&](int lba, ScopedLeadAreaReadForm& form, BoundaryReading& sample) {
+			for (;;) {
+				if (stopped()) return false;
+				sample = ReadBoundarySector(m_drive, lba, buf.data(), true);
+				if (stopped(!sample.read || sample.failedCommand)) return false;
+				// Never retry or downgrade a medium error or a short transfer.
+				if (!sample.unavailable) return true;
+				// An out-of-range address ends a negative sweep. A vendor
+				// command may still be rejected where standard MMC works.
+				if (lba < 0 && sample.rejection == 0x21 &&
+					m_drive.ActiveC2Mode() != C2Mode::PlextorD8) return true;
+				if (!form.NextMmc()) return true;
 			}
-			int c2 = 0;
-			if (m_drive.ReadSectorWithC2(lba, buf.data(), nullptr, c2)) {
-				leadInScanned++;
-				if (c2 > 0) leadInErrors++;
-			} else { leadInFailed++; }
+		};
+		// Short discs can have overlapping windows. Reuse the actual result,
+		// including failures, so both boundaries describe the same observation.
+		std::map<int, BoundaryReading> readings;
+		auto scan = [&](BoundaryRange range, BoundaryCounts& counts) {
+			for (int lba = range.first; lba <= range.last; ++lba) {
+				if (stopped()) return false;
+				auto [it, fresh] = readings.try_emplace(lba);
+				auto& sample = it->second;
+				if (fresh) {
+					sample = ReadBoundarySector(m_drive, lba, buf.data(), false);
+					if (stopped(!sample.read || sample.failedCommand)) return false;
+				}
+				counts.Add(sample, lba);
+			}
+			return true;
+		};
+		if (supported) {
+			if (tryPre) {
+				ScopedLeadAreaReadForm preForm(m_drive);
+				// Work outwards so drives exposing only the last few negative
+				// addresses contribute their measurements before the proxy.
+				for (int lba = pre.last; lba >= pre.first; --lba) {
+					BoundaryReading sample;
+					if (!overreadC2(lba, preForm, sample)) return false;
+					negative.Add(sample, lba);
+					if (!sample.read) break;
+				}
+			}
+			if (negative.read != pre.Size() && !scan(inner, start)) return false;
+			if (!scan(outer, end)) return false;
+		}
+
+		if (leadOut) {
+			if (stopped(true)) return false;
+			bool useC2 = supported;
+			ScopedLeadAreaReadForm leadOutForm(m_drive);
+			PlainLeadOutReader plain;
+			for (int lba = leadOut->first; lba <= leadOut->last; ++lba) {
+				if (stopped()) return false;
+				BoundaryReading sample;
+				if (useC2) {
+					if (!overreadC2(lba, leadOutForm, sample)) return false;
+					if (sample.unavailable) useC2 = false;
+				}
+				if (!useC2) {
+					sample = plain.Read(m_drive, lba, buf.data(), evidence);
+					if (stopped(!sample.read || sample.failedCommand)) return false;
+				}
+				overread.Add(sample, lba);
+				if (!sample.read) break;
+				if (!useC2) ++audioOnly;
+			}
 		}
 	}
 
-	// ── Lead-out check ──────────────────────────────────────────────────────
-	// Scan the last 150 sectors of the program area (just before the lead-out
-	// marker).  Guard against overlap with the lead-in/pregap scan above.
-	DWORD leadOutStart = disc.leadOutLBA;
-	DWORD minLeadOut = canOverreadLeadIn ? 0 : 150;  // avoid re-scanning pregap
-	leadOutStart = (leadOutStart > 150) ? (leadOutStart - 150) : minLeadOut;
-	if (leadOutStart < minLeadOut) leadOutStart = minLeadOut;
-	DWORD leadOutEnd = disc.leadOutLBA;
+	// Include cancellation or a media change during the last read or speed
+	// restoration. Never publish an apparently clean result for a stale TOC.
+	if (stopped(true)) return false;
+	const bool probeConflict = evidence.mmc.Mismatch() ||
+		(evidence.blocks >= 0 && (evidence.pointers > 0) != (evidence.blocks > 0));
+	const bool conflict = probeConflict || negative.conflicts || start.conflicts || end.conflicts || overread.conflicts;
+	const bool failed = negative.failed || start.failed || end.failed || overread.failed;
+	const bool complete = supported && !conflict && !failed && toc.state != TocState::ReadFailure;
+	const bool warning = negative.Activity() || start.Activity() || end.Activity() || overread.Activity() || evidence.ReadWarning();
+	const bool useInner = supported && negative.read != pre.Size();
+	const bool showLeadOut = leadOut && (overread.read || overread.failed);
 
-	std::cout << "  Scanning program-area end proxy (LBA " << leadOutStart << "-" << (leadOutEnd - 1) << ")...\n";
-	for (DWORD lba = leadOutStart; lba < leadOutEnd; lba++) {
-		if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-			m_drive.SetSpeed(0);
-			return false;
-		}
-		int c2 = 0;
-		if (m_drive.ReadSectorWithC2(lba, buf.data(), nullptr, c2)) {
-			leadOutScanned++;
-			if (c2 > 0) leadOutErrors++;
-		} else { leadOutFailed++; }
-	}
-
-	m_drive.SetSpeed(0);
-
-	std::cout << "\n  Scope: boundary samples only. Actual lead-in TOC and lead-out areas were NOT VERIFIED.\n";
-	// ── Results ─────────────────────────────────────────────────────────────
 	std::cout << "\n--- Lead Area Results ---\n";
-
-	std::cout << "  Inner boundary  ";
-	if (canOverreadLeadIn)
-		std::cout << "(LBA -150 to -1):        ";
+	if (!complete) {
+		bool first = true;
+		auto issue = [&]() -> std::ostream& {
+			std::cout << (first ? "  [WARN] INCOMPLETE - " : "  [WARN] ");
+			first = false;
+			return std::cout;
+		};
+		auto failure = [&](const char* area, const BoundaryCounts& counts) {
+			if (!counts.failed) return;
+			issue() << area << " read failed at LBA " << counts.firstFailure;
+			if (counts.failed > 1) std::cout << " (" << counts.failed << " sectors affected)";
+			std::cout << ".\n";
+		};
+		if (conflict) issue() << "C2 counters disagree. Results are uncertain.\n";
+		failure("Pre-program", negative);
+		failure("Inner audio", start);
+		failure("Outer audio", end);
+		failure("Lead-out", overread);
+		if (toc.state == TocState::ReadFailure) issue() << toc.detail << ".\n";
+		if (!supported) issue() << "C2 measurement unavailable at audio LBA " << evidence.lba << ".\n";
+	} else if (warning)
+		std::cout << "  [WARN] C2 activity or probe errors detected. Cause unknown.\n";
 	else
-		std::cout << "(pregap LBA 0-149):      ";
-	std::cout << leadInScanned << " sectors read, " << leadInErrors << " errors";
-	if (leadInScanned == 0) std::cout << "  [SKIP - no sectors readable]";
-	else if (leadInErrors == 0 && leadInFailed == 0) std::cout << "  [OK]";
-	else std::cout << "  [WARN - sample read errors; cause unconfirmed]";
-	std::cout << "\n";
+		std::cout << "  [OK]   No C2 activity reported in the measured sectors.\n";
 
-	std::cout << "  Program-area end proxy:       "
-		<< leadOutScanned << " sectors read, " << leadOutErrors << " errors";
-	if (leadOutScanned == 0) std::cout << "  [SKIP - no sectors readable]";
-	else if (leadOutErrors == 0 && leadOutFailed == 0) std::cout << "  [OK]";
-	else std::cout << "  [WARN - sample read errors; cause unconfirmed]";
-	std::cout << "\n";
+	if (matched)
+		std::cout << "  [OK]   Lead-in TOC matches the scanned layout (" << toc.detail << ").\n";
+	else if (toc.state == TocState::Unsupported)
+		std::cout << "  [INFO] Lead-in TOC unverified. " << toc.detail << ".\n";
+	if (!leadOut)
+		std::cout << "  [INFO] Lead-out unverified. " << skipped << ".\n";
+	else if (!showLeadOut)
+		std::cout << "  [INFO] Lead-out unverified. Drive rejected overread at LBA " << leadOut->first << ".\n";
 
-    if (leadInFailed > 0 || leadOutFailed > 0 || leadInScanned == 0 || leadOutScanned == 0) {
-        std::cout << "\n  INCOMPLETE: " << leadInFailed << " inner and " << leadOutFailed
-                  << " outer reads failed. Lead-area health could not be established.\n";
-        return false;
-    }
-	if (leadInErrors > 0 || leadOutErrors > 0) {
-		std::cout << "\n  Errors were observed in boundary samples; their physical cause is unconfirmed.\n";
-		return true;
+	if (supported || showLeadOut) {
+		std::cout << "\n";
+		BoundaryCounts::Row("Status", "Area", "Target LBAs", "Read", "With C2 pointers");
+		if (negative.read || negative.failed) negative.Print("Pre-program", pre);
+		if (useInner) start.Print("Inner audio", inner);
+		if (supported) end.Print("Outer audio", outer);
+		if (showLeadOut) overread.Print("Lead-out", *leadOut, audioOnly);
+		std::cout << "\n";
 	}
-	else {
-		std::cout << "\n  No C2 activity reported in the boundary samples. Unmeasured lead areas remain unknown.\n";
-		return true;
+
+	negative.Details("Pre-program");
+	start.Details("Inner audio");
+	end.Details("Outer audio");
+	overread.Details("Lead-out");
+	if (useInner && tryPre) {
+		if (!negative.failed)
+			std::cout << "  [INFO] Pre-program overread stopped at LBA " << pre.last - negative.read << ".\n";
+		std::cout << "  [INFO] Inner audio was sampled as a fallback for the pre-program area.\n";
 	}
+	if (useInner && inner.last >= outer.first)
+		std::cout << "  [INFO] Both samples share " << inner.last - outer.first + 1 << " sectors, read once.\n";
+	if (audioOnly)
+		std::cout << "  [INFO] " << audioOnly << (audioOnly == 1 ? " lead-out sector was" : " lead-out sectors were")
+			<< " checked for readability only.\n";
+	if (showLeadOut && overread.read < leadOut->Size() && !overread.failed)
+		std::cout << "  [INFO] Lead-out sampling stopped at LBA " << leadOut->first + overread.read << ".\n";
+	if (evidence.ReadWarning()) {
+		std::cout << "  [WARN] C2 probe totals (last LBA " << evidence.lba << ")\n"
+			<< "         " << evidence.pointers << " pointers";
+		if (evidence.blocks >= 0) std::cout << ", " << evidence.blocks << " D8 blocks";
+		std::cout << ", " << evidence.mediumErrors << " medium errors, "
+			<< evidence.faults.size() << " other failed commands.\n";
+	}
+	std::cout << "  Only the drive-reported TOC and sampled sectors were checked.\n";
+	return complete;
 }
 
 namespace {

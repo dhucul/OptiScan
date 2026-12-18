@@ -41,13 +41,48 @@ std::function<bool(DWORD,BYTE*)> verifyRead;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 std::vector<DWORD> boundaryReads;
+std::vector<int> leadReads;
+DWORD leadProbe=MAXDWORD;
+std::vector<DWORD> leadProbes;
+C2Mode leadMode=C2Mode::ErrorBlock;
+bool probeStartedWithDefaultForm=false;
+bool allowNegative=false;
+std::function<void(BalanceProbeEvidence&)> onLeadProbe;
+std::function<void(int,C2ReadTrace::Command&,C2ReadTrace&)> onLeadRead;
 std::function<bool(DWORD,int&)> surfaceRead;
 bool surfacePioneer=false, surfaceC2=true;
 DWORD geometryAddress=0;
 std::optional<MediaIdentity> surfaceMedia;
 bool trayReady=true, lockAccepted=true, signalChange=false;
+std::vector<BYTE> fullToc;
+DWORD aaAddress=0;
+int fullTocReads=0,aaReads=0;
+bool cancelFullToc=false,failFullToc=false,shortPlain=false;
+std::vector<DWORD> plainOverreads;
+std::function<void(DWORD,C2ReadTrace::Command&)> onPlainOverread;
+
+void AppendLeadRecord(int session,int point,int value,bool data=false) {
+    const bool number=point==0xa0 || point==0xa1;
+    const int frames=value+150;
+    const BYTE record[]={BYTE(session),BYTE(data?0x14:0x10),0,BYTE(point),0,0,0,0,
+        BYTE(number?value:frames/4500),BYTE(number?0:frames/75%60),BYTE(number?0:frames%75)};
+    fullToc.insert(fullToc.end(),std::begin(record),std::end(record));
+    fullToc[0]=BYTE((fullToc.size()-2)>>8);
+    fullToc[1]=BYTE(fullToc.size()-2);
+}
+void SingleSessionToc() {
+    fullToc={0,0,1,1};
+    AppendLeadRecord(1,0xa0,1);
+    AppendLeadRecord(1,0xa1,1);
+    AppendLeadRecord(1,0xa2,1000);
+    AppendLeadRecord(1,1,0);
+}
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
+    fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
+    plainOverreads.clear();onPlainOverread={};
+    leadProbes.clear();leadMode=C2Mode::ErrorBlock;probeStartedWithDefaultForm=false;
+    leadReads.clear();leadProbe=MAXDWORD;allowNegative=false;onLeadProbe={};onLeadRead={};
     surfaceRead={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
     surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
     trayDepth=lockCalls=unlockCalls=identityQueries=0;
@@ -65,6 +100,45 @@ std::string Capture(const std::function<void()>& run) {
 }
 
 std::wstring GetWorkingDirectory() { return logRoot.wstring(); }
+bool ReadPlainLeadOut(const BYTE* cdb,DWORD size,BYTE* sk,BYTE* asc,DWORD* transferred) {
+    if (!sk || !asc || !transferred || size!=AUDIO_SECTOR_SIZE || trayDepth!=1 ||
+        cdb[6] || cdb[7] || cdb[8]!=1 || cdb[10] || (cdb[9]!=0x10 && cdb[9]!=0xf8))
+        throw std::runtime_error("Unexpected plain overread command");
+    const DWORD at=(DWORD(cdb[2])<<24)|(DWORD(cdb[3])<<16)|(DWORD(cdb[4])<<8)|cdb[5];
+    plainOverreads.push_back(at);
+    C2ReadTrace::Command cmd{cdb[9],true,0,0,0};
+    if (onPlainOverread) onPlainOverread(at,cmd);
+    *sk=cmd.key; *asc=cmd.asc;
+    *transferred=shortPlain ? size-1 : size;
+    return cmd.ok;
+}
+bool ReadLeadAreaToc(const BYTE* cdb,void* buffer,DWORD size,BYTE* sk,BYTE* asc,DWORD* transferred) {
+    if (!transferred || !sk || !asc || trayDepth!=1 || cdb[7]*256u+cdb[8]!=size)
+        throw std::runtime_error("Unchecked lead-area TOC transfer");
+    *transferred=0;
+    if(cdb[2]==2 && !cdb[6]) {
+        ++fullTocReads;
+        if(cancelFullToc) g_interrupt.SetInterrupted(true);
+        if(failFullToc){*sk=3;*asc=0x11;return false;}
+        if(!fullToc.empty()) {
+            if(fullToc.size()>size)throw std::runtime_error("Full TOC buffer too small");
+            std::memcpy(buffer,fullToc.data(),fullToc.size());
+            *transferred=static_cast<DWORD>(fullToc.size());
+            return true;
+        }
+    } else if (!cdb[1] && !cdb[2] && cdb[6]==0xaa && size==12) {
+        ++aaReads;
+        if(aaAddress) {
+            const BYTE toc[]={0,10,1,1,0,0x10,0xaa,0,BYTE(aaAddress>>24),BYTE(aaAddress>>16),
+                BYTE(aaAddress>>8),BYTE(aaAddress)};
+            std::memcpy(buffer,toc,sizeof toc);
+            *transferred=sizeof toc;
+            return true;
+        }
+    } else throw std::runtime_error("Unexpected lead-area TOC command");
+    *sk=5;*asc=0x24;
+    return false;
+}
 bool ReadDiagnosticLeadOut(void* buffer,DWORD* transferred) {
     ++tocReads;
     const BYTE toc[12]={0,10,1,1,0,0x10,0xaa,0,0,0,0,leadOut};
@@ -212,8 +286,36 @@ bool ScsiDrive::TestUnitReady() {return trayReady;}
 bool ScsiDrive::ReadDataSector(DWORD, BYTE*) { return false; }
 bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD, BYTE*, BYTE*) { return false; }
 bool ScsiDrive::ValidateC2Accuracy(DWORD) { return false; }
-bool ScsiDrive::ReadSectorWithC2Ex(DWORD, BYTE*, BYTE*, int&, BYTE*, const C2ReadOptions&,
-    BYTE*, BYTE*, BYTE*, int*, int*) { return false; }
+bool ScsiDrive::CheckC2SupportAt(DWORD at,bool measured,BalanceProbeEvidence* evidence) {
+    if (!measured || !evidence || m_balanceReads!=evidence || trayDepth!=1)
+        throw std::runtime_error("Expected monitored C2 capability probe");
+    leadProbe=at;
+    leadProbes.push_back(at);
+    probeStartedWithDefaultForm=m_cddaSectorType==4 && m_cddaMainChannelFlags==0xf8 &&
+        !m_cddaFormDiscovered && !m_cddaReadFormProbed;
+    if (onLeadProbe) onLeadProbe(*evidence);
+    m_c2Mode=surfaceC2 ? leadMode : C2Mode::NotSupported;
+    return surfaceC2;
+}
+bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE*,BYTE*,int& pointers,BYTE*,const C2ReadOptions& options,
+    BYTE* sk,BYTE* asc,BYTE*,int*,int*) {
+    if (!options.trace) return false; // untraced secure-read fixture
+    if (!m_balanceReads || trayDepth!=1) throw std::runtime_error("Unmonitored boundary read");
+    const int at=static_cast<int>(lba);
+    leadReads.push_back(at);
+    const BYTE flags=m_c2Mode==C2Mode::PlextorD8 ? BYTE(0x02) :
+        BYTE(m_cddaMainChannelFlags | (m_c2Mode==C2Mode::ErrorBlock ? 2 : 4));
+    C2ReadTrace::Command cmd{flags,true,0,0,0};
+    if (at<0 && !allowNegative) cmd={0x02,false,5,0x21,0};
+    else if (mode==Mode::NoAudio) cmd={0x02,false,3,0x11,0};
+    else if (onLeadRead) onLeadRead(at,cmd,*options.trace);
+    if (signalChange) m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,6,0x28,0);
+    options.trace->Record(cmd);
+    if(sk)*sk=cmd.key;
+    if(asc)*asc=cmd.asc;
+    pointers=cmd.pointers;
+    return cmd.ok;
+}
 ReadErrorRecoveryGuard::ReadErrorRecoveryGuard(ScsiDrive& drive, int, bool) : m_drive(drive) {}
 ReadErrorRecoveryGuard::~ReadErrorRecoveryGuard() = default;
 uint32_t OpticalDrive::HashSector(const BYTE* data, int size) {
@@ -1074,14 +1176,528 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     Capture([&]{ok=drive.AnalyzeAudioContent(disc,audio,4);});
     check(ok && audio.complete && audio.analyzedSectors==100 && audio.readFailures==0,
         "14: a reused result becomes complete only after fully readable sampling");
-    Reset(Mode::Good);
-    text=Capture([&]{ok=drive.CheckLeadAreas(disc,4);});
-    check(ok && boundaryReads.size()==300 && *std::max_element(boundaryReads.begin(),boundaryReads.end())<disc.leadOutLBA &&
-        text.find("NOT VERIFIED")!=std::string::npos && text.find("Lead areas are intact")==std::string::npos,
-        "16: successful boundary proxies leave actual lead areas explicitly unverified");
-    Reset(Mode::NoAudio);
-    text=Capture([&]{ok=drive.CheckLeadAreas(disc,4);});
-    check(!ok && text.find("INCOMPLETE")!=std::string::npos, "16: unreadable boundary proxies fail coverage");
+    {
+        auto sample=disc;
+        auto run=[&] {text=Capture([&]{ok=drive.CheckLeadAreas(sample,4);});};
+        auto clean=[&] {return text.find("No C2 activity")!=std::string::npos;};
+        // Match the cells independently of padding in other columns.
+        auto row=[&](const std::string& expected) {
+            std::istringstream lines(text);
+            for(std::string line;std::getline(lines,line);) {
+                std::istringstream cells(line);
+                std::string joined;
+                for(std::string word;cells>>word;) {
+                    if(!joined.empty()) joined+=' ';
+                    joined+=word;
+                }
+                if(joined==expected) return true;
+            }
+            return false;
+        };
+        auto noReport=[&] {return !ok && text.find("Lead Area Results")==std::string::npos;};
+        auto released=[] {return trayDepth==0 && lockCalls==1 && unlockCalls==1;};
+        Reset(Mode::Good);
+        run();
+        check(ok && clean() && released() && leadProbe==0 && leadReads.size()==301 &&
+            leadReads[0]==-1 && leadReads[1]==0 && leadReads[150]==149 && leadReads[151]==850 &&
+            leadReads.back()==999 && text.find("Lead-in TOC unverified")!=std::string::npos,
+            "16: an unsupported C2 overread falls back to bounded proxies without certifying lead areas");
+        Reset(Mode::Good);
+        sample.tracks.clear();
+        sample.leadOutLBA=299110;
+        fullToc={0,0,1,1};
+        AppendLeadRecord(1,0xa0,1);
+        AppendLeadRecord(1,0xa1,19);
+        AppendLeadRecord(1,0xa2,sample.leadOutLBA);
+        for(int n=1;n<=19;++n) {
+            auto audioTrack=track;
+            audioTrack.trackNumber=n;
+            audioTrack.pregapLBA=audioTrack.startLBA=(n-1)*15000;
+            audioTrack.endLBA=n==19 ? sample.leadOutLBA-1 : audioTrack.startLBA+14999;
+            sample.tracks.push_back(audioTrack);
+            AppendLeadRecord(1,n,audioTrack.startLBA);
+        }
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==-1)cmd={0x02,false,3,0x11,0};
+            if(at>=299110)cmd={0x02,false,5,0x21,0};
+        };
+        onPlainOverread=[](DWORD,auto& cmd){cmd={0x10,false,5,0x21,0};};
+        run();
+        check(!ok && !clean() && text.find("Lead Area Results ---\n  [WARN] INCOMPLETE - Pre-program read failed at LBA -1.")!=std::string::npos &&
+            text.find("Lead-in TOC matches the scanned layout (19 tracks in 1 session).")!=std::string::npos &&
+            text.find("Lead-out unverified. Drive rejected overread at LBA 299110.")!=std::string::npos &&
+            row("[FAIL] Pre-program -150 to -1 0/150 Not measured") &&
+            row("[OK] Inner audio 0 to 149 150/150 0 of 150") &&
+            row("[OK] Outer audio 298960 to 299109 150/150 0 of 150") &&
+            text.find("fallback")!=std::string::npos,
+            "16: distinguish a failed first overread from good audio samples and a rejected lead-out");
+        const auto heading=text.find("Target LBAs");
+        bool aligned=heading!=std::string::npos;
+        for(const auto& address : {"-150 to -1","0 to 149","298960 to 299109"}) {
+            const auto at=text.find(address,heading);
+            aligned=aligned && at!=std::string::npos &&
+                at-text.rfind('\n',at)==heading-text.rfind('\n',heading);
+        }
+        check(aligned && text.find("With C2 pointers")!=std::string::npos,
+            "16: six-digit and negative target LBAs align under the same heading");
+        sample=disc;
+        Reset(Mode::Good);
+        allowNegative=true;
+        run();
+        check(ok && clean() && leadReads.size()==300 && leadReads.front()==-1 &&
+            leadReads[149]==-150 && leadReads[150]==850 && leadReads.back()==999,
+            "16: a full C2 overread samples each negative address once and uses the final audio sectors");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==-1) cmd.pointers=1;
+            if(at < -2) cmd={0x02,false,5,0x21,0};
+        };
+        run();
+        check(ok && !clean() && leadReads.size()==303 && leadReads[0]==-1 &&
+            leadReads[1]==-2 && leadReads[2]==-3 && leadReads[3]==0 &&
+            row("[WARN] Pre-program -150 to -1 2/150 1 of 2") &&
+            text.find("overread stopped at LBA -3")!=std::string::npos &&
+            row("[OK] Inner audio 0 to 149 150/150 0 of 150"),
+            "16: partial negative support keeps positive readings and samples the inner proxy");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==-1)cmd={0x02,false,3,0x11,0};};
+        run();
+        check(!ok && !clean() && leadReads.size()==301 && text.find("INCOMPLETE")!=std::string::npos,
+            "16: a medium error on a negative read is not excused as unsupported overread");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto& trace){
+            if(at==-1) {
+                trace.Record({0xfc,false,3,0x11,0});
+                cmd={0x02,false,5,0x21,0};
+            }
+        };
+        run();
+        check(!ok && !clean() && text.find("INCOMPLETE")!=std::string::npos,
+            "16: an unsupported alternate cannot disguise a failed pre-program read");
+        Reset(Mode::Good);
+        onLeadRead=[](int at,auto&,auto& trace){
+            if(at==999) trace.Record({0xfc,false,3,0x11,0});
+        };
+        run();
+        check(!ok && !clean() && text.find("Outer audio read failed at LBA 999")!=std::string::npos,
+            "16: an alternate command recovering the final sector retains the initial medium error");
+        Reset(Mode::NoAudio);
+        run();
+        check(!ok && !clean() && text.find("INCOMPLETE")!=std::string::npos,
+            "16: unreadable boundary proxies fail coverage");
+        Reset(Mode::Good);
+        surfaceC2=false;
+        run();
+        check(!ok && !clean() && released() && leadReads.empty() && text.find("C2 measurement unavailable")!=std::string::npos,
+            "16: unavailable C2 produces an explanation before scanning");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadProbe=[](auto& evidence){
+            surfaceC2=leadProbe!=0;
+            if(!surfaceC2) evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
+        };
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==0)cmd={0x02,false,3,0x11,0};
+            if(at==910 || at==1010)cmd.pointers=1;
+        };
+        run();
+        check(!ok && !clean() && leadProbes==std::vector<DWORD>{0,149} && leadReads.back()==1149 &&
+            text.find("probe failed at audio LBA 0 (medium error)")!=std::string::npos &&
+            text.find("C2 probe totals (last LBA 149)")!=std::string::npos &&
+            row("[FAIL] Inner audio 0 to 149 149/150 0 of 149") &&
+            row("[WARN] Outer audio 850 to 999 150/150 1 of 150") &&
+            row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
+            "16: a bad first sector preserves its failure and leaves the outer and lead-out C2 scans active");
+        Reset(Mode::Good);
+        onLeadProbe=[](auto& evidence){
+            surfaceC2=leadProbe==999;
+            if(!surfaceC2) evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
+        };
+        run();
+        check(!clean() && leadProbes==std::vector<DWORD>{0,149,999} && leadReads.back()==999 &&
+            text.find("2 medium errors")!=std::string::npos,
+            "16: both failed inner probes remain visible after discovery at the outer audio sector");
+        Reset(Mode::Good);
+        surfaceC2=false;
+        run();
+        check(!ok && leadProbes==std::vector<DWORD>{0} && leadReads.empty(),
+            "16: unsupported C2 without media faults never triggers extra capability probes");
+        Reset(Mode::Good);
+        sample.leadOutLBA=90;
+        sample.tracks.front().endLBA=89;
+        onLeadProbe=[](auto& evidence){
+            surfaceC2=leadProbe==44;
+            if(!surfaceC2) evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
+        };
+        run();
+        check(!clean() && leadProbes==std::vector<DWORD>{0,89,44} && leadReads.size()==91,
+            "16: a short disc with two damaged endpoints can establish support inside its audio");
+        sample=disc;
+        Reset(Mode::Good);
+        surfaceC2=false;
+        onLeadProbe=[](auto& evidence){
+            evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
+            g_interrupt.SetInterrupted(true);
+        };
+        run();
+        check(noReport() && leadProbes.size()==1 && released(),
+            "16: cancellation after a failed capability probe prevents retry and releases the drive");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at<0 && cmd.flags!=0x12)cmd={cmd.flags,false,5,0x24,0};
+            if(at>=0 && cmd.flags!=0xfa)cmd={cmd.flags,false,3,0x11,0};
+        };
+        run();
+        check(ok && clean() && leadReads.size()==301 && leadReads[0]==-1 && leadReads[1]==-1 &&
+            leadReads[150]==-150 && leadReads[151]==850 && leadReads.back()==999,
+            "16: a negative-only command form never changes program-area reads");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==-1 && cmd.flags!=0x12) cmd={cmd.flags,false,5,0x24,0};
+            if(at==-2)g_interrupt.SetInterrupted(true);
+        };
+        run();
+        check(noReport() && released() && leadReads.size()==3,"16: cancellation during alternate negative reads stops immediately");
+        Reset(Mode::Good);
+        run();
+        check(ok && probeStartedWithDefaultForm,"16: cancellation restores the original CD-DA settings before the next probe");
+        Reset(Mode::Good);
+        onLeadRead=[](int at,auto& cmd,auto& trace){
+            if(at==1) {cmd.flags=0x04;cmd.pointers=1;cmd.mmc={1,1};}
+            if(at==900) trace.Record({0xfc,true,0,0,0,1,-1,{1,1}});
+        };
+        run();
+        check(ok && !clean() && row("[WARN] Inner audio 0 to 149 150/150 1 of 150") &&
+            row("[WARN] Outer audio 850 to 999 150/150 1 of 150"),
+            "16: MMC pointer activity survives a successful silent alternate in the outer window");
+        Reset(Mode::Good);
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==999)cmd.blocks=2;};
+        run();
+        check(!ok && !clean() && text.find("1 sector with D8 C2 block activity")!=std::string::npos &&
+            text.find("counters disagree")!=std::string::npos,
+            "16: D8 blocks without pointer bits are retained and cannot produce a clean result");
+        Reset(Mode::Good);
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==10)cmd.mmc={1,0};};
+        run();
+        check(!ok && !clean() && text.find("conflicting C2 counters")!=std::string::npos,
+            "16: a mismatched MMC summary leaves C2 reliability unverified");
+        Reset(Mode::Good);
+        onLeadProbe=[](auto& evidence){evidence.blocks=2;};
+        run();
+        check(!ok && !clean() && text.find("2 D8 blocks")!=std::string::npos,
+            "16: an inconsistent capability-probe response cannot disappear during a clean sweep");
+
+        TrackInfo data=track;
+        data.isAudio=false;data.endLBA=199;
+        TrackInfo middleTrack=track;
+        middleTrack.trackNumber=2;middleTrack.pregapLBA=300;middleTrack.startLBA=310;middleTrack.endLBA=699;
+        TrackInfo tail=data;
+        tail.trackNumber=3;tail.pregapLBA=tail.startLBA=800;tail.endLBA=999;
+        sample.tracks={data,middleTrack,tail};
+        Reset(Mode::Good);
+        run();
+        check(ok && leadProbe==300 && leadReads.size()==300 && leadReads.front()==300 &&
+            leadReads[149]==449 && leadReads[150]==550 && leadReads.back()==699,
+            "16: probe and both windows stay on audio between data tracks and session gaps");
+        Reset(Mode::Good);
+        sample.tracks[1].pregapLBA=199;
+        run();
+        check(noReport() && leadProbe==MAXDWORD && leadReads.empty(),
+            "16: a pregap overlapping data is rejected before the probe");
+        Reset(Mode::Good);
+        sample.tracks={data};
+        run();
+        check(noReport() && leadProbe==MAXDWORD && leadReads.empty(),
+            "16: a data-only layout cannot yield audio measurements");
+        sample=disc;
+        for (DWORD length : {1UL,90UL,150UL,151UL,299UL,300UL}) {
+            Reset(Mode::Good);
+            sample.leadOutLBA=length;sample.tracks[0].endLBA=length-1;
+            run();
+            bool exact=leadReads.size()==length+1 && leadReads.front()==-1;
+            for(DWORD i=0;exact && i<length;++i) exact=leadReads[i+1]==static_cast<int>(i);
+            check(ok && exact && clean() && (text.find("samples share")!=std::string::npos)==(length<300),
+                "16: short audio windows are clamped and overlapping sectors are read once");
+        }
+        Reset(Mode::Good);
+        sample.leadOutLBA=299;
+        run();
+        check(noReport() && leadProbe==MAXDWORD && leadReads.empty(),
+            "16: a track extending into lead-out fails before drive commands");
+        sample=disc;
+        Reset(Mode::Good);
+        sample.mediaIdentity=MediaIdentity{1,6};
+        run();
+        check(noReport() && released() && !sample.mediaIdentity && leadProbe==MAXDWORD,
+            "16: stale TOC identity invalidates the boundary check before probing");
+        Reset(Mode::Good);
+        sample.mediaIdentity=surfaceMedia;
+        lockAccepted=false;
+        onLeadRead=[](int at,auto&,auto&){if(at==999)++surfaceMedia->changeCount;};
+        run();
+        check(noReport() && released() && !sample.mediaIdentity,
+            "16: changed media on a successful final read invalidates results even if tray locking failed");
+        Reset(Mode::Good);
+        surfaceMedia.reset();signalChange=true;allowNegative=true;
+        run();
+        check(noReport() && released() && leadReads.size()==1,
+            "16: a medium-change response survives a successful retry on a counterless drive");
+        Reset(Mode::Good);
+        surfaceMedia.reset();
+        onLeadRead=[](int at,auto&,auto&){if(at==999)trayReady=false;};
+        run();
+        check(noReport() && released(),"16: loss of drive readiness on the last read prevents publication");
+        Reset(Mode::Good);
+        onLeadProbe=[](auto& evidence){evidence.mediumChanged=true;};
+        run();
+        check(noReport() && leadReads.empty() && released(),"16: a disc change during probing stops all sampling");
+        Reset(Mode::Good);
+        drive.GetDriveRef().SetSpeed(8);
+        onLeadRead=[](int at,auto&,auto&){if(at==999)g_interrupt.SetInterrupted(true);};
+        run();
+        check(noReport() && released() && drive.GetDriveRef().GetCurrentSpeed()==8*CD_SPEED_1X &&
+            text.find("cancelled")!=std::string::npos,
+            "16: cancellation during the final read suppresses the report and restores speed and lock state");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        run();
+        check(ok && fullTocReads==1 && !aaReads && text.find("[OK]   Lead-in TOC matches")!=std::string::npos &&
+            leadReads.size()==451 && leadReads[301]==1000 && leadReads.back()==1149 &&
+            row("[OK] Lead-out 1000 to 1149 150/150 0 of 150"),
+            "16: A0/A1/A2 and each track match before reading exactly 150 sectors starting at lead-out");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==1149)cmd.pointers=1;};
+        run();
+        check(ok && !clean() && row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
+            "16: activity at the final lead-out address cannot be hidden by clean program sectors");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==1001)cmd.blocks=1;};
+        run();
+        check(!ok && !clean() && text.find("conflicting C2 counters")!=std::string::npos,
+            "16: the actual lead-out retains conflicting D8 evidence");
+        for (const auto initial : {C2Mode::ErrorBlock, C2Mode::PlextorD8}) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            leadMode=initial;
+            onLeadRead=[](int at,auto& cmd,auto&){
+                if(at>=1000 && cmd.flags!=0x12)cmd={cmd.flags,false,5,0x24,0};
+                else if(at==1000)cmd.pointers=1;
+            };
+            run();
+            check(ok && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
+                std::count(leadReads.begin(),leadReads.end(),1000)==2 &&
+                std::count(leadReads.begin(),leadReads.end(),1001)==1 &&
+                row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
+                "16: rejected program command retries MMC user data plus C2 and keeps it for the remaining lead-out");
+        }
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at>=1000 && cmd.flags!=0x14)cmd={cmd.flags,false,5,0x24,0};
+            else if(at==1001){cmd.pointers=1;cmd.mmc={1,1};}
+        };
+        run();
+        check(ok && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
+            row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
+            "16: extended MMC C2 is tried before audio-only lead-out reads");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==1000)cmd=cmd.flags==0xfa ? C2ReadTrace::Command{0xfa,false,5,0x24,0} :
+                C2ReadTrace::Command{cmd.flags,false,3,0x11,0};
+        };
+        run();
+        check(!ok && !clean() && plainOverreads.empty() && std::count(leadReads.begin(),leadReads.end(),1000)==2 &&
+            text.find("Lead-out read failed at LBA 1000")!=std::string::npos,
+            "16: a medium error on an alternate C2 command stops negotiation without losing the failure");
+        Reset(Mode::Good);
+        aaAddress=1000;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at>=1000)cmd={0x02,false,5,0x21,0};};
+        run();
+        check(ok && aaReads==1 && text.find("Lead-in TOC unverified")!=std::string::npos &&
+            row("[INFO] Lead-out 1000 to 1149 150/150 Not measured") &&
+            text.find("150 lead-out sectors were checked for readability only")!=std::string::npos && leadReads.back()==1000 &&
+            plainOverreads.size()==150 && plainOverreads.front()==1000 && plainOverreads.back()==1149,
+            "16: a fresh AA descriptor enables plain overreading when format 2 and C2 overread are rejected");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==1000)cmd.pointers=1;
+            if(at==1002)cmd={0x02,false,5,0x21,0};
+        };
+        onPlainOverread=[](DWORD at,auto& cmd){if(at==1004)cmd={0x10,false,5,0x21,0};};
+        run();
+        check(ok && !clean() && plainOverreads==std::vector<DWORD>{1002,1003,1004} &&
+            row("[WARN] Lead-out 1000 to 1149 4/150 1 of 2") &&
+            text.find("2 lead-out sectors were checked for readability only")!=std::string::npos &&
+            text.find("sampling stopped at LBA 1004")!=std::string::npos,
+            "16: partial overread counts only returned sectors and preserves earlier C2 observations");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==1000)cmd={0x02,false,5,0x21,0};};
+        onPlainOverread=[](DWORD,auto& cmd){cmd={0x10,false,5,0x21,0};};
+        run();
+        check(ok && plainOverreads==std::vector<DWORD>{1000} &&
+            text.find("Lead-out unverified. Drive rejected overread at LBA 1000")!=std::string::npos,
+            "16: an inaccessible lead-out remains unverified independently of the audio proxy");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==1005)cmd={0x02,false,3,0x11,0};};
+        run();
+        check(!ok && !clean() && leadReads.back()==1005 && plainOverreads.empty() &&
+            row("[FAIL] Lead-out 1000 to 1149 5/150 0 of 5") &&
+            text.find("Lead-out read failed at LBA 1005")!=std::string::npos,
+            "16: an actual lead-out medium error cannot turn into an unsupported or plain read");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        surfaceC2=false;
+        run();
+        check(!ok && !clean() && leadReads.empty() && plainOverreads.size()==150 &&
+            text.find("[OK]   Lead-in TOC matches")!=std::string::npos && row("[INFO] Lead-out 1000 to 1149 150/150 Not measured") &&
+            text.find("150 lead-out sectors were checked for readability only")!=std::string::npos,
+            "16: TOC and audio-only lead-out results remain available without C2 support");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        surfaceC2=false;
+        shortPlain=true;
+        run();
+        check(!ok && !clean() && plainOverreads.size()==1 && text.find("Lead-out read failed at LBA 1000")!=std::string::npos,
+            "16: a short plain overread is a read failure, never a clean or unsupported result");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        surfaceC2=false;
+        onPlainOverread=[](DWORD,auto& cmd){
+            if (plainOverreads.size()==1) cmd={0x10,false,5,0x24,0};
+            else if (cmd.flags!=0x10) throw std::runtime_error("Lost user-data-only form");
+        };
+        run();
+        check(!ok && plainOverreads.size()==151 && plainOverreads[0]==1000 && plainOverreads[1]==1000 &&
+            plainOverreads.back()==1149 && row("[INFO] Lead-out 1000 to 1149 150/150 Not measured") &&
+            text.find("150 lead-out sectors were checked for readability only")!=std::string::npos,
+            "16: a rejected READ CD form is retried at the same LBA and never counted twice");
+        Reset(Mode::Good);
+        aaAddress=999;
+        run();
+        check(noReport() && released() && leadReads.empty() && plainOverreads.empty() &&
+            text.find("INCOMPLETE - Could not confirm the lead-out")!=std::string::npos,
+            "16: a stale AA lead-out cannot direct reads into the program area");
+        for(int issue=0;issue<10;++issue) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            switch(issue) {
+                case 0: fullToc.resize(3);break;
+                case 1: fullToc.pop_back();break;
+                case 2: fullToc[1]--;break;
+                case 3: fullToc[4+8]=2;break;
+                case 4: fullToc[15+8]=2;break;
+                case 5: fullToc[26+10]=75;break;
+                case 6: fullToc[37+1]=0x14;break;
+                case 7: fullToc[37+10]=1;break;
+                case 8: AppendLeadRecord(1,0xa2,999);break;
+                case 9: fullToc[26+1]=0x50;break;
+            }
+            run();
+            check(noReport() && released() && leadProbe==MAXDWORD && !aaReads && leadReads.empty() &&
+                text.find("INCOMPLETE - Lead-in TOC validation failed")!=std::string::npos,
+                "16: malformed or inconsistent lead-in TOC records never enable overreading");
+        }
+        constexpr BYTE sessionTypes[]={0x10,0x20,0xff};
+        for (const BYTE type : sessionTypes) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            fullToc[4+9]=type;
+            run();
+            check(noReport() && leadProbes.empty() && text.find("Invalid A0 disc type")!=std::string::npos,
+                "16: an audio-only session requires a zero A0 disc type");
+        }
+        for (bool expected : {false,true}) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            sample.tracks.front().hasPreemphasis=expected;
+            if(!expected)fullToc[37+1]|=1;
+            run();
+            check(noReport() && leadProbes.empty() && text.find("Pre-emphasis mismatch on track 1")!=std::string::npos,
+                "16: an audio track pre-emphasis disagreement in either direction blocks a TOC match");
+        }
+        Reset(Mode::Good);
+        SingleSessionToc();
+        fullToc[37+1]|=1;
+        run();
+        check(ok && text.find("[OK]   Lead-in TOC matches")!=std::string::npos,"16: matching pre-emphasis is valid");
+        sample=disc;
+        Reset(Mode::Good);
+        failFullToc=true;aaAddress=1000;
+        run();
+        check(!ok && !clean() && text.find("Full TOC read failed")!=std::string::npos && leadReads.back()==1149,
+            "16: a TOC medium error stays visible even when the separate lead-out probe works");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        cancelFullToc=true;
+        run();
+        check(noReport() && released() && !aaReads && leadProbe==MAXDWORD,"16: cancellation during Full TOC stops probing");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        onLeadRead=[](int at,auto&,auto&){if(at==1149)g_interrupt.SetInterrupted(true);};
+        run();
+        check(noReport() && released() && leadReads.back()==1149,
+            "16: cancellation on the last lead-out sector suppresses publication");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        sample.mediaIdentity=surfaceMedia;
+        onLeadRead=[](int at,auto&,auto&){if(at==1149)++surfaceMedia->changeCount;};
+        run();
+        check(noReport() && released() && !sample.mediaIdentity,"16: a disc swap during lead-out invalidates the whole report");
+
+        Reset(Mode::Good);
+        sample=disc;
+        sample.sessionCount=2;
+        sample.audioLeadOutLBA=1000;
+        sample.leadOutLBA=2000;
+        TrackInfo dataSession;
+        dataSession.trackNumber=2;dataSession.session=2;dataSession.isAudio=false;
+        dataSession.pregapLBA=dataSession.startLBA=1100;dataSession.endLBA=1999;
+        sample.tracks.push_back(dataSession);
+        SingleSessionToc();
+        fullToc[3]=2;
+        AppendLeadRecord(2,0xa0,2,true);
+        AppendLeadRecord(2,0xa1,2,true);
+        AppendLeadRecord(2,0xa2,2000,true);
+        AppendLeadRecord(2,2,1100,true);
+        run();
+        check(ok && text.find("2 tracks in 2 sessions")!=std::string::npos &&
+            leadReads.back()==1099 && row("[OK] Lead-out 1000 to 1099 100/100 0 of 100"),
+            "16: use the audio session A2, limiting overreads before a later data session");
+        for (const BYTE type : sessionTypes) {
+            fullToc[4+4*11+9]=type;
+            run();
+            check(type==0xff ? noReport() : ok && text.find("[OK]   Lead-in TOC matches")!=std::string::npos,
+                "16: A0 accepts CD-i and XA only on a data session and rejects a reserved disc type");
+        }
+        Reset(Mode::Good);
+        sample.sessionCount=1;sample.tracks[1].session=1;
+        fullToc={0,0,1,1};
+        AppendLeadRecord(1,0xa0,1);
+        AppendLeadRecord(1,0xa1,2);
+        AppendLeadRecord(1,0xa2,2000,true);
+        AppendLeadRecord(1,1,0);
+        AppendLeadRecord(1,2,1100,true);
+        run();
+        check(ok && leadReads.back()==999 && text.find("No verified CD-DA lead-out")!=std::string::npos,
+            "16: audio followed by data in the same session never receives an invented audio lead-out");
+        sample=disc;
+        Reset(Mode::Good);
+        g_interrupt.SetInterrupted(true);
+        run();
+        check(noReport() && lockCalls==0 && leadProbe==MAXDWORD,"16: pre-cancelled scans send no commands");
+    }
     int errors=0;
     Reset(Mode::BadQ);
     text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});

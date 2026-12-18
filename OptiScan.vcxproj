@@ -164,6 +164,7 @@
     <ClInclude Include="MultiPassVerification.h" />
     <ClInclude Include="HardwareSweep.h" />
     <ClInclude Include="ScanTelemetry.h" />
+    <ClInclude Include="LeadAreaToc.h" />
     <ClInclude Include="QualityScanPreparation.h" />
     <ClInclude Include="DiscRotQuality.h" />
     <ClInclude Include="DiscRotReadConsistency.h" />

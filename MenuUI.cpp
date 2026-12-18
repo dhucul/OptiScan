@@ -245,9 +245,9 @@ void PrintHelpMenu() {
 		"Looking up album metadata or verifying disc identity." });
 
 	PrintEntry({ "16. Lead Area Check",
-		"Samples accessible pre-program or inner program-area sectors and the\n"
-		"   final program-area sectors for boundary read problems. Actual lead-in\n"
-		"   TOC and lead-out areas remain unverified; clean proxies do not certify them.",
+		"Checks drive-reported lead-in TOC records against the disc layout.\n"
+		"   Samples audio boundaries and tries up to 150 sectors of lead-out\n"
+		"   overread. Reports C2 measurements and readability separately.",
 		"Investigating read problems near the recorded audio boundaries." });
 
 	PrintEntry({ "17. Subchannel Integrity Check",

@@ -28,6 +28,7 @@ private:
 	WORD m_currentSpeed = CD_SPEED_MAX;
 	friend class ScopedBalanceRefresh;
     friend class ScopedBalanceReads;
+    friend class ScopedLeadAreaReadForm;
     BalanceProbeEvidence* m_balanceReads = nullptr;
     bool BalanceReadStopped() const {
         return m_balanceReads && (m_balanceReads->mediumChanged || g_interrupt.IsInterrupted());

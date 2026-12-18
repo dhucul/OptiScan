@@ -165,7 +165,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 ### Disc Information
 - **Audio content analysis** — detects silent, clipped, low-level, and DC-offset sectors
 - **Disc fingerprint** — CDDB, MusicBrainz, and AccurateRip disc IDs
-- **Lead area check** — scans the first/last 150 sectors for edge damage
+- **Lead area check** — checks the lead-in TOC, samples both audio boundaries and tests lead-out overreading on supported drives
 - **Subchannel integrity check** — checks raw Q CRCs, timing and recoverability across audio tracks
 - **Subchannel burn status** — checks raw P–W readback and optionally compares it with an original SUB
 - **Copy-protection detection** — heuristic scan for common audio CD protection schemes
@@ -665,7 +665,9 @@ The diagnostic menu distinguishes a completed observation from unavailable or in
 
 - **7 / 10 — Quality scan and Disc Rot:** valid Pioneer CD Check errors survive a later failed or cancelled cross-check. Partial uncorrectable activity retains its data-loss warning in assessments and saved reports; zero counts from an incomplete cross-check never establish a clean result.
 - **14 — Audio content analysis:** content counts and percentages use only successfully read samples. No readable samples means **NOT MEASURED**. Any sampled read failure leaves the analysis incomplete; zero counts do not certify silence, clipping, level or DC-offset absence.
-- **16 — Lead area check:** examines pre-program samples when accessible, or an inner program-area proxy, plus the final program-area sectors. It does not verify the actual lead-in TOC or lead-out. Successful proxy reads are reported only as boundary observations.
+- **16 — Lead area check** requests a fresh drive-reported Full TOC (MMC format 2). It compares each session’s first track, last track and lead-out (A0/A1/A2), track types, audio pre-emphasis flags and start positions with the scanned layout. It validates the A0 disc type for each session. A match checks the decoded TOC. Firmware may cache these records, so a match cannot certify the physical lead-in.
+  - OptiScan keeps the pre-program and audio boundary checks. When audio begins at zero, the check works outward from LBA −1 to −150. If the first audio sector cannot be read, it retries C2 detection at up to two other audio positions and retains the original error. Partial evidence is retained when the check uses an inner audio proxy. Overlapping windows on short discs share reads.
+  - The lead-out check starts at the confirmed audio session lead-out and samples up to 150 sectors. When Full TOC is unavailable, a fresh track AA descriptor can confirm the final session’s lead-out. Reads stop before any later data track. The check tries alternate MMC C2 commands when the drive rejects its usual command. Overread settings stay local to each boundary. A drive that rejects C2 overread may still return audio. Those sectors count only toward readability. Unsupported and partial results remain distinct from a complete C2 sample.
 - **17 — Subchannel integrity:** aborting after 200 consecutive errors returns an incomplete result. Cancellation during the final control-field check also propagates to the caller.
 - **18 — Subchannel burn status** offers a [quick or full read-only check](#verify-subchannel-burn-status). The report separates Q recovery, P and R–W observations, and original SUB fidelity.
 - **19 — Copy-protection check:** informational observations do not count as weak evidence. A likely-protection verdict requires two strong indicators, or one strong indicator plus two warning-level indicators.
