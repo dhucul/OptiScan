@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.58 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.59 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.58-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.59-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.59**
+
+- [Disc Rot Detection](#disc-rot-detection) now checks groups of sectors together to reduce cache reads. Each sample still gets three audio reads, and targeted confirmation changes speed less often on short discs.
+- Reports show how long each read phase took and how many sectors the drive read to clear its cache. A successful audio retry keeps the warning for a medium or hardware error.
+- If the drive cannot stop a quality scan, Disc Rot keeps the raw measurements and withholds the grade. If Pioneer CD Check cannot restore the drive, the console shows any detected data loss before the cleanup error.
 
 **New in 3.58**
 
