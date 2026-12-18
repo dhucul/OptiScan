@@ -390,6 +390,26 @@ bool RecoveryCheckpoint::WriteSector(size_t index, const std::vector<BYTE>& data
 	return true;
 }
 
+bool RecoveryCheckpoint::ConfirmAudio(size_t index, int passes) {
+	if (!m_open || !HasSector(index) || passes < 2) return false;
+	auto entry = m_entries[index];
+	if (!entry.isAudio || (m_includeSubchannel && !entry.subchannelValid) ||
+		(entry.status != CheckpointSectorStatus::Baseline && entry.status != CheckpointSectorStatus::Clean))
+		return false;
+	entry.status = CheckpointSectorStatus::Clean;
+	entry.confirmedBytes = AUDIO_SECTOR_SIZE;
+	entry.passesUsed = passes;
+	DiskEntry disk = ToDisk(entry);
+	disk.payloadCrc32 = m_payloadCrcs[index];
+	disk.entryCrc32 = EntryCrc(disk, entry);
+	m_state.clear();
+	m_state.seekp(EntryOffset(index));
+	m_state.write(reinterpret_cast<const char*>(&disk), sizeof(disk));
+	if (!m_state) return false;
+	m_entries[index] = std::move(entry);
+	return true;
+}
+
 bool RecoveryCheckpoint::Flush() {
 	if (!m_open) return false;
 	m_partial.flush();

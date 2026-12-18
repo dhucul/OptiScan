@@ -88,6 +88,7 @@
     <ClInclude Include="DiagnosticHistory.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscFollowUp.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="C2Sampling.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceCache.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceLocation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BalanceMeasurements.h"><Filter>Header Files</Filter></ClInclude>
@@ -144,6 +145,7 @@
     <ClCompile Include="OpticalDrive_QCheck.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_SecureRead.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_SeekAnalysis.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="OpticalDrive_C2Validation.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_SpeedComparison.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_StandardRead.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_Surface.cpp"><Filter>Source Files</Filter></ClCompile>

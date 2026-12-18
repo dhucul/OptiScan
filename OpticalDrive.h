@@ -228,7 +228,13 @@ public:
 	bool SaveDiscFingerprint(const DiscFingerprint& fingerprint, const std::wstring& filename);
 
 	// C2 validation
-	bool ValidateC2Accuracy(DWORD testLBA);
+	struct C2Validation {
+		enum class Status { Aborted, Unavailable, Incomplete, Mismatch, Consistent, Activity };
+		Status status = Status::Aborted;
+		bool advisory = false;  // Observed positive pointers mapped to independently confirmed changes.
+		bool Completed() const { return status == Status::Consistent || status == Status::Activity; }
+	};
+	C2Validation ValidateC2Accuracy(DiscInfo& disc, bool forRip = false);
 
 	// Display drive-specific recommendations
 	void ShowDriveRecommendations();

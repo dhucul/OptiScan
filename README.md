@@ -179,7 +179,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 ### Drive Diagnostics
 - **Drive capabilities & characterization** — active BE/D8, C2/subchannel layout, cache, and lead-area probes with per-firmware cached profiles
 - **Drive offset detection** — auto-detects read offset via AccurateRip database or pregap analysis
-- **C2 validation test** — verifies that the drive's C2 error reporting is reliable
+- **C2 validation test** — compares audio and C2 flags across the selected program at drive-reported speeds. Consistent clean reads leave error detection unverified. C2 activity can indicate a real disc error. An unflagged audio change calls for independent rereads.
 - **Speed comparison test** — compares C2 pointers at matched audio positions using two verified read settings
 - **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
 - **Chipset identification** — identifies the drive's internal chipset/controller, interface type, and USB bridge
@@ -298,7 +298,7 @@ OptiScan offers five rip modes with increasing verification. The mode determines
 | **Secure Standard** | 3–6 | 2 | Yes | Balanced re-read strategy |
 | **Secure Paranoid** | 4–8 | 3 | Yes | Maximum accuracy, speed-capped |
 
-All secure modes use C2 error pointers when available — a clean C2 read is trusted as verified, skipping unnecessary re-reads. Cache defeat forces a seek to a distant location between reads to ensure each pass is a true disc re-read rather than cached data.
+Secure modes require matching audio reads even when the drive reports zero C2 pointers. A C2 flag prompts verification. Standard single-pass and Burst modes retain their existing behavior.
 
 Full-disc copy reports extraction completion separately from verification as **VERIFIED**, **NOT VERIFIED** (a checksum mismatch), or **UNVERIFIED** (no conclusive AccurateRip decision). A saved mismatch or inconclusive result is still a completed extraction, not a workflow failure. A later quality scan describes the disc/drive measurement only; it never retroactively validates a previously mismatched copy. In selected-track **Test & Copy**, a track is verified only after the saved rip and an independent physical re-read are byte-identical. If an earlier verification pass mismatched or had read errors before a retry matched, the rip remains verified but is prominently marked **VERIFIED WITH CAUTION — intermittent read instability**. Preservation manifests record the verification status, method, explanatory note, and affected track numbers so the warning survives beyond console output.
 
@@ -329,7 +329,7 @@ The summary is diagnostic only: a PureRead error event is not verified C2/CU dat
 
 **Question answered:** *"This disc fails a normal rip and the drive's C2 can't be trusted — can I still get the audio out?"*
 
-The recovery rip is a separate read engine from the secure rip. Where secure ripping trusts the drive's C2 error pointers to decide which sectors to re-read, the recovery rip treats C2 as, at most, a hint. Hard sectors are rebuilt from the **statistical agreement of many re-reads** instead.
+Recovery verifies each audio sector by comparing repeated reads. For hard sectors it uses **per-byte consensus** and aligns shifted audio before voting.
 
 ### The strategy
 
@@ -337,12 +337,12 @@ The recovery rip is a separate read engine from the secure rip. Where secure rip
 |---|---|---|
 | **Per-byte majority voting** | Reads a problem sector many times; each of the 2352 byte positions settles on the value that reaches a quorum of agreeing reads. Corruption that is *unstable* across reads is voted out. | No |
 | **Jitter / offset alignment** | Each re-read is read as an overlapping multi-sector window and slid against a reference frame before voting, so drives that mis-seek on re-read (returning sample-shifted audio) still contribute aligned votes instead of garbage. | No |
-| **Hybrid C2 tie-break** | The drive's C2 bitmap is used only as a per-byte vote filter, and only after a reliability probe (the C2 validation test) confirms the drive's C2 is trustworthy. On a lying drive it is ignored and the engine runs pure consensus. | Only after validation |
+| **Hybrid C2 tie-break** | A positive C2 flag must correspond to a byte change confirmed by repeated reads in the validation sample. During rescue the C2 transfer must also match the entire audio payload under consideration. C2 can choose a best-effort value in a tie but cannot establish quorum. | Advisory only |
 
 ### How it runs
 
-1. **C2 gate** — probe whether the drive's C2 is reliable. Only then is C2 used as a tie-break.
-2. **Baseline sweep** — read every sector once. C2-clean reads are trusted; failed or C2-flagged audio sectors are queued for rescue.
+1. **C2 check** — sample eligible inner, middle and outer audio. If speed changes, read independence or pointer mapping remain unverified, the engine uses pure consensus.
+2. **Verification sweeps** — compare baseline audio with sequential rereads until the required number of matching reads is reached. Recheck older checkpoint entries that lack confirmation. Queue failed, flagged or differing audio for rescue.
 3. **Consensus rescue** — for each queued sector, read the overlapping window up to *N* times, align each pass to defeat jitter, then majority-vote every byte. A sector is **Recovered** when every byte reaches quorum, **Partial** when some bytes never do (the best-vote value is kept and flagged), or **Unrecovered** if it never read at all.
 
 **Output:** a `.bin`/`.cue`(/`.sub`) image (same format as Copy disc), a `_recovery.txt` report, and a multi-hash `.manifest.json`. During extraction, `.recovery.state` and `.recovery.partial.bin` sidecars make the job resumable. Re-running with the same output basename continues only after a stable content fingerprint confirms the matching disc, even on another drive; OptiScan translates the new drive's read offset into the checkpoint drive's sample coordinate before voting. Incompatible or corrupt checkpoints are retained with an `.invalid` suffix for diagnosis. Active sidecars are removed only when there are no partial, unrecovered, or requested-subchannel failures and the final image, verification, reports, and manifest all succeed.

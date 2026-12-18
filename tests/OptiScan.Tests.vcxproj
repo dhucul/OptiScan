@@ -81,6 +81,7 @@
     <ClCompile Include="SpeedReportTests.cpp" />
     <ClCompile Include="ScanConsistencyTests.cpp" />
     <ClCompile Include="ScanPreparationTests.cpp" />
+    <ClCompile Include="..\OpticalDrive_RecoveryRead.cpp" />
     <ClCompile Include="..\OpticalDrive_SecureRead.cpp" />
     <ClCompile Include="..\OpticalDrive_BasicReading.cpp" />
     <ClCompile Include="..\OpticalDrive_AudioAnalysis.cpp" />
@@ -89,6 +90,7 @@
     <ClCompile Include="..\SubchannelIntegrity.cpp" />
     <ClCompile Include="..\SubchannelBurnCheck.cpp" />
     <ClCompile Include="..\OpticalDrive_SeekAnalysis.cpp" />
+    <ClCompile Include="..\OpticalDrive_C2Validation.cpp" />
     <ClCompile Include="..\OpticalDrive_SpeedComparison.cpp" />
     <ClCompile Include="..\ScanQualityRating.cpp" />
     <ClCompile Include="..\DiagnosticHistory.cpp" />

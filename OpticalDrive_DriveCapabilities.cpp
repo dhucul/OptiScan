@@ -746,7 +746,7 @@ void OpticalDrive::PrintChipsetInfo(const ChipsetInfo& info) {
 		break;
 	case ChipsetFamily::MediaTek:
 		Console::Info("  Adequate chipset for audio extraction.\n");
-		std::cout << "  Verify C2 accuracy with the C2 Validation Test (menu option 21).\n";
+		std::cout << "  Check C2 reporting with the C2 Validation Test (menu option 22).\n";
 		break;
 	case ChipsetFamily::Panasonic:
 		Console::Warning("  Mixed results for audio extraction.\n");

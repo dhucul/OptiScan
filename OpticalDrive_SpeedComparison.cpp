@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "BalanceRotation.h"
+#include "C2Sampling.h"
 #include "QualityScanPreparation.h"
 #include "InterruptHandler.h"
 #include <algorithm>
@@ -17,33 +18,6 @@ using Status = SpeedComparisonSummary::Status;
 using Diagnostics::WithinSpeedTolerance;
 using Diagnostics::HardwareSpeedEvidence;
 using DiscRot::AudioRanges;
-
-// Restrict probes, preparation and both passes to known program audio.
-// Validate the original track boundaries before filtering by session.
-bool Programs(const DiscInfo& disc, AudioRanges& ranges) {
-	if (!disc.leadOutLBA || disc.leadOutLBA > 450000 || disc.selectedSession < 0) return false;
-	DWORD next = 0;
-	int previous = 0;
-	for (const auto& t : disc.tracks) {
-		const DWORD first = !t.isAudio ? t.startLBA : t.trackNumber == 1 ? 0 : t.pregapLBA;
-		if (t.trackNumber <= previous || t.trackNumber > 99 || first < next ||
-			t.startLBA > t.endLBA || t.endLBA >= disc.leadOutLBA) return false;
-		next = t.endLBA + 1;
-		previous = t.trackNumber;
-		if (!t.isAudio) continue;
-		if (t.pregapLBA > t.startLBA ||
-			(t.session == 1 && disc.audioLeadOutLBA && t.endLBA >= disc.audioLeadOutLBA)) return false;
-		DWORD start = std::max(t.startLBA, t.index01LBA);
-		if (t.qIndexes) {
-			start = t.qIndexes->index01LBA;
-			if (t.qIndexes->index00LBA < first || t.qIndexes->index00LBA > start) return false;
-		}
-		if (start > t.endLBA) return false;
-		if (!disc.selectedSession || t.session == disc.selectedSession)
-			ranges.emplace_back(start, t.endLBA);
-	}
-	return true;
-}
 
 struct Plan {
 	std::vector<SpeedComparisonResult> rows;
@@ -74,21 +48,7 @@ struct Plan {
 
 			// Never prime another target during eviction. Leave the same
 			// 75-sector read-ahead guard as the disc rot preparation code.
-			space = {};
-			auto add = [&](DWORD first, DWORD end) {
-				if (first >= end) return;
-				space.spans.emplace_back(first, end);
-				space.available += end - first;
-			};
-			for (auto [lo, hi] : audio) {
-				for (const auto& row : rows) {
-					if (row.lba + 75 < lo) continue;
-					if (row.lba > hi + 75) break;
-					if (row.lba > 75) add(lo, row.lba - 75);
-					lo = std::max(lo, row.lba + 76);
-				}
-				add(lo, hi + 1);
-			}
+			space = C2Sampling::OutsideTargets(audio, rows, [](const auto& row) { return row.lba; });
 			if (space.available >= required) return true;
 			if (!budget) return false;
 		}
@@ -225,7 +185,7 @@ bool OpticalDrive::RunSpeedComparisonTest(DiscInfo& disc, std::vector<SpeedCompa
 	if (g_interrupt.IsInterrupted()) return false;
 	std::cout << "\n=== Speed Comparison Test ===\n";
 	AudioRanges programs;
-	if (!Programs(disc, programs) || programs.empty()) {
+	if (!C2Sampling::Programs(disc, programs) || programs.empty()) {
 		std::cout << "INCOMPLETE - No valid audio layout for this session. Refresh the disc.\n";
 		return false;
 	}

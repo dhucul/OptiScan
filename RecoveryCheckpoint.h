@@ -67,6 +67,9 @@ public:
 		RecoveryCheckpointEntry& entry) const;
 	bool WriteSector(size_t index, const std::vector<BYTE>& data,
 		const RecoveryCheckpointEntry& entry);
+	// Confirm the existing payload after whole-sector agreement without
+	// rewriting its PCM, P-W or subchannel repair evidence.
+	bool ConfirmAudio(size_t index, int passes);
 	bool Flush();
 	void Close();
 	bool RemoveFiles();

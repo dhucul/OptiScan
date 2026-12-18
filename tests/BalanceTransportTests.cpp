@@ -12,7 +12,7 @@
 namespace {
 enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnly, Positive, Short,
     Silent, FailedAlternate, Replaced, FailedC2Alternate, Hardware, Transport, MediaChange,
-    ShortPrimary, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported,
+    ShortPrimary, ShortExtended, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported,
     MixedBlock, RawSilent, ZeroFallback, FailedZeroFallback };
 bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
@@ -139,7 +139,8 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
             if (reply==Reply::RawTail) field[0]=0x20;
         }
     }
-    *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortPrimary && preferred)) ? size-1 : size;
+    *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortExtended && form==4) ||
+        (reply==Reply::ShortPrimary && preferred)) ? size-1 : size;
     return true;
 }
 int main() {
@@ -432,6 +433,40 @@ int main() {
                 log.find("audio-only 0xf8 OK")!=std::string::npos &&
                 (log.find("3/11/0 (medium error)")!=std::string::npos)==failedCheck,
                 "silent audio-only retries never supply timings and only real failures carry sense");
+        }
+    }
+    diagnostic=22;
+    {
+        ScsiDrive test;
+        test.Open(L'X');
+        plextor=probeCompact=extendedOnly=false;
+        reply=Reply::Clean;
+        check(test.CheckC2Support() && test.SupportsC1BlockErrors(),"validation fixture starts in extended mode with C1 detection");
+        BYTE raw[C2_ERROR_SIZE]{};
+        auto read=[&](Reply r) {
+            reply=r;
+            return test.ReadCheckedC2(300,audio.data(),nullptr,c2,raw);
+        };
+        check(read(Reply::PadOnly) && !c2 && !raw[0],"validation ignores extended padding");
+        check(read(Reply::RawTail) && c2==1 && raw[C2_POINTER_BYTES-1]==0x20,
+            "validation captures the last bitmap byte");
+        check(read(Reply::Positive) && c2==1 && raw[0]==1,"a detected C1 counter cannot erase a valid pointer");
+        check(!read(Reply::BadSummary),"mismatched summary is unusable for validation");
+        check(!read(Reply::MediumError),"a successful compact retry cannot hide a medium error");
+        check(!read(Reply::ShortExtended),"a successful compact retry cannot hide a short extended transfer");
+        check(read(Reply::Unsupported),"negotiated compact reads remain usable");
+        plextor=true;
+        reply=Reply::Clean;
+        check(test.CheckBalanceC2Support(300) && !read(Reply::BlockOnly) && read(Reply::Positive),
+            "Plextor block and pointer evidence must agree");
+        plextor=false;
+        extendedOnly=true;
+        for (auto r:{Reply::FailedC2Alternate,Reply::Replaced}) {
+            ScsiDrive silent;
+            silent.Open(L'X');
+            reply=r;
+            check(silent.CheckBalanceC2Support(300) && !silent.ReadCheckedC2(300,audio.data(),nullptr,c2,raw),
+                "a failed or contradictory alternate cannot validate a silent response");
         }
     }
     BYTE capacity[12]={0,10,0,0,0,1,0,1};

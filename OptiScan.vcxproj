@@ -159,6 +159,7 @@
     <ClInclude Include="DiagnosticHistory.h" />
     <ClInclude Include="DiagnosticEvidence.h" />
     <ClInclude Include="DiscFollowUp.h" />
+    <ClInclude Include="C2Sampling.h" />
     <ClInclude Include="BalanceCache.h" />
     <ClInclude Include="BalanceLocation.h" />
     <ClInclude Include="BalanceMeasurements.h" />
@@ -217,6 +218,7 @@
     <ClCompile Include="OpticalDrive_QCheck.cpp" />
     <ClCompile Include="OpticalDrive_SecureRead.cpp" />
     <ClCompile Include="OpticalDrive_SeekAnalysis.cpp" />
+    <ClCompile Include="OpticalDrive_C2Validation.cpp" />
     <ClCompile Include="OpticalDrive_SpeedComparison.cpp" />
     <ClCompile Include="OpticalDrive_StandardRead.cpp" />
     <ClCompile Include="OpticalDrive_Surface.cpp" />

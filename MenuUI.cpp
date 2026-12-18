@@ -308,11 +308,10 @@ void PrintHelpMenu() {
 		"Configuring your drive for accurate ripping." });
 
 	PrintEntry({ "22. C2 Validation Test",
-		"Tests the reliability of your drive's C2 error reporting at different speeds.\n"
-		"   Some drives report false C2 errors at high speeds. This test verifies accuracy\n"
-		"   by comparing C2 results at slow and fast speeds for consistency.\n"
-		"   Tests up to 3 sectors spread across inner, middle, and outer disc regions.",
-		"Determining if your drive's C2 detection is trustworthy before scanning." });
+		"Compares audio bytes and C2 pointers at verified read speeds.\n"
+		"   Samples inner, middle and outer program audio in the selected session.\n"
+		"   Identical clean reads alone cannot prove that a drive detects errors.",
+		"Checking for audio changes that C2 did not flag." });
 
 	PrintEntry({ "23. Speed Comparison Test",
 		"Compares C2 pointers at the same sampled audio sectors in two passes.\n"

@@ -19,6 +19,8 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	SecureRipResult& result, std::function<void(int, int)> progress) {
 
 	// Lock the tray for the duration of the secure rip (auto-unlocked on return).
+	BalanceProbeEvidence ripEvidence;
+	ScopedBalanceReads monitor(m_drive, &ripEvidence, true);
 	DriveDoorLockGuard doorLock(m_drive);
 
 	SecureRipConfig effectiveConfig = config;
@@ -97,8 +99,6 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	disc.badSectors.clear();
 	disc.missingSubchannelSectors = 0;
 
-	bool trustC2Clean = effectiveConfig.useC2 && effectiveConfig.c2Guided;
-
 	// Initialize log with configuration
 	auto& log = result.log;
 	log.modeName = (effectiveConfig.mode == SecureRipMode::Fast) ? "Fast" :
@@ -117,7 +117,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	std::cout << "  Secure rip: " << effectiveConfig.minPasses << "-" << effectiveConfig.maxPasses
 		<< " passes, require " << effectiveConfig.requiredMatches << " matches\n";
 	std::cout << "  Cache defeat: " << (effectiveConfig.cacheDefeat ? "ENABLED" : "DISABLED") << "\n";
-	std::cout << "  C2-guided: " << (trustC2Clean ? "YES (fast path for clean sectors)" : "NO (all sectors verified)") << "\n";
+	std::cout << "  C2-guided: " << (effectiveConfig.useC2 ? "YES (audio still requires matching reads)" : "NO") << "\n";
 	std::cout << "  (Press ESC or Ctrl+C to cancel)\n" << std::flush;
 
 	if (progress) progress(0, total);
@@ -153,7 +153,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		int sectorSize = disc.includeSubchannel ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE;
 
 		for (DWORD lba = start;; lba++) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
 				return false;
 			}
 
@@ -164,10 +164,8 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			auto sectorStart = std::chrono::steady_clock::now();
 
 			if (t.isAudio && effectiveConfig.useC2) {
-				ScsiDrive::C2ReadOptions c2Opts;
-				c2Opts.countBytes = true;
 				BYTE* subPtr = (sectorSize > AUDIO_SECTOR_SIZE) ? sec.data() + AUDIO_SECTOR_SIZE : nullptr;
-				ok = m_drive.ReadSectorWithC2Ex(lba, sec.data(), subPtr, c2Errors, nullptr, c2Opts);
+				ok = m_drive.ReadCheckedC2(lba, sec.data(), subPtr, c2Errors);
 			}
 			else if (t.isAudio) {
 				if (sectorSize > AUDIO_SECTOR_SIZE)
@@ -184,6 +182,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 
 			double readTimeMs = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - sectorStart).count();
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
 			phase1TotalReadTime += readTimeMs;
 
 			size_t idx = disc.rawSectors.size();
@@ -201,7 +200,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				rereadLBAs.push_back(lba);
 				log.totalC2Errors += c2Errors;
 			}
-			else if (trustC2Clean || !t.isAudio) {
+			else if (!t.isAudio) {
 				result.secureSectors++;
 				result.singlePassSectors++;
 				phase1Stats.sectorsVerified++;
@@ -279,7 +278,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		}
 
 		for (DWORD lba : rereadLBAs) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
 				sweepProgress.Finish(false, sweepTotal);
 				return false;
 			}
@@ -293,10 +292,8 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			auto sectorStart = std::chrono::steady_clock::now();
 
 			if (state.isAudio && effectiveConfig.useC2) {
-				ScsiDrive::C2ReadOptions c2Opts;
-				c2Opts.countBytes = true;
 				BYTE* subPtr = (state.sectorSize > AUDIO_SECTOR_SIZE) ? buf.data() + AUDIO_SECTOR_SIZE : nullptr;
-				ok = m_drive.ReadSectorWithC2Ex(lba, buf.data(), subPtr, c2Errors, nullptr, c2Opts);
+				ok = m_drive.ReadCheckedC2(lba, buf.data(), subPtr, c2Errors);
 			}
 			else if (state.isAudio) {
 				if (state.sectorSize > AUDIO_SECTOR_SIZE)
@@ -324,6 +321,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			// could overwrite already-clean data.  state.hadC2Errors stays true
 			// until the first clean read lands, so it doubles as a "no clean
 			// baseline yet" flag.
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
 			bool cleanRead = ok && (c2Errors == 0);
 
 			// Track consecutive C2 failures — skip to Phase 3 early
@@ -339,7 +337,8 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			bool verified = false;
 			if (cleanRead) {
 				uint32_t sweepHash = HashSector(buf.data(), AUDIO_SECTOR_SIZE);
-				if (sweepHash == state.hash && state.hasValidHash && !state.hadC2Errors) {
+				if (sweepHash == state.hash && state.hasValidHash && !state.hadC2Errors &&
+					std::memcmp(buf.data(), disc.rawSectors[state.index].data(), AUDIO_SECTOR_SIZE) == 0) {
 					state.matchCount++;
 				}
 				else {
@@ -441,7 +440,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		recCfg.maxPasses        = std::max(effectiveConfig.maxPasses, 8);
 		recCfg.quorum           = std::max(2, effectiveConfig.requiredMatches);
 		recCfg.maxJitterSamples = 16;
-		recCfg.useC2TieBreak    = effectiveConfig.useC2;
+		recCfg.useC2TieBreak    = effectiveConfig.useC2 && effectiveConfig.c2Guided;
 		// Always defeat the cache during the rescue, even on Accurate Stream
 		// drives where the secure path skips it.  These are damaged sectors: the
 		// point is to force genuine physical re-reads, otherwise the drive can
@@ -459,23 +458,12 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				"likely a read-form/silence issue, not media damage)\n";
 		}
 
-		// Hybrid C2 gate: trust the drive's C2 as a per-byte tie-break only if a
-		// short probe shows it is reliable on this disc; otherwise pure consensus.
-		bool c2TieBreak = escalateToConsensus && recCfg.useC2TieBreak;
-		if (c2TieBreak) {
-			std::vector<DWORD> probes;
-			for (const auto& t : disc.tracks) {
-				if (!t.isAudio) continue;
-				if (t.endLBA > t.startLBA)
-					probes.push_back(t.startLBA + (t.endLBA - t.startLBA) / 2);
-				if (probes.size() >= 3) break;
-			}
-			int passed = 0;
-			for (DWORD probe : probes)
-				if (m_drive.ValidateC2Accuracy(probe)) passed++;
-			c2TieBreak = (!probes.empty() && passed == static_cast<int>(probes.size()));
-			std::cout << "  C2 tie-break: "
-				<< (c2TieBreak ? "reliable\n" : "unreliable - pure consensus\n");
+		bool c2TieBreak = false;
+		if (escalateToConsensus && recCfg.useC2TieBreak) {
+			const auto check = ValidateC2Accuracy(disc, true);
+			if (check.status == C2Validation::Status::Aborted || g_interrupt.IsInterrupted()) return false;
+			c2TieBreak = check.advisory;
+			std::cout << (c2TieBreak ? "  C2 used for tied votes only.\n" : "  Using pure consensus.\n");
 		}
 
 		ProgressIndicator phase3Progress;
@@ -490,7 +478,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		int phase3Cur = 0;
 
 		for (DWORD lba : rereadLBAs) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
 				phase3Progress.Finish(false, phase3Total);
 				return false;
 			}
@@ -503,6 +491,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			bool ok = ReadSectorSecure(lba, disc.rawSectors[state.index].data(),
 				state.sectorSize, state.isAudio, effectiveConfig, secResult,
 				disc.leadOutLBA);
+			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
 			phase3Stats.sectorsProcessed++;
 
 			// hasValidHash means a whole sector was retained in phase 1 or 2,
@@ -528,6 +517,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				RescueSectorConsensus(lba, audioPtr, recCfg, disc.leadOutLBA,
 					c2TieBreak, rr);
 
+				if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
 				rescuePasses = rr.passesUsed;
 				secResult.bytesTotal = rr.totalBytes;
 				secResult.bytesConfirmed = rr.confirmedBytes;

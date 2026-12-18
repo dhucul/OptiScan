@@ -85,6 +85,7 @@ bool OpticalDrive::ReadSectorSecure(DWORD lba, BYTE* data, int sectorSize, bool 
 	const int cleanOnlyPasses = config.maxPasses / 2;
 
 	for (int pass = 0; pass < config.maxPasses; pass++) {
+		if (g_interrupt.IsInterrupted()) return false;
 		result.totalPasses++;
 
 		if (config.cacheDefeat && pass > 0) {
@@ -97,11 +98,8 @@ bool OpticalDrive::ReadSectorSecure(DWORD lba, BYTE* data, int sectorSize, bool 
 		bool ok = false;
 
 		if (isAudio && config.useC2) {
-			ScsiDrive::C2ReadOptions c2Opts;
-			c2Opts.countBytes = true;
-
 			BYTE* subchannelPtr = (sectorSize > AUDIO_SECTOR_SIZE) ? buf.data() + AUDIO_SECTOR_SIZE : nullptr;
-			ok = m_drive.ReadSectorWithC2Ex(lba, buf.data(), subchannelPtr, c2Errors, nullptr, c2Opts);
+			ok = m_drive.ReadCheckedC2(lba, buf.data(), subchannelPtr, c2Errors);
 			if (c2Errors > 0) result.c2ErrorPasses++;
 		}
 		else if (isAudio) {

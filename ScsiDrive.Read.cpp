@@ -357,6 +357,19 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
         return ok;
     };
 
+	// Compare the actual pointer locations before accepting a second form.
+	// Equal counts can describe different bytes. Ignore MMC padding.
+	auto useAlternate = [&](std::vector<BYTE>& alt, BYTE bits) {
+		if (options.trace) {
+			const auto offset = AUDIO_SECTOR_SIZE +
+				(subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2 ? SUBCHANNEL_SIZE : 0) +
+				(bits == 0x04 ? 2 : 0);
+			if (memcmp(buffer.data() + offset, alt.data() + offset, C2_POINTER_BYTES))
+				options.trace->conflictingCounters = true;
+		}
+		buffer.swap(alt);
+	};
+
 	if (m_c2Mode == C2Mode::ErrorBlock) {
 		BYTE c2Bits = 0x02;
 		cdb[9] = m_cddaMainChannelFlags | c2Bits;
@@ -369,7 +382,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
 			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
-				buffer.swap(alt);
+				useAlternate(alt, c2Bits);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
 					m_cddaMainChannelFlags = 0x10;
@@ -413,7 +426,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 			std::vector<BYTE> alt(bufferSize, 0);
 			BYTE altSk = 0, altAsc = 0, altAscq = 0;
 			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
-				buffer.swap(alt);
+				useAlternate(alt, c2Bits);
 				senseKey = altSk; asc = altAsc; ascq = altAscq;
 				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
 					m_cddaMainChannelFlags = 0x10;
@@ -661,64 +674,6 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	if (outC2BlockErrors) *outC2BlockErrors = static_cast<int>(c2Data[295]);
 
 	return true;
-}
-
-// FIX C & D: Restore missing functions (unresolved externals)
-
-bool ScsiDrive::ValidateC2Accuracy(DWORD testLBA) {
-	constexpr int NUM_READS = 4;
-	constexpr int SPEEDS[] = { 4, 8, 16, 0 }; // 0 = max
-	constexpr DWORD CACHE_DEFEAT_DISTANCE = 5000;
-
-	std::vector<BYTE> audio(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> c2First(C2_ERROR_SIZE);
-	std::vector<BYTE> c2Current(C2_ERROR_SIZE);
-
-	C2ReadOptions opts;
-	opts.countBytes = false;
-	ScopedDriveSpeed restoreSpeed(*this);
-
-	// PHASE 1: Verify this is a clean sector (no C2 errors at baseline speed)
-	SetSpeed(8); // Use medium speed for initial scan
-	int preTestErrors = 0;
-	if (!ReadSectorWithC2Ex(testLBA, audio.data(), nullptr, preTestErrors, nullptr, opts)) {
-		return false; // Read failure
-	}
-
-	// If sector has C2 errors, we can't validate C2 accuracy here
-	// (errors might be real, so variation is expected)
-	if (preTestErrors > 0) {
-		return false; // Inconclusive is not proof that C2 is reliable
-	}
-	std::vector<BYTE> reference = audio;
-
-	// PHASE 2: Verify the sector stays both C2-clean and byte-identical at all
-	// speeds. A drive that always reports zero C2 while returning varying audio
-	// must fail the reliability gate.
-	for (int i = 0; i < NUM_READS; i++) {
-		SetSpeed(SPEEDS[i]);
-
-		// Cache defeat between reads
-		DWORD farLBA = (testLBA > CACHE_DEFEAT_DISTANCE)
-			? testLBA - CACHE_DEFEAT_DISTANCE
-			: testLBA + CACHE_DEFEAT_DISTANCE;
-		ReadSectorAudioOnly(farLBA, audio.data());
-		Sleep(10);
-
-		int c2Errors = 0;
-		if (!ReadSectorWithC2Ex(testLBA, audio.data(), nullptr, c2Errors, nullptr, opts)) {
-			return false; // Read failure
-		}
-
-		// A C2 transition or byte-level audio disagreement makes the C2 verdict
-		// unsuitable as a single-pass trust signal.
-		if (c2Errors > 0 ||
-			memcmp(audio.data(), reference.data(), AUDIO_SECTOR_SIZE) != 0) {
-			return false;
-		}
-	}
-
-	return true; // PASS - sector stayed clean at all speeds
 }
 
 bool ScsiDrive::ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace) {

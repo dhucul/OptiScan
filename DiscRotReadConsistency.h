@@ -102,8 +102,8 @@ struct RereadBatch {
     EvictionSpace space;
 
     RereadBatch(const std::vector<DWORD>& sites, size_t begin, const AudioRanges& ranges, int bufferKB,
-        size_t remaining = kMaxBatch)
-        : count((std::min)({kMaxBatch, remaining, sites.size() - begin})), required(EvictionSectors(bufferKB)) {
+        size_t batchLimit = kMaxBatch)
+        : count((std::min)(batchLimit, sites.size() - begin)), required(EvictionSectors(bufferKB)) {
         if (!required || count == 0) return;
         const size_t limit = count;
         const DWORD first = sites[begin];

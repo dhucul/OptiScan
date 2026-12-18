@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../RecoveryCheckpoint.h"
 #include "../GuiSink.h"
 #include "../SurfaceMapPlot.h"
 #include "../SurfaceMapView.h"
@@ -43,6 +44,8 @@ Packet Position(DWORD at, BYTE index=1) {
 }
 bool verificationFixture=false;
 std::function<bool(DWORD,BYTE*)> verifyRead;
+std::function<void(DWORD,BYTE*,BYTE*,C2ReadTrace::Command&)> validationRead;
+std::function<bool(DWORD,DWORD,BYTE*)> recoveryWindow;
 std::function<bool(DWORD,DWORD,BYTE*,C2ReadTrace&)> onAudioBlock;
 int audioBlocks=0;
 int comparisonBufferKB=2048;
@@ -97,6 +100,7 @@ void SingleSessionToc() {
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
     seekFixture={};
+    validationRead={}; recoveryWindow={};
     comparisonBufferKB=2048; rejectMax=false; speedRequests.clear();
     onAudioBlock={}; audioBlocks=0;
     fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
@@ -117,6 +121,258 @@ std::string Capture(const std::function<void()>& run) {
     try { run(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return text.str();
+}
+
+int RunC2ValidationChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
+    using Status=OpticalDrive::C2Validation::Status;
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"22: "<<label<<"\n";
+        if (!ok) ++failures;
+    };
+    auto& device=drive.GetDriveRef();
+    DiscInfo disc;
+    auto add=[&](DWORD first,DWORD last,int session=1) -> TrackInfo& {
+        TrackInfo t;
+        t.trackNumber=static_cast<int>(disc.tracks.size()+1);
+        t.startLBA=t.pregapLBA=t.index01LBA=first;
+        t.endLBA=last;
+        t.isAudio=true;
+        t.session=session;
+        disc.tracks.push_back(t);
+        disc.leadOutLBA=last+1;
+        return disc.tracks.back();
+    };
+    auto setup=[&] {
+        Reset(Mode::Good);
+        disc={};
+        disc.enableC2Detection=true;
+        disc.includeSubchannel=false;
+        disc.mediaIdentity=surfaceMedia;
+        add(0,11999);
+        device.SetSpeed(12);
+        seekFixture.speed=[]() -> WORD {
+            return WORD((seekFixture.requested ? seekFixture.requested : 24)*CD_SPEED_1X);
+        };
+    };
+    OpticalDrive::C2Validation result;
+    std::string text;
+    auto run=[&] {text=Capture([&]{result=drive.ValidateC2Accuracy(disc);});};
+    auto has=[&](const char* phrase){return text.find(phrase)!=std::string::npos;};
+    setup();
+    std::set<DWORD> away;
+    onAudioBlock=[&](DWORD first,DWORD count,BYTE*,C2ReadTrace&) {
+        for (DWORD i=0;i<count;++i) away.insert(first+i);
+        return true;
+    };
+    run();
+    check(result.status==Status::Consistent && !result.advisory && has("unverified") &&
+        leadProbes.size()==1 && leadReads.size()==15 &&
+        std::set<int>(leadReads.begin(),leadReads.end())==std::set<int>{2000,6000,10000},
+        "fresh support probe and three regions on one track, clean readings give no error-detection trust");
+    check(away.size()*AUDIO_SECTOR_SIZE>2048*1024 && !away.count(2000) &&
+        speedRequests==std::vector<int>{8,4,8,16,0} && has("24.0x reported") &&
+        device.GetCurrentSpeed()==12*CD_SPEED_1X && lockCalls==1 && !trayDepth,
+        "checked independent sweeps expose reported rates and restore the drive");
+    setup();
+    disc.tracks.clear();
+    add(0,999).isAudio=false;
+    for (int i=0;i<4;++i) add(1000+1000*i,1999+1000*i);
+    add(5000,19999,2).index01LBA=8000;
+    disc.sessionCount=2;
+    disc.selectedSession=2;
+    bool outside=false;
+    onAudioBlock=[&](DWORD at,DWORD count,BYTE*,C2ReadTrace&){
+        outside|=at<8000 || at+count>20000;
+        return true;
+    };
+    run();
+    check(result.Completed() && !outside && leadProbe==10000 &&
+        std::set<int>(leadReads.begin(),leadReads.end())==std::set<int>{10000,14000,18000},
+        "selected session and INDEX 01 bound probes, samples and eviction reads");
+    setup();
+    disc.leadOutLBA=11999;
+    run();
+    check(!result.Completed() && leadProbes.empty(),"invalid lead-out stops before drive I/O");
+    setup();
+    surfaceC2=false;
+    run();
+    check(result.status==Status::Unavailable && leadReads.empty() && !has("unreliable"),
+        "unsupported C2 is separate from a reliability fault");
+    setup();
+    onLeadProbe=[](auto& e){e.Failure(BalanceProbeEvidence::Phase::C2,2000,3,0x11,0);};
+    surfaceC2=false;
+    run();
+    check(result.status==Status::Incomplete && leadProbes.size()==3,"probe errors retry bounded audio locations");
+    setup();
+    disc.tracks[0].endLBA=998;
+    disc.leadOutLBA=999;
+    run();
+    check(result.status==Status::Incomplete && !audioBlocks && leadReads.empty(),"short disc cannot authorize out-of-range cache reads");
+    setup();
+    comparisonBufferKB=0;
+    run();
+    check(result.status==Status::Incomplete && !audioBlocks && has("buffer size"),"unknown cache size prevents independence claims");
+    setup();
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){return false;};
+    run();
+    check(result.status==Status::Incomplete && audioBlocks==1 && leadReads.empty(),"failed eviction invalidates the comparison");
+    setup();
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace& trace) {
+        trace.Record({0xf8,true,0,0,0});
+        trace.Record({0x10,false,3,0x11,0});
+        return true;
+    };
+    run();
+    check(result.status==Status::Incomplete && leadReads.empty(),"a failed silence check invalidates cache preparation");
+    setup();
+    seekFixture.acceptSpeed=false;
+    run();
+    check(result.status==Status::Incomplete && has("rejected") && leadReads.empty(),"rejected speed cannot count as measured");
+    setup();
+    seekFixture.speed=[](){return WORD(8*CD_SPEED_1X);};
+    run();
+    check(result.status==Status::Incomplete && has("distinct"),"fixed speed cannot pass a multiple-speed comparison");
+    setup();
+    seekFixture.speed=[](){return WORD(CD_SPEED_MAX);};
+    run();
+    check(result.status==Status::Incomplete && leadReads.empty(),"unverified speed cannot count as measured");
+    setup();
+    validationRead=[](DWORD,BYTE* audio,BYTE*,auto&){if (seekFixture.requested==4) audio[10]=9;};
+    run();
+    check(result.status==Status::Mismatch && !result.advisory && has("without matching"),"unflagged PCM change is reported");
+    setup();
+    validationRead=[](DWORD lba,BYTE*,BYTE* raw,auto& cmd){
+        if (lba==2000 && leadReads.size()==1) {raw[0]=0x80;cmd.pointers=1;}
+    };
+    run();
+    check(result.status==Status::Activity && !result.advisory && has("real read errors") &&
+        std::count(leadReads.begin(),leadReads.end(),3000)==5,"flagged baseline triggers a reserve site without blaming the drive");
+    setup();
+    onLeadRead=[](int,auto&,auto& trace){trace.Record({0xfc,false,3,0x11,0});};
+    run();
+    check(result.status==Status::Incomplete && leadReads.size()==1,"a fallback cannot conceal a failed primary");
+    setup();
+    onLeadRead=[](int,auto&,auto& trace){trace.Record({0xfc,false,5,0x24,0});};
+    run();
+    check(result.status==Status::Consistent,"unsupported field negotiation is allowed");
+    setup();
+    onLeadRead=[](int,auto& cmd,auto&){cmd.blocks=1;};
+    run();
+    check(result.status==Status::Incomplete && !result.advisory,"conflicting block and pointer counts are inconclusive");
+    setup();
+    onLeadRead=[](int,auto&,auto&){surfaceMedia=MediaIdentity{1,8};};
+    run();
+    check(result.status==Status::Aborted && !disc.mediaIdentity && leadReads.size()==1 &&
+        !trayDepth && !has("CONSISTENT"),"disc swap discards observations");
+    setup();
+    surfaceMedia=MediaIdentity{1,9};
+    run();
+    check(result.status==Status::Aborted && !disc.mediaIdentity && leadProbes.empty() && !trayDepth,
+        "a stale TOC identity stops before probing");
+    setup();
+    signalChange=true;
+    run();
+    check(result.status==Status::Aborted && !disc.mediaIdentity && !has("CONSISTENT"),
+        "unit attention during read preparation prevents a verdict");
+    setup();
+    seekFixture.changeOnUnlock=true;
+    run();
+    check(result.status==Status::Aborted && !disc.mediaIdentity && !has("CONSISTENT"),"unlock-time media changes invalidate the report");
+    setup();
+    onLeadRead=[](int,auto&,auto&){if(leadReads.size()==15)g_interrupt.SetInterrupted(true);};
+    run();
+    check(result.status==Status::Aborted && !trayDepth && !has("CONSISTENT") &&
+        device.GetCurrentSpeed()==12*CD_SPEED_1X,"cancellation on the last read suppresses success and restores speed");
+    setup();
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){g_interrupt.SetInterrupted(true);return true;};
+    run();
+    check(result.status==Status::Aborted && audioBlocks==1 && leadReads.empty(),"cache preparation is interruptible");
+
+    // Run the production Recovery engine, including its durable checkpoint.
+    RecoveryRipConfig cfg;
+    RecoveryRipResult rip;
+    bool ok=false;
+    auto recover=[&](const std::wstring& path=L"",RecoveryCheckpoint* state=nullptr) {
+        text=Capture([&]{ok=drive.ReadDiscRecovery(disc,cfg,rip,nullptr,path,state);});
+    };
+    setup();
+    validationRead=[](DWORD lba,BYTE* audio,BYTE*,auto&){if (lba==7) audio[0]=0x22;};
+    recover();
+    check(audioBlocks<1500,"verification batches share cache preparation across long sequential runs");
+    check(ok && !rip.c2TieBreakActive && !rip.cleanFirstPass && rip.verifiedAudio==11999 &&
+        rip.recovered==1 && disc.rawSectors[7][0]==0,"zero-only pointers cannot certify one corrupted baseline byte");
+    setup();
+    onLeadRead=[](int,auto&,auto&){g_interrupt.SetInterrupted(true);};
+    recover();
+    check(!ok && leadReads.size()==1 && !trayDepth,"rip stops inside the validation pass before reading the image");
+    setup();
+    disc.tracks[0].endLBA=63;
+    disc.leadOutLBA=64;
+    cfg.cacheDefeat=false;
+    cfg.useC2TieBreak=false;
+    RecoveryCheckpoint checkpoint;
+    const auto path=(folder/L"c2-legacy").wstring();
+    recover(path,&checkpoint);
+    std::vector<BYTE> sector;
+    RecoveryCheckpointEntry entry;
+    bool prepared=ok && checkpoint.ReadSector(7,sector,entry) && entry.passesUsed==3;
+    if (prepared) {
+        sector[0]=0x22;
+        entry.passesUsed=entry.confirmedBytes=0;
+        entry.status=CheckpointSectorStatus::Clean;
+        prepared=checkpoint.WriteSector(7,sector,entry) && checkpoint.Flush();
+    }
+    checkpoint.Close();
+    recover(path,&checkpoint);
+    check(prepared && ok && rip.resumedSectors==64 && rip.verifiedAudio==63 && rip.recovered==1 &&
+        disc.rawSectors[7][0]==0,"legacy single-read checkpoint is rechecked while verified sectors remain reusable");
+    checkpoint.Close();
+    recover(path,&checkpoint);
+    check(ok && rip.resumedSectors==64 && rip.recovered==1 && !rip.partial &&
+        disc.rawSectors[7][0]==0,"confirmed recovery survives a second resume");
+    checkpoint.RemoveFiles();
+
+    // A flagged changed byte at 4x supplies positive mapping evidence.
+    // At LBA 7 two window reads tie. Only matching C2 payloads may vote.
+    for (bool mismatch:{false,true}) {
+        setup();
+        cfg={};
+        cfg.maxPasses=2;
+        cfg.quorum=2;
+        cfg.maxJitterSamples=0;
+        int windows=0;
+        recoveryWindow=[&](DWORD first,DWORD count,BYTE* out){
+            std::memset(out,0,count*AUDIO_SECTOR_SIZE);
+            if (first==5 && count==5) out[2*AUDIO_SECTOR_SIZE]=++windows==1 ? 0x11 : 0x22;
+            return true;
+        };
+        validationRead=[&](DWORD lba,BYTE* audio,BYTE* raw,auto& cmd){
+            if (raw && lba==2000 && seekFixture.requested==4) {
+                audio[0]=1; raw[0]=0x80; cmd.pointers=1;
+            }
+            if (lba!=7) return;
+            if (!raw) {cmd.pointers=1;return;}
+            audio[0]=windows==1 ? 0x11 : 0x22;
+            if (windows==1) {raw[0]=0x80;cmd.pointers=1;}
+            if (mismatch) audio[10]=1;
+        };
+        recover();
+        check(ok && rip.c2TieBreakActive && rip.partial==1 && windows==2 && rip.confidence<100.0 &&
+            text.find("Byte confidence: 100.000%")==std::string::npos &&
+            disc.rawSectors[7][0]==(mismatch ? 0x11 : 0x22),
+            mismatch ? "a differing C2 payload has no vote" : "matching mapped pointers can break a tie without creating quorum");
+    }
+    setup();
+    disc.tracks[0].endLBA=9;disc.leadOutLBA=10;
+    SecureRipConfig secure;
+    secure.maxPasses=secure.minPasses=secure.requiredMatches=2;
+    SecureRipResult resultSecure;
+    text=Capture([&]{ok=drive.ReadDiscSecure(disc,secure,resultSecure);});
+    check(ok && resultSecure.singlePassSectors==0 && resultSecure.multiPassSectors==10 &&
+        leadReads.size()==20,"Secure also requires repeated audio when C2 stays zero");
+    Reset(Mode::Good);
+    return failures;
 }
 
 int RunSpeedChecks(OpticalDrive& drive) {
@@ -945,9 +1201,16 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
     caps.supportsC2ErrorReporting=false;
     return true;
 }
-bool ScsiDrive::ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {return true;}
+bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
+    vendor="TEST"; model="C2"; return true;
+}
+bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE* data) {
+    if (recoveryWindow) return recoveryWindow(at,count,data);
+    std::memset(data,mode==Mode::SecureCapture ? 0x33 : 0,count*AUDIO_SECTOR_SIZE);
+    return true;
+}
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE* data,C2ReadTrace* trace) {
-    if (!trace || !m_balanceReads || trayDepth!=1 || !count || count>27)
+    if (!trace || !m_balanceReads || trayDepth<1 || !count || count>27)
         throw std::runtime_error("Expected a monitored audio window");
     ++audioBlocks;
     *trace={};
@@ -1055,7 +1318,7 @@ DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
 }
 
 // Exercise the production secure sweeps and final whole-sector retry. Only
-// the drive and the PCM-only consensus engine are simulated.
+// the drive is simulated, including its windowed PCM responses.
 bool ScsiDrive::PreventMediumRemoval(bool lock) {
     if (lock) {++trayDepth; ++lockCalls;}
     else {
@@ -1072,9 +1335,8 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
 bool ScsiDrive::TestUnitReady() {return trayReady;}
 bool ScsiDrive::ReadDataSector(DWORD, BYTE*) { return false; }
 bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD, BYTE*, BYTE*) { return false; }
-bool ScsiDrive::ValidateC2Accuracy(DWORD) { return false; }
 bool ScsiDrive::CheckC2SupportAt(DWORD at,bool measured,BalanceProbeEvidence* evidence) {
-    if (!measured || !evidence || m_balanceReads!=evidence || trayDepth!=1)
+    if (!measured || !evidence || m_balanceReads!=evidence || trayDepth<1)
         throw std::runtime_error("Expected monitored C2 capability probe");
     leadProbe=at;
     leadProbes.push_back(at);
@@ -1084,10 +1346,10 @@ bool ScsiDrive::CheckC2SupportAt(DWORD at,bool measured,BalanceProbeEvidence* ev
     m_c2Mode=surfaceC2 ? leadMode : C2Mode::NotSupported;
     return surfaceC2;
 }
-bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE*,BYTE*,int& pointers,BYTE*,const C2ReadOptions& options,
+bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& pointers,BYTE* bitmap,const C2ReadOptions& options,
     BYTE* sk,BYTE* asc,BYTE*,int*,int*) {
     if (!options.trace) return false; // untraced secure-read fixture
-    if (!m_balanceReads || trayDepth!=1) throw std::runtime_error("Unmonitored boundary read");
+    if (!m_balanceReads || trayDepth<1) throw std::runtime_error("Unmonitored boundary read");
     const int at=static_cast<int>(lba);
     leadReads.push_back(at);
     const BYTE flags=m_c2Mode==C2Mode::PlextorD8 ? BYTE(0x02) :
@@ -1096,6 +1358,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE*,BYTE*,int& pointers,BYTE*,con
     if (at<0 && !allowNegative) cmd={0x02,false,5,0x21,0};
     else if (mode==Mode::NoAudio) cmd={0x02,false,3,0x11,0};
     else if (onLeadRead) onLeadRead(at,cmd,*options.trace);
+    if (validationRead) validationRead(lba,audio,bitmap,cmd);
     if (signalChange) m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,6,0x28,0);
     options.trace->Record(cmd);
     if(sk)*sk=cmd.key;
@@ -1108,16 +1371,6 @@ ReadErrorRecoveryGuard::~ReadErrorRecoveryGuard() = default;
 uint32_t OpticalDrive::HashSector(const BYTE* data, int size) {
     return PreservationCRC32(data, size);
 }
-bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* data, const RecoveryRipConfig&,
-    DWORD, bool, RecoverySectorResult& sector, int) {
-    if (mode != Mode::SecureCapture || lba != 12)
-        throw std::runtime_error("Unexpected audio rescue");
-    std::memset(data, 0x33, AUDIO_SECTOR_SIZE);
-    sector.status = RecoverySectorStatus::Recovered;
-    sector.confirmedBytes = AUDIO_SECTOR_SIZE;
-    return true;
-}
-
 bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt) {
     Reset(Mode::SecureCapture);
     targetReads = 0;
@@ -2051,6 +2304,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     check(ok && audio.complete && audio.analyzedSectors==100 && audio.readFailures==0,
         "14: a reused result becomes complete only after fully readable sampling");
     failures+=RunAudioChecks(drive,disc);
+    failures+=RunC2ValidationChecks(drive,folder);
     failures+=RunSpeedChecks(drive);
     {
         auto sample=disc;

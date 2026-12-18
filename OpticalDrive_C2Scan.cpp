@@ -32,11 +32,6 @@ DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
     return static_cast<DWORD>(total);
 }
 
-// C2 accuracy validation
-bool OpticalDrive::ValidateC2Accuracy(DWORD testLBA) {
-	return m_drive.ValidateC2Accuracy(testLBA);
-}
-
 // Helper to get human-readable sense key description
 static const char* GetSenseKeyDescription(BYTE senseKey) {
 	switch (senseKey) {

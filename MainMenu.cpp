@@ -845,63 +845,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 			   // ── 20. C2 validation test ────────────────────────────────
 		case 20: {
-			Console::Info("\n=== C2 Validation Test ===\n");
-			Console::Info("This test reads sectors at different speeds to verify C2 accuracy.\n");
-			Console::Info("Inconsistent C2 results may indicate unreliable C2 reporting.\n\n");
-
-			std::vector<DWORD> testLBAs;
-			for (const auto& t : disc.tracks) {
-				if (!t.isAudio) continue;
-				if (t.endLBA < t.startLBA) continue;
-				DWORD mid = t.startLBA + (t.endLBA - t.startLBA) / 2;
-				testLBAs.push_back(mid);
-				if (testLBAs.size() >= 3) break;
-			}
-			if (testLBAs.empty()) {
-				Console::Warning("No audio tracks found.\n");
-				dispatchStatus = 1;
-				break;
-			}
-
-			ProgressIndicator prog;
-			prog.SetLabel("Validating C2");
-			prog.Start();
-
-			bool cancelled = false;
-			int passed = 0;
-			int total = static_cast<int>(testLBAs.size());
-			for (int idx = 0; idx < total; idx++) {
-				if (InterruptHandler::Instance().IsInterrupted() || InterruptHandler::Instance().CheckEscapeKey()) {
-					Console::Warning("\n*** C2 validation cancelled by user ***\n");
-					cancelled = true;
-					break;
-				}
-				DWORD lba = testLBAs[idx];
-				Console::Info("Testing LBA: ");
-				std::cout << lba << "\n";
-				if (copier.ValidateC2Accuracy(lba))
-					passed++;
-				prog.Update(idx + 1, total);
-			}
-
-			prog.Finish(!cancelled && passed == total);
-
-			if (!cancelled) {
-				if (passed == total) {
-					Console::Success("\nC2 Validation: PASSED\n");
-					Console::Success("Your drive's C2 error reporting appears reliable.\n");
-					std::string infoMsg = "C2 pointers were consistent across " + std::to_string(testLBAs.size()) + " sectors and multiple speeds.\n";
-					Console::Info(infoMsg.c_str());
-				}
-				else {
-					std::string failMsg = "\nC2 Validation: FAILED (" + std::to_string(passed) + "/" + std::to_string(testLBAs.size()) + " sectors passed)\n";
-					Console::Warning(failMsg.c_str());
-					Console::Warning("Your drive's C2 error reporting may be unreliable.\n");
-					Console::Warning("Consider using BLER scan instead for quality checks.\n");
-					dispatchStatus = 1;
-				}
-			}
-			else dispatchStatus = 1;
+			if (!copier.ValidateC2Accuracy(disc).Completed()) dispatchStatus = 1;
 			break;
 		}
 

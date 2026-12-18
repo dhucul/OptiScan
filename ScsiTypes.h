@@ -111,6 +111,20 @@ struct C2ReadTrace {
         if (cmd.mmc.Mismatch() || (cmd.blocks >= 0 && (cmd.pointers > 0) != (cmd.blocks > 0)))
             conflictingCounters = true;
     }
+    // Unsupported opcode/field during negotiation is benign. A recovered
+    // media fault, short transfer or unconfirmed silent buffer is not.
+    bool Usable(int pointers) const {
+        if (conflictingCounters || lastSuccess < 0 || lastSuccess != attempts - 1) return false;
+        for (int i = 0; i < attempts; ++i) {
+            const auto& cmd = commands[i];
+            if (cmd.ok) {
+                if (cmd.pointers != pointers) return false;
+            } else if (cmd.key != 5 || (cmd.asc != 0x20 && cmd.asc != 0x24) || cmd.ascq) {
+                return false;
+            }
+        }
+        return true;
+    }
     bool ChangedFormat() const {
         return attempts > 1 && commands.front().ErrorBlock() != commands[attempts-1].ErrorBlock();
     }

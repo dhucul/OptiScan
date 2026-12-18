@@ -14,11 +14,9 @@
 //                                  on re-read (returning sample-shifted audio)
 //                                  still contribute aligned votes instead of
 //                                  garbage.
-//   • Hybrid C2 tie-break        – the drive's own C2 bitmap is used only as a
-//                                  per-byte filter, and only after the C2
-//                                  validation probe proves the drive's C2 is
-//                                  reliable. On a lying drive it is ignored and
-//                                  the engine degrades to pure consensus.
+//   • Hybrid C2 tie-break — matching bitmap evidence can break tied votes
+//     only after changed bytes were independently linked to positive flags.
+//     Every audio sector still requires agreement across multiple reads.
 //
 // What it cannot do: recover a sample that *every* read got wrong in the same
 // way. Audio reads never expose the CIRC parity, so a stably-misread byte is
@@ -69,7 +67,8 @@ struct RecoveryRipResult {
 	bool resumedFromCheckpoint = false; // matching sidecar state was loaded
 	int resumedSectors = 0;             // sectors reused from an earlier run
 	std::string checkpointSourceDrive;  // drive identity recorded by prior run
-	int cleanFirstPass = 0;        // sectors that read clean on the baseline sweep
+	int cleanFirstPass = 0;        // data sectors captured on the baseline sweep
+	int verifiedAudio = 0;         // audio confirmed by matching whole-sector reads
 	int recovered = 0;             // fully rebuilt by consensus
 	int partial = 0;               // partially rebuilt (some bytes unconfirmed)
 	int unrecovered = 0;           // never read successfully

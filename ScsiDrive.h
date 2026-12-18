@@ -245,7 +245,15 @@ public:
 	bool PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw, bool countBytes,
 		BYTE* outSenseKey = nullptr, BYTE* outASC = nullptr, BYTE* outASCQ = nullptr,
 		int* outC1BlockErrors = nullptr, int* outC2BlockErrors = nullptr);
-	bool ValidateC2Accuracy(DWORD testLBA);
+	// Validation and rip decisions need the negotiated bitmap and every
+	// command outcome. A fallback may have replaced a damaged response.
+	bool ReadCheckedC2(DWORD lba, BYTE* audio, BYTE* sub, int& pointers, BYTE* bitmap = nullptr) {
+		C2ReadTrace trace;
+		C2ReadOptions options;
+		options.trace = &trace;
+		return ReadSectorWithC2Ex(lba, audio, sub, pointers, bitmap, options) &&
+			trace.Usable(pointers) && !BalanceReadStopped();
+	}
 	bool IsPlextor();
 	bool IsPioneer();
 	bool SupportsC1BlockErrors() const;
