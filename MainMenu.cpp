@@ -17,6 +17,7 @@
 #include "UpdateChecker.h"
 #include "WriteFromCueWorkflow.h"
 #include "WriteTracksWorkflow.h"
+#include <shellapi.h>
 #include <algorithm>
 #include <fstream>
 #include <filesystem>
@@ -220,9 +221,10 @@ bool RunAccurateRipCheck(OpticalDrive& copier, const DiscInfo& disc) {
 
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                        const std::wstring& workDir, wchar_t& audioDrive,
-                       bool& hasTOC, int choice) {
+                       bool& hasTOC, int choice, bool batch) {
     if (g_interrupt.IsInterrupted()) return 2;
 	int dispatchStatus = 0;
+	std::filesystem::path completedSurfaceMap;
 	auto requiresTOC = [](int operation) {
 		switch (operation) {
 		case 3: case 18: case 23: case 25: case 26: case 27: case 31:
@@ -439,8 +441,9 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			  // ── 9. Generate surface map ─────────────────────────────────
 		case 9: {
 			int speed = copier.SelectScanSpeed();
-			std::wstring mapFile = workDir + L"\\surface_map.csv";
-			if (!copier.GenerateSurfaceMap(disc, mapFile, speed)) dispatchStatus = 1;
+			auto mapFile = std::filesystem::path(workDir) / L"surface_map.csv";
+			if (!copier.GenerateSurfaceMap(disc, mapFile.wstring(), speed)) dispatchStatus = 1;
+			else if (!batch) completedSurfaceMap = mapFile.replace_extension(L".html");
 			break;
 		}
 
@@ -1299,5 +1302,13 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		dispatchStatus = 1;
 	}
 
+	// A modal report prompt must never hold a drive in measurement mode.
+	if (dispatchStatus == 0 && !completedSurfaceMap.empty() && !g_interrupt.IsInterrupted() &&
+		GuiInput::PromptYesNo("Disc surface map", "Open the radial map in your browser?\n\n"
+			"Inspect weak and bad sectors or compare them with a photo of the disc.")) {
+		if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", completedSurfaceMap.c_str(),
+			nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+			Console::Warning("The map was saved. Open surface_map.html in your browser to view it.\n");
+	}
 	return CompletionOutcome(dispatchStatus, g_interrupt.IsInterrupted());
 }

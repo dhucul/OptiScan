@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:">
+<title>Disc surface map · OptiScan</title>
+<style>
+:root {color-scheme:dark;--fg:#f2f6fa;--dim:#a2afbf;--line:#2c3540;--mint:#7beac1;--bg:#101419;
+  font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--fg);background:var(--bg);font-variant-numeric:tabular-nums}
+* {box-sizing:border-box}
+body {margin:auto;width:min(1180px,94%)}
+header,.row,.actions,button,.brand,.legend div,.readout {display:flex;align-items:center}
+header,.row,.legend div,.readout {justify-content:space-between}
+header {padding:22px 0;border-bottom:1px solid var(--line);gap:16px;flex-wrap:wrap}
+.brand {font-size:21px;letter-spacing:-.7px;font-weight:650;gap:10px}
+.brand svg {color:var(--mint)}
+h1 {margin:0 0 0 9px;padding-left:19px;border-left:1px solid #414955;font-size:18px;font-weight:500;letter-spacing:-.35px}
+button,input {font:inherit;color:inherit}
+button {justify-content:center;background:#1b222a;border:1px solid #384451;border-radius:8px;gap:8px;
+  padding:9px 15px;cursor:pointer;white-space:nowrap;font-size:14px;font-weight:600}
+button:hover:enabled {border-color:var(--mint);color:var(--mint)}
+button.primary {background:var(--mint);color:#0b3027;border-color:var(--mint)}
+button.primary:hover:enabled {background:#b1f8df;color:#0b3027}
+button:disabled {opacity:.45;cursor:default}
+button svg {width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible {outline:2px solid var(--mint);outline-offset:3px}
+.actions {gap:10px}
+main {display:grid;grid-template-columns:minmax(0,1fr) minmax(348px,35%);align-items:center;gap:4%;padding:26px 0}
+figure {margin:0;position:relative;text-align:center}
+canvas {width:min(100%,max(535px,calc(100vh - 193px)));display:block;margin:auto;aspect-ratio:1;cursor:crosshair;touch-action:manipulation}
+figcaption,small,p,.sub {color:var(--dim);font-size:13px}
+figcaption {padding-top:7px}
+aside {border-left:1px solid var(--line);padding-left:clamp(20px,3vw,44px)}
+section+section {border-top:1px solid var(--line);margin-top:22px;padding-top:20px}
+h2 {font-weight:600;font-size:17px;letter-spacing:-.32px;margin:0}
+.mono,.legend strong,.data b,input[type=number] {font-family:Consolas,"Courier New",monospace;font-size:15px;letter-spacing:.1px;font-weight:500}
+#total {font-size:34px;line-height:1.2;font-weight:600;letter-spacing:-1.2px}
+#meta {margin:4px 0 16px}
+.legend div {gap:10px;margin-top:10px}
+.legend span {display:inline-block;width:84px;font-weight:550}
+.legend small {margin-right:auto}
+i {display:inline-block;width:11px;height:11px;border-radius:3px;background:var(--swatch)}
+.legend strong {text-align:right}
+#nav button {padding:6px 10px}
+#nav {gap:5px}
+#issue-count {font-size:12px;color:var(--dim);margin-right:5px}
+.readout {padding:12px 0 10px;gap:8px}
+input[type=number] {padding:6px 8px;background:#0c1015;border:1px solid #414d5b;border-radius:6px;width:105px;margin-left:6px}
+#status {display:inline-flex;align-items:center;gap:7px;font-weight:600}
+.data {display:grid;grid-template-columns:auto 1fr;gap:7px 12px;color:var(--dim);font-size:14px}
+.data b {text-align:right;color:var(--fg)}
+#angle,#opacity {width:100%;accent-color:var(--mint);cursor:pointer;margin:12px 0}
+p {margin:6px 0 0}
+#model {font-size:12px;line-height:1.6}
+#rotation {color:var(--mint)}
+#photo-tools {padding:12px 0 0}
+#photo-tools button {padding:6px 10px}
+#photo-tools button[aria-pressed=true] {color:var(--mint);border-color:var(--mint)}
+#notice {color:#ffca70}
+[hidden] {display:none!important}
+@media(min-width:861px) and (max-height:810px){
+  header {padding:12px 0}
+  main {padding:14px 0}
+  section+section {margin-top:13px;padding-top:12px}
+  .legend div {margin-top:6px}
+  .data {gap:4px 10px}
+  #angle {margin:8px 0}
+  #meta {margin-bottom:9px}
+  canvas {width:min(100%,max(515px,calc(100vh - 130px)))}
+}
+@media(max-width:860px){
+  main {grid-template-columns:1fr;gap:22px;padding:12px 0 32px}
+  canvas {width:min(100%,610px)}
+  aside {border:0;border-top:1px solid var(--line);padding:20px 0 0;margin:auto;width:min(100%,540px)}
+  header {justify-content:center;padding:16px 0}
+  .brand {font-size:18px} h1 {font-size:16px;margin:0;padding-left:10px}
+}
+@media(max-width:420px){.legend small {font-size:12px}.legend span {width:auto}.legend div {gap:7px}}
+</style>
+<header>
+  <div class="brand">
+    <svg width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+      <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="4"/>
+      <path d="M6 16a10 10 0 0 1 10-10m0 20a10 10 0 0 0 10-10M10 16a6 6 0 0 1 6-6m0 12a6 6 0 0 0 6-6"/>
+    </svg>
+    OptiScan<h1>Disc surface map</h1>
+  </div>
+  <div class="actions">
+    <input id="photo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+    <button id="load" title="Use a straight-on, square photo cropped to the rim, read side up">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>
+      Add disc photo
+    </button>
+    <button class="primary" id="export">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      Save PNG
+    </button>
+  </div>
+</header>
+<noscript>Enable JavaScript to view this offline map. The CSV lists the affected sectors.</noscript>
+<main>
+  <figure>
+    <canvas id="map" width="1600" height="1600" tabindex="0" role="img" aria-label="Disc read side. Select a position or use left and right arrow keys to step through sectors." aria-describedby="help"></canvas>
+    <figcaption id="help">Read side up &nbsp;·&nbsp; Select an arc to inspect it &nbsp;·&nbsp; Use ← → to step through sectors</figcaption>
+  </figure>
+  <aside>
+    <section aria-label="Sector summary">
+      <div><strong id="total"></strong> &nbsp;sectors scanned</div>
+      <p id="meta"></p>
+      <div class="legend" id="legend"></div>
+    </section>
+    <section>
+      <div class="row">
+        <h2>Sector inspector</h2>
+        <div id="nav" class="actions">
+          <span id="issue-count"></span>
+          <button id="prev" aria-label="Previous weak or bad sector" title="Previous issue"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+          <button id="next" aria-label="Next weak or bad sector" title="Next issue"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+        </div>
+      </div>
+      <div class="readout">
+        <label for="lba">LBA <input type="number" id="lba" min="0" step="1" required></label>
+        <span id="status" aria-live="polite"></span>
+      </div>
+      <div class="data" aria-live="polite">
+        Track <b id="track"></b>
+        Absolute time <b id="time"></b>
+        C2 errors <b id="errors"></b>
+        Estimated radius <b id="radius"></b>
+        Clock position on map <b id="clock"></b>
+      </div>
+    </section>
+    <section>
+      <div class="row"><h2><label for="angle">Map rotation</label></h2><output id="rotation" for="angle" class="mono">0°</output></div>
+      <input type="range" min="-180" max="180" step="1" value="0" id="angle">
+      <small id="model"></small>
+      <p>Angles are estimates and can drift. Check the whole disc at the indicated radius. Arcs show the worst read in each area.</p>
+      <p id="photo-hint">For comparison, add a straight-on photo of the read side cropped to the rim. It stays on this device.</p>
+      <p id="notice" role="alert"></p>
+      <div id="photo-tools" hidden>
+        <label for="opacity">Map opacity</label>
+        <input type="range" min="0" max="100" value="48" id="opacity">
+        <div class="actions">
+          <button id="mark" aria-pressed="false">Trace scratch</button>
+          <button id="undo" disabled>Undo</button>
+          <button id="remove">Remove photo</button>
+        </div>
+        <p>Turn on tracing and drag along a visible scratch. White lines stay fixed to the photo. Save a PNG to keep your traces.</p>
+        <p id="trace-coordinates" aria-live="polite"></p>
+      </div>
+    </section>
+  </aside>
+</main>
+<script type="application/json" id="scan">/*OPTISCAN_DATA*/</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const scan = JSON.parse($('scan').textContent);
+const lengthLBA = scan.runs.reduce((sum, [n]) => sum+n, 0);
+const readings = new Int32Array(lengthLBA);
+const names = ['Good','Weak','Bad','Unscanned'];
+const descriptions = ['No reported C2','C2 activity','Read failed','Data or gap'];
+const colors = ['#43d69e','#ffbd42','#ff515d','#576578'];
+const counts = [0,0,0,0], issues = [];
+const kind = v => v === -2 ? 3 : v === -1 ? 2 : v > 0 ? 1 : 0;
+const fmt = n => n.toLocaleString('en-US');
+const two = n => String(n).padStart(2,'0');
+let offset = 0;
+for (const [n,v] of scan.runs) {
+  counts[kind(v)] += n;
+  readings.fill(v,offset,offset+n);
+  if (v === -1 || v > 0) for (let j=offset;j<offset+n;j++) issues.push(j);
+  offset += n;
+}
+const scanned = lengthLBA-counts[3];
+$('total').textContent = fmt(scanned);
+$('meta').textContent = scan.tracks.length+' audio track'+(scan.tracks.length===1?'':'s')+
+  '  ·  '+fmt(issues.length)+' problem sector'+(issues.length===1?'':'s');
+names.forEach((name,i) => {
+  const row = document.createElement('div');
+  row.innerHTML = '<i></i><span>'+name+'</span><small>'+descriptions[i]+'</small><strong>'+fmt(counts[i])+'</strong>';
+  row.style.setProperty('--swatch',colors[i]);
+  $('legend').append(row);
+});
+
+// Constant-linear-velocity approximation. Match the nominal 25 mm start
+// used in Disc Balance. Use a tighter pitch on discs that exceed 58 mm.
+const tau = 2*Math.PI, v = scan.velocity || 1.2;
+const pitch = Math.min(scan.pitch || 1.6, (58*58-25*25)*75*Math.PI/(lengthLBA*v));
+const slope = pitch*v/(75*Math.PI);
+const radius = lba => Math.sqrt(625+slope*lba);
+const turns = lba => (radius(lba)-25)*1000/pitch;
+const source = scan.pitch ? (pitch === scan.pitch ? 'Pioneer geometry' : 'Pioneer speed, fitted pitch') :
+  (pitch < 1.6 ? 'Fitted CD model' : 'Nominal CD model');
+$('model').textContent = source+'  ·  '+v.toFixed(3)+' m/s  ·  '+pitch.toFixed(3)+' µm pitch';
+
+// Several physical turns fit in a single screen pixel. Preserve a real
+// representative LBA in every bin, prioritizing a failure, then the most C2.
+const bands = 144, slices = 720, inner = 25, outer = 58, step = (outer-inner)/bands;
+const bins = new Int32Array(bands*slices).fill(-1);
+const weight = x => x === -1 ? Infinity : x;
+for (let i=0;i<lengthLBA;i++) {
+  if (readings[i] === -2) continue;
+  const r = Math.min(bands-1,Math.floor((radius(i+.5)-inner)/step));
+  const stop = Math.ceil(turns(i+1)*slices);
+  for (let j=Math.floor(turns(i)*slices);j<stop;j++) {
+    const slot = r*slices + j%slices, prior = bins[slot];
+    if (prior < 0 || weight(readings[i]) > weight(readings[prior])) bins[slot] = i;
+  }
+}
+const map = $('map'), size = map.width, mid = size/2, unit = size/140;
+const layer = document.createElement('canvas');
+layer.width = layer.height = size;
+function circle(c,r,fill,stroke,width=1) {
+  c.beginPath(); c.arc(0,0,r,0,tau);
+  if (fill) { c.fillStyle=fill; c.fill(); }
+  if (stroke) { c.lineWidth=width; c.strokeStyle=stroke; c.stroke(); }
+}
+function arc(c,r,a,b,color,width) {
+  c.beginPath(); c.arc(0,0,r,a,b);
+  c.lineWidth=width; c.strokeStyle=color; c.stroke();
+}
+function paintReadings() {
+  const c = layer.getContext('2d');
+  c.translate(mid,mid);
+  c.rotate(-Math.PI/2);
+  // Continuous fills keep a clean region smooth at phone and desktop scales.
+  for (const [,first,,end] of scan.tracks) {
+    const a=radius(first), b=radius(end+1);
+    arc(c,(a+b)*unit/2,0,tau,colors[0],(b-a)*unit);
+  }
+  // Give individual problem arcs a visible minimum width, painting failures
+  // last. The exact counts above are independent of display resolution.
+  for (const type of [1,2]) {
+    for (let r=0;r<bands;r++) {
+      const hit = j => {
+        const at=bins[r*slices+j];
+        return at>=0 && kind(readings[at])===type;
+      };
+      for (let j=0;j<slices;) {
+        if (!hit(j)) { j++; continue; }
+        let end=j+1;
+        while (end<slices && hit(end)) end++;
+        arc(c,(inner+(r+.5)*step)*unit,j*tau/slices,end*tau/slices,colors[type],7);
+        j=end;
+      }
+    }
+  }
+  // Restore actual gap boundaries after expanding thin warning arcs. Include
+  // the gray areas in the overlay itself, so they also cover a backing photo.
+  let first=0;
+  for (const [n,value] of scan.runs) {
+    if (value===-2) {
+      const a=radius(first), b=radius(first+n);
+      arc(c,(a+b)*unit/2,0,tau,colors[3],(b-a)*unit);
+    }
+    first+=n;
+  }
+}
+paintReadings();
+let selected = issues.find(i => readings[i]===-1) ?? issues[0] ?? scan.tracks[0][1];
+let rotation=0, photo=null, tracing=false, stroke=null;
+const marks=[];
+const phase = i => (turns(i+.5) + rotation/360 + 1)%1;
+const theta = i => phase(i)*tau-Math.PI/2;
+const atAngle = (a,d) => [Math.cos(a)*d,Math.sin(a)*d];
+function drawDisc(c,showSelection) {
+  c.save();
+  c.translate(mid,mid);
+  const rim=60*unit;
+  const metal=c.createConicGradient(-0.5,0,0);
+  ['#687789','#cad4db','#485666','#263241','#a6b2c3','#4e5d6f','#293643','#8794a5','#687789']
+    .forEach((v,i) => metal.addColorStop(i/8,v));
+  circle(c,rim,metal,'#c1cad5',2);
+  circle(c,59.45*unit,'#202c36','#12191e',2);
+  circle(c,58.8*unit,metal);
+  circle(c,58.4*unit,'#27343e','#14232d',3);
+  circle(c,radius(lengthLBA)*unit,colors[3]);
+  circle(c,inner*unit,metal,'#18242c',2);
+  circle(c,24*unit,'#202c37','#0c151a',3);
+  circle(c,22.8*unit,'#151d25','#43515f',2);
+  circle(c,18*unit,'#23303b','#66737f',2);
+  circle(c,16.7*unit,metal);
+  circle(c,16.4*unit,'#17212a');
+  circle(c,11.4*unit,'#28323a','#46515c',2);
+  circle(c,8*unit,metal,'#4a5560',2);
+  circle(c,7.5*unit,'#101419','#080e13',4);
+  if (photo) {
+    c.save(); c.beginPath(); c.arc(0,0,rim,0,tau); c.clip();
+    const edge=Math.min(photo.width,photo.height);
+    c.drawImage(photo,(photo.width-edge)/2,(photo.height-edge)/2,edge,edge,-rim,-rim,2*rim,2*rim);
+    c.restore();
+  }
+  c.save();
+  c.rotate(rotation*tau/360);
+  if (photo) c.globalAlpha=Number($('opacity').value)/100;
+  c.drawImage(layer,-mid,-mid);
+  if (!photo) {
+    // A light reflecting across the grooves keeps an all-green disc legible.
+    c.globalAlpha=.16;
+    const recorded=radius(lengthLBA)-inner;
+    arc(c,(inner+recorded/2)*unit,0,tau,metal,recorded*unit);
+    c.globalAlpha=1;
+    for(let k=4;k*step<recorded;k+=5)
+      circle(c,(inner+k*step)*unit,null,'rgba(9,28,34,.20)',1.6);
+    for (const t of scan.tracks.slice(1))
+      circle(c,radius(t[1])*unit,null,'rgba(9,28,34,.45)',2.8);
+  }
+  c.restore();
+  c.textAlign='center'; c.textBaseline='middle'; c.font='500 30px Segoe UI, sans-serif';
+  for (let k=0;k<120;k++) {
+    const a=k*tau/120-Math.PI/2, major=k%10===0;
+    c.beginPath(); c.moveTo(...atAngle(a,61.4*unit));
+    c.lineTo(...atAngle(a,(major?63.5:62.15)*unit));
+    c.lineWidth=major?3:2; c.strokeStyle=major?'#9eacbd':'#495361'; c.stroke();
+    if (major) {
+      c.fillStyle='#acbac8';
+      c.fillText(k===0?'12':String(k/10),...atAngle(a,66.4*unit));
+    }
+  }
+  if (showSelection) {
+    const a=theta(selected), r=radius(selected+.5)*unit;
+    const [x,y]=atAngle(a,r);
+    c.save();
+    c.setLineDash([6,6]); c.lineWidth=3; c.strokeStyle='#101419c0';
+    c.beginPath();
+    if (r-20>inner*unit) {
+      c.moveTo(...atAngle(a,inner*unit)); c.lineTo(...atAngle(a,r-20));
+    }
+    c.moveTo(...atAngle(a,r+20)); c.lineTo(...atAngle(a,rim)); c.stroke();
+    c.setLineDash([]);
+    // Mark the selected sector with neutral guides outside its centerline.
+    // The inspector shows the exact reading. The map keeps the worst color.
+    const half=(turns(selected+1)-turns(selected))*Math.PI;
+    for (const edge of [r-9,r+9]) {
+      arc(c,edge,a-half,a+half,'#101419',4);
+      arc(c,edge,a-half,a+half,'#ffffff',2);
+    }
+    c.translate(x,y);
+    circle(c,15,null,'#101419',9); circle(c,15,null,'#ffffff',5);
+    c.restore();
+  }
+  c.lineJoin='round'; c.lineCap='round';
+  for (const points of marks) {
+    c.beginPath();
+    for(const [x,y] of points) c.lineTo(x,y);
+    c.strokeStyle='#12151d'; c.lineWidth=9; c.stroke();
+    c.strokeStyle='#fff'; c.lineWidth=4; c.stroke();
+  }
+  c.restore();
+}
+function draw() {
+  const ctx=map.getContext('2d');
+  ctx.clearRect(0,0,size,size);
+  drawDisc(ctx,!tracing);
+}
+function clock(turn) {
+  const minutes=Math.round(turn*720)%720;
+  return (Math.floor(minutes/60)||12)+':'+two(minutes%60);
+}
+function inspect(at) {
+  selected=Math.max(0,Math.min(lengthLBA-1,at));
+  $('lba').value=selected;
+  const t=scan.tracks.find(([,first,,end]) => selected>=first && selected<=end);
+  const val=readings[selected], status=kind(val);
+  $('status').textContent=names[status];
+  $('status').style.color=status===3?'#adb8c6':colors[status];
+  $('track').textContent=t ? two(t[0])+(selected<t[2]?' · Pregap':' · Audio') : '—';
+  const msf=selected+150;
+  $('time').textContent=two(Math.floor(msf/4500))+':'+two(Math.floor(msf/75)%60)+':'+two(msf%75);
+  $('errors').textContent=val<0?'Unavailable':fmt(val);
+  $('radius').textContent=radius(selected+.5).toFixed(1)+' mm from center';
+  $('clock').textContent=clock(phase(selected));
+  $('rotation').textContent=rotation+'°';
+  draw();
+}
+$('lba').max=lengthLBA-1;
+$('lba').onchange=() => inspect($('lba').checkValidity() ? $('lba').valueAsNumber : selected);
+$('lba').onkeydown=e => { if (e.key==='Enter') $('lba').blur(); };
+$('angle').oninput=e => { rotation=+e.target.value; inspect(selected); };
+$('opacity').oninput=draw;
+$('prev').disabled=$('next').disabled=!issues.length;
+$('issue-count').textContent=issues.length?'Issues':'No issues';
+$('next').onclick=() => inspect(issues.find(n=>n>selected) ?? issues[0]);
+$('prev').onclick=() => {
+  let k=issues.length-1;
+  while(k>=0 && issues[k]>=selected) k--;
+  inspect(issues[k<0 ? issues.length-1 : k]);
+};
+map.onkeydown=e => {
+  if (e.key==='ArrowLeft' || e.key==='ArrowRight') {
+    e.preventDefault(); inspect(selected+(e.key==='ArrowLeft'?-1:1));
+  }
+};
+function point(e) {
+  const b=map.getBoundingClientRect();
+  return [(e.clientX-b.left)*size/b.width-mid,(e.clientY-b.top)*size/b.height-mid];
+}
+map.onpointerdown=e => {
+  const [x,y]=point(e), mm=Math.hypot(x,y)/unit;
+  if (tracing) {
+    if (mm>60 || mm<7.5 || stroke) return;
+    map.setPointerCapture(e.pointerId);
+    stroke=[[x,y]]; marks.push(stroke); $('undo').disabled=false;
+    return;
+  }
+  if (mm<inner || mm>=radius(lengthLBA)) return;
+  // A display bin can straddle an audio/data boundary. Check the exact
+  // radius before snapping to a representative audio sector or its halo.
+  const radialLBA=Math.floor((mm*mm-inner*inner)/slope);
+  if (readings[radialLBA]===-2) { inspect(radialLBA); return; }
+  const a=(Math.atan2(y,x)/tau+1.25-rotation/360+1)%1;
+  const band=Math.min(bands-1,Math.floor((mm-inner)/step));
+  const bin=Math.floor(a*slices);
+  // Include the display halo of thin isolated warnings in the hit test.
+  let at=bins[band*slices+bin];
+  for (const neighbor of [band-1,band+1]) {
+    if (neighbor<0 || neighbor>=bands || Math.abs(mm-inner-(neighbor+.5)*step)*unit>3.5) continue;
+    const alt=bins[neighbor*slices+bin];
+    if (alt>=0 && (readings[alt]===-1 || readings[alt]>0) &&
+        (at<0 || weight(readings[alt])>weight(readings[at]))) at=alt;
+  }
+  inspect(at>=0 ? at : radialLBA);
+};
+map.onpointermove=e => {
+  if (!stroke || !map.hasPointerCapture(e.pointerId)) return;
+  const [x,y]=point(e);
+  const r=Math.hypot(x,y);
+  if (r>60*unit || r<7.5*unit) {
+    // End the trace here. Re-entering with the button held must not join
+    // points on opposite sides of the rim or the spindle hole.
+    finishTrace();
+    map.releasePointerCapture(e.pointerId);
+    return;
+  }
+  stroke.push([x,y]); draw();
+};
+function traceCoordinates() {
+  const pos=([x,y]) => clock((Math.atan2(y,x)/tau+1.25)%1)+' at '+(Math.hypot(x,y)/unit).toFixed(1)+' mm';
+  const line=marks.at(-1);
+  $('trace-coordinates').textContent=line ? 'Trace '+marks.length+' · '+pos(line[0])+' → '+pos(line.at(-1)) : '';
+  $('undo').disabled=!marks.length;
+}
+function finishTrace() {
+  if (!stroke) return;
+  if (stroke.length<2) marks.pop();
+  stroke=null;
+  traceCoordinates();
+}
+map.onlostpointercapture=finishTrace;
+function setTracing(on) {
+  tracing=on; stroke=null;
+  $('mark').setAttribute('aria-pressed',on);
+  $('mark').textContent=on?'Done tracing':'Trace scratch';
+  map.style.touchAction=on?'none':'manipulation';
+  draw();
+}
+$('mark').onclick=() => setTracing(!tracing);
+$('undo').onclick=() => { marks.pop(); traceCoordinates(); draw(); };
+function setPhoto(image) {
+  if (photo) photo.close();
+  photo=image; marks.length=0;
+  $('photo-tools').hidden=!photo; $('photo-hint').hidden=!!photo;
+  traceCoordinates(); $('notice').textContent='';
+  setTracing(false);
+}
+$('remove').onclick=() => setPhoto(null);
+$('load').onclick=() => $('photo').click();
+$('photo').onchange=async e => {
+  const file=e.target.files[0]; if (!file) return;
+  e.target.value='';
+  try { setPhoto(await createImageBitmap(file)); }
+  catch { $('notice').textContent='Could not read that photo. Choose a PNG, JPEG or WebP image.'; }
+};
+$('export').onclick=() => {
+  const image=document.createElement('canvas');
+  image.width=size; image.height=size+275;
+  const c=image.getContext('2d');
+  c.fillStyle='#101419'; c.fillRect(0,0,image.width,image.height);
+  c.fillStyle='#f2f6fa'; c.font='600 44px Segoe UI'; c.fillText('OptiScan   /   Disc surface map',65,70);
+  c.save(); c.translate(0,83); drawDisc(c,false); c.restore();
+  c.font='600 31px Segoe UI';
+  names.forEach((name,i) => {
+    const x=68+i*374;
+    c.fillStyle=colors[i]; c.fillRect(x,size+104,26,26);
+    c.fillStyle='#eef4fa'; c.fillText(name+'  '+fmt(counts[i]),x+39,size+128);
+  });
+  c.font='27px Segoe UI'; c.fillStyle='#becad7';
+  const overlay=photo ? '  ·  Map opacity '+$('opacity').value+'%' : '';
+  c.fillText('Read side  ·  '+$('model').textContent+'  ·  Rotation '+rotation+'°'+overlay,68,size+189);
+  c.fillText('Estimated sector positions. Verify scratches visually.'+(marks.length?' White lines are manual traces.':''),68,size+235);
+  image.toBlob(blob => {
+    if (!blob) { $('notice').textContent='Image export failed.'; return; }
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob); a.download='surface_map.png'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+  });
+};
+inspect(selected);
+</script>
+</html>

@@ -159,7 +159,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **C2 error scan** — quick pass/fail quality check
 - **BLER scan** — detailed observed error rates with shared C1 rating bands
 - **Disc rot detection** — vendor quality measurements, audio and C2 coverage, adaptive rereads and targeted confirmation
-- **Surface map** — per-sector C2 error CSV for external visualization
+- **[Disc surface map](#disc-surface-map)** — interactive radial view of audio reads, optional photo comparison, PNG export and a CSV of problem sectors
 - [**Multi-pass verification**](#multi-pass-verification) — compares audio bytes, C2 activity and Q integrity over 2–10 read passes
 
 ### Disc Information
@@ -549,6 +549,25 @@ The console and saved report show elapsed time and the number of sectors success
 **Interpretation:** A single clean C2 pass does not establish disc health. Independent rereads can reveal differing audio, and supported C1 measurements provide additional error observations. These tests cannot distinguish chemical deterioration from scratches or other causes on their own; both can produce the same spatial indicators.
 
 ---
+
+## Disc surface map
+
+Choose **11. Generate surface map** with a drive that reports C2 errors. OptiScan reads each audio sector once, including pregaps, and offers to open `surface_map.html` after restoring the drive settings. The offline map and `surface_map.csv` share the working folder. Batch scans skip the browser prompt.
+
+OptiScan requests a tray lock and checks the disc before publishing both reports together. If you cancel or the drive reports a disc change or removal, the previous reports stay in place. On drives without a media change counter, OptiScan relies on readiness checks and change notifications from the drive.
+
+| Color | Meaning in this scan |
+|---|---|
+| Green · Good | The drive returned audio and reported zero C2 errors. |
+| Amber · Weak | The drive returned audio with C2 activity. |
+| Red · Bad | The read command failed. The C2 count is unavailable. |
+| Gray · Unscanned | Data tracks and gaps outside the scanned audio ranges. |
+
+Select an arc or enter a sector address (LBA). The inspector shows the track, absolute time, C2 result and estimated distance from the center. Use the issue arrows to visit every weak or failed sector. The map emphasizes narrow warnings and shows the worst reading where multiple sectors overlap. The counts and CSV retain individual results.
+
+**Comparing a scratch.** Use a straight-on photo of the read side, centered and cropped to the rim of a standard 120 mm disc. Choose **Add disc photo**, adjust the map opacity and rotate the overlay to compare an error pattern with a visible mark. Use **Trace scratch** to draw along the actual mark. The white lines stay fixed to the photo. **Save PNG** preserves the comparison. The photo stays in the browser and is discarded with the traces when you close the page.
+
+**Location limits.** The sector address is measured. The position is a projection onto a spiral starting at a nominal 25 mm radius. The map uses Pioneer track pitch and recording velocity when available, otherwise 1.6 µm and 1.2 m/s. It reduces the model pitch if needed to fit the recorded span within 58 mm. The clock has an arbitrary starting angle. Small variations in pitch and speed accumulate over many turns, so aligning one mark cannot establish the angle of another. Inspect the entire band around the estimated radius. A failed read alone cannot establish a scratch or permanent data loss.
 
 ## Multi-Pass Verification
 
@@ -1370,7 +1389,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and five test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and six test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1378,7 +1397,10 @@ The Release build writes `OptiScan.exe` and five test executables to `x64\Releas
 .\x64\Release\OptiScan.LiteOn.Tests.exe
 .\x64\Release\OptiScan.PregapScan.Tests.exe
 .\x64\Release\OptiScan.QCheck.Tests.exe
+.\x64\Release\OptiScan.Balance.Tests.exe
 ```
+
+To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.
 
 There are no third-party link dependencies — everything links against import libraries supplied by the Windows SDK. These include `gdiplus.lib` and `comctl32.lib` (UI rendering and common controls), `winhttp.lib` and `wininet.lib` (AccurateRip lookups and the GitHub update check), `ole32.lib` (the folder picker and the IMAPI2 disc-burning fallback), `uiautomationcore.lib` (screen-reader announcements), and `winmm.lib` (the UI click sound).
 

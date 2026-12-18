@@ -196,10 +196,10 @@ void PrintHelpMenu() {
 		"Investigating repeat read problems and prioritizing verified backups." });
 
 	PrintEntry({ "11. Generate Surface Map",
-		"Creates a visual representation of the entire disc surface quality.\n"
-		"   Shows error density patterns, scratch locations, and problem areas.\n"
-		"   Outputs a text file with a grid of symbols indicating sector health.",
-		"Visual documentation of disc condition or identifying damaged regions." });
+		"Maps audio sectors on a disc using the drive's C2 readings.\n"
+		"   Green = good, amber = weak, red = failed, gray = unscanned.\n"
+		"   Saves an interactive HTML map and CSV. Positions are estimates.",
+		"Comparing read errors with visible scratches on a photo of the disc." });
 
 	PrintEntry({ "12. Multi-Pass Verification",
 		"Compares audio bytes over 2-10 passes. Choose Quick, Adaptive or Full.\n"

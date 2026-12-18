@@ -7,6 +7,7 @@
 #include "../ProtectionCheck.h"
 #include "../InterruptHandler.h"
 #include "../BurnFidelity.h"
+#include "../PioneerVendor.h"
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -40,7 +41,16 @@ std::function<bool(DWORD,BYTE*)> verifyRead;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
 std::vector<DWORD> boundaryReads;
+std::function<bool(DWORD,int&)> surfaceRead;
+bool surfacePioneer=false, surfaceC2=true;
+DWORD geometryAddress=0;
+std::optional<MediaIdentity> surfaceMedia;
+bool trayReady=true, lockAccepted=true, signalChange=false;
+int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
+    surfaceRead={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
+    surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
+    trayDepth=lockCalls=unlockCalls=identityQueries=0;
     scripted={}; mutatePW={}; attempts.clear(); formatted=tocReads=0; leadOut=70;
     mode = next; audioReads = rawReads = seekCalls = 0; boundaryReads.clear();
     g_interrupt.SetInterrupted(false);
@@ -85,7 +95,11 @@ void ScsiDrive::SetSpeed(int speed, int) { m_currentSpeed = speed == 0 ? CD_SPEE
 bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) { read = m_currentSpeed; write = 0; return true; }
 int ScsiDrive::GetLowestHonoredSpeed(bool apply) { if (apply) SetSpeed(1); return 1; }
 bool ScsiDrive::SpinDown() { return true; }
-bool ScsiDrive::CheckC2Support() { return true; }
+bool ScsiDrive::CheckC2Support() { return surfaceC2; }
+bool PioneerVendor::IsPioneerDrive() { return surfacePioneer; }
+bool PioneerVendor::GetCdPhysicalTrackParameters(uint32_t at,double& velocity,double& pitch) {
+    geometryAddress=at; velocity=1.25; pitch=1.55; return surfacePioneer;
+}
 bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
     caps.model="Simulated";caps.firmware="1";caps.bufferSizeKB=1;
     caps.activeCDReadProbesPerformed=true;
@@ -145,7 +159,11 @@ bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* sub) {
     return true;
 }
 bool ScsiDrive::ReadSectorWithC2(DWORD lba, BYTE*, BYTE*, int& c2) {
-    boundaryReads.push_back(lba); c2 = 0; return mode != Mode::NoAudio;
+    boundaryReads.push_back(lba);
+    if (signalChange && m_balanceReads)
+        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,6,0x28,0);
+    if (surfaceRead) return surfaceRead(lba,c2);
+    c2 = 0; return mode != Mode::NoAudio;
 }
 bool ScsiDrive::ReadSectorQSingle(DWORD, int& track, int& index) {
     ++formatted;
@@ -181,7 +199,16 @@ DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
 
 // Exercise the production secure sweeps and final whole-sector retry. Only
 // the drive and the PCM-only consensus engine are simulated.
-bool ScsiDrive::PreventMediumRemoval(bool) { return true; }
+bool ScsiDrive::PreventMediumRemoval(bool lock) {
+    if (lock) {++trayDepth; ++lockCalls;}
+    else {--trayDepth; ++unlockCalls;}
+    return lockAccepted;
+}
+std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
+    ++identityQueries;
+    return surfaceMedia;
+}
+bool ScsiDrive::TestUnitReady() {return trayReady;}
 bool ScsiDrive::ReadDataSector(DWORD, BYTE*) { return false; }
 bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD, BYTE*, BYTE*) { return false; }
 bool ScsiDrive::ValidateC2Accuracy(DWORD) { return false; }
@@ -583,6 +610,101 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     TrackInfo track; track.trackNumber=1; track.startLBA=0; track.pregapLBA=0; track.endLBA=999; track.isAudio=true;
     disc.tracks.push_back(track); disc.leadOutLBA=1000;
     bool ok=false; std::string text;
+    {
+        const auto csv=folder/L"map test.csv", html=folder/L"map test.html";
+        auto contents=[](const std::filesystem::path& path) {
+            std::ifstream in(path);
+            return std::string(std::istreambuf_iterator<char>(in),{});
+        };
+        auto sample=disc;
+        auto run=[&] {text=Capture([&]{ok=drive.GenerateSurfaceMap(sample,csv.wstring(),8);});};
+        auto released=[] {return trayDepth==0 && lockCalls==1 && unlockCalls==1;};
+        Reset(Mode::Good);
+        bool locked=true;
+        surfaceRead=[&](DWORD,int&){locked &= trayDepth==1;return true;};
+        run();
+        check(ok && boundaryReads.size()==1000 && !geometryAddress &&
+            contents(csv).find("All 1000 sectors")!=std::string::npos &&
+            contents(html).find("\"velocity\":0,\"pitch\":0,\"tracks\":[[1,0,0,999]],\"runs\":[[1000,0]]")!=std::string::npos,
+            "11: a clean disc produces a compact all-good radial map and the clean CSV summary");
+        check(locked && released() && identityQueries==2,
+            "11: the tray stays locked for every read and identity checks are bounded");
+        sample.tracks.front().endLBA=2;
+        TrackInfo data;data.trackNumber=2;data.isAudio=false;data.pregapLBA=data.startLBA=3;data.endLBA=5;
+        TrackInfo final;final.trackNumber=3;final.pregapLBA=6;final.startLBA=7;final.endLBA=8;
+        sample.tracks.push_back(data);sample.tracks.push_back(final);sample.leadOutLBA=10;
+        Reset(Mode::Good);surfacePioneer=true;
+        surfaceRead=[](DWORD at,int& c2){c2=at==6?13:at==1?1:at==7?999:0;return at!=7;};
+        run();
+        const auto view=contents(html), rows=contents(csv);
+        check(ok && boundaryReads==std::vector<DWORD>{0,1,2,6,7,8} && geometryAddress==8+150+0x6000 &&
+            view.find("\"velocity\":1.25,\"pitch\":1.55,\"tracks\":[[1,0,0,2],[3,6,7,8]]")!=std::string::npos &&
+            view.find("\"runs\":[[1,0],[1,1],[1,0],[3,-2],[1,13],[1,-1],[1,0],[1,-2]]")!=std::string::npos &&
+            view.find("/*OPTISCAN_DATA*/")==std::string::npos && view.find("<canvas")!=std::string::npos,
+            "11: the map keeps weak, failed, pregap and skipped sectors at their absolute addresses");
+        check(rows.find("6,3,PREGAP,00:02:06,13,OK,MEDIUM")!=std::string::npos &&
+            rows.find("7,3,AUDIO,00:02:07,0,FAIL,CRITICAL")!=std::string::npos &&
+            text.find("Total C2 errors:  14")!=std::string::npos,
+            "11: a failed read cannot contribute stale C2 errors to the map, log or total");
+        Reset(Mode::Good);
+        surfaceRead=[](DWORD at,int&){if(at==8)g_interrupt.SetInterrupted(true);return true;};
+        run();
+        check(!ok && released() && contents(html)==view && contents(csv)==rows,
+            "11: cancellation during the final read keeps both previous reports intact");
+        auto unchanged=[&] {return !ok && released() && contents(html)==view && contents(csv)==rows;};
+        Reset(Mode::Good);
+        sample.mediaIdentity=MediaIdentity{1,6};
+        run();
+        check(unchanged() && boundaryReads.empty() && !sample.mediaIdentity,
+            "11: the scan rejects a disc changed since the TOC was read");
+        Reset(Mode::Good);
+        sample.mediaIdentity=surfaceMedia;
+        surfaceRead=[](DWORD at,int&){if(at==8) ++surfaceMedia->changeCount;return true;};
+        run();
+        check(unchanged() && boundaryReads.size()==6 && !sample.mediaIdentity,
+            "11: a change during the last successful read blocks publication of both reports");
+        Reset(Mode::Good);
+        lockAccepted=false;
+        surfaceRead=[](DWORD at,int&){if(at==1) surfaceMedia.reset();return at!=1;};
+        run();
+        check(unchanged() && boundaryReads.size()==2 && identityQueries==2,
+            "11: losing the media counter on a failed read stops scanning even if tray locking was rejected");
+        Reset(Mode::Good);
+        surfaceMedia.reset();signalChange=true;
+        run();
+        check(unchanged() && boundaryReads.size()==1,
+            "11: a medium-change response invalidates a successful retry even without a media counter");
+        Reset(Mode::Good);
+        surfaceMedia.reset();
+        surfaceRead=[](DWORD at,int&){if(at==8) trayReady=false;return true;};
+        run();
+        check(unchanged() && boundaryReads.size()==6,
+            "11: an empty tray at completion preserves prior reports on a counterless drive");
+        Reset(Mode::Good);surfaceC2=false;
+        run();
+        check(!ok && boundaryReads.empty() && contents(html)==view && contents(csv)==rows,
+            "11: a drive without C2 cannot overwrite prior measurements with unmeasured green sectors");
+        Reset(Mode::Good);
+        const auto blocked=folder/L"blocked.html", original=folder/L"blocked.csv";
+        std::filesystem::create_directory(blocked);
+        std::ofstream(original)<<"Previous scan";
+        Capture([&]{ok=drive.GenerateSurfaceMap(sample,original.wstring(),4);});
+        check(!ok && std::filesystem::is_directory(blocked) && contents(original)=="Previous scan",
+            "11: a blocked HTML destination cannot leave a mismatched CSV from the new scan");
+        Reset(Mode::Good);
+        sample.tracks.back().pregapLBA=5;
+        run();
+        check(!ok && boundaryReads.empty() && contents(html)==view && contents(csv)==rows,
+            "11: reject a pregap overlapping a data track before issuing any audio reads");
+        Reset(Mode::Good);
+        sample.tracks.back().pregapLBA=6;
+        surfaceMedia.reset();
+        surfaceRead=[](DWORD at,int&){return at!=7;};
+        run();
+        check(ok && released() && contents(html).find("[1,-1]")!=std::string::npos,
+            "11: a ready counterless drive can still report a genuine bad sector");
+        Reset(Mode::Good);
+    }
     verificationFixture=true;
     logRoot=folder/L"menu12";
     {

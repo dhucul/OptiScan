@@ -1,0 +1,2 @@
+// Ship the offline view in both OptiScan and the diagnostic test executable.
+SURFACE_MAP RCDATA "assets\\SurfaceMap.html"

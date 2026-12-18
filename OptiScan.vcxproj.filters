@@ -220,6 +220,8 @@
     <ResourceCompile Include="OptiScan.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
+    <ResourceCompile Include="SurfaceMap.rc"><Filter>Resource Files</Filter></ResourceCompile>
+    <None Include="assets\SurfaceMap.html"><Filter>Resource Files</Filter></None>
   </ItemGroup>
   <ItemGroup>
     <Image Include="small.ico">

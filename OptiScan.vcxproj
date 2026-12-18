@@ -290,6 +290,8 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="OptiScan.rc" />
+    <ResourceCompile Include="SurfaceMap.rc" />
+    <None Include="assets\SurfaceMap.html" />
   </ItemGroup>
   <ItemGroup>
     <Image Include="OptiScan.ico" />
