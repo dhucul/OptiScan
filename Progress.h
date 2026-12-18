@@ -26,6 +26,13 @@ public:
         : m_barWidth(barWidth) {}
 
     void SetLabel(const std::string& label) { m_label = label; }
+    // A step can group many commands. Its duration contributes to the ETA,
+    // but the sector stall threshold and byte rate do not apply.
+    void SetStepMode() {
+        m_stepMode = true;
+        m_showTransferRate = false;
+        m_unitBytes = 1;
+    }
     void SetShowTransferRate(bool show) { m_showTransferRate=show; }
     void SetCdSpeedUnits(bool enabled) { m_cdSpeedUnits=enabled; }
     void SetUnitBytes(int unitBytes) {
@@ -67,7 +74,7 @@ public:
 		const int64_t perUnitElapsedMs = unitsDone > 0
 			? sectorElapsedMs / unitsDone : 0;
 
-        bool isStalled = unitsDone > 0 && perUnitElapsedMs > kStallThresholdMs;
+        const bool isStalled = !m_stepMode && unitsDone > 0 && perUnitElapsedMs > kStallThresholdMs;
         if (isStalled) m_stallCount++;
 
         UpdateSpeeds(sectorElapsedMs, unitsDone, now);
@@ -201,6 +208,12 @@ private:
             else ss << " " << std::setw(4) << static_cast<int>(displaySpeed/1024) << "KB/s";
         } else if (m_showTransferRate) ss << std::string(9,' ');
 
+        if (m_stepMode) {
+            const auto elapsed = std::chrono::steady_clock::now() - m_startTime;
+            ss << " Elapsed " << FormatTime(static_cast<int>(
+                std::chrono::duration_cast<std::chrono::seconds>(elapsed).count()));
+        }
+
         // ETA — fixed-width field for consistent column alignment
         if (eta >= 0) {
             std::string etaStr = "ETA:" + FormatTime(eta);
@@ -243,7 +256,7 @@ private:
     int m_barWidth;
     std::string m_label;
     int m_unitBytes = AUDIO_SECTOR_SIZE;
-    bool m_showTransferRate=true, m_cdSpeedUnits=false;
+    bool m_showTransferRate=true, m_cdSpeedUnits=false, m_stepMode=false;
 
     // Progress state
     int m_total = 0;

@@ -117,6 +117,7 @@ private:
 	BYTE m_lastSeekSenseKey = 0;
 	BYTE m_lastSeekASC = 0;
 	BYTE m_lastSeekASCQ = 0;
+	bool m_lastSeekUnsupported = false;
 
 	// ── Cached capability probe results ─────────────────────
 	int m_qcheckProbed = -1;           // -1 = not probed, 0 = unsupported, 1 = supported
@@ -180,8 +181,8 @@ public:
 	// and reads back what the drive clamped to via MODE SENSE 0x2A; many drives
 	// refuse 1x for CD-DA and silently run at 4x/8x/10x, so the clamped value is
 	// the true floor. Returns a multiplier (>=1); falls back to 1 if the speed
-	// can't be read back. Result is cached for the open handle. Does not leave
-	// the drive at this speed unless `apply` is true.
+	// can't be read back. Only cache a measured floor. Even a probe without
+	// apply can change the speed, so preserve the prior setting when needed.
 	int GetLowestHonoredSpeed(bool apply = false);
 
 	// ── Sector reading ───────────────────────────────────────
@@ -406,6 +407,8 @@ public:
 	bool SendSCSIWithDetails(void* cdb, BYTE cdbLength, void* buffer, DWORD bufferSize,
 		ScsiCommandSense& details, bool dataIn, DWORD timeoutSec, DWORD* transferredBytes);
 	bool SeekToLBA(DWORD lba);
+	// Only a current, complete Invalid Command Operation Code response.
+	bool LastSeekUnsupported() const { return m_lastSeekUnsupported; }
 	// True when the last SeekToLBA() failed because the tray holds no disc.
 	// Lets callers say "no disc" instead of the useless "could not seek".
 	bool LastSeekFoundNoMedium() const {

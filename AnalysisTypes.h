@@ -57,15 +57,20 @@ struct MultiPassSummary {
 };
 
 // ── Seek time analysis result ───────────────────────────────────────────────
-// Measures the drive's mechanical seek latency between two LBAs.
+// One direction of a seek test. Only successful destination commands are timed.
 struct SeekTimeResult {
 	DWORD fromLBA = 0;           // Source sector
 	DWORD toLBA = 0;             // Destination sector
-	double seekTimeMs = 0;       // Measured seek time in milliseconds
+	double seekTimeMs = 0;       // Median of the successful attempts, in milliseconds
 	int successfulAttempts = 0;
 	int failedAttempts = 0;
 	bool timingAvailable = false;
-	bool abnormal = false;       // true if latency exceeds expected range
+	bool abnormal = false;       // Failure, intermittent spike or unusually slow median
+	std::vector<double> timingsMs; // Successful destination commands in acquisition order
+	double maximumMs = 0;
+	int spikes = 0;
+
+	void Summarize(int attempts);
 };
 
 // ── Audio content analysis result ───────────────────────────────────────────

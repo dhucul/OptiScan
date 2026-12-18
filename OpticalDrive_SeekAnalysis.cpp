@@ -1,257 +1,298 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "InterruptHandler.h"
-#include <iostream>
-#include <iomanip>
-#include <vector>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 
-// ============================================================================
-// Seek Time Analysis - Measures head movement speed to detect mechanical issues
-// ============================================================================
+namespace {
+constexpr int repeats = 5;
+constexpr double spikeMarginMs = 50;
+
+// Use offsets in audio content for both sampling and preparation. An LBA
+// offset alone could put the pickup inside a data track or session gap.
+struct AudioLayout {
+	std::vector<std::pair<DWORD, DWORD>> ranges;
+	DWORD count = 0;
+
+	bool Build(const DiscInfo& disc) {
+		constexpr DWORD maxSectors = 450000;
+		if (disc.leadOutLBA > maxSectors) return false;
+		DWORD next = 0;
+		for (const auto& t : disc.tracks) {
+			const DWORD start = !t.isAudio ? t.startLBA : t.trackNumber == 1 ? 0 : t.pregapLBA;
+			if (start < next || (t.isAudio && t.pregapLBA > t.startLBA) || t.startLBA > t.endLBA ||
+				t.endLBA >= maxSectors || (disc.leadOutLBA && t.endLBA >= disc.leadOutLBA))
+				return false;
+			next = t.endLBA + 1;
+			if (!t.isAudio) continue;
+			ranges.emplace_back(start, next - start);
+			count += next - start;
+		}
+		return true;
+	}
+
+	DWORD At(DWORD offset) const {
+		for (const auto& [start, size] : ranges) {
+			if (offset < size) return start + offset;
+			offset -= size;
+		}
+		throw std::out_of_range("Seek position outside audio layout");
+	}
+
+	DWORD Away(DWORD from, DWORD to) const {
+		const DWORD last = count - 1;
+		DWORD offset = from < last - from ? std::min(last, from + 750) : from - std::min<DWORD>(from, 750);
+		// Avoid priming the destination if a third audio sector exists.
+		if (offset == to && count > 2) {
+			if (offset > from + 1) --offset;
+			else if (from > offset + 1) ++offset;
+			else offset = from < to ? 0 : last;
+		}
+		return At(offset);
+	}
+};
+
+void Report(const std::vector<SeekTimeResult>& results, int failed, int unmeasured,
+	int abnormal, int spikes, double mean, double deviation, const SeekTimeResult& peak,
+	bool speedVerified) {
+	std::ostringstream out;
+	out << "\n" << std::string(60, '=') << "\n"
+		<< "                  SEEK TIME ANALYSIS\n"
+		<< std::string(60, '=') << "\n"
+		<< "  Measured pairs:   " << results.size() - unmeasured << " / " << results.size() << "\n"
+		<< "  Failed attempts:  " << failed << "\n"
+		<< "  Unmeasured pairs: " << unmeasured << "\n";
+	if (failed) out << "  INCOMPLETE - only successful commands contribute timings.\n";
+	if (!speedVerified) out << "  INCOMPLETE - test speed unverified.\n";
+	out << std::fixed << std::setprecision(1)
+		<< "\n  Pair medians (" << repeats << " attempts per direction)\n"
+		<< "    Average:         " << mean << " ms\n"
+		<< "    Std deviation:   " << deviation << " ms\n"
+		<< "    Slow cutoff:     " << mean + 3 * deviation << " ms (average + 3 std dev)\n"
+		<< "\n  Individual successful seeks\n"
+		<< "    Maximum seek:    " << peak.maximumMs << " ms (LBA " << peak.fromLBA << " to " << peak.toLBA << ")\n"
+		<< "    Latency spikes:  " << spikes << " (at least 2x the pair median and "
+		<< static_cast<int>(spikeMarginMs) << " ms above it)\n"
+		<< "\n  Abnormal pairs:   " << abnormal << " / " << results.size()
+		<< " (failures, slow medians or spikes)\n"
+		<< "  Timings measure SEEK command latency. They cannot diagnose a mechanical fault alone.\n"
+		<< std::string(60, '=') << "\n";
+	std::cout << out.str();
+}
+}
+
+void SeekTimeResult::Summarize(int attempts) {
+	successfulAttempts = static_cast<int>(timingsMs.size());
+	failedAttempts = attempts - successfulAttempts;
+	timingAvailable = !timingsMs.empty();
+	seekTimeMs = maximumMs = 0;
+	spikes = 0;
+	abnormal = failedAttempts > 0 || !timingAvailable;
+	if (!timingAvailable) return;
+
+	auto sorted = timingsMs;
+	std::sort(sorted.begin(), sorted.end());
+	const auto n = sorted.size();
+	seekTimeMs = (sorted[(n - 1) / 2] + sorted[n / 2]) / 2;
+	maximumMs = sorted.back();
+	for (double ms : sorted)
+		if (ms >= 2 * seekTimeMs && ms >= seekTimeMs + spikeMarginMs) ++spikes;
+	if (spikes) abnormal = true;
+}
 
 bool OpticalDrive::RunSeekTimeAnalysis(DiscInfo& disc, std::vector<SeekTimeResult>& results) {
 	std::cout << "\n=== Seek Time Analysis ===\n";
 	results.clear();
-	ScopedDriveSpeed speedRestore(m_drive);
+	if (g_interrupt.IsInterrupted()) return false;
 
-	// Build a list of contiguous audio LBA ranges from the TOC so that
-	// seek tests only target readable audio sectors (skipping data tracks).
-	std::vector<std::pair<DWORD, DWORD>> audioRanges;
-	DWORD totalSectors = 0;
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		// Track 1 may have a hidden pre-gap starting at LBA 0; every other
-		// track's audio begins at its pregapLBA.
-		DWORD start = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-		if (t.endLBA < start) continue;
-		audioRanges.push_back({ start, t.endLBA });
-		totalSectors += t.endLBA - start + 1;
+	AudioLayout audio;
+	if (!audio.Build(disc)) {
+		std::cout << "INCOMPLETE - invalid or overlapping track ranges. Refresh the disc.\n";
+		return false;
 	}
-
-	if (totalSectors == 0) {
-		std::cout << "No audio tracks to analyze.\n";
+	if (audio.count < 2) {
+		std::cout << "Not enough distinct audio sectors to test.\n";
 		return false;
 	}
 
-	// Drop to minimum (1×) speed so the drive doesn't mask slow seeks
-	// behind high-speed read-ahead buffering.
-	m_drive.GetLowestHonoredSpeed(/*apply=*/true);
-	std::cout << "Testing seek times across disc surface...\n";
-	std::cout << "  (Press ESC or Ctrl+C to cancel)\n\n";
+	// Strictly ordered, disjoint audio ranges make every distinct offset unique.
+	std::vector<DWORD> positions;
+	for (DWORD i = 0; i <= 10; ++i) {
+		const DWORD offset = std::min(audio.count - 1, audio.count * i / 10);
+		if (positions.empty() || positions.back() != offset) positions.push_back(offset);
+	}
+	const int pairs = static_cast<int>(positions.size() * (positions.size() - 1));
+	results.reserve(pairs);
 
-	// Maps a fractional position (0.0–1.0) across the total audio surface
-	// into a concrete LBA.  This lets us space test points evenly across
-	// audio content even when audio ranges are non-contiguous (e.g. an
-	// Enhanced CD with a data track in the middle).
-	auto mapToAudioLBA = [&](double fraction) -> DWORD {
-		DWORD target = static_cast<DWORD>(totalSectors * fraction);
-		DWORD cumulative = 0;
-		for (const auto& [start, end] : audioRanges) {
-			DWORD rangeLen = end - start + 1;
-			// If the target offset falls within this audio range,
-			// return the exact LBA inside it.
-			if (cumulative + rangeLen > target) {
-				return start + (target - cumulative);
-			}
-			cumulative += rangeLen;
+	std::cout << "Testing " << pairs << " directional seek pairs. To cancel, choose View > Clear output.\n";
+	ProgressIndicator progress(32);
+	progress.SetLabel("  Seek pairs");
+	progress.SetStepMode();
+	bool started = false;
+	BalanceProbeEvidence evidence;
+	ScopedBalanceReads monitor(m_drive, &evidence);
+	const char* problem = nullptr;
+	auto running = [&] { return !g_interrupt.IsInterrupted() && !evidence.mediumChanged && !problem; };
+	std::optional<MediaIdentity> media;
+	auto sameDisc = [&] {
+		if (!running()) return false;
+		const bool present = media ? m_drive.ReadMediaIdentity() == media : m_drive.TestUnitReady();
+		if (!present && !g_interrupt.IsInterrupted()) evidence.mediumChanged = true;
+		return running();
+	};
+
+	std::array<BYTE, AUDIO_SECTOR_SIZE> buf{};
+	auto read = [&](DWORD at) {
+		return running() && m_drive.ReadSectorAudioOnly(at, buf.data()) && running();
+	};
+	auto seek = [&](DWORD at, double* elapsed = nullptr) {
+		if (!running()) return false;
+		const auto start = std::chrono::steady_clock::now();
+		const bool accepted = m_drive.SeekToLBA(at);
+		const auto end = std::chrono::steady_clock::now();
+		if (!accepted) {
+			if (m_drive.LastSeekFoundNoMedium()) evidence.mediumChanged = true;
+			else if (m_drive.LastSeekUnsupported()) problem = "Drive does not support SEEK(10).";
+			return false;
 		}
-		// Clamp to the last audio sector if rounding pushes us past the end.
-		return audioRanges.back().second;
-		};
+		if (elapsed) *elapsed = std::chrono::duration<double, std::milli>(end - start).count();
+		return running();
+	};
 
-	// 11 evenly-spaced positions give 110 directional seek pairs (11×10),
-	// each repeated 5 times to get a stable median.
-	constexpr int NUM_POSITIONS = 11;
-	constexpr int REPEATS_PER_PAIR = 5;
+	// A clamped read speed is legitimate, even if the write speed differs.
+	// Allow a settling drive to replace the maximum-speed sentinel.
+	auto speed = [&]() -> WORD {
+		for (int i = 0; i < 3 && running(); ++i) {
+			if (i) std::this_thread::sleep_for(std::chrono::milliseconds(80));
+			WORD kb = 0, write = 0;
+			if (running() && m_drive.GetActualSpeed(kb, write) &&
+				kb >= CD_SPEED_1X / 2 && kb != CD_SPEED_MAX) return kb;
+		}
+		return 0;
+	};
+	bool speedAccepted = false;
+	WORD initialKB = 0, finalKB = 0;
+	auto measure = [&] {
+		if (!running()) return false;
+		speedAccepted = m_drive.RequestSpeed(1);
+		if (!speedAccepted && !sameDisc()) return false;
+		if (!read(audio.At(0)) || !read(audio.At(audio.count - 1))) {
+			if (sameDisc()) problem = "Could not warm up at both audio boundaries.";
+			return false;
+		}
+		initialKB = speed();
+		if (!running()) return false;
+		progress.Start();
+		started = true;
+		for (DWORD from : positions) {
+			// Check the change counter outside the timer, once per origin
+			// and after any failure. Sense monitoring covers every command.
+			if (!sameDisc()) return false;
+			for (DWORD to : positions) {
+				if (from == to) continue;
+				SeekTimeResult r;
+				r.fromLBA = audio.At(from);
+				r.toLBA = audio.At(to);
+				const DWORD away = audio.Away(from, to);
+				r.timingsMs.reserve(repeats);
+				for (int rep = 0; rep < repeats; ++rep) {
+					// The destination is a SEEK, not a cached data read. A
+					// single checked move away and re-position at the origin
+					// suffice. No preparation command contributes a timing.
+					double ms = 0;
+					if (!seek(away) || !read(r.fromLBA) || !seek(r.fromLBA) || !seek(r.toLBA, &ms)) {
+						if (!sameDisc()) return false;
+						continue;
+					}
+					r.timingsMs.push_back(ms);
+				}
+				r.Summarize(repeats);
+				results.push_back(std::move(r));
+				progress.Update(static_cast<int>(results.size()), pairs);
+			}
+		}
+		finalKB = speed();
+		return sameDisc();
+	};
 
-	// Generate the 11 test LBAs; deduplicate in case multiple fractions
-	// map to the same sector (happens on very short discs).
-	std::vector<DWORD> testPositions;
-	for (int i = 0; i < NUM_POSITIONS; i++) {
-		DWORD lba = mapToAudioLBA(static_cast<double>(i) / (NUM_POSITIONS - 1));
-		if (testPositions.empty() || lba != testPositions.back()) {
-			testPositions.push_back(lba);
+	bool completed = false;
+	if (running()) {
+		DriveDoorLockGuard doorLock(m_drive);
+		if (running()) media = m_drive.ReadMediaIdentity();
+		if (running() && disc.mediaIdentity && disc.mediaIdentity != media) evidence.mediumChanged = true;
+		if (running() && (media || sameDisc())) {
+			{
+				ScopedDriveSpeed restore(m_drive);
+				completed = measure();
+			}
+			// A speed restoration or tray command can also carry the only
+			// medium-change notification. Publish after both guards exit.
+			if (completed && sameDisc()) m_drive.SpinDown();
 		}
 	}
-
-	if (testPositions.size() < 2) {
-		std::cout << "Not enough distinct positions to test.\n";
+	if (!completed || !running()) {
+		results.clear();
+		if (started) progress.Finish(false, -1, g_interrupt.IsInterrupted() ? "Cancelled" : "Incomplete");
+		if (evidence.mediumChanged) {
+			disc.mediaIdentity.reset();
+			std::cout << "INCOMPLETE - disc changed, removed or no longer ready. Refresh the disc.\n";
+		} else if (g_interrupt.IsInterrupted()) {
+			std::cout << "Seek test cancelled.\n";
+		} else if (problem) {
+			std::cout << "INCOMPLETE - " << problem << "\n";
+		}
 		return false;
 	}
 
-	// Warm the drive's servo by reading the first and last test sectors.
-	// This moves the head through the full range once so the first timed
-	// seek isn't penalised by a cold-start spin-up or focus acquisition.
-	std::vector<BYTE> buf(AUDIO_SECTOR_SIZE);
-	m_drive.ReadSectorAudioOnly(testPositions.front(), buf.data());
-	m_drive.ReadSectorAudioOnly(testPositions.back(), buf.data());
-
-	// Total number of ordered seek pairs: N × (N-1), since we test
-	// both directions (inner→outer and outer→inner) separately.
-	int totalTests = static_cast<int>(testPositions.size() * (testPositions.size() - 1));
-	ProgressIndicator progress(40);
-	progress.SetLabel("  Seek Test");
-	progress.Start();
-
-	// Pre-allocate the per-pair timings vector to avoid repeated heap
-	// allocations inside the hot loop.
-	std::vector<double> timings;
-	timings.reserve(REPEATS_PER_PAIR);
-
-	int tested = 0;
-	int failedAttempts = 0;
-	int unmeasuredPairs = 0;
-	// Iterate every ordered pair (i→j, i≠j) of test positions.
-	for (size_t i = 0; i < testPositions.size(); i++) {
-		for (size_t j = 0; j < testPositions.size(); j++) {
-			if (i == j) continue;   // Skip self-seeks (distance = 0)
-
-			// Allow the user to abort mid-scan with ESC or Ctrl+C.
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-				std::cout << "\n\n*** Test cancelled by user ***\n";
-				m_drive.SetSpeed(0);
-				progress.Finish(false);
-				return false;
-			}
-
-			DWORD fromLBA = testPositions[i];
-			DWORD toLBA = testPositions[j];
-
-			timings.clear();
-			bool anyReadFailed = false;
-
-			for (int rep = 0; rep < REPEATS_PER_PAIR; rep++) {
-				if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) { progress.Finish(false); return false; }
-				// Force the head to physically move to fromLBA by defeating
-				// the drive's read-ahead cache, then read that sector so
-				// the head is genuinely positioned there.
-                DefeatDriveCache(toLBA, audioRanges.back().second);
-                DefeatDriveCache(fromLBA, audioRanges.back().second);
-                if (!m_drive.ReadSectorAudioOnly(fromLBA, buf.data()) ||
-                    !m_drive.SeekToLBA(fromLBA)) {
-                    anyReadFailed = true;
-                    ++failedAttempts;
-                    continue;
-                }
-
-				// Time only the seek command itself (no data transfer).
-				auto startTime = std::chrono::high_resolution_clock::now();
-				bool readOk = m_drive.SeekToLBA(toLBA);
-				auto endTime = std::chrono::high_resolution_clock::now();
-
-				double seekMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
-				if (readOk) timings.push_back(seekMs);
-				else { anyReadFailed = true; ++failedAttempts; }
-			}
-
-			// Take the median of 5 repeats — robust against outliers caused
-			// by occasional OS scheduling jitter or drive retries.
-			std::sort(timings.begin(), timings.end());
-			const bool timingAvailable = !timings.empty();
-			if (!timingAvailable) ++unmeasuredPairs;
-			const double medianSeekMs = timingAvailable ? timings[timings.size() / 2] : 0.0;
-
-			// Record the result for this directed pair.
-			SeekTimeResult r;
-			r.fromLBA = fromLBA;
-			r.toLBA = toLBA;
-			r.seekTimeMs = medianSeekMs;
-			r.successfulAttempts = static_cast<int>(timings.size());
-			r.failedAttempts = REPEATS_PER_PAIR - r.successfulAttempts;
-			r.timingAvailable = timingAvailable;
-			r.abnormal = anyReadFailed;  // Mark if any seek outright failed
-			results.push_back(r);
-
-			tested++;
-			progress.Update(tested, totalTests);
-		}
-	}
-
-	if (g_interrupt.IsInterrupted()) { progress.Finish(false); return false; }
-	progress.Finish(failedAttempts == 0);
-	m_drive.SetSpeed(0);   // Reset to maximum speed for subsequent operations
-	m_drive.SpinDown();    // Let the disc stop spinning to reduce wear
-
-	const size_t measuredPairs = static_cast<size_t>(std::count_if(results.begin(), results.end(),
-		[](const SeekTimeResult& r) { return r.timingAvailable; }));
-	if (measuredPairs == 0) {
-		std::cout << "INCOMPLETE: No successful seek measurements; " << failedAttempts
-			<< " failed attempts across " << unmeasuredPairs << " pairs.\n";
-		return false;
-	}
-
-	// Compute descriptive statistics across all measured seek times.
-	double sum = 0, maxSeek = 0;
+	int failed = 0, unmeasured = 0, spikes = 0;
+	double sum = 0;
+	const SeekTimeResult* peak = nullptr;
 	for (const auto& r : results) {
-		if (!r.timingAvailable) continue;
+		failed += r.failedAttempts;
+		if (!r.timingAvailable) { ++unmeasured; continue; }
+		spikes += r.spikes;
 		sum += r.seekTimeMs;
-		if (r.seekTimeMs > maxSeek) maxSeek = r.seekTimeMs;
+		if (!peak || r.maximumMs > peak->maximumMs) peak = &r;
 	}
-	double avgSeek = sum / measuredPairs;
+	const bool speedVerified = speedAccepted && initialKB && finalKB;
+	const bool complete = !failed && speedVerified;
+	progress.Finish(complete, -1, complete ? "Done" : "Incomplete");
+	auto showSpeed = [](WORD kb) {
+		if (!kb) return std::string("unavailable");
+		std::ostringstream label;
+		label << std::fixed << std::setprecision(1) << static_cast<double>(kb) / CD_SPEED_1X << "x";
+		return label.str();
+	};
+	std::cout << "  Read speed requested 1x" << (speedAccepted ? "" : " (request rejected)")
+		<< " | Start " << showSpeed(initialKB) << " | End " << showSpeed(finalKB) << "\n";
+	if (!peak) {
+		std::cout << "INCOMPLETE - no successful seek measurements. " << failed
+			<< " failed attempts across " << unmeasured << " pairs.\n";
+		return false;
+	}
 
-	// Sample standard deviation (Bessel-corrected, N-1 denominator).
-	double varianceSum = 0;
+	const int measured = pairs - unmeasured;
+	const double mean = sum / measured;
+	double variance = 0;
 	for (const auto& r : results) {
 		if (!r.timingAvailable) continue;
-		double diff = r.seekTimeMs - avgSeek;
-		varianceSum += diff * diff;
+		const double diff = r.seekTimeMs - mean;
+		variance += diff * diff;
 	}
-	double stddev = measuredPairs > 1
-		? std::sqrt(varianceSum / (measuredPairs - 1)) : 0.0;
-
-	// Flag seeks that are more than 3 standard deviations above the mean.
-	// These outliers typically indicate a region where the head had to
-	// retry focus or tracking — a sign of scratches or disc rot.
-	double abnormalThreshold = avgSeek + 3.0 * stddev;
-	int abnormalCount = 0;
+	const double deviation = measured > 1 ? std::sqrt(variance / (measured - 1)) : 0;
+	int abnormal = 0;
 	for (auto& r : results) {
-		if (!r.timingAvailable || r.failedAttempts > 0 || r.seekTimeMs > abnormalThreshold || r.abnormal) {
-			r.abnormal = true;
-			abnormalCount++;
-		}
+		if (r.timingAvailable && r.seekTimeMs > mean + 3 * deviation) r.abnormal = true;
+		if (r.abnormal) ++abnormal;
 	}
-
-	// ── Formatted report ────────────────────────────────────────────────
-	std::cout << "\n" << std::string(60, '=') << "\n";
-	std::cout << "              SEEK TIME ANALYSIS REPORT\n";
-	std::cout << std::string(60, '=') << "\n";
-	std::cout << "  (Measures head movement speed to detect mechanical or surface issues)\n\n";
-
-	// Classify average seek time into health buckets:
-	//   < 80 ms   = normal (healthy drive)
-	//   80–150 ms = slow (possible surface degradation)
-	//   > 150 ms  = very slow (likely mechanical fault)
-	std::cout << "--- Timing Statistics ---\n";
-	std::cout << "  Measured pairs:   " << measuredPairs << " / " << totalTests << "\n";
-	std::cout << "  Failed attempts:  " << failedAttempts << "\n";
-	std::cout << "  Unmeasured pairs: " << unmeasuredPairs << "\n";
-	if (failedAttempts > 0) std::cout << "  INCOMPLETE - timing statistics include successful seeks only.\n";
-	std::cout << "  Average seek:     " << std::fixed << std::setprecision(1) << avgSeek << " ms";
-	if (failedAttempts > 0) std::cout << "  (successful attempts only; incomplete)";
-	else if (avgSeek < 80) std::cout << "  (normal)";
-	else if (avgSeek < 150) std::cout << "  (slow - may indicate surface issues)";
-	else std::cout << "  (very slow - possible mechanical problem)";
-	std::cout << "\n";
-
-	// High variability (stddev > 50% of mean) suggests inconsistent
-	// head tracking — some zones read fine while others struggle.
-	std::cout << "  Std deviation:    " << std::setprecision(1) << stddev << " ms";
-	if (stddev > avgSeek * 0.5) std::cout << "  (high variability)";
-	std::cout << "\n";
-	std::cout << "  Maximum seek:     " << std::setprecision(1) << maxSeek << " ms\n";
-	std::cout << "  Abnormal cutoff:  " << std::setprecision(1) << abnormalThreshold << " ms  (avg + 3 std dev)\n";
-	if (abnormalCount > 0) {
-		std::cout << "  Abnormal seeks:   " << abnormalCount;
-		std::cout << " (" << std::setprecision(1) << (abnormalCount * 100.0 / results.size()) << "%)";
-		std::cout << "  (failed attempts, unmeasured pairs, or unusually slow successful seeks)\n";
-	}
-	else {
-		std::cout << "  Abnormal seeks:   None - consistent mechanical performance\n";
-	}
-	std::cout << std::string(60, '=') << "\n";
-
-	return failedAttempts == 0 && unmeasuredPairs == 0;
+	Report(results, failed, unmeasured, abnormal, spikes, mean, deviation, *peak, speedVerified);
+	return complete;
 }

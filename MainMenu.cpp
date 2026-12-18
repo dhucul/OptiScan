@@ -919,7 +919,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				Console::Success("Seek time analysis complete.\n");
 			}
 			else {
-				Console::Error("Seek time analysis incomplete or cancelled; failed attempts are not valid timings.\n");
+				if (!g_interrupt.IsInterrupted()) Console::Warning("Seek time analysis incomplete.\n");
 				dispatchStatus = 1;
 			}
 			break;

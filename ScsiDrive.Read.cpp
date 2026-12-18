@@ -2,6 +2,7 @@
 // ScsiDrive.Read.cpp - SCSI sector reading and C2 handling
 // ============================================================================
 #include "ScsiDrive.h"
+#include "ScsiFieldPointer.h"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -990,11 +991,14 @@ bool ScsiDrive::SeekToLBA(DWORD lba) {
 	// callers report "could not seek", which named none of them. The Pioneer
 	// scan path in particular relies on this seek as its ONLY media check,
 	// since the vendor scan CDBs return GOOD with no disc loaded.
-	m_lastSeekSenseKey = 0;
-	m_lastSeekASC = 0;
-	m_lastSeekASCQ = 0;
-	return SendSCSIWithSense(cdb, 10, nullptr, 0,
-		&m_lastSeekSenseKey, &m_lastSeekASC, &m_lastSeekASCQ, false);
+	ScsiCommandSense sense;
+	const bool ok = SendSCSIWithDetails(cdb, 10, nullptr, 0, sense, false, 60, nullptr);
+	m_lastSeekSenseKey = sense.key;
+	m_lastSeekASC = sense.asc;
+	m_lastSeekASCQ = sense.ascq;
+	m_lastSeekUnsupported = !ok && sense.Current() && sense.key == 5 &&
+		sense.asc == 0x20 && sense.ascq == 0;
+	return ok;
 }
 
 // Q subchannel read with Expected Sector Type = 0 (any).  Requests only the

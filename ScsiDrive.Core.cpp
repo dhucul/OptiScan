@@ -145,6 +145,7 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_lastSeekSenseKey = 0;
 		m_lastSeekASC = 0;
 		m_lastSeekASCQ = 0;
+		m_lastSeekUnsupported = false;
 		m_lowestHonoredSpeed = -1;       // Re-probe the speed floor per drive/media
 		m_c2Functional = true;
 		m_c2Mode = C2Mode::NotSupported;
@@ -293,7 +294,7 @@ bool ScsiDrive::RequestSpeed(int multiplier, int writeMultiplier) {
 
 	// Attempt command, then fallback with explicit sense if needed.
 	bool sent = SendSCSI(cdb, 12, nullptr, 0, false);
-	if (!sent) {
+	if (!sent && !BalanceReadStopped()) {
 		BYTE sk = 0, asc = 0, ascq = 0;
 		sent = SendSCSIWithSense(cdb, 12, nullptr, 0, &sk, &asc, &ascq, false);
 
@@ -337,6 +338,7 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 	WORD lastRead = 0, lastWrite = 0;
 
 	for (int attempt = 0; attempt < 3; attempt++) {
+		if (BalanceReadStopped()) break;
 		WORD actualRead = 0, actualWrite = 0;
 		if (GetActualSpeed(actualRead, actualWrite)) {
 			gotAnySpeed = true;
@@ -374,46 +376,6 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 	}
 
 	return verified;
-}
-
-int ScsiDrive::GetLowestHonoredSpeed(bool apply) {
-	// Cached for the open handle — the floor is a fixed drive/media property.
-	if (m_lowestHonoredSpeed > 0 && !apply)
-		return m_lowestHonoredSpeed;
-
-	// Ask for 1x (the lowest possible) and let the drive clamp up to its real
-	// minimum. Reading the speed back tells us exactly what it will honor.
-	WORD actualRead = 0, actualWrite = 0;
-	int lowest = 1;
-	if (TrySetSpeedAndVerify(1, -1, &actualRead, &actualWrite) || actualRead > 0) {
-		if (actualRead > 0) {
-			// Round to nearest multiplier; clamp to at least 1x.
-			lowest = (static_cast<int>(actualRead) + CD_SPEED_1X / 2) / CD_SPEED_1X;
-			if (lowest < 1) lowest = 1;
-		}
-	}
-	else {
-		// Couldn't read the speed back at all — fall back to requesting 1x.
-		lowest = 1;
-	}
-
-	m_lowestHonoredSpeed = lowest;
-
-	char dbg[128];
-	snprintf(dbg, sizeof(dbg),
-		"GetLowestHonoredSpeed: drive floor is %dx (reported %u KB/s).\n",
-		lowest, static_cast<unsigned>(actualRead));
-	DebugSpeedMessage(dbg);
-
-	// Park the drive at the floor when asked. When apply is false we do NOT
-	// restore the prior speed: the probe above already issued SET CD SPEED 1x,
-	// so the drive is left requesting 1x (or whatever it clamped to). Callers
-	// that care set their own speed immediately after; none currently rely on
-	// the pre-probe speed being preserved.
-	if (apply)
-		SetSpeed(lowest);
-
-	return lowest;
 }
 
 // PREVENT ALLOW MEDIUM REMOVAL (0x1E). Reference-counted: the physical lock CDB

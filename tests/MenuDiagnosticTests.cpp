@@ -43,6 +43,12 @@ bool verificationFixture=false;
 std::function<bool(DWORD,BYTE*)> verifyRead;
 int fullReadAttempt = 0, targetReads = 0;
 int audioReads = 0, rawReads = 0, seekCalls = 0;
+struct SeekFixture {
+    std::function<bool(DWORD)> onSeek;
+    std::function<WORD()> speed;
+    int unsupportedAt=0, mediumChangeAt=0, requested=0;
+    bool acceptSpeed=true, changeOnUnlock=false;
+} seekFixture;
 std::vector<DWORD> boundaryReads;
 std::vector<int> leadReads;
 DWORD leadProbe=MAXDWORD;
@@ -83,6 +89,7 @@ void SingleSessionToc() {
 }
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
+    seekFixture={};
     fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
     plainOverreads.clear();onPlainOverread={};
     leadProbes.clear();leadMode=C2Mode::ErrorBlock;probeStartedWithDefaultForm=false;
@@ -174,7 +181,17 @@ std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(DWORD first,DWORD 
 }
 
 void ScsiDrive::SetSpeed(int speed, int) { m_currentSpeed = speed == 0 ? CD_SPEED_MAX : static_cast<WORD>(speed * CD_SPEED_1X); }
-bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) { read = m_currentSpeed; write = 0; return true; }
+bool ScsiDrive::RequestSpeed(int speed,int write) {
+    seekFixture.requested=speed;
+    if (!seekFixture.acceptSpeed) return false;
+    SetSpeed(speed,write);
+    return true;
+}
+bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) {
+    read=seekFixture.speed ? seekFixture.speed() : m_currentSpeed;
+    write=0;
+    return true;
+}
 int ScsiDrive::GetLowestHonoredSpeed(bool apply) { if (apply) SetSpeed(1); return 1; }
 bool ScsiDrive::SpinDown() { return true; }
 bool ScsiDrive::CheckC2Support() { return surfaceC2; }
@@ -195,7 +212,7 @@ bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio, C2ReadTrace*) {
     ++audioReads;
     if (verifyRead) return verifyRead(at,audio);
     if (verificationFixture) {std::memset(audio,0x33,AUDIO_SECTOR_SIZE);return true;}
-    if (mode == Mode::NoAudio || mode == Mode::OriginFail || (mode == Mode::HalfAudio && audioReads % 2 == 0)) return false;
+    if (mode == Mode::NoAudio || (mode == Mode::OriginFail && audioReads>2) || (mode == Mode::HalfAudio && audioReads % 2 == 0)) return false;
     std::memset(audio, 0, AUDIO_SECTOR_SIZE);
     return true;
 }
@@ -261,11 +278,19 @@ bool ScsiDrive::ReadSectorQControl(DWORD, int& control) {
     if (mode == Mode::CancelControl) g_interrupt.SetInterrupted(true);
     return true;
 }
-bool ScsiDrive::SeekToLBA(DWORD) {
+bool ScsiDrive::SeekToLBA(DWORD at) {
     ++seekCalls;
-    if (mode == Mode::PairFail && seekCalls <= 10) return seekCalls % 2 == 1;
-    if (mode == Mode::FailSeeks) return seekCalls % 2 == 1;
-    if (mode == Mode::PartialSeeks) return seekCalls != 2;
+    m_lastSeekUnsupported=seekCalls==seekFixture.unsupportedAt;
+    if (m_lastSeekUnsupported) return false;
+    if (seekCalls==seekFixture.mediumChangeAt && m_balanceReads) {
+        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,at,6,0x28,0);
+        return false;
+    }
+    if (seekFixture.onSeek) return seekFixture.onSeek(at);
+    // Successful trials seek away, position at the origin, then time the destination.
+    if (mode == Mode::PairFail && seekCalls <= 15) return seekCalls % 3 != 0;
+    if (mode == Mode::FailSeeks) return seekCalls % 3 != 0;
+    if (mode == Mode::PartialSeeks) return seekCalls != 3;
     return true;
 }
 bool OpticalDrive::DefeatDriveCache(DWORD, DWORD) { return true; }
@@ -283,7 +308,11 @@ DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {
 // the drive and the PCM-only consensus engine are simulated.
 bool ScsiDrive::PreventMediumRemoval(bool lock) {
     if (lock) {++trayDepth; ++lockCalls;}
-    else {--trayDepth; ++unlockCalls;}
+    else {
+        --trayDepth;
+        ++unlockCalls;
+        if (seekFixture.changeOnUnlock && m_balanceReads) m_balanceReads->mediumChanged=true;
+    }
     return lockAccepted;
 }
 std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
@@ -2028,6 +2057,173 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     check(ok && pairFailure.size()==110 && std::all_of(pairFailure.begin(),pairFailure.end(),
         [](const SeekTimeResult& r){ return r.timingAvailable && r.failedAttempts==0; }),
         "24: a reused result clears failed-pair metadata after a new fully measured scan");
+    {
+        SeekTimeResult r;
+        r.timingsMs={100,4};
+        r.Summarize(5);
+        check(r.seekTimeMs==52 && r.maximumMs==100 && r.failedAttempts==3,
+            "24: two successes use the mean of both middle values");
+        r.timingsMs={60,10,30,20};
+        r.Summarize(5);
+        check(r.seekTimeMs==25 && r.maximumMs==60 && r.timingsMs.front()==60 && r.failedAttempts==1,
+            "24: four successes use the two middle values without disturbing acquisition order");
+        r.timingsMs={10,210,11,9,10};
+        r.Summarize(5);
+        check(r.seekTimeMs==10 && r.maximumMs==210 && r.spikes==1 && r.abnormal && !r.failedAttempts,
+            "24: one 210 ms seek remains visible alongside the 10 ms median");
+        r.timingsMs={100,100,100,151,199};
+        r.Summarize(5);
+        check(!r.spikes && !r.abnormal,
+            "24: a high absolute latency alone is not a spike");
+
+        auto sample=disc;
+        auto run=[&]{text=Capture([&]{ok=drive.RunSeekTimeAnalysis(sample,pairFailure);});};
+        auto discarded=[&]{return !ok && pairFailure.empty() && trayDepth==0 &&
+            text.find("Maximum seek:")==std::string::npos;};
+        Reset(Mode::Good);
+        TrackInfo data=track;
+        data.isAudio=false;
+        data.endLBA=9999;
+        sample.tracks[0].trackNumber=2;
+        sample.tracks[0].startLBA=sample.tracks[0].pregapLBA=10000;
+        sample.tracks[0].endLBA=309999;
+        sample.tracks.insert(sample.tracks.begin(),data);
+        sample.leadOutLBA=310000;
+        bool valid=true;
+        seekFixture.onSeek=[&](DWORD at) {
+            valid &= at>=10000 && at<310000 && trayDepth==1;
+            return true;
+        };
+        verifyRead=[&](DWORD at,BYTE*){return seekFixture.onSeek(at);};
+        run();
+        verifyRead={};
+        check(ok && valid && pairFailure.size()==110 && seekCalls==1650 && audioReads==552 &&
+            lockCalls==1 && unlockCalls==1 && !trayDepth,
+            "24: preparation, warm-up and measurements stay on audio even when data comes first");
+        check(text.find("KB/s")==std::string::npos && text.find("Seek pairs")!=std::string::npos &&
+            text.find("Elapsed ")!=std::string::npos && text.find("110/110")!=std::string::npos &&
+            text.find("Maximum seek:")!=std::string::npos && text.find("Latency spikes:")!=std::string::npos,
+            "24: progress counts pairs and elapsed time, and the report includes individual peaks");
+
+        Reset(Mode::Good);
+        sample.tracks[1].pregapLBA=9999;
+        run();
+        check(discarded() && !lockCalls && !audioReads && !seekCalls && text.find("overlapping")!=std::string::npos,
+            "24: overlapping audio and data ranges are rejected before accessing the drive");
+        sample=disc;
+        auto overlap=track;
+        overlap.trackNumber=2;
+        overlap.pregapLBA=600;
+        overlap.startLBA=1000;
+        overlap.endLBA=1599;
+        sample.tracks.push_back(overlap);
+        sample.leadOutLBA=1600;
+        run();
+        check(discarded() && !lockCalls && !seekCalls,
+            "24: an overlapping pregap cannot create duplicate positions across audio tracks");
+        sample=disc;
+        sample.leadOutLBA=2;
+        sample.tracks.front().endLBA=1;
+        run();
+        check(ok && pairFailure.size()==2 && pairFailure[0].fromLBA==0 && pairFailure[0].toLBA==1 &&
+            pairFailure[1].fromLBA==1 && pairFailure[1].toLBA==0,
+            "24: a two-sector disc tests both distinct directions without zero-distance seeks");
+        sample=disc;
+        for (auto warmup:{Mode::NoAudio,Mode::HalfAudio}) {
+            Reset(warmup);
+            run();
+            check(discarded() && audioReads==(warmup==Mode::NoAudio ? 1 : 2) && !seekCalls &&
+                text.find("warm up")!=std::string::npos,
+                "24: a failed boundary warm-up prevents publishing measurements");
+        }
+        for (int failAt:{1,2}) {
+            Reset(Mode::Good);
+            seekFixture.onSeek=[=](DWORD){return seekCalls!=failAt;};
+            run();
+            check(!ok && pairFailure.size()==110 && pairFailure.front().timingsMs.size()==4 &&
+                pairFailure.front().failedAttempts==1 && seekCalls==1647+failAt,
+                "24: failed preparation or positioning cannot supply a timed destination");
+        }
+
+        Reset(Mode::Good);
+        seekFixture.unsupportedAt=1;
+        run();
+        check(discarded() && seekCalls==1 && audioReads==2 && text.find("does not support SEEK")!=std::string::npos,
+            "24: unsupported SEEK stops at the first rejection");
+        Reset(Mode::Good);
+        int polls=0;
+        seekFixture.speed=[&]()->WORD {return ++polls==1 ? CD_SPEED_MAX : 4*CD_SPEED_1X;};
+        run();
+        check(ok && seekFixture.requested==1 && polls==3 && text.find("Start 4.0x | End 4.0x")!=std::string::npos,
+            "24: a settling drive can clamp a 1x request to a measured 4x");
+        Reset(Mode::Good);
+        seekFixture.speed=[]()->WORD{return CD_SPEED_MAX;};
+        run();
+        check(!ok && pairFailure.size()==110 && text.find("speed unverified")!=std::string::npos &&
+            text.find("Start unavailable | End unavailable")!=std::string::npos && text.find("372")==std::string::npos,
+            "24: unknown readback preserves measurements but never becomes a verified speed");
+        Reset(Mode::Good);
+        seekFixture.acceptSpeed=false;
+        run();
+        check(!ok && text.find("request rejected")!=std::string::npos && text.find("INCOMPLETE")!=std::string::npos,
+            "24: a rejected speed request cannot produce a complete result");
+
+        Reset(Mode::Good);
+        sample.mediaIdentity=surfaceMedia;
+        ++surfaceMedia->changeCount;
+        run();
+        check(discarded() && !sample.mediaIdentity && !seekCalls && !audioReads && !seekFixture.requested,
+            "24: stale disc information prevents all preparation and invalidates the cached identity");
+        Reset(Mode::Good);
+        sample.mediaIdentity=surfaceMedia;
+        seekFixture.onSeek=[](DWORD){if(seekCalls==1650) ++surfaceMedia->changeCount;return true;};
+        run();
+        check(discarded() && seekCalls==1650 && !sample.mediaIdentity && text.find("disc changed")!=std::string::npos,
+            "24: even a swap during the final destination discards every pair");
+        Reset(Mode::Good);
+        sample.mediaIdentity=surfaceMedia;
+        seekFixture.changeOnUnlock=true;
+        run();
+        check(discarded() && seekCalls==1650 && !sample.mediaIdentity && unlockCalls==1,
+            "24: the tray release can report the only medium change before publication");
+        Reset(Mode::Good);
+        surfaceMedia.reset();
+        lockAccepted=false;
+        seekFixture.mediumChangeAt=16;
+        run();
+        check(discarded() && seekCalls==16 && unlockCalls==1 && text.find("disc changed")!=std::string::npos,
+            "24: a medium change reported by a command stops a drive without locking or change counters");
+        Reset(Mode::Good);
+        surfaceMedia.reset();
+        seekFixture.onSeek=[](DWORD){trayReady=false;return false;};
+        run();
+        check(discarded() && seekCalls==1 && text.find("no longer ready")!=std::string::npos,
+            "24: a counterless drive losing readiness stops on the failed attempt");
+
+        Reset(Mode::Good);
+        g_interrupt.SetInterrupted(true);
+        run();
+        check(discarded() && !seekCalls && !audioReads && !lockCalls && !identityQueries && !seekFixture.requested,
+            "24: pending cancellation prevents even the initial tray and speed commands");
+        for (int cancelAt:{1,3}) {
+            Reset(Mode::Good);
+            verifyRead=[=](DWORD,BYTE*){if(audioReads==cancelAt)g_interrupt.SetInterrupted(true);return true;};
+            run();
+            verifyRead={};
+            check(discarded() && audioReads==cancelAt && seekCalls==(cancelAt==1 ? 0 : 1),
+                "24: cancellation during warm-up or an origin read prevents the next command");
+        }
+        for (int cancelAt:{1,2,1650}) {
+            Reset(Mode::Good);
+            drive.GetDriveRef().SetSpeed(8);
+            seekFixture.onSeek=[=](DWORD){if(seekCalls==cancelAt)g_interrupt.SetInterrupted(true);return true;};
+            run();
+            check(discarded() && seekCalls==cancelAt && audioReads==(cancelAt==1 ? 2 : cancelAt==2 ? 3 : 552) &&
+                drive.GetDriveRef().GetCurrentSpeed()==8*CD_SPEED_1X && unlockCalls==1,
+                "24: cancellation between seeks stops further work, restores speed and releases the tray");
+        }
+        Reset(Mode::Good);
+    }
     ProtectionCheckResult protection;
     protection.indicators={{"Intentional Errors","",true,2},{"Data Track Present","",true,0},{"Pre-Emphasis Anomaly","",true,0}};
     FinalizeProtectionAssessment(protection);

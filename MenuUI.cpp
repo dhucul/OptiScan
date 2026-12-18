@@ -320,10 +320,10 @@ void PrintHelpMenu() {
 		"Determining the best speed for problematic discs." });
 
 	PrintEntry({ "24. Seek Time Analysis",
-		"Measures drive seek performance across the disc surface.\n"
-		"   Slow seeks may indicate mechanical issues or disc damage.\n"
-		"   Tests seek latency at various positions from inner to outer edge.",
-		"Diagnosing drive performance or disc readability issues." });
+		"Times five seek attempts per direction between audio positions.\n"
+		"   Reports pair medians, individual spikes and drive-reported speed.\n"
+		"   Use View > Clear output to cancel.",
+		"Finding slow or inconsistent seeks. Timing alone cannot identify the cause." });
 
 	PrintEntry({ "25. Chipset Identification",
 		"Identifies the internal chipset / controller used by your CD/DVD drive.\n"

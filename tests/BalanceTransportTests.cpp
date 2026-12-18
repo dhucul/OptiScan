@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../ScsiDrive.h"
+#include "../ScsiFieldPointer.h"
 #include "../BalanceMeasurements.h"
 #include "../DriveCapabilityParsing.h"
 #include <iostream>
@@ -14,6 +15,9 @@ enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnl
 bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
 int primary=0, fallback=0;
+ScsiCommandSense seekSense;
+WORD speedReadback=0;
+std::vector<int> speedRequests;
 struct Clock {
     static inline int tick=0;
     static auto now(){return std::chrono::milliseconds(++tick);}
@@ -21,7 +25,19 @@ struct Clock {
 }
 bool ScsiDrive::Open(wchar_t) {m_handle=reinterpret_cast<HANDLE>(1);return true;}
 void ScsiDrive::Close(){m_handle=INVALID_HANDLE_VALUE;}
-bool ScsiDrive::TrySetSpeedAndVerify(int,int,WORD*,WORD*){return true;}
+bool ScsiDrive::TrySetSpeedAndVerify(int speed,int,WORD* read,WORD*) {
+    speedRequests.push_back(speed);
+    if (read) *read=speedReadback;
+    return true;
+}
+bool ScsiDrive::SendSCSIWithDetails(void* command,BYTE length,void* data,DWORD size,
+    ScsiCommandSense& details,bool dataIn,DWORD,DWORD*) {
+    const auto* cdb=static_cast<BYTE*>(command);
+    if (length!=10 || cdb[0]!=0x2b || data || size || dataIn)
+        throw std::runtime_error("Unexpected SEEK command");
+    details=seekSense;
+    return details.key==0;
+}
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model){
     vendor=plextor ? "PLEXTOR" : "TEST";model="MMC";return true;
 }
@@ -96,11 +112,38 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
 }
 int main() {
     int failed=0;
+    int diagnostic=24;
     auto check=[&](bool ok,const char* label){
-        std::cout<<(ok?"[PASS] ":"[FAIL] ")<<"26: "<<label<<"\n";if(!ok)++failed;
+        std::cout<<(ok?"[PASS] ":"[FAIL] ")<<diagnostic<<": "<<label<<"\n";if(!ok)++failed;
     };
     ScsiDrive drive;
     drive.Open(L'X');
+    seekSense={0x70,5,0x20,0,true};
+    check(!drive.SeekToLBA(100) && drive.LastSeekUnsupported(),
+        "a current invalid opcode response identifies unsupported SEEK");
+    seekSense.response=0x71;
+    check(!drive.SeekToLBA(100) && !drive.LastSeekUnsupported(),
+        "a deferred command error does not disable SEEK");
+    seekSense={0x72,5,0x20,0,false};
+    check(!drive.SeekToLBA(100) && !drive.LastSeekUnsupported(),
+        "a missing qualifier cannot establish unsupported SEEK");
+    seekSense={0x72,5,0x21,0,true};
+    check(!drive.SeekToLBA(100) && !drive.LastSeekUnsupported(),
+        "an invalid destination does not disable SEEK");
+    seekSense={0x72,2,0x3a,0,true};
+    check(!drive.SeekToLBA(100) && drive.LastSeekFoundNoMedium() && !drive.LastSeekUnsupported(),
+        "an empty tray is distinct from a rejected opcode");
+    seekSense={0x70,0,0,0,true};
+    check(drive.SeekToLBA(100) && !drive.LastSeekFoundNoMedium() && !drive.LastSeekUnsupported(),
+        "successful SEEK clears stale sense");
+    speedReadback=CD_SPEED_MAX;
+    check(drive.GetLowestHonoredSpeed(true)==1 && speedRequests==std::vector<int>{1,1},
+        "the maximum-speed marker never becomes a 372x request");
+    speedReadback=4*CD_SPEED_1X;
+    check(drive.GetLowestHonoredSpeed(false)==4 && drive.GetLowestHonoredSpeed(false)==4 &&
+        speedRequests==std::vector<int>{1,1,1},
+        "an unknown speed is probed again and a measured floor is cached");
+    diagnostic=26;
     for (bool extended:{false,true}) {
         extendedOnly=extended;
         for (auto response:{Reply::PadOnly,Reply::RawTail,Reply::BadSummary}) {

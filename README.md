@@ -175,7 +175,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Drive offset detection** — auto-detects read offset via AccurateRip database or pregap analysis
 - **C2 validation test** — verifies that the drive's C2 error reporting is reliable
 - **Speed comparison test** — reads sectors at two speeds to detect surface instability
-- **Seek time analysis** — measures seek latency to detect mechanical issues
+- **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
 - **Chipset identification** — identifies the drive's internal chipset/controller, interface type, and USB bridge
 - **Disc balance check** — compares read stability at verified speed settings with three reads at each sampled location and suggests a ripping speed when measurements support one
 
@@ -673,7 +673,7 @@ The diagnostic menu distinguishes a completed observation from unavailable or in
 - **17 — Subchannel integrity:** aborting after 200 consecutive errors returns an incomplete result. Cancellation during the final control-field check also propagates to the caller.
 - **18 — Subchannel burn status** offers a [quick or full read-only check](#verify-subchannel-burn-status). The report separates Q recovery, P and R–W observations, and original SUB fidelity.
 - **19 — Copy-protection check:** informational observations do not count as weak evidence. A likely-protection verdict requires two strong indicators, or one strong indicator plus two warning-level indicators.
-- **24 — Seek time analysis:** failed origin/seek attempts are reported separately and never enter timing medians or averages. Every tested pair remains in the result, including pairs with no successful attempts, marked as unmeasured. Only measured pairs enter timing statistics; failed and unmeasured pairs remain in the final abnormal-seek summary. Partial measurements return incomplete, and failed commands cannot be classified as fast/normal seeks.
+- **24 — Seek time analysis** measures SEEK command latency for up to 110 directional pairs with five attempts per pair. The drive requests 1x and reports the read speed at the beginning and end. A rejected request or missing speed reading marks the run incomplete. The test uses audio sectors for preparation and timing. A failed preparation, origin read or seek contributes no timing. Pairs without successful attempts remain unmeasured. The average and standard deviation use the pair medians. The maximum covers every successful destination seek. A spike is an individual seek at least twice its pair median and at least 50 ms above it. High latency alone cannot establish a mechanical fault. The test discards results if the disc changes or the test is cancelled. To cancel, choose **View > Clear output** while the test runs.
 - **26 — Disc balance:** requires sufficient readable samples at two distinct drive-reported speeds. Unverified speed rows are excluded from comparisons and recommendations, and fewer than two distinct verified speeds produce no score. Qualified rows are compared in actual-speed order; equal or worsening timings at distinct speeds remain plateau/regression evidence. Recommendations never exceed the qualified measured speed or cross a measured speed with insufficient readable samples. Failed attempts remain visible even when another repeat succeeds, including failures during the timing re-test; they withhold the suggested rip setting and advise secure extraction with independent verification.
 
 ## Subchannel Data Extraction

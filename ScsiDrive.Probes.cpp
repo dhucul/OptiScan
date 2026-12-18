@@ -15,11 +15,27 @@ void ScsiDrive::SetSpeed(int multiplier, int writeMultiplier) {
 	(void)TrySetSpeedAndVerify(multiplier, writeMultiplier, nullptr, nullptr);
 }
 
+// Probe the read speed independently of the write-speed match. A drive
+// can report "max" while settling. Never turn that sentinel into a request
+// or cache an unconfirmed fallback for the rest of the session.
+int ScsiDrive::GetLowestHonoredSpeed(bool apply) {
+	if (!apply && m_lowestHonoredSpeed > 0) return m_lowestHonoredSpeed;
+
+	WORD read = 0, write = 0;
+	TrySetSpeedAndVerify(1, -1, &read, &write);
+	const bool known = read >= CD_SPEED_1X / 2 && read != CD_SPEED_MAX;
+	const int lowest = known ? (static_cast<int>(read) + CD_SPEED_1X / 2) / CD_SPEED_1X : 1;
+	m_lowestHonoredSpeed = known ? lowest : -1;
+	if (apply && !BalanceReadStopped()) SetSpeed(lowest);
+	return lowest;
+}
+
 bool ScsiDrive::GetModePage2A(std::vector<BYTE>& pageData) {
 	pageData.clear();
 	// Validate both the transport and the response header. Padding in the
 	// receive buffer must never supply a missing byte of a speed field.
 	for (bool ten : {true, false}) {
+		if (BalanceReadStopped()) return false;
 		const DWORD size = ten ? 512 : 255;
 		const size_t header = ten ? 8 : 4;
 		std::vector<BYTE> response(size, 0);
