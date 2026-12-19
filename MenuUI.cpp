@@ -174,17 +174,13 @@ void PrintHelpMenu() {
 		"Quick disc health assessment or detailed error analysis before ripping." });
 
 	PrintEntry({ "9. BLER Scan (Detailed)",
-		"Measures Block Error Rate - the frequency of raw errors before correction.\n"
-		"   Provides per-track statistics, error clustering analysis, zone distribution,\n"
-		"   and a text-based error graph across the disc surface.\n"
-		"\n"
-		"   C1 block error reporting is auto-detected at startup.  Drives that populate\n"
-		"   bytes 294-295 of the C2 response (Plextor D8, many LiteOn/ASUS/Pioneer\n"
-		"   drives in ErrorPointers mode) will show full C1+C2 statistics.\n"
-		"   Other drives report C2 errors only.\n"
-		"\n"
-		"   C1 rates use shared OptiScan bands; Red Book compliance is not evaluated.",
-		"Professional-grade disc quality analysis with C1/C2 breakdown." });
+		"Checks the selected audio for C2 pointers and read failures.\n"
+		"   Shows rates by track, clusters, measured coverage and graphs.\n"
+		"   Plextor D8 can also supply C1 counts. Standard MMC supplies C2 pointers.\n"
+		"   Supported Pioneer drives use the hardware quality scan.\n"
+		"   Drive C2 reporting describes how reliably the drive flags errors.\n"
+		"   Use option 22 to repeat the drive test or option 7 for hardware counters.",
+		"Locating suspect audio and comparing observed error rates." });
 
 	PrintEntry({ "10. Disc Rot Detection",
 		"Checks audio readability and sampled raw Q. Where available, it reports\n"

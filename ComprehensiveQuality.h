@@ -61,8 +61,9 @@ inline int CalculateScore(const ComprehensiveScanResult& result) {
 	int score = 100;
 
 	// BLER/C2 errors (up to -40 points)
-	if (result.bler.totalReadFailures > 0) {
-		score -= std::min(40, result.bler.totalReadFailures * 10);
+	const int mediaFailures = result.bler.blerScan ? result.bler.blerScan->mediaFailures : result.bler.totalReadFailures;
+	if (mediaFailures > 0) {
+		score -= std::min(40, mediaFailures * 10);
 	}
 	else if (result.bler.totalC2Errors > 0) {
 		score -= std::min(30, result.bler.totalC2Errors / 100);

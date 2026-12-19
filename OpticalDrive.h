@@ -347,7 +347,10 @@ private:
 	void RememberC2(const C2Validation& result, QuickC2::Evidence* scan, bool forRip = false);
 	C2Validation MeasureC2(const DiscInfo& disc, bool forRip, QuickC2::Evidence* scan,
 		const std::optional<MediaIdentity>& expected);
-	bool CheckScanReporting(const DiscInfo& disc, QuickC2::Evidence& scan,
+    bool CollectC2Sectors(const DiscInfo& disc, BlerResult& result, int scanSpeed, bool detailed,
+        const DiscRot::AudioRanges& ranges, Diagnostics::QualityMedium& medium, BalanceProbeEvidence& evidence);
+    bool RunC2Sweep(const DiscInfo& disc, BlerResult& result, int scanSpeed, bool detailed);
+    bool CheckScanReporting(const DiscInfo& disc, QuickC2::Evidence& scan,
 		Diagnostics::QualityMedium& medium, BalanceProbeEvidence& evidence);
 	bool m_hasAccurateStream = false;            // Cached from DetectDriveCapabilities
 	bool m_capabilitiesDetected = false;         // Whether capabilities have been queried
@@ -414,7 +417,4 @@ private:
 	void PrintBlerClusters(const BlerResult& result);
 	void PrintBlerWorstSectors(const BlerResult& result);
 	void PrintBlerDensityDistribution(const BlerResult& result);
-	void PrintBlerPerTrackSummary(const DiscInfo& disc, const BlerResult& result);
-	void PrintBlerMarginAnalysis(const BlerResult& result);
-	void PrintBlerQualitySummary(const BlerResult& result);
 };

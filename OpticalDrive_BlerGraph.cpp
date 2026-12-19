@@ -10,24 +10,6 @@
 // other graph in the GUI.
 // ============================================================================
 
-namespace {
-
-	std::vector<int> ToBuckets(
-		const std::vector<std::pair<DWORD, int>>& perSecond, int width) {
-		std::vector<int> raw;
-		raw.reserve(perSecond.size());
-		for (const auto& p : perSecond) raw.push_back(p.second);
-		return Console::BucketData(raw, width);
-	}
-
-	int PeakOf(const std::vector<std::pair<DWORD, int>>& perSecond) {
-		int peak = 0;
-		for (const auto& p : perSecond) peak = std::max(peak, p.second);
-		return peak;
-	}
-
-}
-
 void OpticalDrive::PrintBlerGraph(const BlerResult& result, int width, int height) {
 	if (width <= 0 || height <= 0) return;
 
@@ -60,47 +42,27 @@ void OpticalDrive::PrintBlerGraph(const BlerResult& result, int width, int heigh
 		}
 	}
 
-	// ── C2 Error Distribution ────────────────────────────────────────
-	if (!result.CanAssessC2()) {
-		Console::SetColorRGB(Console::Theme::YellowR,
-			Console::Theme::YellowG, Console::Theme::YellowB);
-		std::cout << (result.c2PointerDataRecorded
-			? "\n  C2 graph omitted: error detection through this method is unverified.\n"
-			: "\n  C2 graph unavailable: no C2 pointer readings were recorded.\n");
-		Console::Reset();
-		return;
-	}
-	if (result.perSecondC2.empty()) {
-		std::cout << "\n  C2 graph unavailable: no per-second C2 series was recorded.\n";
-		return;
-	}
-	if (result.totalC2Errors == 0 && result.totalReadFailures == 0) {
-		Console::SetColorRGB(Console::Theme::WhiteR,
-			Console::Theme::WhiteG, Console::Theme::WhiteB);
-		std::cout << "\n  C2 Error Distribution\n";
-		Console::SetColorRGB(Console::Theme::GreenR,
-			Console::Theme::GreenG, Console::Theme::GreenB);
-		std::cout << "  " << Console::Sym::Check
-			<< " No C2 errors - chart omitted.\n";
-		Console::Reset();
-		return;
-	}
-
-	int peakC2 = PeakOf(result.perSecondC2);
-	if (peakC2 > 0) {
-		Console::GraphOptions opts;
-		opts.title = "C2 Error Distribution";
-		opts.subtitle = "Peak C2 errors per second across the disc";
-		opts.width = width;
-		opts.height = height;
-		opts.unitSuffix = "/sec";
-		opts.severityLowThreshold = 5;
-		opts.severityHighThreshold = 20;
-		opts.severityLowLabel = "1-4/sec low";
-		opts.severityModerateLabel = "5-19/sec moderate";
-		opts.severityHighLabel = "20+/sec high";
-
-		auto buckets = ToBuckets(result.perSecondC2, width);
-		Console::DrawBarGraph(buckets, peakC2, opts, result.totalSeconds);
-	}
+    if (!result.blerScan) return;
+    const auto& intervals=result.blerScan->intervals;
+    if (intervals.empty()) {
+        std::cout<<"\n  C2 graph unavailable. No readable audio.\n";
+        return;
+    }
+    const auto graph=ScanQuality::BuildTimedCounterGraph(intervals,result.graphStartLba,result.graphSectors,width);
+    if (!graph.valid) return;
+    Console::GraphOptions opts;
+    opts.title="C2 Pointer Distribution";
+    opts.subtitle="Observed interval rates per second of readable audio. Gaps are unmeasured.";
+    opts.width=width;
+    opts.height=height;
+    opts.severityLowThreshold=5;
+    opts.severityHighThreshold=20;
+    opts.severityLowLabel="1-4/sec low";
+    opts.severityModerateLabel="5-19/sec moderate";
+    opts.severityHighLabel="20+/sec high";
+    Console::ConfigureTimedGraph(opts,graph);
+    Console::DrawBarGraph(graph.values,(std::max)(1,result.maxC2PerSecond),opts,result.totalSeconds);
+    const auto partial=std::count_if(intervals.begin(),intervals.end(),[](const auto& w){return w.sectors<75;});
+    if (partial)
+        std::cout<<"  "<<partial<<" partial interval(s) scaled to one second. CSV lists actual sector counts.\n";
 }

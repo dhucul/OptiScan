@@ -759,13 +759,14 @@ int main() {
             output.find("Audio checked       66:28.133")!=std::string::npos &&
             output.find("10x requested, ~10x reported")!=std::string::npos &&
             output.find("Read failures       0")!=std::string::npos &&
-            output.find("C2 pointers         0\n")!=std::string::npos &&
-            output.find("C2 reporting        INCONCLUSIVE")!=std::string::npos &&
-            output.find("This scan can't tell which.")!=std::string::npos &&
+            output.find("C2 pointers         0\n  \n  Drive C2 reporting  INCONCLUSIVE\n")!=std::string::npos &&
+            output.find("This status does not assess the disc's condition.")!=std::string::npos &&
+            output.find("Zero pointers alone can't show whether the drive would")!=std::string::npos &&
             output.find("Scan details")==std::string::npos && output.find("Assessment:")==std::string::npos,
-            "8: 299110 readable sectors get a concise report with exact duration and one zero-count explanation");
+            "8: 299110 readable sectors and zero pointers are separate from inconclusive drive reporting");
         const auto quietCsv=save();
         check(quietCsv.find("# [OK] All 299,110 audio sectors were readable.")!=std::string::npos &&
+            quietCsv.find("# Drive C2 reporting  INCONCLUSIVE\n# This status does not assess the disc's condition.")!=std::string::npos &&
             quietCsv.find("# Assessment: UNVERIFIED")!=std::string::npos &&
             quietCsv.find("Interval,66:28.000,,299100,10,0")!=std::string::npos,
             "8: the plain summary and the precise measurement limits survive in the CSV");
@@ -805,7 +806,9 @@ int main() {
         setupQuick(QuickReply::Media);
         check(runQuick() && result.qualityRating=="BAD" && result.quickC2->readable==149 &&
             output.find("[BAD] The drive could not read some audio sectors.")!=std::string::npos &&
-            output.find("Zero pointers can mean")==std::string::npos &&
+            output.find("Drive C2 reporting  INCONCLUSIVE")!=std::string::npos &&
+            output.find("couldn't verify the drive's ability to flag errors")!=std::string::npos &&
+            output.find("Zero pointers")==std::string::npos &&
             result.quickC2->intervals[0].sectors==5 && result.quickC2->intervals[1].lba==6,
             "8: a failed sector splits measured coverage even when every returned pointer is zero");
         const auto failLog=save();
@@ -885,14 +888,14 @@ int main() {
         };
         auto has=[&](const char* phrase){return output.find(phrase)!=std::string::npos;};
         setupTest(Validation::Match);
-        check(run22().advisory && has("CONFIRMED") && has("Saved for C2 Error Scan"),
+        check(run22().advisory && has("Drive C2 reporting  CONFIRMED") && has("Saved for C2 Error Scan"),
             "22: positive flags matching independently changed bytes persist for this device and method");
         setupTest(Validation::Clean);
         ++state.generation;
         check(runQuick(10) && state.validationReads.empty() && result.CanAssessC2() &&
-            has("C2 reporting        CONFIRMED") && has("Previous validation") &&
+            has("Drive C2 reporting  CONFIRMED") && has("Previous validation") &&
             has("[OK] No C2 pointers detected during this scan.") && !has("Zero pointers") &&
-            save().find("# C2 reporting        CONFIRMED")!=std::string::npos,
+            save().find("# Drive C2 reporting  CONFIRMED")!=std::string::npos,
             "8: another disc on the same drive reuses option 22 evidence in both the report and CSV");
         setupTest(Validation::Clean,"DRIVE02");
         check(runQuick() && state.validationReads.size()==15 && !result.CanAssessC2() &&
@@ -915,7 +918,7 @@ int main() {
             "8: a firmware change requires a new comparison");
         for (const auto method : {C2Mode::ErrorPointers,C2Mode::PlextorD8}) {
             setupTest(Validation::Ambiguous);state.quickMode=method;
-            check(runQuick() && !state.validationReads.empty() && has("C2 reporting        ACTIVE") &&
+            check(runQuick() && !state.validationReads.empty() && has("Drive C2 reporting  ACTIVE") &&
                 !has("CONFIRMED") && !result.CanAssessC2() && !result.totalC2Errors,
                 "8: a different C2 method is tested separately and ambiguous flags only prove activity");
         }
@@ -942,7 +945,7 @@ int main() {
         check(!run22().advisory && has("UNRELIABLE"),
             "22: missed changes supersede earlier confirmation");
         setupTest(Validation::Clean);
-        check(runQuick() && state.validationReads.empty() && has("C2 reporting        UNRELIABLE") &&
+        check(runQuick() && state.validationReads.empty() && has("Drive C2 reporting  UNRELIABLE") &&
             has("without a C2 pointer") && !has("[OK]") && !result.CanAssessC2() &&
             result.qualityRating=="NOT RATED" && save().find("UNRELIABLE")!=std::string::npos,
             "8: retained unflagged changes prevent a clean verdict on zero readings");
@@ -962,7 +965,7 @@ int main() {
             has("distinct speeds") && !has("CONFIRMED"),
             "8: a drive locked to one speed still returns its sweep without a validation claim");
         setupTest(Validation::Match,"DRIVE03");state.variableSpeed=false;
-        check(runQuick() && has("C2 reporting        ACTIVE") && has("Validation incomplete") &&
+        check(runQuick() && has("Drive C2 reporting  ACTIVE") && has("Validation incomplete") &&
             !result.CanAssessC2() && !result.totalC2Errors,
             "8: partial validation can show activity but cannot confirm accuracy or replace a saved result");
         setupTest(Validation::Match,"DRIVE03");

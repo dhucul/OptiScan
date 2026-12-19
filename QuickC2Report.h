@@ -42,7 +42,7 @@ inline std::string SectorCount(DWORD count) {
 
 // The sweep can confirm readability even when pointer detection is unverified.
 inline void Summary(std::ostream& out,const BlerResult& result,const char* indent) {
-    const auto& scan=*result.quickC2;
+    const auto& scan=result.blerScan ? *result.blerScan : *result.quickC2;
     const bool complete=scan.readable && scan.readable==result.totalSectors && !result.totalReadFailures;
     const auto reporting=scan.ReportingForScan(result.totalC2Errors!=0);
     const bool quiet=complete && !result.totalC2Errors && !scan.Limited() && !scan.recoveredReads;
@@ -87,8 +87,8 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
     else if (!result.totalC2Errors) out<<"0 reported in the sweep\n";
     else out<<result.totalC2Errors<<" in "<<result.totalC2Sectors
             <<(result.totalC2Sectors==1?" sector":" sectors")<<'\n';
-    label("C2 reporting")<<Name(reporting)<<'\n';
     out<<indent<<'\n';
+    label("Drive C2 reporting")<<Name(reporting)<<'\n';
     if (reporting==Reporting::Confirmed) {
         if (quiet) out<<indent<<"[OK] No C2 pointers detected during this scan.\n";
         out<<indent<<(scan.reused ? "Previous validation" : "Validation on this disc")
@@ -106,9 +106,13 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
         else out<<indent<<(scan.reused ? "Previous validation or scan" : "Validation on this disc")
                 <<" detected C2 pointers.\n";
         out<<indent<<"Their accuracy has not been confirmed.\n";
-    } else if (quiet) {
-        out<<indent<<"Zero pointers can mean the audio read cleanly or the drive\n"
-           <<indent<<"wasn't reporting C2 pointers. This scan can't tell which.\n";
+    } else {
+        out<<indent<<"This status does not assess the disc's condition.\n";
+        if (quiet)
+            out<<indent<<"Zero pointers alone can't show whether the drive would\n"
+               <<indent<<"flag an audio error.\n";
+        else
+            out<<indent<<"OptiScan couldn't verify the drive's ability to flag errors.\n";
     }
     if (scan.tested && scan.reused)
         out<<indent<<"A fresh comparison was performed. Earlier evidence was retained.\n";
@@ -130,7 +134,7 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
 }
 
 inline void Details(std::ostream& out,const BlerResult& result,const char* indent) {
-    const auto& scan=*result.quickC2;
+    const auto& scan=result.blerScan ? *result.blerScan : *result.quickC2;
     const auto& probe=scan.probe;
     const auto flags=out.flags();
     const auto precision=out.precision();
@@ -217,35 +221,21 @@ inline void Preview(std::ostream& out,const Evidence& scan) {
     out.flags(flags);
 }
 
-// No partial output can replace the previous completed report.
-inline bool Save(const BlerResult& result,const std::filesystem::path& target) {
-    if (!result.quickC2) return false;
-    const auto& scan=*result.quickC2;
-    if (!scan.completed || result.mediumChanged || g_interrupt.IsInterrupted()) return false;
-    ArtifactTransaction transaction(target);
-    std::ofstream out(transaction.Stage(target));
-    if (!out) return false;
-    out<<"# C2 Error Scan (Quick)\n";
-    Summary(out,result,"# ");
-    out<<"#\n# Assessment: "<<result.qualityRating<<"\n"
-       <<"# Method: "<<result.measurementMethod<<" (single pass)\n"
-       <<"# Validation: ";
-    if (scan.tested) {
-        out<<"tested this scan ("<<(scan.IncompleteValidation() ? "INCOMPLETE" : Name(scan.comparison))<<')';
-        if (scan.reused) out<<", prior evidence retained";
-    } else out<<(scan.reused ? "previous test" : "no applicable result");
-    out<<"\n# Audio sectors read: "<<scan.readable<<" of "<<result.totalSectors<<"\n";
-    Diagnostics::PrintQualitySpeed(out,"# ",scan.requestedSpeed,true,scan.speedAccepted);
-    Details(out,result,"# ");
+inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence& scan) {
     if (!scan.validationEvents.empty())
         out<<"# ValidationCommand rows show independent retries and faults outside sweep totals.\n";
     out<<"# Intervals cover readable audio only. Sector rows contain the counts once per flagged LBA.\n"
        <<"# Command rows retain individual attempts. Do not add them to the sector totals.\n"
        <<"Record,DiscTime,Track,LBA,Sectors,PointerBits,PointersPerSecond,Status,Attempt,Flags,Sense,Blocks,MmcSummary,BitmapOr\n";
     out<<std::fixed<<std::setprecision(5);
+    size_t track=0;
     for (const auto& w : scan.intervals) {
-        out<<"Interval,"<<Position(w.lba)<<",,"<<w.lba<<','<<w.sectors<<','<<w.errors<<','
-           <<w.errors*75.0/w.sectors<<",Measured,,,,,,\n";
+        if (g_interrupt.IsInterrupted() || !out) return false;
+        while (track+1<result.tracks.size() && w.lba>=result.tracks[track+1].first) ++track;
+        out<<"Interval,"<<Position(w.lba)<<',';
+        if (track<result.tracks.size()) out<<result.tracks[track].number;
+        out<<','<<w.lba<<','<<w.sectors<<','<<w.errors<<','
+           <<w.errors*75.0/w.sectors<<(result.blerScan && w.sectors<75 ? ",Partial" : ",Measured")<<",,,,,,\n";
     }
     auto commands=[&](const Event& e,const std::string& pos,bool validation) {
         for (int i=0;i<e.trace.attempts;++i) {
@@ -275,6 +265,30 @@ inline bool Save(const BlerResult& result,const std::filesystem::path& target) {
         if (g_interrupt.IsInterrupted() || !out) return false;
         commands(e,Position(e.lba),true);
     }
+    return out.good();
+}
+
+// No partial output can replace the previous completed report.
+inline bool Save(const BlerResult& result,const std::filesystem::path& target) {
+    if (!result.quickC2 || result.aborted) return false;
+    const auto& scan=*result.quickC2;
+    if (!scan.completed || result.mediumChanged || g_interrupt.IsInterrupted()) return false;
+    ArtifactTransaction transaction(target);
+    std::ofstream out(transaction.Stage(target));
+    if (!out) return false;
+    out<<"# C2 Error Scan (Quick)\n";
+    Summary(out,result,"# ");
+    out<<"#\n# Assessment: "<<result.qualityRating<<"\n"
+       <<"# Method: "<<result.measurementMethod<<" (single pass)\n"
+       <<"# Validation: ";
+    if (scan.tested) {
+        out<<"tested this scan ("<<(scan.IncompleteValidation() ? "INCOMPLETE" : Name(scan.comparison))<<')';
+        if (scan.reused) out<<", prior evidence retained";
+    } else out<<(scan.reused ? "previous test" : "no applicable result");
+    out<<"\n# Audio sectors read: "<<scan.readable<<" of "<<result.totalSectors<<"\n";
+    Diagnostics::PrintQualitySpeed(out,"# ",scan.requestedSpeed,true,scan.speedAccepted);
+    Details(out,result,"# ");
+    if (!WriteRows(out,result,scan)) return false;
     out.close();
     return out.good() && !g_interrupt.IsInterrupted() && transaction.Commit();
 }

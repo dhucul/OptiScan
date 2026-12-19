@@ -403,7 +403,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 7: {
 			int speed = copier.SelectScanSpeed();
 			BlerResult result;
-			if (copier.RunBlerScan(disc, result, speed)) {
+			if (copier.RunBlerScan(disc, result, speed) && !g_interrupt.IsInterrupted()) {
 				std::wstring logPath = workDir + L"\\bler_scan.csv";
 				if (copier.SaveBlerLog(result, logPath)) {
 					Console::Success("BLER log saved to: ");
@@ -416,7 +416,11 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				}
 			}
 			else {
-				Console::Error("BLER scan failed.\n");
+				if (result.mediumChanged) {
+					disc = DiscInfo{};
+					hasTOC = false;
+				}
+				if (!g_interrupt.IsInterrupted()) Console::Error("BLER scan failed.\n");
 				dispatchStatus = 1;
 			}
 			break;

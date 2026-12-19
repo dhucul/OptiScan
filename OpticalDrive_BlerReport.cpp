@@ -1,7 +1,7 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "ConsoleGraph.h"
-#include "ScanMeasurementReporting.h"
+#include "BlerReport.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -11,7 +11,29 @@
 // BLER Reporting - Text Report Generation
 // ============================================================================
 
-void OpticalDrive::PrintBlerReport(const DiscInfo& disc, const BlerResult& result) {
+void OpticalDrive::PrintBlerReport(const DiscInfo&, const BlerResult& result) {
+    if (result.aborted || result.mediumChanged) return;
+    if (result.blerScan) {
+        if (!result.blerScan->completed) return;
+        const auto flags=std::cout.flags();
+        const auto precision=std::cout.precision();
+        std::cout<<"\n"<<std::string(64,'=')<<"\n                   BLER SCAN REPORT\n"<<std::string(64,'=')<<'\n';
+        BlerReport::Summary(std::cout,result,"  ");
+        if (result.hasC1Data) ScanQuality::PrintC1Policy(std::cout);
+        if (result.consecutiveErrorSectors) {
+            PrintBlerZoneStats(result);
+            PrintBlerClusters(result);
+            PrintBlerWorstSectors(result);
+        }
+        PrintBlerDensityDistribution(result);
+        PrintBlerGraph(result);
+        QuickC2::Preview(std::cout,*result.blerScan);
+        std::cout<<std::string(64,'=')<<'\n';
+        std::cout.flags(flags);
+        std::cout.precision(precision);
+        return;
+    }
+
 	bool hasC1Support = result.hasC1Data;
 
 	std::cout << "\n" << std::string(60, '=') << "\n";
@@ -82,49 +104,11 @@ void OpticalDrive::PrintBlerReport(const DiscInfo& disc, const BlerResult& resul
 		return;
 	}
 
-	std::cout << "\n--- C2 Error Statistics ---\n";
-	std::cout << "  Avg C2/sec:       " << std::fixed << std::setprecision(2) << result.avgC2PerSecond;
-	if (result.avgC2PerSecond == 0.0)
-		std::cout << "  [PASS]  (no uncorrectable errors)\n";
-	else if (result.avgC2PerSecond < 1.0)
-		std::cout << "  [WARN]  (minor uncorrectable errors)\n";
-	else
-		std::cout << "  [FAIL]  (significant uncorrectable errors)\n";
-	std::cout << "  Max C2/sec:       " << result.maxC2PerSecond;
-	if (result.maxC2PerSecond > 0) {
-		int worstMin = (result.worstSecondLBA / 75) / 60;
-		int worstSec = (result.worstSecondLBA / 75) % 60;
-		std::cout << "  at " << worstMin << ":" << std::setfill('0') << std::setw(2) << worstSec << std::setfill(' ');
-	}
-	std::cout << "\n";
-
-	std::cout << "\n--- Error Statistics ---\n";
-	std::cout << "  Total C2 errors:      " << result.totalC2Errors << "\n";
-	std::cout << "  Sectors with C2:      " << result.totalC2Sectors;
-	if (result.totalSectors > 0)
-		std::cout << " (" << std::fixed << std::setprecision(3)
-		<< (result.totalC2Sectors * 100.0 / result.totalSectors) << "%)";
-	std::cout << "\n";
-	std::cout << "  Read failures:        " << result.totalReadFailures << "\n";
-	std::cout << "  Recovered errors:     " << result.recoveredC2Sectors << " sectors, "
-		<< result.recoveredC2Errors << " C2 errors (drive-corrected)\n";
-	std::cout << "  Max C2 in one sector: " << result.maxC2InSingleSector;
-	if (result.maxC2InSingleSector > 0) std::cout << "  (LBA " << result.worstSectorLBA << ")";
-	std::cout << "\n";
-	std::cout << "  Longest error run:    " << result.consecutiveErrorSectors << " sectors\n";
-
-	PrintBlerZoneStats(result);
-	PrintBlerClusters(result);
-	PrintBlerWorstSectors(result);
-	PrintBlerDensityDistribution(result);
-	PrintBlerPerTrackSummary(disc, result);
 	PrintBlerGraph(result);
-	PrintBlerMarginAnalysis(result);
-	PrintBlerQualitySummary(result);
 }
 
 void OpticalDrive::PrintBlerZoneStats(const BlerResult& result) {
-	std::cout << "\n--- Zone Error Distribution ---\n";
+	std::cout << "\n--- Flagged sectors by zone ---\n";
 	std::cout << "  Inner  (0-33%):   " << std::fixed << std::setprecision(2)
 		<< result.zoneStats.InnerErrorRate() << "% ("
 		<< result.zoneStats.innerErrors << "/" << result.zoneStats.innerSectors << ")\n";
@@ -137,7 +121,7 @@ void OpticalDrive::PrintBlerZoneStats(const BlerResult& result) {
 	if (result.hasEdgeConcentration)
 		std::cout << "  ** Edge concentration detected **\n";
 	if (result.hasProgressivePattern)
-		std::cout << "  ** Progressive degradation pattern detected **\n";
+		std::cout << "  ** Increasing activity toward the outer edge **\n";
 }
 
 void OpticalDrive::PrintBlerClusters(const BlerResult& result) {
@@ -170,11 +154,11 @@ void OpticalDrive::PrintBlerClusters(const BlerResult& result) {
 void OpticalDrive::PrintBlerWorstSectors(const BlerResult& result) {
 	if (result.topWorstC2Sectors.empty()) return;
 
-	std::cout << "\n--- Top " << result.topWorstC2Sectors.size() << " Worst C2 Sectors ---\n";
+	std::cout << "\n--- Top " << result.topWorstC2Sectors.size() << " Sectors by C2 pointers ---\n";
 	if (result.totalReadFailures > 0)
 		std::cout << "  Note: " << result.totalReadFailures
 		<< " read-failure sector(s) are not listed here (no C2 count available).\n";
-	std::cout << "  #    LBA         C2 Count   Position\n";
+	std::cout << "  #    LBA         Pointers   Position\n";
 	std::cout << "  " << std::string(44, '-') << "\n";
 	for (size_t i = 0; i < result.topWorstC2Sectors.size(); i++) {
 		auto [lba, cnt] = result.topWorstC2Sectors[i];
@@ -189,137 +173,18 @@ void OpticalDrive::PrintBlerWorstSectors(const BlerResult& result) {
 }
 
 void OpticalDrive::PrintBlerDensityDistribution(const BlerResult& result) {
-	std::cout << "\n--- C2 Error Density Distribution ---\n";
-	int tier0 = 0, tier1 = 0, tier2 = 0, tier3 = 0, tier4 = 0, tier5 = 0;
-	int totalSec = static_cast<int>(result.totalSeconds);
-	for (size_t i = 0; i < result.totalSeconds; i++) {
-		int v = result.perSecondC2[i].second;
-		if (v == 0)        tier0++;
-		else if (v <= 5)   tier1++;
-		else if (v <= 20)  tier2++;
-		else if (v <= 50)  tier3++;
-		else if (v <= 100) tier4++;
-		else               tier5++;
-	}
-	auto pct = [&](int n) -> double {
-		return totalSec > 0 ? n * 100.0 / totalSec : 0.0;
-		};
-	std::cout << std::fixed << std::setprecision(1);
-	std::cout << "  0 errors:      " << std::setw(5) << tier0 << " sec  (" << pct(tier0) << "%)\n";
-	std::cout << "  1-5 errors:    " << std::setw(5) << tier1 << " sec  (" << pct(tier1) << "%)\n";
-	std::cout << "  6-20 errors:   " << std::setw(5) << tier2 << " sec  (" << pct(tier2) << "%)\n";
-	std::cout << "  21-50 errors:  " << std::setw(5) << tier3 << " sec  (" << pct(tier3) << "%)\n";
-	std::cout << "  51-100 errors: " << std::setw(5) << tier4 << " sec  (" << pct(tier4) << "%)\n";
-	std::cout << "  100+ errors:   " << std::setw(5) << tier5 << " sec  (" << pct(tier5) << "%)\n";
-}
-
-void OpticalDrive::PrintBlerPerTrackSummary(const DiscInfo& disc, const BlerResult& result) {
-	bool hasC1Support = result.hasC1Data;
-
-	std::cout << "\n--- Per-Track Summary ---\n";
-	if (hasC1Support)
-		std::cout << "  Track  Length     C1 Errors  C2 Errors  Err Secs  Avg C1/s  Avg C2/s  Status\n";
-	else
-		std::cout << "  Track  Length     C2 Errors  Err Secs  Avg/sec   Status\n";
-	std::cout << "  " << std::string(hasC1Support ? 78 : 58, '-') << "\n";
-
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		DWORD tStart = (t.trackNumber == 1) ? 0 : t.pregapLBA;
-		DWORD tEnd = t.endLBA;
-		DWORD tSectors = tEnd - tStart + 1;
-		DWORD tSeconds = (tSectors + 74) / 75;
-
-		int trackC2 = 0, trackC2Seconds = 0;
-		std::vector<ScanQuality::C1Interval> trackC1Samples;
-		for (size_t i = 0; i < result.perSecondC2.size(); i++) {
-			DWORD secLBA = static_cast<DWORD>(result.perSecondC2[i].first);
-			if (secLBA >= tStart && secLBA <= tEnd) {
-				if (result.perSecondC2[i].second > 0) {
-					trackC2 += result.perSecondC2[i].second;
-					trackC2Seconds++;
-				}
-
-			}
-		}
-
-		for (const auto& sample : result.c1Samples) {
-			// An aggregate interval straddling a track boundary cannot be split
-			// into invented counts. Attribute only wholly contained intervals.
-			if (sample.lba >= tStart && sample.lba <= tEnd &&
-				(sample.sectors == 0 || std::uint64_t{sample.lba} + sample.sectors <= std::uint64_t{tEnd} + 1))
-				trackC1Samples.push_back(sample);
-		}
-		const auto trackC1 = ScanQuality::SummarizeC1(trackC1Samples, result.c1.verified);
-
-		double trackAvgC2 = tSeconds > 0 ? static_cast<double>(trackC2) / tSeconds : 0;
-		double trackAvgC1 = trackC1.average;
-		int trackMin = tSeconds / 60;
-		int trackSec = tSeconds % 60;
-
-		std::string status = "EXCELLENT";
-		double errorSecPct = tSeconds > 0 ? (trackC2Seconds * 100.0 / tSeconds) : 0;
-		if (errorSecPct > 20.0)
-			status = "BAD";
-		else if (trackC2 > 100 || trackC2Seconds > 10)
-			status = "POOR";
-		else if (trackC2 > 20 || trackC2Seconds > 3)
-			status = "FAIR";
-		else if (trackC2 > 0)
-			status = "GOOD";
-		status = ScanQuality::CombineC1Quality(
-			trackC1.Rating(), status);
-
-		if (hasC1Support) {
-			std::cout << "  " << std::setw(3) << t.trackNumber << "    "
-				<< trackMin << ":" << std::setfill('0') << std::setw(2) << trackSec << std::setfill(' ') << "   "
-				<< std::setw(7) << trackC1.total << "     "
-				<< std::setw(7) << trackC2 << "     "
-				<< std::setw(4) << trackC2Seconds << "     "
-				<< std::setw(6) << (trackC1.RateAvailable() ? std::to_string(trackAvgC1) : "N/A") << "    "
-				<< std::fixed << std::setprecision(1) << std::setw(6) << trackAvgC2 << "  "
-				<< status << "\n";
-			if (hasC1Support) {
-				if (trackC1.timingKnown)
-					std::cout << "         C1 measured audio: " << trackC1.MeasuredSeconds() << " sec; coverage "
-						<< (tSectors > 0 ? trackC1.measuredSectors * 100.0 / tSectors : 0.0) << "%\n";
-				else std::cout << "         C1 measured audio / coverage: unavailable\n";
-			}
-		}
-		else {
-			std::cout << "  " << std::setw(3) << t.trackNumber << "    "
-				<< trackMin << ":" << std::setfill('0') << std::setw(2) << trackSec << std::setfill(' ') << "   "
-				<< std::setw(7) << trackC2 << "     "
-				<< std::setw(4) << trackC2Seconds << "     "
-				<< std::fixed << std::setprecision(1) << std::setw(6) << trackAvgC2 << "  "
-				<< status << "\n";
-		}
-	}
-}
-
-void OpticalDrive::PrintBlerMarginAnalysis(const BlerResult& result) {
-	std::cout << "\n--- C1 Measurement Limits ---\n";
-	if (!result.hasC1Data)
-		std::cout << "  C1 was not measured; no C1 quality rating is available.\n";
-	std::cout << "  C1 counts do not measure remaining C2 correction capacity.\n"
-		<< "  Copy integrity requires independent read/verification evidence.\n";
-}
-
-void OpticalDrive::PrintBlerQualitySummary(const BlerResult& result) {
-	std::cout << "\n" << std::string(60, '-') << "\n";
-	std::cout << "  QUALITY: " << result.qualityRating << "\n";
-
-	if (result.totalReadFailures > 0)
-		std::cout << "  Read failures detected; some data may be unrecoverable.\n";
-	else if (!result.CanAssessC2())
-		std::cout << "  C2 was not verified; a zero count does not establish copy integrity.\n";
-	else if (result.totalC2Sectors > 0)
-		std::cout << "  C2 activity detected. Use secure extraction and verify the result.\n";
-	else
-		std::cout << "  No C2 activity observed in this pass.\n";
-	if (result.hasC1Data)
-		std::cout << "  C1 labels describe observed rates using OptiScan's shared bands.\n";
-	else
-		std::cout << "  C1 quality was not measured.\n";
-	std::cout << std::string(60, '=') << "\n";
+    if (!result.blerScan || result.blerScan->intervals.empty()) return;
+    // Count only full seconds. The time series and graph retain the tails.
+    std::array<int,6> bands{};
+    int partial=0;
+    for (const auto& w : result.blerScan->intervals) {
+        if (w.sectors<75) {++partial; continue;}
+        const int n=w.errors;
+        ++bands[n==0?0:n<=5?1:n<=20?2:n<=50?3:n<=100?4:5];
+    }
+    std::cout<<"\n--- C2 pointers per full second ---\n";
+    constexpr const char* labels[]={"0","1-5","6-20","21-50","51-100","101+"};
+    for (size_t i=0;i<bands.size();++i)
+        std::cout<<"  "<<std::setw(8)<<labels[i]<<" pointers   "<<bands[i]<<" sec\n";
+    if (partial) std::cout<<"  Shorter intervals shown separately in the graph and CSV: "<<partial<<'\n';
 }

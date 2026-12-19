@@ -8,9 +8,12 @@
 // ============================================================================
 
 void OpticalDrive::AnalyzeBlerResults(BlerResult& result, const std::vector<DWORD>& errorLBAs, int scanSpeed) {
-	// Calculate averages
-	result.avgC2PerSecond = result.totalSeconds > 0
-		? static_cast<double>(result.totalC2Errors) / result.totalSeconds : 0;
+	// The acquisition path already normalized the measured intervals. Keep
+	// supporting prepared, full-second captures supplied without a sweep.
+	if (!result.blerScan) {
+		const auto sectors=result.totalSectors ? result.totalSectors : 75.0*result.totalSeconds;
+		result.avgC2PerSecond=sectors>0 ? 75.0*result.totalC2Errors/sectors : 0;
+	}
 
 	result.c1 = ScanQuality::SummarizeC1(result.c1Samples, result.hasC1Data);
 	result.avgC1PerSecond = result.c1.average;
@@ -20,10 +23,12 @@ void OpticalDrive::AnalyzeBlerResults(BlerResult& result, const std::vector<DWOR
 	result.peaks.p95C1PerSecond = result.c1.fullSeconds.p95;
 	result.sustainedC1Rating = RateSustainedC1(result.peaks);
 	// C2 observations keep their separate decoder/sector interpretation.
-	for (const auto& sample : result.perSecondC2) {
-		if (sample.second > result.maxC2PerSecond) {
-			result.maxC2PerSecond = sample.second;
-			result.worstSecondLBA = sample.first;
+	if (!result.blerScan) {
+		for (const auto& sample : result.perSecondC2) {
+			if (sample.second > result.maxC2PerSecond) {
+				result.maxC2PerSecond = sample.second;
+				result.worstSecondLBA = sample.first;
+			}
 		}
 	}
 
@@ -55,22 +60,21 @@ void OpticalDrive::AnalyzeBlerResults(BlerResult& result, const std::vector<DWOR
 			outerRate > 0.5;
 	}
 
-	// Quality rating
-	if (result.totalReadFailures > 0) {
-		result.qualityRating = "BAD";
+	// Device faults limit coverage. Only a medium failure can fail the disc.
+	result.observedC2Band.clear();
+	const auto* scan=result.blerScan ? &*result.blerScan : nullptr;
+	if (scan ? scan->mediaFailures>0 : result.totalReadFailures>0) {
+		result.qualityRating="BAD";
+		return;
 	}
-	else if (result.totalC2Sectors == 0) {
-		result.qualityRating = "EXCELLENT"; // read evidence only; apply C1 below
+	if (scan && result.totalC2Sectors && !scan->Limited() && !scan->recoveredReads)
+		result.observedC2Band=result.PointerBand();
+	if (scan && !result.CanAssessC2()) {
+		result.qualityRating="NOT RATED";
+		return;
 	}
-	else {
-		if (result.avgC2PerSecond < 1.0 && result.consecutiveErrorSectors < 3
-			&& result.maxC2InSingleSector < 50) result.qualityRating = "GOOD";
-		else if (result.avgC2PerSecond < 10.0 && result.consecutiveErrorSectors < 10
-			&& result.maxC2InSingleSector < 100) result.qualityRating = "ACCEPTABLE";
-		else if (result.avgC2PerSecond < 50.0) result.qualityRating = "FAIR";
-		else result.qualityRating = "POOR";
-	}
+	// An excellent grade additionally requires measured C1.
 	result.qualityRating = ScanQuality::CombineC1Quality(
-		result.c1.Rating(), result.qualityRating);
+		result.c1.Rating(), result.totalC2Sectors ? result.PointerBand() : "EXCELLENT");
 
 }

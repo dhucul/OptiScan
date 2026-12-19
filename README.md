@@ -407,13 +407,13 @@ The console and CSV show confirmed sectors and the first unverified range for ea
 
 Option 8 reads the selected audio ranges once, including audio pregaps. It asks for a C2 pointer bitmap and counts each set bit as one flagged audio byte. A pointer marks suspect audio. Only a separate verification can establish whether a rip is accurate. Hardware Quality Scan uses separate C2 correction and CU counters.
 
-**C2 reporting** describes what the drive has demonstrated. The pointer count covers only the current scan.
+**Drive C2 reporting** describes how reliably the drive flags suspect audio. The pointer count covers only the current scan. The first line of the report shows the scan result separately.
 
 | Result | Meaning |
 | --- | --- |
 | **CONFIRMED** | C2 pointers matched audio bytes that changed during independent sample reads. This evidence applies to the tested drive and read method. |
 | **ACTIVE** | The drive returned pointers. Their accuracy remains unconfirmed. |
-| **INCONCLUSIVE** | The test lacked evidence to verify detection. Identical clean reads alone cannot establish that the drive would flag a problem. |
+| **INCONCLUSIVE** | OptiScan couldn't verify whether the drive would flag an audio error. This status does not assess the disc's condition. All sectors can be readable and the pointer count can be zero. |
 | **UNRELIABLE** | Audio changed without a matching pointer. Verify the audio by rereading it. |
 
 When no result is available, option 8 runs the option 22 comparison after the sweep. It clears the drive buffer with unrelated audio and samples three parts of the program at multiple speed settings, preferring flagged positions. These reads stay outside the sweep totals. A pointer from the preliminary read or sweep counts as activity even if the independent samples are quiet. Fresh pointers trigger another comparison after an inconclusive or activity-only result. Option 22 always runs a fresh test. Clean samples preserve earlier evidence of confirmed or missed changes. A new decisive comparison replaces that evidence.
@@ -432,36 +432,24 @@ The console prioritizes failed reads and previews up to 500 flagged sectors. The
 
 **Question answered:** *"What error rates did this drive observe across the disc?"*
 
-**BLER** (Block Error Rate) is an IEC 60908 (Red Book) concept. The standard defines maximum acceptable error rates measured per second of audio playback. OptiScan reads every audio sector, counts C2 errors, and aggregates them into one-second time buckets (75 sectors = 1 second at 1× CD speed). The result is a complete time-series error profile of the disc.
+Option 9 checks the selected audio, including pregaps. It probes audio locations for a supported read method, skips data and excluded sessions, and counts the audio bytes flagged by the drive. A pointer marks suspect audio. Verify the extracted audio independently.
 
-#### C1 Block Error Reporting
+#### What the drive measures
 
-A CD drive performs two internal error-correction stages. **C1** corrects minor errors transparently — every disc has some C1 activity, even in perfect condition. **C2** is the second and final stage — a C2 error means the drive's hardware could not fully correct the data.
-
-Some drives expose per-sector C1 block error counts in bytes 294–295 of the C2 error pointer response. OptiScan auto-detects this at startup by probing sample sectors across the disc. When available, the BLER report includes full C1 statistics alongside C2, giving a much more complete picture of disc health — a disc can have zero C2 errors but elevated C1 rates indicating early wear.
-
-| Drive type | C1 reporting | Detection method |
+| Read method | C1 block errors | C2 observations |
 |---|---|---|
-| **Plextor (D8-capable)** | Always available | Vendor command `0xD8` returns C1/C2 block error stats |
-| **LiteOn, ASUS, Pioneer** | Often available | Standard MMC ErrorPointers mode, bytes 294–295 probed |
-| **Other MMC drives** | Auto-detected | Probes 150 sectors across 3 zones; reports C1 if any byte 294 is non-zero |
-| **ErrorBlock-only drives** | Not available | Different data layout; C1 bytes are not present |
+| Plextor D8 | One counter per successfully read sector | Pointer bits and a separate block count |
+| MMC READ CD, 294 or 296 bytes | Unavailable | Pointer bits in the 294-byte bitmap. OptiScan excludes the optional summary and padding. |
+| Supported Pioneer vendor scan | Hardware C1/BLER | Diagnostic E22. Separate CD Check evidence is required to identify uncorrectable bytes. |
 
-#### Metrics
+For additional hardware counters, try **Quality Scan (option 7)**. C1 availability alone cannot verify C2 detection. Options 8 and 9 share the [drive C2 reporting check](#c2-error-scan-quick) for the same drive and read method. **INCONCLUSIVE** describes the drive's ability to flag errors. All sectors may still be readable. Option 22 repeats the validation.
 
-| Metric | Description |
-|---|---|
-| **Avg C1/sec** | Observed C1 total divided by measured audio duration (covered sectors / 75); one rate grade |
-| **Total C1 / coverage** | Total count explained as Excellent, Good, Fair or Poor for the amount of audio measured, with duration and coverage |
-| **Worst observed 10-second average** | Highest complete contiguous timed window; unavailable when timing or coverage is insufficient |
-| **Max C1/sec** | Peak one-second C1 count |
-| **Avg C2/sec** | Mean C2 errors per second across the entire disc |
-| **Max C2/sec** | Peak one-second error count (with timestamp) |
-| **Sustained C1** | Highest level held across three complete contiguous measured seconds; shown separately from the average grade |
-| **220/sec reference** | Context only; no Red Book compliance PASS/FAIL is claimed |
-| **Measurement limits** | C1 does not determine remaining C2 correction capacity or archival life |
-| **Per-track breakdown** | C1 count, C2 count, affected sectors, avg/sec, and status per track |
-| **ASCII error graph** | Visual distribution of C2 errors across the disc timeline |
+#### Reading the results
+
+- **Readability** shows how many sectors returned audio. A recovered read contributes its pointers once. A failed command leaves a gap in the measured rates. The report lists hardware and transfer problems separately from medium errors.
+- **Rates** use the actual duration of readable audio, with 75 sectors per second. Each measured interval spans up to 75 contiguous sectors and ends at a track boundary or a gap. A partial interval retains its raw count and exact length. For example, one pointer in 15 sectors gives a rate of five pointers per second.
+- **Tracks and clusters** use the actual sector address. Runs continue across adjacent audio tracks and stop at gaps. Cluster spacing and speed cautions use stable drive readbacks. When speed is unknown, the scan uses three-sector spacing.
+- **Graphs** place observed rates at their disc positions and mark gaps in coverage. The density table counts complete seconds only.
 
 #### Shared C1 Assessment Scale
 
@@ -482,19 +470,23 @@ limits and consistent use by Q-Check, BLER, Disc Rot and Disc Balance.
 
 #### Overall Quality Rating
 
-| Rating | Criteria |
+A confirmed medium read failure takes precedence and gives **BAD**. Device failures, conflicting counters, recovered reads and incomplete or unverified C2 evidence withhold the overall grade. The report can still show a descriptive band for observed pointer activity. A separate C1 band describes the measured C1 rate.
+
+For a complete, validated sector scan, OptiScan applies the first matching row and combines it with the C1 band. A measured C1 band can lower the result.
+
+| Rating | C2 criteria |
 |---|---|
-| **EXCELLENT** | Zero C2 errors and measured C1 average below 5/sec |
-| **GOOD** | Avg < 1.0/sec, longest error run < 3 sectors |
-| **ACCEPTABLE** | Avg < 10.0/sec, longest error run < 10 sectors |
-| **POOR** | Above acceptable thresholds |
-| **BAD** | Read failures occurred (sectors could not be read at all) |
+| **EXCELLENT** | Zero pointers and an EXCELLENT measured C1 average. With no C1 measurement, zero pointers leave the grade **NOT RATED**. |
+| **GOOD** | Below 1 pointer/sec, longest run under 3 sectors, fewer than 50 pointers in any sector |
+| **ACCEPTABLE** | Below 10 pointers/sec, longest run under 10 sectors, fewer than 100 pointers in any sector |
+| **FAIR** | Below 50 pointers/sec |
+| **POOR** | At least 50 pointers/sec |
 
-The combined rating also includes the shared C1 band and cannot be better than it. Missing C1 data is not an excellent result.
+#### Saved log
 
-**Output:** Full report printed to console, plus a CSV log (`bler_scan.csv`) with per-second LBA and error count for graphing in external tools.
+The sector scan saves `bler_scan.csv`. Comment lines starting with `#` include the summary, track results, clusters and C1 intervals. The data table uses the same record types as option 8. For a graph, select `Record = Interval` and plot `PointersPerSecond` against `DiscTime` or `LBA`. The `Sectors` column gives each interval's length. `Sector` rows identify individual warnings and failures. `Command` and `ValidationCommand` rows describe attempts and must be excluded from totals. Pioneer hardware scans retain their own counter columns.
 
-**When to use:** Compare measured rates and locate error regions. C1 data can reveal correction activity that a C2-only scan misses; it does not by itself establish archival suitability or the cause of damage.
+OptiScan stages the CSV before replacing the previous log. Cancellation, a detected disc change or a failed export leaves the previous log in place.
 
 ---
 
@@ -558,10 +550,10 @@ The console and saved report show elapsed time and the number of sectors success
 | | C2 Scan | BLER Scan | Disc Rot Detection |
 |---|---|---|---|
 | **Question** | Are there uncorrectable errors? | What is the error rate over time? | What read problems and spatial patterns are observed? |
-| **C1 reporting** | No | Yes (auto-detected per drive) | Yes, when vendor quality scanning is available |
-| **Read passes** | 1–3 (configurable) | 1 | Full audio pass + adaptive and targeted rereads |
+| **C1 reporting** | No | Plextor D8 or supported Pioneer hardware | Yes, when vendor quality scanning is available |
+| **Read passes** | One sweep plus validation when needed | One sweep plus validation when needed | Full audio pass + adaptive and targeted rereads |
 | **Spatial analysis** | No | Zone distribution (inner/middle/outer) | Yes — three-zone classification of the scanned LBA span |
-| **Read consistency** | Not tested | Not tested | Multi-pass re-read detects instability |
+| **Read consistency** | Independent samples for drive validation | Independent samples for drive validation | Multi-pass re-read detects instability |
 | **Pattern analysis** | None | Per-second bucketing, per-track totals, error clustering | Edge concentration, spatial gradient, small scattered clusters |
 | **Cause attribution** | Error observations; cause unconfirmed | Error-rate observations; cause unconfirmed | Heuristic patterns; does not diagnose chemical rot |
 | **Output format** | Console report + CSV | Console report + CSV + ASCII graph | Console report + text log |
@@ -1423,7 +1415,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and six test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and seven test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1432,6 +1424,7 @@ The Release build writes `OptiScan.exe` and six test executables to `x64\Release
 .\x64\Release\OptiScan.PregapScan.Tests.exe
 .\x64\Release\OptiScan.QCheck.Tests.exe
 .\x64\Release\OptiScan.Balance.Tests.exe
+.\x64\Release\OptiScan.Bler.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

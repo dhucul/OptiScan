@@ -20,6 +20,7 @@ bool OpticalDrive::RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult&
 	// Test 1: BLER Scan (C2 error distribution)
 	std::cout << "\n[1/5] Running BLER quality scan...\n";
 	if (!RunBlerScan(disc, result.bler, speed)) {
+		if (result.bler.mediumChanged) disc = DiscInfo{};
 		std::cout << "BLER scan failed or was cancelled.\n";
 		return false;
 	}

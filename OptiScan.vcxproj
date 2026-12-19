@@ -103,6 +103,7 @@
     <ClInclude Include="OptiScanUiInternal.h" />
     <ClInclude Include="OptiScanWorkflowHost.h" />
     <ClInclude Include="BlerResult.h" />
+    <ClInclude Include="BlerReport.h" />
     <ClInclude Include="CDStructures.h" />
     <ClInclude Include="ConsoleBox.h" />
     <ClInclude Include="ConsoleColor.h" />
@@ -202,6 +203,7 @@
     <ClCompile Include="OpticalDrive_AudioAnalysis.cpp" />
     <ClCompile Include="OpticalDrive_BasicReading.cpp" />
     <ClCompile Include="OpticalDrive_BlerAnalysis.cpp" />
+    <ClCompile Include="OpticalDrive_BlerLog.cpp" />
     <ClCompile Include="OpticalDrive_BlerGraph.cpp" />
     <ClCompile Include="OpticalDrive_BlerReport.cpp" />
     <ClCompile Include="OpticalDrive_BlerScan.cpp" />

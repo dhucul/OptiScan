@@ -701,8 +701,21 @@ struct FeTeResult {
 // ── BLER (Block Error Rate) scan result ─────────────────────────────────────
 // Captures the output of a detailed error-rate scan.  BLER measures raw error
 // frequency before ECC correction.  Whole-scan averages are not a Red Book compliance test.
+struct BlerTrack {
+    int number = 0;
+    DWORD first = 0, requested = 0, readable = 0, c1Sectors = 0;
+    int c1 = 0, pointers = 0, flagged = 0, mediaFailures = 0, otherFailures = 0;
+    bool warning = false;
+};
+
 struct BlerResult {
-    std::optional<QuickC2::Evidence> quickC2; // Option 8 only. BLER and Pioneer have different counter semantics.
+    // Quick and detailed scans share the same negotiated pointer evidence.
+    // Pioneer vendor samples stay on their independent counter path.
+    std::optional<QuickC2::Evidence> quickC2;
+    std::optional<QuickC2::Evidence> blerScan;
+    std::vector<BlerTrack> tracks;
+    std::string observedC2Band;
+    bool aborted = false;
     bool mediumChanged = false;
 	DWORD totalSectors = 0;
 	int totalSeconds = 0;
@@ -714,7 +727,7 @@ struct BlerResult {
 	int maxC2InSingleSector = 0;
 	int consecutiveErrorSectors = 0;
 	int totalReadFailures = 0;
-	int recoveredC2Errors = 0;             // C2 errors the drive corrected internally (sense 0x01)
+	int recoveredC2Errors = 0;             // Subset of pointers observed on sense 0x01 reads
 	int recoveredC2Sectors = 0;            // Sectors with recovered C2 errors
 	int maxC2PerSecond = 0;
 	double avgC2PerSecond = 0.0;
@@ -768,7 +781,7 @@ struct BlerResult {
 	int pioneerCdCheckC1Frames = 0;
 	int pioneerCdCheckC2Bytes = 0;
 
-	// Per-second time-series data: (LBA, error count) per 75-sector bucket
+	// Counts by interval start. Sector scans retain exact durations in the evidence.
 	std::vector<std::pair<DWORD, int>> perSecondC2;
 	std::vector<std::pair<DWORD, int>> perSecondReadFailures;
 	std::vector<std::pair<DWORD, int>> perSecondC1;
@@ -781,13 +794,24 @@ struct BlerResult {
 	// Confirmed failure takes precedence over missing C1/C2 channels in every
 	// downstream summary, including independent Pioneer CD Check evidence.
 	bool HasConfirmedFailure() const {
+        if (blerScan) return blerScan->mediaFailures>0;
         if (quickC2) return quickC2->mediaFailures>0;
 		return totalReadFailures > 0 || qualityRating == "BAD" ||
 			HasPioneerCdCheckLoss(*this);
 	}
 
 	bool HasC1Observations() const { return c1.samples > 0; }
-	bool CanAssessC2() const { return c2PointerDataRecorded && !c2Unverified; }
+
+    // Describes observed activity only. Apply measurement confidence and
+    // failure precedence separately before publishing a quality rating.
+    const char* PointerBand() const {
+        if (!totalC2Sectors) return "NO C2 POINTERS REPORTED";
+        if (avgC2PerSecond<1 && consecutiveErrorSectors<3 && maxC2InSingleSector<50) return "GOOD";
+        if (avgC2PerSecond<10 && consecutiveErrorSectors<10 && maxC2InSingleSector<100) return "ACCEPTABLE";
+        return avgC2PerSecond<50 ? "FAIR" : "POOR";
+    }
+
+	bool CanAssessC2() const { return !aborted && !mediumChanged && c2PointerDataRecorded && !c2Unverified; }
 
 	const char* C1MeasurementLabel() const {
 		if (!HasC1Observations()) return "NOT MEASURED - NO C1 READINGS RECORDED";

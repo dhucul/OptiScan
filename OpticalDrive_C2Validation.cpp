@@ -245,11 +245,11 @@ void OpticalDrive::RememberC2(const C2Validation& result, QuickC2::Evidence* sca
 				"No unique drive ID. Reuse is limited to this connection.";
 		}
 	} else if (!forRip) {
-		std::cout << "  C2 reporting        " << QuickC2::Name(fresh) << '\n';
+		std::cout << "  Drive C2 reporting  " << QuickC2::Name(fresh) << '\n';
 		if (keep)
 			std::cout << "  Prior evidence retained for this method: " << QuickC2::Name(effective) << ".\n";
 		if (sessionOnly) std::cout << "  No unique drive ID. Reuse is limited to this connection.\n";
-		else if (!failed && !keep) std::cout << "  Saved for C2 Error Scan on this drive and read method.\n";
+		else if (!failed && !keep) std::cout << "  Saved for C2 Error Scan and BLER Scan on this drive and read method.\n";
 	}
 	if (!scan && failed) std::cout << "  Could not save validation beyond this connection.\n";
 }
@@ -312,7 +312,7 @@ OpticalDrive::C2Validation OpticalDrive::MeasureC2(const DiscInfo& disc, bool fo
 	C2Validation result{Status::Incomplete};
 	std::ostringstream report;
 	auto measure = [&]() -> std::string {
-		// Option 8 has already negotiated the method on this disc.
+		// The sector sweep has already negotiated the method on this disc.
 		bool available = scan && m_drive.ActiveC2Mode() != C2Mode::NotSupported;
 		if (!scan) {
 			for (const auto& site : sites) {

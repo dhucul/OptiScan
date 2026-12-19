@@ -9,4 +9,5 @@
   <Project Path="tests/OptiScan.QCheck.Tests.vcxproj" Id="a0306194-608d-4654-8b65-8baa0d17f2ad" />
   <Project Path="tests/OptiScan.PregapScan.Tests.vcxproj" Id="4fef45e8-08f3-4dab-a7b9-af6192617234" />
   <Project Path="tests/OptiScan.Balance.Tests.vcxproj" Id="9ca49057-bd2a-40ee-8622-d2272d835b16" />
+  <Project Path="tests/OptiScan.Bler.Tests.vcxproj" Id="c972c05a-9f75-45fc-bba0-8b6f95d07f92" />
 </Solution>

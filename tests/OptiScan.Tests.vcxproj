@@ -98,6 +98,7 @@
     <ClCompile Include="..\DiagnosticHistory.cpp" />
     <ClCompile Include="..\AccessibleAnnounce.cpp" />
     <ClCompile Include="..\OpticalDrive_BlerAnalysis.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerLog.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteAudioSectors.cpp" />
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\OpticalDrive_FileOutput.cpp" />
