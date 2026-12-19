@@ -263,21 +263,17 @@ void PrintHelpMenu() {
 		"Checking a burn against its source. Only a full scan can verify an exact match." });
 
 	PrintEntry({ "19. Copy-Protection Check",
-		"Scans the disc for common audio CD copy-protection mechanisms.\n"
-		"   Performs 8 heuristic checks:\n"
-		"   - Illegal / non-standard TOC entries\n"
-		"   - Multi-session abuse (> 2 sessions)\n"
-		"   - Data tracks mixed with audio (XCP / MediaMax indicator)\n"
-		"   - Pre-emphasis flag anomalies\n"
-		"   - Non-standard track gap sizes\n"
-		"   - Intentional read errors (CDS / Key2Audio / MediaClyS)\n"
-		"   - Subchannel data manipulation (Q-channel CRC / MSF jumps)\n"
-		"   - Lead-in overread blocking\n"
-		"\n"
-		"   Results are aggregated into an overall verdict with a best-guess\n"
-		"   identification of the protection scheme. Report saved to\n"
+		"Checks the whole disc layout and samples audio in the selected sessions.\n"
+		"   Compares errors at track starts with errors inside tracks and checks\n"
+		"   Q checksums and timing. An unreadable lead-in does not affect the\n"
+		"   protection result. C2 pointers alone cannot show protection.\n"
+		"   A likely result needs two strong indicators, or one strong and two\n"
+		"   weak indicators. Scheme names are suggestions only. Data track\n"
+		"   contents are never inspected.\n"
+		"   Inconclusive means the findings did not support each other. Incomplete\n"
+		"   means a required check lacked usable evidence. Read details are in\n"
 		"   protection_check.txt.",
-		"Determining whether a disc uses copy protection before ripping." });
+		"Investigating unusual audio CD layouts or repeated read problems." });
 
 	// ═════════════════════════════════════════════════════════════════════
 	//  Drive Diagnostics

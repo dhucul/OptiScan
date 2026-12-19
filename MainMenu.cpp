@@ -44,7 +44,9 @@ PioneerMenuReadPolicy GetPioneerMenuReadPolicy(int operation) {
     // Measurement/diagnostic reads must observe the medium as-is. PureRead can
     // hide unstable sectors, intentional errors, latency, or error counters.
     case 5:  case 6:  case 7:  case 8:  case 9:  case 10:
-    case 14: case 15: case 16: case 17: case 18:
+    // Menu 19 (operation 17) owns its guard so it can check the disc
+    // before configuration and after restoration, before saving its report.
+    case 14: case 15: case 16: case 18:
     case 20: case 21: case 22: case 24:
     case 28: case 29: case 30: case 32: case 34:
         return PioneerMenuReadPolicy::RawMeasurement;
@@ -790,8 +792,10 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 			   // ── 17. Copy-protection check ─────────────────────────────
 		case 17: {
-			int speed = copier.SelectScanSpeed();
-			if (!RunProtectionCheck(copier, disc, workDir, speed)) dispatchStatus = 1;
+			bool warnings = false;
+			if (!RunProtectionCheck(copier, disc, workDir, -1, &warnings)) dispatchStatus = 1;
+			else if (warnings) dispatchStatus = MenuOutcome::CompletedWithWarnings;
+			if (disc.tracks.empty()) hasTOC = false;
 			break;
 		}
 

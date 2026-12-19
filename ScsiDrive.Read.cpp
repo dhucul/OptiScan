@@ -2,6 +2,7 @@
 // ScsiDrive.Read.cpp - SCSI sector reading and C2 handling
 // ============================================================================
 #include "ScsiDrive.h"
+#include "DriveCapabilityParsing.h"
 #include "ScsiFieldPointer.h"
 #include <algorithm>
 #include <climits>
@@ -116,7 +117,11 @@ bool ScsiDrive::ReadCdAudio(DWORD lba, DWORD count, BYTE subSelect,
             const auto phase=m_liteonScanActive ? Phase::LiteOn : m_balanceReads->audioPhase;
             m_balanceReads->Failure(phase,lba,sk,asc,ascq,shortTransfer);
         }
-        if (trace) trace->Record({cdb[9], ok, sk, asc, ascq});
+        if (trace) {
+            C2ReadTrace::Command command{cdb[9], ok, sk, asc, ascq};
+            command.shortTransfer = shortTransfer;
+            trace->Record(command);
+        }
         return ok;
     };
 	// Some drives accept 0xF8 but return an untouched buffer. Apply the
@@ -254,10 +259,14 @@ bool ScsiDrive::ReadRawPWAt(DWORD first, DWORD count, DWORD at, BYTE* subchannel
 // buffers.
 
 bool ScsiDrive::ReadSector(DWORD lba, BYTE* audio, BYTE* subchannel) {
+    return ReadSectorTraced(lba, audio, subchannel, nullptr);
+}
+
+bool ScsiDrive::ReadSectorTraced(DWORD lba, BYTE* audio, BYTE* subchannel, C2ReadTrace* trace) {
     if (!audio || !subchannel) return false;
 	std::vector<BYTE> buffer(RAW_SECTOR_SIZE);
 
-	if (!ReadCdAudio(lba, 1, 0x01, buffer.data(), RAW_SECTOR_SIZE)) return false;
+	if (!ReadCdAudio(lba, 1, 0x01, buffer.data(), RAW_SECTOR_SIZE, trace)) return false;
 
 	memcpy(audio, buffer.data(), AUDIO_SECTOR_SIZE);
 	memcpy(subchannel, buffer.data() + AUDIO_SECTOR_SIZE, SUBCHANNEL_SIZE);
@@ -689,6 +698,57 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	if (outC2BlockErrors) *outC2BlockErrors = static_cast<int>(c2Data[295]);
 
 	return true;
+}
+
+bool ScsiDrive::TestOverread(bool leadIn) {
+	BYTE audio[AUDIO_SECTOR_SIZE];
+
+	// General discovery learns the drive's CD-DA command form at LBA 0.
+	// A monitored lead-in check must use the form learned on verified audio.
+	// LBA 0 could be a data track or an unconfirmed pregap.
+	const bool monitored = leadIn && m_balanceReads;
+	if (!monitored) EnsureCddaReadForm(0);
+	else if (!m_cddaFormDiscovered || BalanceReadStopped()) return false;
+
+	BYTE cdb[12] = {};
+	cdb[0] = SCSI_READ_CD;
+	cdb[1] = m_cddaSectorType;
+	cdb[8] = 1;
+	cdb[9] = 0x10;
+
+	if (leadIn) {
+		// The sector immediately before LBA 0 is enough to prove lead-in
+		// overread. Testing -150 instead wrongly rejects drives that expose the
+		// boundary needed for offset correction but not two full lead-in seconds.
+		DWORD negLBA = static_cast<DWORD>(-1);
+		cdb[2] = (negLBA >> 24) & 0xFF;
+		cdb[3] = (negLBA >> 16) & 0xFF;
+		cdb[4] = (negLBA >> 8) & 0xFF;
+		cdb[5] = negLBA & 0xFF;
+	}
+	else {
+		// Read actual lead-out LBA from TOC (format 0, track 0xAA)
+		// Request LBA format. With MSF=1 (the old 0x02 value in byte 1), bytes
+		// 8..11 are 00/MM/SS/FF and cannot be parsed as a 32-bit LBA.
+		BYTE tocCdb[10] = { 0x43, 0x00, 0, 0, 0, 0, 0xAA, 0, 12, 0 };
+		BYTE tocBuf[12] = {};
+		if (!SendSCSI(tocCdb, 10, tocBuf, 12))
+			return false;
+		DWORD leadOutLBA = DriveCapabilityParsing::ReadBE32(tocBuf + 8);
+		// The TOC lead-out address is already the first sector beyond program
+		// area; do not skip another sector before testing the boundary.
+		cdb[2] = (leadOutLBA >> 24) & 0xFF;
+		cdb[3] = (leadOutLBA >> 16) & 0xFF;
+		cdb[4] = (leadOutLBA >> 8) & 0xFF;
+		cdb[5] = leadOutLBA & 0xFF;
+	}
+
+	if (monitored) {
+		if (BalanceReadStopped()) return false;
+		BYTE key = 0, asc = 0, ascq = 0;
+		return ReadExact(*this, cdb, 12, audio, AUDIO_SECTOR_SIZE, &key, &asc, &ascq);
+	}
+	return SendSCSI(cdb, 12, audio, AUDIO_SECTOR_SIZE);
 }
 
 bool ScsiDrive::ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace) {

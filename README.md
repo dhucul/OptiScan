@@ -1182,49 +1182,37 @@ For typical pop CDs all pregaps are silence and the captured audio is also silen
 
 ## Copy-Protection Detection
 
-**Question answered:** *"Is this disc copy-protected, and what scheme is being used?"*
+Menu 19 looks for unusual patterns on audio CDs. It checks the whole table of contents (TOC) and samples verified audio ranges in the selected session or all sessions. Damage, mastering choices and drive behavior can produce similar results. The check never inspects software or files on a data track.
 
-OptiScan performs an 8-step heuristic scan that combines structural analysis (no disc I/O) with targeted reads to detect common audio CD copy-protection mechanisms.
+### Reading the result
 
-### Checks Performed
-
-| Step | Check | I/O required | Severity | What it detects |
-|---|---|---|---|---|
-| 1 | **Illegal TOC** | No | Strong | Track numbers outside 1–99, impossibly high start LBAs (> 85 min), overlapping tracks |
-| 2 | **Multi-session abuse** | No | Strong | Session count > 2 (used by MediaMax/XCP to confuse rippers) |
-| 3 | **Data track presence** | No | Strong | Non-audio track in last session (rootkit installer, autorun) |
-| 4 | **Pre-emphasis anomaly** | No | Informational | Pre-emphasis flag set inconsistently across tracks |
-| 5 | **Track gap anomalies** | No | Weak | Non-standard gap sizes between tracks |
-| 6 | **Intentional errors** | Yes | Strong | Clusters of C2 / read errors deliberately mastered onto the disc (CDS, MediaClyS) |
-| 7 | **Subchannel manipulation** | Yes | Strong | Corrupted or manipulated subchannel data patterns |
-| 8 | **Lead-in overread block** | Yes | Strong | Drive refuses to read lead-in area (some protections block this) |
-
-### Verdict Logic
-
-The scan classifies each indicator as **strong** (severity ≥ 2), **weak** (severity = 1), or **informational** (severity = 0). Informational observations are excluded from corroboration. The following rules apply:
-
-| Condition | Verdict |
+| Protection likely | Example |
 |---|---|
-| No indicators detected | **No protection** |
-| Only weak indicators | **Unlikely** — minor anomalies, not protection |
-| 1 strong, no weak | **Inconclusive** — possible but not confirmed |
-| 1 strong + 1 weak | **Inconclusive** — insufficient corroborating evidence |
-| ≥ 2 strong, or ≥ 1 strong + ≥ 2 weak | **Protection likely** — specific scheme identified if possible |
+| **NO** | The checks completed with no scoring indicators. This covers the sampled sectors only. |
+| **INCONCLUSIVE** | One strong indicator, such as a repaired TOC, lacks enough supporting evidence. Weak indicators alone are also inconclusive. |
+| **INCOMPLETE** | A required measurement lacks usable evidence. For example, the drive returned audio but rejected raw P–W reads, so Q timing could not be checked. |
+| **YES** | At least two strong indicators, or one strong and at least two weak indicators, came from completed checks. The report lists any remaining coverage limits separately. |
 
-### Identified Schemes
+A scheme name is a heuristic suggestion. For example, a repeated error pattern and an abnormal TOC can resemble Cactus Data Shield or Key2Audio. A pattern alone cannot identify a scheme.
 
-When sufficient indicators are present, OptiScan attempts to identify the specific protection scheme:
+### What counts toward the verdict
 
-| Indicator combination | Identified scheme |
+| Check | Evidence and weight |
 |---|---|
-| Data track + multi-session | MediaMax / XCP-style |
-| Intentional errors + illegal TOC | Cactus Data Shield / Key2Audio-style |
-| Intentional errors alone | CDS / MediaClyS-style |
-| Subchannel manipulation | Subchannel-based protection |
+| TOC | **Strong** for repaired addresses, invalid track numbers, reversed or overlapping bounds, a start above LBA 382499 or a lead-out above LBA 404999. Firmware sign correction alone is informational. |
+| Sessions | More than two reported sessions is **weak**. |
+| Data tracks | Data tracks at both ends of a multisession disc containing audio are **strong**. A single final data track in session two following session-one audio is a typical two-session Enhanced CD layout and carries no weight. |
+| Gaps | A gap over 30 seconds between consecutive audio tracks in the same session is **weak**. Repaired or invalid boundaries are skipped. |
+| Audio | A repeated concentration of unresolved medium errors at track starts is **strong**. The scan samples up to five sectors at each end and three quarter points per track. It requires at least five start errors across two or more tracks and at least five interior comparisons. The start error rate must exceed both 50% and twice the interior rate. |
+| Subchannel Q | Up to 50 samples. More than 50% failed CRCs together with four or five timing jumps is **weak**. With more than five jumps it is **strong**. Either signal alone carries no weight. Only valid position records supply timestamps. A clock that stalls, reverses or differs from the actual sample spacing by over two seconds counts as a jump. |
 
-**Output:** Per-indicator results, aggregate verdict, identified scheme (if any), and a text report saved to `protection_check.txt`.
+The screen shows the result first, followed by the disc layout, audio readability and subchannel timing. When a check finds a suspicious pattern, the report explains what contributed to the verdict. For example, when all 247 audio samples are readable and the layout and timing checks find no indicators, the result is **NO** even if the drive cannot read the lead-in.
 
-**When to use:** Before ripping unfamiliar discs — particularly commercial releases from 2001–2007 when audio CD copy-protection was widespread. The scan helps decide whether to use secure rip mode and warns about potential extraction issues.
+Pre-emphasis, verified track-one pregap samples, C2 pointers and lead-in access are optional diagnostics. They cannot change the protection verdict. Two failed lead-in attempts leave drive support unknown. Successful checks of silent audio can require two commands and carry no warning when the results agree.
+
+A failed C2 request is retried with plain audio. Rejected formats, short transfers, hardware faults and recovered reads cannot establish a pattern of unreadable audio. A later full raw read with a valid Q position matching the requested sector resolves an earlier medium error before scoring. If the Q clock never advances, timing coverage is incomplete.
+
+**Skipped** checks do not apply or have no safe target. **Unavailable** and **incomplete** checks supply no votes. A cancelled check, a changed disc or a failed save leaves the previous `protection_check.txt` in place. The saved report includes command details for read problems.
 
 ---
 
@@ -1418,7 +1406,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and seven test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and eight test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1428,6 +1416,7 @@ The Release build writes `OptiScan.exe` and seven test executables to `x64\Relea
 .\x64\Release\OptiScan.QCheck.Tests.exe
 .\x64\Release\OptiScan.Balance.Tests.exe
 .\x64\Release\OptiScan.Bler.Tests.exe
+.\x64\Release\OptiScan.Protection.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

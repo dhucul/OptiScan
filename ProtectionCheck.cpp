@@ -1,799 +1,580 @@
-﻿// ============================================================================
-// ProtectionCheck.cpp - Audio CD copy-protection detection
-//
-// Performs a series of heuristic checks against the disc's TOC, subchannel
-// data, lead-in/lead-out areas, and raw read behaviour to detect common
-// audio CD copy-protection schemes.
-//
-// Detected mechanisms include:
-//   - Illegal / non-standard TOC entries
-//   - Intentional C2 / read errors (CDS, MediaClyS)
-//   - Data track in last session (MediaMax / XCP)
-//   - Multi-session abuse (session count > 2)
-//   - Pre-emphasis flag anomalies
-//   - Subchannel corruption / manipulation
-//   - Lead-in overread blocking
-//   - Non-standard track gaps
-// ============================================================================
+﻿// Menu 19 samples audio CDs for patterns. A command failure alone cannot
+// establish intent, and incomplete observations must never count as votes.
+#define NOMINMAX
 #include "ProtectionCheck.h"
-#include "ConsoleColors.h"
-#include "Progress.h"
+#include "ArtifactTransaction.h"
+#include "BurnFidelity.h"
+#include "C2Sampling.h"
 #include "InterruptHandler.h"
-#include <iostream>
-#include <iomanip>
-#include <fstream>
+#include "PioneerVendor.h"
+#include "QualityScanPreparation.h"
+#include "QuickC2Report.h"
 #include <algorithm>
-#include <numeric>
-#include <cmath>
+#include <array>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
 
-// ── Forward declarations of individual checks ───────────────────────────────
-static void CheckIllegalTOC(const DiscInfo& disc, ProtectionCheckResult& result);
-static void CheckMultiSession(const DiscInfo& disc, ProtectionCheckResult& result);
-static void CheckDataTrackPresence(const DiscInfo& disc, ProtectionCheckResult& result);
-static void CheckPreemphasisAnomaly(const DiscInfo& disc, ProtectionCheckResult& result);
-static void CheckTrackGapAnomalies(const DiscInfo& disc, ProtectionCheckResult& result);
-static void CheckIntentionalErrors(OpticalDrive& copier, DiscInfo& disc,
-	ProtectionCheckResult& result, int scanSpeed);
-static void CheckSubchannelManipulation(OpticalDrive& copier, DiscInfo& disc,
-	ProtectionCheckResult& result, int scanSpeed);
-static void CheckLeadInOverread(OpticalDrive& copier, ProtectionCheckResult& result);
-static void PrintProtectionReport(const ProtectionCheckResult& result);
-static bool SaveProtectionReport(const ProtectionCheckResult& result,
-	const std::wstring& filename);
+namespace {
+using Coverage = ProtectionCoverage;
+using C2Sampling::AudioRanges;
+using std::to_string;
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  Public entry point
-// ═════════════════════════════════════════════════════════════════════════════
+void CheckLayout(const DiscInfo& disc, ProtectionCheckResult& result, bool validBounds) {
+    auto& rows = result.indicators;
+    std::ostringstream toc;
+    if (disc.tocSignCorrected)
+        rows.push_back({"Firmware", "Corrected signed TOC addresses. This correction has no score."});
+    if (disc.tocRepaired) {
+        toc << "Original TOC required " << (disc.tocLBAsRecovered ? "recovery" : "clamping") << ". ";
+        for (const auto& raw : disc.rawTocEntries) {
+            if (raw.originalStartLBA > 382499 || raw.originalEndLBA > 382499)
+                toc << "Track " << raw.trackNumber << " raw LBAs " << raw.originalStartLBA
+                    << '-' << raw.originalEndLBA << ". ";
+        }
+        if (disc.rawLeadOutLBA > 404999) toc << "Raw lead-out LBA " << disc.rawLeadOutLBA << ". ";
+    }
+    if (!disc.leadOutLBA || disc.leadOutLBA > 404999)
+        toc << "Unusual lead-out LBA " << disc.leadOutLBA << ". ";
+    int audio = 0, data = 0, emphasis = 0;
+    bool firstSessionAudio = true;
+    std::string gaps;
+    int pairs = 0;
+    const TrackInfo* previous = nullptr;
+    for (const auto& track : disc.tracks) {
+        if (track.trackNumber < 1 || track.trackNumber > 99 ||
+            (previous && track.trackNumber <= previous->trackNumber))
+            toc << "Invalid track number " << track.trackNumber << ". ";
+        if (track.startLBA > 382499)
+            toc << "Track " << track.trackNumber << " starts at LBA " << track.startLBA << ". ";
+        if (track.startLBA > track.endLBA || track.endLBA >= disc.leadOutLBA ||
+            (track.isAudio && track.session == 1 && disc.audioLeadOutLBA && track.endLBA >= disc.audioLeadOutLBA))
+            toc << "Invalid bounds for track " << track.trackNumber << ". ";
+        if (previous && track.startLBA <= previous->endLBA)
+            toc << "Track " << track.trackNumber << " overlaps track " << previous->trackNumber << ". ";
+        if (track.isAudio) {
+            ++audio;
+            emphasis += track.hasPreemphasis;
+            firstSessionAudio &= track.session == 1;
+            if (previous && previous->isAudio && track.session == previous->session &&
+                track.startLBA > previous->endLBA) {
+                ++pairs;
+                const auto gap = track.startLBA - previous->endLBA - 1;
+                if (gap > 2250)
+                    gaps += "Gap before track " + to_string(track.trackNumber) + " is " +
+                        to_string(gap / 75) + " seconds. ";
+            }
+        }
+        else ++data;
+        previous = &track;
+    }
+    const auto issues = toc.str();
+    rows.push_back({"Illegal TOC", issues.empty() ? "No unusual entries found." : issues, !issues.empty(), 2});
+    rows.push_back({"Sessions", to_string(disc.sessionCount) + " reported.", disc.sessionCount > 2, 1});
+
+    const bool bookends = validBounds && audio && disc.sessionCount >= 2 && !disc.tracks.front().isAudio &&
+        !disc.tracks.back().isAudio;
+    std::string layout = to_string(audio) + " audio, " + to_string(data) + " data.";
+    if (bookends) layout += " Data tracks at both ends of a multisession disc.";
+    else if (validBounds && audio && data == 1 && disc.sessionCount == 2 && firstSessionAudio &&
+        !disc.tracks.back().isAudio && disc.tracks.back().session == 2)
+        layout += " Typical CD-Extra (Enhanced CD) layout.";
+    if (data) layout += " Data contents were not inspected.";
+    rows.push_back({"Data tracks", layout, bookends, bookends ? 2 : 0});
+    rows.push_back({"Pre-emphasis", to_string(emphasis) + " of " + to_string(audio) + " audio tracks.",
+        false, 0, audio ? Coverage::Complete : Coverage::Skipped});
+    if (!validBounds || disc.tocRepaired || !pairs)
+        rows.push_back({"Track gap", !validBounds ? "Unverified track boundaries." :
+            disc.tocRepaired ? "Repaired track boundaries." :
+            "No adjacent audio tracks in the same session.", false, 0, Coverage::Skipped});
+    else
+        rows.push_back({"Track gap", gaps.empty() ? "No same-session gap over 30 seconds." : gaps,
+            !gaps.empty(), 1});
+    result.layoutSummary = to_string(audio) + (audio == 1 ? " audio track" : " audio tracks");
+    if (data) result.layoutSummary += ", " + to_string(data) + (data == 1 ? " data track" : " data tracks");
+    result.layoutSummary += ", " + to_string(disc.sessionCount) +
+        (disc.sessionCount == 1 ? " session." : " sessions.");
+    if (validBounds && !std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.Scores(); }))
+        result.layoutSummary += " No suspicious layout found.";
+}
+
+// Reuse the C2 scanner's validation of all original track bounds, including
+// excluded data tracks. No clamped or unconfirmed pregap address is eligible.
+bool Programs(const DiscInfo& disc, AudioRanges& ranges) {
+    if ((disc.tocRepaired && !disc.tocLBAsRecovered) || !C2Sampling::Programs(disc, ranges)) return false;
+    for (const auto& track : disc.tracks) {
+        if (track.session < 1 || track.session > disc.sessionCount ||
+            (track.isAudio && track.qIndexes && track.qIndexes->index01LBA < track.startLBA)) return false;
+    }
+    return true;
+}
+
+struct Scan {
+    ScsiDrive& drive;
+    Diagnostics::QualityMedium medium;
+    BalanceProbeEvidence evidence;
+    ProtectionCheckResult result;
+
+    bool SameDisc() {
+        if (!medium.Check(drive, evidence)) evidence.mediumChanged = true;
+        return !evidence.mediumChanged;
+    }
+    bool Active() {
+        return !g_interrupt.IsInterrupted() && SameDisc() && !g_interrupt.IsInterrupted();
+    }
+
+    void Record(const char* phase, DWORD at, const C2ReadTrace& trace) {
+        // Silence may trigger a second command with different selection flags.
+        // Matching successful replies are normal and need no warning.
+        if (!trace.failures && !trace.Recovered() && !trace.conflictingCounters) return;
+        for (int i = 0; i < trace.attempts; ++i) {
+            const auto& c = trace.commands[i];
+            std::ostringstream note;
+            note << phase << " LBA " << at << ", command " << i + 1 << " (flags 0x"
+                 << std::hex << int(c.flags) << ") " << QuickC2::CommandStatus(c) << " "
+                 << QuickC2::Sense(c);
+            result.readNotes.push_back(note.str());
+        }
+    }
+};
+
+bool ProbeC2(Scan& scan, const AudioRanges& ranges) {
+    auto& e = scan.evidence;
+    // If discovery hits a damaged sector, try a different known audio site.
+    // Rejected commands alone do not justify repeated discovery attempts.
+    std::set<DWORD> sites;
+    for (auto [first, last] : ranges) {
+        for (DWORD point : {2u, 1u, 3u}) {
+            const DWORD at = first + (last - first) * point / 4;
+            if (!sites.insert(at).second) continue;
+            if (!scan.Active()) return false;
+            const auto errors = e.mediumErrors;
+            const bool supported = scan.drive.CheckBalanceC2Support(at, &e);
+            if (!scan.Active()) return false;
+            if (errors != e.mediumErrors)
+                scan.result.readNotes.push_back("C2 probe LBA " + to_string(at) + ", " +
+                    to_string(e.mediumErrors - errors) + " medium error(s), last " + QuickC2::Sense(3, e.asc, e.ascq));
+            if (supported) {
+                if (e.pointers || e.blocks > 0 || e.mmc.Mismatch())
+                    scan.result.readNotes.push_back("C2 probe LBA " + to_string(at) + ", " +
+                        to_string(e.pointers) + " pointers (excluded from sample totals)." +
+                        (e.mmc.Mismatch() ? " Inconsistent MMC summary." : ""));
+                return scan.drive.ActiveC2Mode() != C2Mode::NotSupported;
+            }
+            if (errors == e.mediumErrors || sites.size() >= 3) return false;
+        }
+    }
+    return false;
+}
+
+enum class Read { Audio, MediumError, Unavailable };
+
+struct AudioStats {
+    std::map<DWORD, Read> samples;
+    int recovered = 0;
+    bool useC2 = false;
+    int attempted = 0, readable = 0, medium = 0;
+    int starts = 0, startErrors = 0, affectedTracks = 0;
+    int interior = 0, interiorErrors = 0;
+    int c2 = 0, pointers = 0, blocks = 0, conflicts = 0;
+    bool d8 = false;
+};
+
+Read Sample(Scan& scan, DWORD at, AudioStats* c2) {
+    std::array<BYTE, AUDIO_SECTOR_SIZE> audio{};
+    C2ReadTrace trace;
+    if (c2) {
+        C2ReadOptions options;
+        options.trace = &trace;
+        int pointers = 0;
+        const bool ok = scan.drive.ReadSectorWithC2Ex(at, audio.data(), nullptr, pointers, nullptr, options);
+        scan.Record("C2", at, trace);
+        if (!scan.Active()) return Read::Unavailable;
+        if (ok && trace.lastSuccess >= 0 && trace.lastSuccess == trace.attempts - 1) {
+            ++c2->c2;
+            c2->pointers += pointers;
+            c2->conflicts += trace.conflictingCounters;
+            const auto blocks = trace.commands[trace.lastSuccess].blocks;
+            if (blocks >= 0) {
+                c2->d8 = true;
+                c2->blocks += blocks;
+            }
+            return Read::Audio;
+        }
+    }
+    // C2 and raw P-W are both optional. Only an unresolved medium error
+    // on the plain audio command can enter the pattern comparison.
+    const bool ok = scan.drive.ReadSectorAudioOnly(at, audio.data(), &trace);
+    scan.Record("Audio", at, trace);
+    if (ok) {
+        // A successful silent response can still have failed its verification read.
+        if (trace.lastSuccess != trace.attempts - 1) return Read::Unavailable;
+        if (c2) scan.result.readNotes.push_back("Audio-only retry succeeded at LBA " + to_string(at) + ".");
+        return Read::Audio;
+    }
+    if (!trace.attempts) return Read::Unavailable;
+    for (int i = 0; i < trace.attempts; ++i) {
+        const auto& c = trace.commands[i];
+        if (c.ok || c.key != 3 || c.shortTransfer) return Read::Unavailable;
+    }
+    return Read::MediumError;
+}
+
+bool CollectAudio(Scan& scan, const AudioRanges& ranges, AudioStats& s) {
+    s.useC2 = ProbeC2(scan, ranges);
+    if (!scan.Active()) return false;
+    for (const auto& f : scan.evidence.faults) {
+        C2ReadTrace::Command cmd{0, false, f.key, f.asc, f.ascq};
+        cmd.shortTransfer = f.shortTransfer;
+        scan.result.readNotes.push_back("Discovery LBA " + to_string(f.at) + ", " +
+            QuickC2::CommandStatus(cmd) + " " + QuickC2::Sense(cmd));
+    }
+    for (const auto& r : scan.evidence.recoveries)
+        scan.result.readNotes.push_back("Discovery LBA " + to_string(r.at) +
+            ", Recovered " + QuickC2::Sense(1, r.asc, r.ascq));
+
+    for (auto [first, last] : ranges) {
+        const DWORD length = last - first + 1;
+        std::set<DWORD> sites;
+        for (DWORD i = 0; i < 5 && i < length; ++i) {
+            sites.insert(first + i);
+            sites.insert(last - i);
+        }
+        for (DWORD i = 1; i <= 3; ++i) sites.insert(first + length * i / 4);
+        for (const DWORD at : sites) {
+            if (!scan.Active()) return false;
+            s.samples.emplace(at, Sample(scan, at, s.useC2 ? &s : nullptr));
+        }
+    }
+    return scan.Active();
+}
+
+void AssessAudio(Scan& scan, const AudioRanges& ranges, AudioStats& s) {
+    auto sample = s.samples.begin();
+    for (auto [first, last] : ranges) {
+        const auto prior = s.startErrors;
+        for (; sample != s.samples.end() && sample->first <= last; ++sample) {
+            const auto [at, read] = *sample;
+            ++s.attempted;
+            if (read == Read::Unavailable) continue;
+            const bool error = read == Read::MediumError;
+            s.readable += !error;
+            s.medium += error;
+            if (at - first < 5) {
+                ++s.starts;
+                s.startErrors += error;
+            }
+            else if (last - at >= 5) {
+                ++s.interior;
+                s.interiorErrors += error;
+            }
+        }
+        s.affectedTracks += prior != s.startErrors;
+    }
+    const bool limited = s.readable == s.recovered || s.readable + s.medium != s.attempted;
+    const bool repeated = !limited && s.affectedTracks >= 2 && s.startErrors >= 5 && s.interior >= 5 &&
+        2 * s.startErrors > s.starts && s.startErrors * s.interior > 2 * s.interiorErrors * s.starts;
+    std::ostringstream summary;
+    summary << s.readable << '/' << s.attempted << " readable, " << s.medium
+            << (s.medium == 1 ? " unresolved medium error, " : " unresolved medium errors, ")
+            << s.attempted - s.readable - s.medium << " other failures. Medium errors at starts "
+            << s.startErrors << '/' << s.starts << " and in interiors " << s.interiorErrors << '/' << s.interior << ".";
+    if (repeated) summary << " Failures cluster at starts across " << s.affectedTracks << " tracks.";
+    else if (s.medium) summary << " Cause undetermined.";
+    if (s.recovered) summary << " Later raw reads recovered " << s.recovered
+                             << (s.recovered == 1 ? " audio sample." : " audio samples.");
+    auto& text = scan.result.audioSummary;
+    text = to_string(s.readable) + " of " + to_string(s.attempted) + " sampled sectors readable.";
+    if (limited) text += " Read coverage was incomplete.";
+    else if (s.medium && !repeated) text += " No clear pattern at track starts.";
+    else if (!repeated) text += " No repeated read errors.";
+    if (s.recovered) text += " " + to_string(s.recovered) + " recovered on reread.";
+    scan.result.indicators.push_back({"Audio error pattern", summary.str(), s.medium != 0, repeated ? 2 : 0,
+        limited ? Coverage::Incomplete : Coverage::Complete});
+
+    std::ostringstream c2;
+    if (!s.c2) c2 << "unavailable (" << s.c2 << "/" << s.attempted << " samples).";
+    else {
+        c2 << s.pointers << " in " << s.c2 << '/' << s.attempted << " samples.";
+        if (s.d8) c2 << " D8 blocks: " << s.blocks << ".";
+        if (s.conflicts) c2 << " Conflicting counters on " << s.conflicts
+                            << (s.conflicts == 1 ? " sample." : " samples.");
+        if (!s.pointers) c2 << " Zero cannot confirm that the drive reports C2 reliably.";
+    }
+    scan.result.indicators.push_back({"C2 pointers", c2.str(), s.pointers != 0 || s.conflicts != 0, 0,
+        !s.useC2 ? Coverage::Skipped : (s.conflicts || s.c2 != s.attempted) ? Coverage::Incomplete :
+        Coverage::Complete, true});
+}
+
+bool CheckPregap(Scan& scan, const DiscInfo& disc) {
+    const auto& t = disc.tracks.front();
+    if (t.trackNumber != 1 || !t.isAudio || (disc.selectedSession && t.session != disc.selectedSession) ||
+        !t.qIndexes || t.qIndexes->index01LBA != t.startLBA || t.startLBA < 300 ||
+        t.qIndexes->index00LBA > t.startLBA - 150) {
+        scan.result.indicators.push_back({"Pregap", "No eligible confirmed track 1 audio pregap.",
+            false, 0, Coverage::Skipped});
+        return true;
+    }
+    int readable = 0;
+    for (DWORD offset = 150; offset > 0; offset -= 10) {
+        if (!scan.Active()) return false;
+        if (Sample(scan, t.startLBA - offset, nullptr) == Read::Audio) ++readable;
+    }
+    scan.result.indicators.push_back({"Pregap", to_string(readable) +
+        "/15 readable. Excluded from the audio pattern.", false, 0,
+        readable == 15 ? Coverage::Complete : Coverage::Incomplete, true});
+    return scan.Active();
+}
+
+// Position records carry two BCD clocks. Do not require an expected LBA
+// here, since deviation from that clock is precisely what we measure.
+std::optional<int> Position(const BurnFidelity::Q& q) {
+    if ((q[0] & 0x4f) != 1 || !q[1] || q[6]) return {};
+    for (int i : {1, 2, 3, 4, 5, 7, 8, 9})
+        if (q[i] >= 0xa0 || (q[i] & 15) > 9) return {};
+    if (q[4] >= 0x60 || q[5] >= 0x75 || q[8] >= 0x60 || q[9] >= 0x75) return {};
+    return BcdToBin(q[7]) * 4500 + BcdToBin(q[8]) * 75 + BcdToBin(q[9]);
+}
+
+bool CheckSubchannel(Scan& scan, const AudioRanges& ranges, AudioStats& audioStats) {
+    DWORD total = 0;
+    for (auto [first, last] : ranges) total += last - first + 1;
+    const DWORD count = std::min<DWORD>(50, total);
+    DWORD readable = 0, valid = 0, crc = 0, empty = 0, metadata = 0, invalid = 0, jumps = 0;
+    DWORD priorLBA = 0;
+    bool clockAdvanced = false;
+    int priorTime = 0;
+    for (DWORD i = 0; i < count; ++i) {
+        if (!scan.Active()) return false;
+        DWORD offset = i * total / count;
+        DWORD at = 0;
+        for (auto [first, last] : ranges) {
+            if (offset <= last - first) {
+                at = first + offset;
+                break;
+            }
+            offset -= last - first + 1;
+        }
+        std::array<BYTE, AUDIO_SECTOR_SIZE> audio{};
+        BurnFidelity::PW raw{};
+        C2ReadTrace trace;
+        const bool ok = scan.drive.ReadSectorTraced(at, audio.data(), raw.data(), &trace);
+        scan.Record("Raw P-W", at, trace);
+        if (!ok || trace.lastSuccess != trace.attempts - 1) continue;
+        ++readable;
+        const auto q = BurnFidelity::Extract(raw);
+        if (q == BurnFidelity::Q{}) { ++empty; continue; }
+        if (!BurnFidelity::Valid(q)) { ++crc; continue; }
+        if ((q[0] & 15) == 2 || (q[0] & 15) == 3) { ++metadata; continue; }
+        const auto time = Position(q);
+        if (!time) { ++invalid; continue; }
+        // Raw P-W also returns the audio. A complete read with a matching
+        // absolute Q address resolves a previous medium error at that site.
+        const auto sample = audioStats.samples.find(at);
+        if (*time == static_cast<int>(at) + 150 && sample != audioStats.samples.end() &&
+            sample->second == Read::MediumError) {
+            sample->second = Read::Audio;
+            ++audioStats.recovered;
+            scan.result.readNotes.push_back("Raw reread recovered audio at LBA " + to_string(at) + ".");
+        }
+        if (valid) {
+            const int elapsed = *time - priorTime;
+            const int expected = static_cast<int>(at - priorLBA);
+            clockAdvanced |= elapsed > 0;
+            if (elapsed <= 0 || std::abs(elapsed - expected) > 150) ++jumps;
+        }
+        ++valid;
+        priorTime = *time;
+        priorLBA = at;
+    }
+    const bool highCRC = 2 * crc > readable;
+    // Either signal alone can come from the drive. Require both even for a weak vote.
+    const int severity = !highCRC || jumps <= 3 ? 0 : jumps > 5 ? 2 : 1;
+    const bool limited = readable < count || empty || invalid || valid < std::min<DWORD>(5, count) || !clockAdvanced;
+    std::ostringstream summary;
+    summary << readable << '/' << count << " readable, " << valid << " valid positions, "
+            << metadata << " metadata, " << crc << " CRC failures, " << empty << " empty, "
+            << invalid << " invalid positions, " << jumps << " timing jumps.";
+    if (!readable) summary << " Raw P-W reads unavailable.";
+    else if (limited) summary << " Insufficient coverage for scoring.";
+    else if (!severity && (highCRC || jumps > 3)) summary << " Uncorroborated Q anomaly, no score.";
+    auto& text = scan.result.subchannelSummary;
+    if (!readable) text = "The drive returned no usable subchannel data. Timing could not be checked.";
+    else if (valid >= 2 && !clockAdvanced) text = "The position clock never advanced. Timing could not be verified.";
+    else if (limited) text = to_string(valid) + " usable positions in " + to_string(count) +
+        " samples. Timing coverage was incomplete.";
+    else if (!crc && !jumps) text = to_string(readable) + " samples read. No checksum errors or timing jumps.";
+    else {
+        text = to_string(crc) + (crc == 1 ? " checksum error and " : " checksum errors and ") +
+            to_string(jumps) + (jumps == 1 ? " timing jump in " : " timing jumps in ") + to_string(readable) + " samples.";
+        if (!severity) text += " Below the threshold for a protection indicator.";
+    }
+    scan.result.indicators.push_back({"Subchannel", summary.str(), highCRC || jumps > 3, severity,
+        !readable ? Coverage::Unavailable : limited ? Coverage::Incomplete : Coverage::Complete});
+    return scan.Active();
+}
+
+bool SampleDisc(Scan& scan, const DiscInfo& disc, const AudioRanges& ranges, int speed) {
+    DriveDoorLockGuard tray(scan.drive);
+    ScopedDriveSpeed restore(scan.drive);
+    if (!scan.Active()) return false;
+    if (speed < 0) speed = scan.drive.GetLowestHonoredSpeed(false);
+    if (!scan.Active()) return false;
+    scan.drive.SetSpeed(speed);
+    if (!scan.Active()) return false;
+    std::cout << "Checking disc layout and sampling audio...\n";
+    AudioStats audio;
+    if (!CollectAudio(scan, ranges, audio) || !CheckPregap(scan, disc)) return false;
+    std::cout << "Checking subchannel timing and checksums...\n";
+    if (!CheckSubchannel(scan, ranges, audio)) return false;
+    AssessAudio(scan, ranges, audio);
+    auto& rows = scan.result.indicators;
+    if (!disc.tracks.front().isAudio || (disc.selectedSession && disc.selectedSession != 1)) {
+        rows.push_back({"Lead-in", "First audio session not selected.", false, 0, Coverage::Skipped});
+        return true;
+    }
+    const bool first = scan.drive.TestOverread(true);
+    if (!scan.Active()) return false;
+    const bool read = first || scan.drive.TestOverread(true);
+    if (!scan.Active()) return false;
+    rows.push_back({"Lead-in", first ? "Read succeeded." : read ?
+        "Intermittent access, retry succeeded." : "Both attempts failed. Drive support is unknown.",
+        false, 0, read ? Coverage::Complete : Coverage::Unavailable, true});
+    return true;
+}
+
+bool Measure(Scan& scan, const DiscInfo& disc, const AudioRanges& ranges, int speed) {
+    const bool pioneer = PioneerVendor(scan.drive).IsPioneerDrive();
+    if (!scan.Active()) return false;
+    PioneerPureReadOffGuard pureRead(scan.drive, pioneer);
+    if (pioneer && !pureRead.engaged()) {
+        std::cout << "Could not confirm Pioneer PureRead is off. Measurements would be unreliable.\n";
+        return false;
+    }
+    const bool completed = scan.Active() && SampleDisc(scan, disc, ranges, speed);
+    if (!pureRead.Restore()) {
+        std::cout << "Failed to restore Pioneer PureRead settings.\n";
+        return false;
+    }
+    return completed;
+}
+
+const char* Label(const ProtectionIndicator& indicator) {
+    switch (indicator.coverage) {
+    case Coverage::Unavailable: return "[UNAVAILABLE]";
+    case Coverage::Incomplete: return "[INCOMPLETE]";
+    case Coverage::Skipped: return "[SKIPPED]";
+    default: break;
+    }
+    if (indicator.Scores()) return indicator.severity >= 2 ? "[STRONG]" : "[WEAK]";
+    if (indicator.detected) return "[CAUTION]";
+    return indicator.severity ? "[OK]" : "[INFO]";
+}
+
+void WriteReport(std::ostream& out, const ProtectionCheckResult& result, int session, bool console) {
+    const auto verdict = result.protectionLikely ? "YES" : result.incomplete ? "INCOMPLETE" :
+        result.detectedCount ? "INCONCLUSIVE" : "NO";
+    if (console) out << "\nResult: ";
+    else out << "COPY-PROTECTION CHECK REPORT\nProtection likely: " << verdict << '\n';
+    out << result.verdict << "\n\n";
+    if (session) out << "Disc layout covers all sessions. Audio samples cover session " << session << ".\n";
+    out << "  Disc layout    " << result.layoutSummary << '\n'
+        << "  Audio          " << result.audioSummary << '\n'
+        << "  Subchannel Q   " << result.subchannelSummary << '\n';
+
+    if (result.detectedCount) {
+        out << "\nEvidence of possible copy protection\n";
+        for (const auto& row : result.indicators) {
+            if (!row.Scores()) continue;
+            out << "  " << Label(row) << ' ';
+            if (row.name == "Audio error pattern") out << "Read failures cluster at track starts.";
+            else if (row.name == "Subchannel") out << "Frequent Q checksum errors coincide with timing jumps.";
+            else if (row.name == "Sessions") out << "Unusual session count. " << row.description;
+            else out << row.description;
+            out << '\n';
+        }
+        if (!result.protectionType.empty())
+            out << "  Heuristic match only: " << result.protectionType << '\n';
+        if (result.protectionLikely && result.incomplete)
+            out << "  Some checks were incomplete. Only completed checks counted.\n";
+    }
+
+    for (const auto& row : result.indicators) {
+        if (row.name == "Lead-in" && row.coverage == Coverage::Unavailable && row.diagnosticOnly)
+            out << "\n  The optional lead-in read was unavailable. It does not affect this result.\n";
+        if (row.name == "C2 pointers" && (row.detected || row.coverage == Coverage::Incomplete))
+            out << "\n  C2 pointers: " << row.description << " C2 alone cannot establish copy protection.\n";
+        if (row.name == "Pregap" && row.coverage == Coverage::Incomplete)
+            out << "\n  Pregap read incomplete. " << row.description << '\n';
+    }
+    if (console) {
+        if (!result.readNotes.empty())
+            out << "\n  Read problems or retries are detailed in the saved report.\n";
+        return;
+    }
+
+    out << "\nDetailed checks\n";
+    for (const auto& row : result.indicators)
+        out << Label(row) << ' ' << row.name << ": " << row.description << '\n';
+    if (!result.readNotes.empty()) {
+        out << "\nRead diagnostics (separate from protection scoring)\n";
+        for (const auto& note : result.readNotes) out << "  " << note << '\n';
+    }
+}
+} // namespace
 
 bool RunProtectionCheck(OpticalDrive& copier, DiscInfo& disc,
-	const std::wstring& workDir, int scanSpeed) {
-
-	Console::Heading("\n=== Copy-Protection Check ===\n\n");
-	Console::Info("Analysing disc for copy-protection mechanisms...\n\n");
-	ScopedDriveSpeed speedRestore(copier.GetDriveRef());
-
-	ProtectionCheckResult result;
-
-	// ── Structural / TOC-based checks (fast, no disc I/O) ───────────────
-	Console::Info("[1/8] Checking TOC structure...\n");
-	CheckIllegalTOC(disc, result);
-
-	Console::Info("[2/8] Checking session layout...\n");
-	CheckMultiSession(disc, result);
-
-	Console::Info("[3/8] Checking for data tracks...\n");
-	CheckDataTrackPresence(disc, result);
-
-	Console::Info("[4/8] Checking pre-emphasis flags...\n");
-	CheckPreemphasisAnomaly(disc, result);
-
-	Console::Info("[5/8] Checking track gap layout...\n");
-	CheckTrackGapAnomalies(disc, result);
-
-	// ── I/O-based checks (require disc reads) ───────────────────────────
-	Console::Info("[6/8] Scanning for intentional errors...\n");
-	CheckIntentionalErrors(copier, disc, result, scanSpeed);
-
-	bool cancelled = g_interrupt.IsInterrupted();
-
-	if (!cancelled) {
-		Console::Info("[7/8] Checking subchannel integrity...\n");
-		CheckSubchannelManipulation(copier, disc, result, scanSpeed);
-		cancelled = g_interrupt.IsInterrupted();
-	}
-
-	if (!cancelled) {
-		Console::Info("[8/8] Testing lead-in overread...\n");
-		CheckLeadInOverread(copier, result);
-	}
-
-	if (cancelled) {
-		Console::Warning("\n*** Scan interrupted - partial results shown ***\n");
-	}
-
-	// ── Aggregate verdict (runs on whatever indicators were collected) ──
-	FinalizeProtectionAssessment(result);
-
-	// ── Output ──────────────────────────────────────────────────────────
-	PrintProtectionReport(result);
-
-	std::wstring logPath = workDir + L"\\protection_check.txt";
-	if (SaveProtectionReport(result, logPath)) {
-		Console::Success("Report saved to: ");
-		std::wcout << logPath << L"\n";
-	}
-	else {
-		Console::Warning("Failed to save protection report to: ");
-		std::wcout << logPath << L"\n";
-	}
-
-	return !cancelled;
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-//  Individual checks
-// ═════════════════════════════════════════════════════════════════════════════
-
-// ── 1. Illegal / out-of-spec TOC entries ────────────────────────────────────
-static void CheckIllegalTOC(const DiscInfo& disc, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Illegal TOC";
-	ind.severity = 2;
-
-	bool anomaly = false;
-	std::string details;
-
-	// ── Check raw (pre-clamping) TOC values first ──────────────────────
-	// If the drive returned LBAs that required clamping or Full TOC
-	// recovery, the original TOC was corrupt — that alone is a strong
-	// indicator of copy-protection (CDS, Key2Audio, etc.) or a broken
-	// drive response.  Checking only the sanitised disc.tracks would
-	// miss this entirely.
-	if (disc.tocRepaired) {
-		anomaly = true;
-		details += "Original TOC contained out-of-range LBAs that required "
-			"clamping/recovery. ";
-		for (const auto& raw : disc.rawTocEntries) {
-			if (raw.originalStartLBA > 382499) {
-				details += "Track " + std::to_string(raw.trackNumber) +
-					" raw startLBA=" + std::to_string(raw.originalStartLBA) + ". ";
-			}
-			if (raw.originalEndLBA > 382499) {
-				details += "Track " + std::to_string(raw.trackNumber) +
-					" raw endLBA=" + std::to_string(raw.originalEndLBA) + ". ";
-			}
-		}
-		if (disc.rawLeadOutLBA > 404999) {
-			details += "Raw lead-out LBA=" + std::to_string(disc.rawLeadOutLBA) + ". ";
-		}
-		details += "This is consistent with copy-protection schemes that inject "
-			"bogus LBAs into the Format 0 TOC response.";
-	}
-	else if (disc.tocSignCorrected) {
-		// Sign-corrected LBAs are a drive firmware issue, not protection.
-		// Report as informational but do NOT flag as an anomaly.
-		ind.severity = 0;
-		ind.detected = false;
-		ind.description = "TOC contained small negative LBAs (firmware "
-			"signed/unsigned bug) - automatically corrected. Not a "
-			"copy-protection indicator.";
-		result.indicators.push_back(ind);
-		return;
-	}
-
-	// ── Also check the current (possibly recovered) values ─────────────
-	for (const auto& t : disc.tracks) {
-		// Track numbers outside 1-99 (Red Book limit)
-		if (t.trackNumber < 1 || t.trackNumber > 99) {
-			anomaly = true;
-			details += "Track number " + std::to_string(t.trackNumber) +
-				" is outside the Red Book range 1-99. ";
-		}
-		// ── Fix #4: raise start-LBA limit from 80 min to ~85 min ────
-		// Skip this check for tracks already reported via raw entries —
-		// the clamped value (450000) would just duplicate the raw finding.
-		if (t.startLBA > 382499) {
-			bool alreadyReportedRaw = false;
-			if (disc.tocRepaired) {
-				for (const auto& raw : disc.rawTocEntries) {
-					if (raw.trackNumber == t.trackNumber &&
-						(raw.originalStartLBA > 382499 || raw.originalEndLBA > 382499)) {
-						alreadyReportedRaw = true;
-						break;
-					}
-				}
-			}
-			if (!alreadyReportedRaw) {
-				anomaly = true;
-				details += "Track " + std::to_string(t.trackNumber) +
-					" starts beyond 85-minute limit (LBA " +
-					std::to_string(t.startLBA) + "). ";
-			}
-		}
-		// End before start
-		if (t.endLBA < t.startLBA) {
-			anomaly = true;
-			details += "Track " + std::to_string(t.trackNumber) +
-				" has endLBA < startLBA. ";
-		}
-	}
-
-	// Lead-out beyond maximum CD capacity (~90 min absolute max)
-	if (disc.leadOutLBA > 404999) {
-		anomaly = true;
-		details += "Lead-out at LBA " + std::to_string(disc.leadOutLBA) +
-			" exceeds 90-minute maximum. ";
-	}
-
-	// Overlapping tracks
-	for (size_t i = 1; i < disc.tracks.size(); i++) {
-		if (disc.tracks[i].startLBA <= disc.tracks[i - 1].endLBA) {
-			anomaly = true;
-			details += "Track " + std::to_string(disc.tracks[i].trackNumber) +
-				" overlaps with track " +
-				std::to_string(disc.tracks[i - 1].trackNumber) + ". ";
-		}
-	}
-
-	ind.detected = anomaly;
-	ind.description = anomaly
-		? "Non-standard TOC entries found: " + details
-		: "TOC structure is within Red Book specifications.";
-
-	result.indicators.push_back(ind);
-}
-
-// ── 2. Multi-session abuse ──────────────────────────────────────────────────
-static void CheckMultiSession(const DiscInfo& disc, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Multi-Session Abuse";
-	ind.severity = 1;
-
-	// Normal audio CDs are single-session.  Enhanced CDs may have 2 sessions
-	// (audio + data).  More than 2 is highly suspicious.
-	if (disc.sessionCount > 2) {
-		ind.detected = true;
-		ind.description = "Disc has " + std::to_string(disc.sessionCount) +
-			" sessions - unusual for audio CDs. Multi-session abuse is used by "
-			"some protection schemes to confuse ripping software.";
-	}
-	else if (disc.sessionCount == 2) {
-		ind.detected = false;
-		ind.description = "Disc has 2 sessions (typical Enhanced CD layout).";
-		ind.severity = 0;
-	}
-	else {
-		ind.detected = false;
-		ind.description = "Single-session disc (standard layout).";
-	}
-	result.indicators.push_back(ind);
-}
-
-// ── 3. Data track presence (XCP / MediaMax indicator) ───────────────────────
-static void CheckDataTrackPresence(const DiscInfo& disc, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Data Track Present";
-	ind.severity = 0;  // Informational by default — Enhanced CDs are common
-
-	int dataCount = 0;
-	int audioCount = 0;
-	bool lastTrackIsData = false;
-	bool firstTrackIsData = false;
-
-	for (size_t i = 0; i < disc.tracks.size(); i++) {
-		if (disc.tracks[i].isAudio) {
-			audioCount++;
-		}
-		else {
-			dataCount++;
-			if (i == 0) firstTrackIsData = true;
-			if (i == disc.tracks.size() - 1) lastTrackIsData = true;
-		}
-	}
-
-	if (dataCount > 0 && audioCount > 0) {
-		ind.detected = true;
-		std::string pos;
-		if (firstTrackIsData && lastTrackIsData) pos = "first and last";
-		else if (firstTrackIsData) pos = "first";
-		else if (lastTrackIsData) pos = "last";
-		else pos = "middle";
-
-		ind.description = std::to_string(dataCount) + " data track(s) found among " +
-			std::to_string(audioCount) + " audio tracks (data is the " + pos +
-			" track). Data tracks on audio CDs may contain auto-run DRM software "
-			"(e.g. XCP, MediaMax).";
-
-		// Only escalate to strong if the layout matches known protection
-		// patterns: data in last track AND multi-session.  A single data
-		// track at the end is the normal Enhanced CD (CD-Extra) layout.
-		if (lastTrackIsData && disc.sessionCount >= 2 && firstTrackIsData)
-			ind.severity = 2;   // Strong — data bookending audio + multi-session
-		// ── Fix #5: do not flag standard CD-Extra layout ────────────
-		// A data track as the last track in a 2-session disc is the
-		// textbook CD-Extra (Enhanced CD) format, used by thousands of
-		// commercial releases.  Previously this was severity 1, which
-		// combined with any strong indicator pushed the verdict to
-		// "protection likely".
-		else if (lastTrackIsData && disc.sessionCount >= 2) {
-			ind.detected = false;
-			ind.severity = 0;
-			ind.description += " Standard CD-Extra (Enhanced CD) layout - not suspicious.";
-		}
-		else
-			ind.severity = 0;   // Likely a normal Enhanced CD
-	}
-	else {
-		ind.detected = false;
-		ind.description = dataCount == 0
-			? "No data tracks found (pure audio disc)."
-			: "Disc contains only data tracks (not an audio CD).";
-	}
-	result.indicators.push_back(ind);
-}
-
-// ── 4. Pre-emphasis flag anomalies ──────────────────────────────────────────
-static void CheckPreemphasisAnomaly(const DiscInfo& disc, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Pre-Emphasis Anomaly";
-	ind.severity = 0;  // Informational — inconsistent pre-emphasis is rare but legitimate
-
-	int preCount = 0;
-	int audioTotal = 0;
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		audioTotal++;
-		if (t.hasPreemphasis) preCount++;
-	}
-
-	// Pre-emphasis on only some tracks is unusual but was a legitimate
-	// mastering choice on some albums.  Only flag it as a weak warning.
-	if (audioTotal > 1 && preCount > 0 && preCount < audioTotal) {
-		ind.detected = true;
-		ind.severity = 0;   // Was 1 — downgraded to informational
-		ind.description = "Pre-emphasis is set on " + std::to_string(preCount) +
-			" of " + std::to_string(audioTotal) +
-			" audio tracks. This is unusual but can be a legitimate mastering choice.";
-	}
-	else {
-		ind.detected = false;
-		ind.description = preCount == 0
-			? "No pre-emphasis flags set (normal)."
-			: "All audio tracks have pre-emphasis set (legitimate mastering choice).";
-	}
-	result.indicators.push_back(ind);
-}
-
-// ── 5. Non-standard track gaps ──────────────────────────────────────────────
-static void CheckTrackGapAnomalies(const DiscInfo& disc, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Track Gap Anomaly";
-	ind.severity = 1;
-
-	// If the TOC was repaired, track boundaries are derived from recovered
-	// data — gap calculations may not reflect the real disc layout.
-	if (disc.tocRepaired) {
-		ind.detected = false;
-		ind.description = "Track gap analysis skipped - TOC was repaired from "
-			"Full TOC data; gap values may be unreliable.";
-		ind.severity = 0;
-		result.indicators.push_back(ind);
-		return;
-	}
-
-	bool anomaly = false;
-	std::string details;
-	int hugeGapCount = 0;
-	// ── Fix #1: raise gap threshold from 10 s to 30 s ───────────────
-	// Live albums, classical recordings, and discs with hidden tracks
-	// commonly have gaps exceeding 10 seconds.  True protection schemes
-	// that abuse gaps typically insert multi-minute silent zones.
-	constexpr DWORD HUGE_GAP_THRESHOLD = 2250;  // 30 seconds at 75 sectors/sec
-
-	for (size_t i = 1; i < disc.tracks.size(); i++) {
-		if (!disc.tracks[i].isAudio || !disc.tracks[i - 1].isAudio) continue;
-		DWORD start = disc.tracks[i].startLBA;
-		DWORD prevEnd = disc.tracks[i - 1].endLBA;
-		if (prevEnd >= UINT32_MAX || start <= prevEnd + 1) continue;  // Adjacent, overlapping, or overflow
-		DWORD gap = start - prevEnd - 1;
-		if (gap > HUGE_GAP_THRESHOLD) {
-			hugeGapCount++;
-			details += "Gap before track " +
-				std::to_string(disc.tracks[i].trackNumber) +
-				" is " + std::to_string(gap / 75) + " seconds. ";
-		}
-	}
-
-	if (hugeGapCount > 0) {
-		anomaly = true;
-		details = std::to_string(hugeGapCount) +
-			" unusually large gap(s) detected. " + details +
-			"Large gaps can hide data or confuse ripping software.";
-	}
-
-	ind.detected = anomaly;
-	ind.description = anomaly ? details : "Track gaps are within normal range.";
-	result.indicators.push_back(ind);
-}
-
-// ── 6. Intentional read errors (CDS, MediaClyS, Key2Audio) ─────────────────
-static void CheckIntentionalErrors(OpticalDrive& copier, DiscInfo& disc,
-	ProtectionCheckResult& result, int scanSpeed) {
-	ProtectionIndicator ind;
-	ind.name = "Intentional Errors";
-	ind.severity = 2;
-
-	if (scanSpeed > 0) {
-		copier.GetDriveRef().SetSpeed(scanSpeed);
-
-		WORD actualRead = 0, actualWrite = 0;
-		if (!copier.GetDriveRef().GetActualSpeed(actualRead, actualWrite)) {
-			Console::Warning("Drive did not report actual speed after SetSpeed; continuing.\n");
-		}
-	}
-
-	// Sample a spread of sectors across the disc.  Protection schemes
-	// typically plant errors in specific regions (often at the beginning
-	// of each track or in a dedicated protection zone).
-	struct SamplePoint { DWORD lba; bool failed; int c2; };
-	std::vector<SamplePoint> samples;
-
-	// Build sample list: first 5 + last 5 sectors of every audio track,
-	// plus 3 evenly-spaced sectors in the middle.
-	for (const auto& t : disc.tracks) {
-		if (!t.isAudio) continue;
-		if (t.endLBA < t.startLBA) continue;  // Corrupt track — skip sampling
-		DWORD len = t.endLBA - t.startLBA + 1;
-		for (DWORD off = 0; off < 5 && off < len; off++)
-			samples.push_back({ t.startLBA + off, false, 0 });
-		for (DWORD off = 0; off < 5 && off < len; off++)
-			samples.push_back({ t.endLBA - off, false, 0 });
-		for (int m = 1; m <= 3; m++) {
-			DWORD mid = t.startLBA + (len * m) / 4;
-			samples.push_back({ mid, false, 0 });
-		}
-	}
-
-	// Also sample sectors in the pre-gap region of track 1.
-	// Only include pre-gap if the disc has a suspiciously large pre-gap,
-	// since normal pre-gap sectors commonly have read errors.
-	const TrackInfo* track1 = nullptr;
-	for (const auto& t : disc.tracks) {
-		if (t.trackNumber == 1) {
-			track1 = &t;
-			break;
-		}
-	}
-	if (track1 == nullptr) {
-		for (const auto& t : disc.tracks) {
-			if (!t.isAudio) continue;
-			if (track1 == nullptr || t.startLBA < track1->startLBA)
-				track1 = &t;
-		}
-	}
-	if (track1 != nullptr && track1->startLBA >= 300) {
-		for (DWORD lba = track1->startLBA - 150;
-			lba < track1->startLBA; lba += 10)
-			samples.push_back({ lba, false, 0 });
-	}
-
-	// De-duplicate and sort.
-	std::sort(samples.begin(), samples.end(),
-		[](const SamplePoint& a, const SamplePoint& b) { return a.lba < b.lba; });
-	samples.erase(std::unique(samples.begin(), samples.end(),
-		[](const SamplePoint& a, const SamplePoint& b) { return a.lba == b.lba; }),
-		samples.end());
-
-	if (samples.empty()) {
-		ind.detected = false;
-		ind.severity = 0;
-		ind.description = "Intentional error scan skipped: no valid audio sectors available to sample.";
-		result.indicators.push_back(ind);
-		return;
-	}
-
-	ProgressIndicator prog;
-	prog.SetLabel("Error scan");
-	prog.Start();
-
-	int failCount = 0;
-	int c2Total = 0;
-	int total = static_cast<int>(samples.size());
-	int processed = 0;
-	std::vector<BYTE> audio(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> sub(SUBCHANNEL_SIZE);
-
-	for (int i = 0; i < total; i++) {
-		if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-			g_interrupt.SetInterrupted(true);
-			break;
-		}
-
-		int c2Errors = 0;
-		bool ok = copier.GetDriveRef().ReadSectorWithC2(
-			samples[i].lba, audio.data(), sub.data(), c2Errors);
-		if (!ok) {
-			ok = copier.GetDriveRef().ReadSector(
-				samples[i].lba, audio.data(), sub.data());
-			if (!ok) {
-				samples[i].failed = true;
-				failCount++;
-			}
-		}
-		samples[i].c2 = c2Errors;
-		c2Total += c2Errors;
-		processed++;
-
-		prog.Update(i + 1, total);
-	}
-	prog.Finish(!g_interrupt.IsInterrupted());
-
-	double failRate = processed > 0
-		? static_cast<double>(failCount) / processed : 0.0;
-
-	// Check if hard read failures (not just C2) are concentrated at track
-	// starts.  Minor C2 errors at track boundaries are normal on most discs
-	// and should not be treated as intentional protection errors.
-	int trackStartFailures = 0;
-	int trackStartSamples = 0;
-	for (const auto& s : samples) {
-		bool isTrackStart = false;
-		for (const auto& t : disc.tracks) {
-			if (s.lba >= t.startLBA && s.lba < t.startLBA + 5) {
-				isTrackStart = true;
-				break;
-			}
-		}
-		if (isTrackStart) {
-			trackStartSamples++;
-			if (s.failed) trackStartFailures++;
-		}
-	}
-
-	bool concentrated = (trackStartSamples > 0 &&
-		static_cast<double>(trackStartFailures) / trackStartSamples > 0.5);
-
-	// ── Fix #3: require minimum absolute failures in concentrated path ──
-	// Previously `concentrated && failCount > 0` could fire on a single
-	// scratched sector at a track boundary (failCount == 1 out of 1
-	// track-start sample = 100% concentration).  True CDS/Key2Audio
-	// schemes produce errors across many track starts, so require at
-	// least 5 hard failures before concluding intentional errors.
-	if (failRate > 0.10 || (concentrated && failCount >= 5)) {
-		ind.detected = true;
-		std::string msg = std::to_string(failCount) + " of " +
-			std::to_string(processed) + " sampled sectors failed to read (" +
-			std::to_string(static_cast<int>(failRate * 100)) + "%).";
-		if (concentrated) {
-			msg += " Errors are concentrated at track boundaries - consistent "
-				"with Cactus Data Shield or Key2Audio.";
-		}
-		if (c2Total > 0) {
-			msg += " Total C2 errors across samples: " +
-				std::to_string(c2Total) + ".";
-		}
-		ind.description = msg;
-	}
-	else {
-		ind.detected = false;
-		ind.description = "No intentional read errors detected across " +
-			std::to_string(processed) + " sampled sectors.";
-		if (c2Total > 0) {
-			ind.description += " (minor C2 errors: " + std::to_string(c2Total) +
-				" - normal for disc media)";
-		}
-	}
-	result.indicators.push_back(ind);
-}
-
-// ── 7. Subchannel manipulation ──────────────────────────────────────────────
-static void CheckSubchannelManipulation(OpticalDrive& copier, DiscInfo& disc,
-	ProtectionCheckResult& result, int scanSpeed) {
-	ProtectionIndicator ind;
-	ind.name = "Subchannel Manipulation";
-	ind.severity = 1;
-
-	int sampleCount = 50;
-	DWORD totalSectors = disc.leadOutLBA > 0 ? disc.leadOutLBA : 0;
-	if (totalSectors == 0 && !disc.tracks.empty())
-		totalSectors = disc.tracks.back().endLBA;
-
-	if (totalSectors < static_cast<DWORD>(sampleCount)) {
-		ind.detected = false;
-		ind.description = "Disc too short to sample subchannel data meaningfully.";
-		result.indicators.push_back(ind);
-		return;
-	}
-	if (disc.tracks.empty()) {
-		ind.detected = false;
-		ind.description = "No tracks available to sample subchannel data.";
-		result.indicators.push_back(ind);
-		return;
-	}
-
-	DWORD step = totalSectors / sampleCount;
-	if (step == 0) step = 1;
-
-	int crcFails = 0;
-	int readFails = 0;
-	int msfJumps = 0;
-	int sampled = 0;
-	DWORD prevAbsMSF = 0;
-
-	std::vector<BYTE> audio(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> sub(SUBCHANNEL_SIZE);
-
-	for (DWORD lba = disc.tracks.front().startLBA;
-		lba < totalSectors && sampled < sampleCount; lba += step) {
-		if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-			g_interrupt.SetInterrupted(true);
-			break;
-		}
-
-		if (!copier.GetDriveRef().ReadSector(lba, audio.data(), sub.data())) {
-			readFails++;   // Track read failures separately — not subchannel issues
-			sampled++;
-			continue;
-		}
-
-		// ── De-interleave Q channel from raw subchannel data ────────
-		// ReadSector returns raw interleaved subchannel (cdb[10]=0x01):
-		// each of the 96 bytes carries one bit per channel (bit 6 = Q).
-		BYTE qChannel[12] = {};
-		for (int i = 0; i < 96; i++) {
-			int byteIdx = i / 8;
-			int bitIdx = 7 - (i % 8);
-			if (sub[i] & 0x40)
-				qChannel[byteIdx] |= (1 << bitIdx);
-		}
-
-		uint16_t storedCrc = (static_cast<uint16_t>(qChannel[10]) << 8) | qChannel[11];
-		uint16_t calcCrc = SubchannelCRC16(qChannel, 10);
-		if (storedCrc != calcCrc && storedCrc != static_cast<uint16_t>(~calcCrc))
-			crcFails++;
-
-		// Check absolute MSF progression (bytes 7-9 in Q).
-		DWORD absMin = BcdToBin(qChannel[7]);
-		DWORD absSec = BcdToBin(qChannel[8]);
-		DWORD absFrm = BcdToBin(qChannel[9]);
-
-		// Skip MSF comparison if BCD values are clearly invalid
-		if (absSec >= 60 || absFrm >= 75) {
-			prevAbsMSF = 0;
-			sampled++;
-			continue;
-		}
-
-		DWORD absMSF = (absMin * 60 + absSec) * 75 + absFrm;
-
-		if (prevAbsMSF > 0 && absMSF > 0) {
-			DWORD expected = step;
-			DWORD diff = (absMSF > prevAbsMSF)
-				? absMSF - prevAbsMSF : prevAbsMSF - absMSF;
-			if (diff > expected * 2 + 150)
-				msfJumps++;
-		}
-		prevAbsMSF = absMSF;
-		sampled++;
-	}
-
-	// Only count sectors that were actually read for the CRC failure rate.
-	int readable = sampled - readFails;
-	double crcFailRate = readable > 0
-		? static_cast<double>(crcFails) / readable : 0.0;
-
-	// Raise the threshold: many drives have ~30-40% subchannel CRC errors
-	// under normal conditions due to poor subchannel ECC.  True manipulation
-	// typically shows >50% corruption plus MSF jumps.
-	if (crcFailRate > 0.50 && msfJumps > 5) {
-		ind.detected = true;
-		ind.severity = 2;   // Strong — both CRC and MSF anomalies
-		ind.description = std::to_string(crcFails) + " of " +
-			std::to_string(readable) +
-			" readable sectors have invalid Q-channel CRC (" +
-			std::to_string(static_cast<int>(crcFailRate * 100)) + "%). " +
-			std::to_string(msfJumps) +
-			" unexpected MSF jumps detected. "
-			"This is consistent with subchannel-based copy protection.";
-	}
-	// ── Fix #2: require both CRC failures AND MSF jumps ─────────────
-	// Previously `crcFailRate > 0.50 || msfJumps > 5` could trigger on
-	// drives with poor subchannel reads (high CRC failures alone) or on
-	// discs with BCD rounding artefacts (MSF jumps alone).  Now both
-	// signals must be present for even a weak detection.
-	else if (crcFailRate > 0.50 && msfJumps > 3) {
-		ind.detected = true;
-		ind.severity = 1;   // Weak — moderate evidence
-		ind.description = std::to_string(crcFails) + " of " +
-			std::to_string(readable) +
-			" readable sectors have invalid Q-channel CRC (" +
-			std::to_string(static_cast<int>(crcFailRate * 100)) + "%). " +
-			std::to_string(msfJumps) +
-			" unexpected MSF jumps. Possibly poor subchannel reading by the drive.";
-	}
-	else {
-		ind.detected = false;
-		ind.description = "Subchannel data appears consistent (" +
-			std::to_string(crcFails) + " CRC failures in " +
-			std::to_string(readable) + " readable samples).";
-	}
-	result.indicators.push_back(ind);
-}
-
-// ── 8. Lead-in overread blocking ────────────────────────────────────────────
-static void CheckLeadInOverread(OpticalDrive& copier, ProtectionCheckResult& result) {
-	ProtectionIndicator ind;
-	ind.name = "Lead-In Overread Block";
-	ind.severity = 1;
-
-	bool canOverread = copier.GetDriveRef().TestOverread(/*leadIn=*/true);
-
-	if (!canOverread) {
-		DriveCapabilities caps;
-		bool hasCaps = copier.DetectDriveCapabilities(caps);
-
-		if (hasCaps && caps.supportsOverreadLeadIn) {
-			ind.detected = true;
-			ind.description =
-				"Drive supports lead-in overread, but the disc blocks it. "
-				"This may indicate protection that prevents offset-correction "
-				"reads into the lead-in area.";
-		}
-		else {
-			ind.detected = false;
-			ind.description =
-				"Lead-in overread not available (drive does not support it).";
-			ind.severity = 0;
-		}
-	}
-	else {
-		ind.detected = false;
-		ind.description = "Lead-in overread succeeded - no blocking detected.";
-	}
-	result.indicators.push_back(ind);
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-//  Reporting
-// ═════════════════════════════════════════════════════════════════════════════
-
-static void PrintProtectionReport(const ProtectionCheckResult& result) {
-	Console::Heading("\n=== Protection Check Results ===\n\n");
-
-	for (const auto& ind : result.indicators) {
-		// Icon: check / warning / cross
-		if (ind.detected && ind.severity == 0) {
-			Console::Info("  [INFO] ");
-		}
-		else if (!ind.detected) {
-			Console::Success("  [PASS] ");
-		}
-		else if (ind.severity <= 1) {
-			Console::Warning("  [WARN] ");
-		}
-		else {
-			Console::Error("  [FAIL] ");
-		}
-
-		Console::SetColor(Console::Color::Cyan);
-		std::cout << ind.name;
-		Console::Reset();
-		std::cout << "\n         " << ind.description << "\n\n";
-	}
-
-	Console::BoxHeading("Verdict");
-	if (result.protectionLikely) {
-		Console::Warning("  Protection likely: ");
-		std::cout << result.protectionType << "\n";
-		Console::Warning("  ");
-		std::cout << result.verdict << "\n";
-	}
-	else {
-		Console::Success("  ");
-		std::cout << result.verdict << "\n";
-	}
-	std::cout << "  Indicators triggered: " << result.detectedCount
-		<< " / " << result.indicators.size() << "\n";
-	Console::BoxFooter();
-}
-
-static bool SaveProtectionReport(const ProtectionCheckResult& result,
-	const std::wstring& filename) {
-	std::ofstream f(std::filesystem::path(filename), std::ios::out | std::ios::trunc);
-	if (!f) return false;
-
-	f << "=== Audio CD Copy-Protection Check Report ===\n\n";
-	for (const auto& ind : result.indicators) {
-		f << (ind.detected && ind.severity == 0 ? "[INFO]     " : ind.detected ? "[DETECTED] " : "[OK]       ") << ind.name << "\n";
-		f << "           " << ind.description << "\n\n";
-	}
-	f << "--- Verdict ---\n";
-	f << "Protection likely : " << (result.protectionLikely ? "YES" : "NO") << "\n";
-	f << "Protection type   : " << result.protectionType << "\n";
-	f << "Summary           : " << result.verdict << "\n";
-	f << "Indicators hit    : " << result.detectedCount << " / "
-		<< result.indicators.size() << "\n";
-	f.flush();
-	return f.good();
+    const std::wstring& workDir, int scanSpeed, bool* warnings) {
+    if (warnings) *warnings = false;
+    std::cout << "\n=== Copy-Protection Check ===\n";
+    Scan scan{copier.GetDriveRef(), {disc.mediaIdentity}, {}, {}};
+    ScopedBalanceReads monitor(scan.drive, &scan.evidence, true);
+    auto abortScan = [&]() {
+        if (scan.evidence.mediumChanged) {
+            disc = DiscInfo{};
+            std::cout << "Disc changed or unavailable. Refresh the TOC before retrying.\n";
+        }
+        else if (g_interrupt.IsInterrupted()) std::cout << "Check cancelled.\n";
+        std::cout << "No new report published.\n";
+        return false;
+    };
+    if (!scan.Active()) return abortScan();
+    auto& result = scan.result;
+    AudioRanges ranges;
+    const bool validBounds = Programs(disc, ranges);
+    CheckLayout(disc, result, validBounds);
+    bool completed = true;
+    if (!validBounds || ranges.empty()) {
+        result.audioSummary = validBounds ? "No audio tracks in the selected sessions." :
+            "Track boundaries could not be verified. No sectors were sampled.";
+        result.subchannelSummary = "No verified audio range to check.";
+        for (const char* name : {"Audio error pattern", "Subchannel", "Lead-in"})
+            result.indicators.push_back({name, "No verified audio ranges in the selected layout.",
+                false, 0, Coverage::Unavailable});
+    }
+    else completed = Measure(scan, disc, ranges, scanSpeed);
+
+    // The monitor outlives both guards. Speed restoration and tray release
+    // may consume the only unit attention on drives without a counter.
+    if (!scan.SameDisc() || !completed || g_interrupt.IsInterrupted()) return abortScan();
+    FinalizeProtectionAssessment(result);
+    const auto file = std::filesystem::path(workDir) / L"protection_check.txt";
+    ArtifactTransaction tx(file);
+    std::ofstream staged(tx.Stage(file));
+    WriteReport(staged, result, disc.selectedSession, false);
+    staged.close();
+    if (!scan.Active()) return abortScan();
+    if (!staged || !tx.Commit()) {
+        std::cout << "Failed to save protection_check.txt. No new report published.\n";
+        return false;
+    }
+    WriteReport(std::cout, result, disc.selectedSession, true);
+    std::wcout << L"Report saved to " << file.wstring() << L'\n';
+    if (warnings) *warnings = result.incomplete || !result.readNotes.empty() ||
+        std::any_of(result.indicators.begin(), result.indicators.end(),
+            [](const auto& row) { return (row.detected && !row.Scores()) || row.coverage == Coverage::Incomplete; });
+    return true;
 }

@@ -19,51 +19,6 @@ bool ScsiDrive::GetDriveInfo(std::string& vendor, std::string& model) {
 	return true;
 }
 
-bool ScsiDrive::TestOverread(bool leadIn) {
-	BYTE audio[AUDIO_SECTOR_SIZE];
-
-	// Discover the accepted CD-DA read form at a NORMAL sector (LBA 0) — not at
-	// the overread LBA below, which is the very capability under test. A drive
-	// that rejects the CD-DA-typed 0x04 form (e.g. Pioneer BD burners) would
-	// otherwise fail the overread probe for the wrong reason.
-	EnsureCddaReadForm(0);
-
-	BYTE cdb[12] = {};
-	cdb[0] = SCSI_READ_CD;
-	cdb[1] = m_cddaSectorType;
-	cdb[8] = 1;
-	cdb[9] = 0x10;
-
-	if (leadIn) {
-		// The sector immediately before LBA 0 is enough to prove lead-in
-		// overread. Testing -150 instead wrongly rejects drives that expose the
-		// boundary needed for offset correction but not two full lead-in seconds.
-		DWORD negLBA = static_cast<DWORD>(-1);
-		cdb[2] = (negLBA >> 24) & 0xFF;
-		cdb[3] = (negLBA >> 16) & 0xFF;
-		cdb[4] = (negLBA >> 8) & 0xFF;
-		cdb[5] = negLBA & 0xFF;
-	}
-	else {
-		// Read actual lead-out LBA from TOC (format 0, track 0xAA)
-		// Request LBA format. With MSF=1 (the old 0x02 value in byte 1), bytes
-		// 8..11 are 00/MM/SS/FF and cannot be parsed as a 32-bit LBA.
-		BYTE tocCdb[10] = { 0x43, 0x00, 0, 0, 0, 0, 0xAA, 0, 12, 0 };
-		BYTE tocBuf[12] = {};
-		if (!SendSCSI(tocCdb, 10, tocBuf, 12))
-			return false;
-		DWORD leadOutLBA = DriveCapabilityParsing::ReadBE32(tocBuf + 8);
-		// The TOC lead-out address is already the first sector beyond program
-		// area; do not skip another sector before testing the boundary.
-		cdb[2] = (leadOutLBA >> 24) & 0xFF;
-		cdb[3] = (leadOutLBA >> 16) & 0xFF;
-		cdb[4] = (leadOutLBA >> 8) & 0xFF;
-		cdb[5] = leadOutLBA & 0xFF;
-	}
-
-	return SendSCSI(cdb, 12, audio, AUDIO_SECTOR_SIZE);
-}
-
 bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	caps = DriveCapabilities{};
 
