@@ -120,7 +120,6 @@ public:
 	bool RunC2Scan(const DiscInfo& disc, BlerResult& result, int scanSpeed);
 	void PrintC2ScanReport(const BlerResult& result, const DiscInfo& disc, int scanSpeed);
 	void PrintC2Chart(const BlerResult& result, int width = 60, int height = 10);
-	void PrintC2SenseCodeChart(const std::vector<C2SectorError>& badSectors, const DiscInfo& disc, const BlerResult& result);
 
 	// Output
 	bool SaveToFile(const DiscInfo& disc, const std::wstring& basePath);
@@ -233,6 +232,8 @@ public:
 		enum class Status { Aborted, Unavailable, Incomplete, Mismatch, Consistent, Activity };
 		Status status = Status::Aborted;
 		bool advisory = false;  // Observed positive pointers mapped to independently confirmed changes.
+		C2Mode method = C2Mode::NotSupported;
+		bool changedFormat = false, mediumChanged = false;
 		bool Completed() const { return status == Status::Consistent || status == Status::Activity; }
 	};
 	C2Validation ValidateC2Accuracy(DiscInfo& disc, bool forRip = false);
@@ -335,6 +336,18 @@ private:
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
 		SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* multi = nullptr);
 	ScsiDrive m_drive;
+	// A missing serial number limits reuse to this open device handle.
+	struct C2History {
+		uint64_t session = 0;
+		std::string identity;
+		std::array<QuickC2::Reporting, 4> results{};
+	} m_c2History;
+	QuickC2::Reporting C2Profile(C2Mode method);
+	void RememberC2(const C2Validation& result, QuickC2::Evidence* scan, bool forRip = false);
+	C2Validation MeasureC2(const DiscInfo& disc, bool forRip, QuickC2::Evidence* scan,
+		const std::optional<MediaIdentity>& expected);
+	bool CheckScanReporting(const DiscInfo& disc, QuickC2::Evidence& scan,
+		Diagnostics::QualityMedium& medium, BalanceProbeEvidence& evidence);
 	bool m_hasAccurateStream = false;            // Cached from DetectDriveCapabilities
 	bool m_capabilitiesDetected = false;         // Whether capabilities have been queried
 

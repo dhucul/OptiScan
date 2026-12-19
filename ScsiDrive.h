@@ -249,15 +249,17 @@ public:
 		BYTE* outSenseKey = nullptr, BYTE* outASC = nullptr, BYTE* outASCQ = nullptr);
 	bool PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw, bool countBytes,
 		BYTE* outSenseKey = nullptr, BYTE* outASC = nullptr, BYTE* outASCQ = nullptr,
-		int* outC1BlockErrors = nullptr, int* outC2BlockErrors = nullptr);
+		int* outC1BlockErrors = nullptr, int* outC2BlockErrors = nullptr,
+		bool* shortTransfer = nullptr);
 	// Validation and rip decisions need the negotiated bitmap and every
 	// command outcome. A fallback may have replaced a damaged response.
-	bool ReadCheckedC2(DWORD lba, BYTE* audio, BYTE* sub, int& pointers, BYTE* bitmap = nullptr) {
-		C2ReadTrace trace;
+	bool ReadCheckedC2(DWORD lba, BYTE* audio, BYTE* sub, int& pointers, BYTE* bitmap = nullptr,
+		C2ReadTrace* recorded = nullptr) {
+		C2ReadTrace local;
 		C2ReadOptions options;
-		options.trace = &trace;
+		options.trace = recorded ? recorded : &local;
 		return ReadSectorWithC2Ex(lba, audio, sub, pointers, bitmap, options) &&
-			trace.Usable(pointers) && !BalanceReadStopped();
+			options.trace->Usable(pointers) && !BalanceReadStopped();
 	}
 	bool IsPlextor();
 	bool IsPioneer();
@@ -326,6 +328,7 @@ public:
         return CheckC2SupportAt(audioLBA, true, evidence);
     }
 	bool BalanceRestorePending() const { return m_balanceRestoreMax; }
+    uint64_t OpenSession() const { return m_openSession; }
     C2Mode ActiveC2Mode() const {
         return m_c2Functional ? m_c2Mode : C2Mode::NotSupported;
     }

@@ -166,15 +166,11 @@ void PrintHelpMenu() {
 		"Hardware quality measurement with backend-accurate counter semantics." });
 
 	PrintEntry({ "8. C2 Error Scan",
-		"Performs a disc quality scan using the drive's C2 error reporting capability.\n"
-		"   Auto-detects best C2 mode: error pointers (standard MMC), error block,\n"
-		"   or Plextor vendor D8 commands when available.\n"
-		"\n"
-		"   Uses multi-pass scanning with cache defeat for accuracy.\n"
-		"   Error sectors are re-read to verify results.\n"
-		"\n"
-		"   C2 errors indicate uncorrectable read errors. Use this for disc health\n"
-		"   checks before ripping or detailed analysis of damaged discs.",
+		"Reads the audio once and counts bytes flagged by the drive.\n"
+		"   Checks C2 reporting with independent sample reads when needed.\n"
+		"   Option 22 can refresh the result for this drive and read method.\n"
+		"   Verify flagged audio with secure extraction.\n"
+		"   Supported Pioneer drives use the hardware quality scan instead.",
 		"Quick disc health assessment or detailed error analysis before ripping." });
 
 	PrintEntry({ "9. BLER Scan (Detailed)",
@@ -312,6 +308,7 @@ void PrintHelpMenu() {
 	PrintEntry({ "22. C2 Validation Test",
 		"Compares audio bytes and C2 pointers at verified read speeds.\n"
 		"   Samples inner, middle and outer program audio in the selected session.\n"
+		"   Saves the result for option 8 on this drive and read method.\n"
 		"   Identical clean reads alone cannot prove that a drive detects errors.",
 		"Checking for audio changes that C2 did not flag." });
 

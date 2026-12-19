@@ -1201,6 +1201,8 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
     caps.supportsC2ErrorReporting=false;
     return true;
 }
+bool ScsiDrive::ReadDriveMetadata(DriveCapabilities&) {return false;}
+std::wstring GetDriveCharacterizationProfilePath() {throw std::runtime_error("Unexpected profile access");}
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
     vendor="TEST"; model="C2"; return true;
 }

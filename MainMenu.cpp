@@ -376,7 +376,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 6: {
 			int speed = copier.SelectScanSpeed();
 			BlerResult c2Result;
-			if (copier.RunC2Scan(disc, c2Result, speed)) {
+			if (copier.RunC2Scan(disc, c2Result, speed) && !g_interrupt.IsInterrupted()) {
 				std::wstring logPath = workDir + L"\\c2_scan.csv";
 				if (copier.SaveBlerLog(c2Result, logPath)) {
 					Console::Success("C2 scan log saved to: ");
@@ -389,7 +389,11 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				}
 			}
 			else {
-				Console::Error("C2 scan failed.\n");
+                if (c2Result.mediumChanged) {
+                    disc = DiscInfo{};
+                    hasTOC = false;
+                }
+                if (!g_interrupt.IsInterrupted()) Console::Error("C2 scan failed.\n");
 				dispatchStatus = 1;
 			}
 			break;

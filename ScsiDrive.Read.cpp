@@ -310,10 +310,20 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 
 	if (m_c2Mode == C2Mode::PlextorD8) {
         int blocks = 0;
-        if (!PlextorReadC2(lba, audio, c2Errors, c2Raw, options.countBytes,
-            outSenseKey, outASC, outASCQ, outC1BlockErrors, &blocks)) return false;
+        BYTE key=0, a=0, aq=0;
+        bool shortTransfer=false;
+        const bool ok=PlextorReadC2(lba, audio, c2Errors, c2Raw, options.countBytes,
+            &key, &a, &aq, outC1BlockErrors, &blocks, &shortTransfer);
+        if (outSenseKey) *outSenseKey=key;
+        if (outASC) *outASC=a;
+        if (outASCQ) *outASCQ=aq;
+        if (options.trace) {
+            C2ReadTrace::Command cmd{0x02, ok, key, a, aq, c2Errors, ok ? blocks : -1};
+            cmd.shortTransfer=shortTransfer;
+            options.trace->Record(cmd);
+        }
+        if (!ok) return false;
         if (outC2BlockErrors) *outC2BlockErrors = blocks;
-        if (options.trace) options.trace->Record({0x02, true, 0, 0, 0, c2Errors, blocks});
         if (subchannel) {
             BYTE ignoredAudio[AUDIO_SECTOR_SIZE]{};
             if (!ReadSector(lba, ignoredAudio, subchannel)) return false;
@@ -339,12 +349,14 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 
     auto readC2 = [&](BYTE* data, BYTE* key, BYTE* a, BYTE* aq) {
         if (BalanceReadStopped()) return false;
-        const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, key, a, aq);
+        bool shortTransfer=false;
+        const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, key, a, aq, 60, &shortTransfer);
         if (!ok && m_balanceReads)
-            m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,*key,*a,*aq);
+            m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,*key,*a,*aq,shortTransfer);
         // Decode each successful response before a second form can replace it.
         if (options.trace) {
             C2ReadTrace::Command cmd{cdb[9], ok, *key, *a, *aq};
+            cmd.shortTransfer=shortTransfer;
             if (ok) {
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
                 if (subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2)
@@ -490,7 +502,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 		c2Data = subData + SUBCHANNEL_SIZE;
 	}
 
-    // Traced Disc Balance reads use the negotiated MMC layout. Other
+    // Traced diagnostic reads use the negotiated MMC layout. Other
     // readers retain their existing drive-specific interpretation.
     if (options.trace && !useErrorBlock) c2Data += 2;
     c2Errors = options.trace ? options.trace->commands[options.trace->lastSuccess].pointers
@@ -622,7 +634,7 @@ bool ScsiDrive::ReadSectorWithC2ExMultiPass(DWORD lba, BYTE* audio, BYTE* subcha
 
 bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw, bool countBytes,
 	BYTE* outSenseKey, BYTE* outASC, BYTE* outASCQ,
-	int* outC1BlockErrors, int* outC2BlockErrors) {
+	int* outC1BlockErrors, int* outC2BlockErrors, bool* shortTransfer) {
 	if (!audio) return false;
 	BYTE cdb[12] = {};
 	std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
@@ -638,9 +650,10 @@ bool ScsiDrive::PlextorReadC2(DWORD lba, BYTE* audio, int& c2Errors, BYTE* c2Raw
 	BYTE senseKey = 0, asc = 0, ascq = 0;
     if (BalanceReadStopped()) return false;
 	bool ok = ReadExact(*this, cdb, 12, buffer.data(), SECTOR_WITH_C2_SIZE,
-		&senseKey, &asc, &ascq);
+		&senseKey, &asc, &ascq, 60, shortTransfer);
     if (!ok && m_balanceReads)
-        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,senseKey,asc,ascq);
+        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,senseKey,asc,ascq,
+            shortTransfer && *shortTransfer);
 
 	if (outSenseKey) *outSenseKey = senseKey;
 	if (outASC) *outASC = asc;

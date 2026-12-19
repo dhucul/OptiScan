@@ -2,6 +2,7 @@
 // DriveCharacterization.cpp - Active drive probes and persistent profiles
 // ============================================================================
 #define NOMINMAX
+#include "DriveProfileLock.h"
 #include "ScsiDrive.h"
 #include <windows.h>
 #include <algorithm>
@@ -46,27 +47,6 @@ const char* LayoutName(RawSectorLayout layout) {
 	default: return "unknown";
 	}
 }
-
-class ProfileWriteLock {
-public:
-	ProfileWriteLock() {
-		m_handle = CreateMutexW(nullptr, FALSE, L"Local\\OptiScanDriveProfileWrite");
-		if (!m_handle) return;
-		const DWORD waitResult = WaitForSingleObject(m_handle, 15000);
-		m_acquired = waitResult == WAIT_OBJECT_0 || waitResult == WAIT_ABANDONED;
-	}
-
-	~ProfileWriteLock() {
-		if (m_acquired) ReleaseMutex(m_handle);
-		if (m_handle) CloseHandle(m_handle);
-	}
-
-	bool Acquired() const { return m_acquired; }
-
-private:
-	HANDLE m_handle = nullptr;
-	bool m_acquired = false;
-};
 
 } // namespace
 
@@ -116,7 +96,7 @@ bool LoadDriveCharacterizationProfile(const std::string& vendor,
 }
 
 bool SaveDriveCharacterizationProfile(const DriveCharacterization& profile) {
-	ProfileWriteLock writeLock;
+	DriveProfileLock writeLock;
 	if (!writeLock.Acquired()) return false;
 
 	const std::filesystem::path target(GetDriveCharacterizationProfilePath());

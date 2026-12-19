@@ -4,6 +4,7 @@
 #include "../BalanceMeasurements.h"
 #include "../DriveCapabilityParsing.h"
 #include <cstring>
+#include <bit>
 #include <iostream>
 #include <stdexcept>
 
@@ -14,6 +15,7 @@ enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnl
     Silent, FailedAlternate, Replaced, FailedC2Alternate, Hardware, Transport, MediaChange,
     ShortPrimary, ShortExtended, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported,
     MixedBlock, RawSilent, ZeroFallback, FailedZeroFallback };
+int bitmapByte=-1;
 bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
 int primary=0, fallback=0;
@@ -139,6 +141,14 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
             if (reply==Reply::RawTail) field[0]=0x20;
         }
     }
+    if (bitmapByte>=0 && form) {
+        auto* field=bytes+AUDIO_SECTOR_SIZE;
+        const bool extended=cdb[0]==SCSI_READ_CD && form==4;
+        auto* bitmap=field+(extended?2:0);
+        bitmap[C2_POINTER_BYTES-1]=static_cast<BYTE>(bitmapByte);
+        if (extended) {field[0]=static_cast<BYTE>(bitmapByte);field[1]=0x40;}
+        if (cdb[0]==0xd8) field[295]=bitmapByte ? 1 : 0;
+    }
     *transferred=((reply==Reply::Short && form) || (reply==Reply::ShortExtended && form==4) ||
         (reply==Reply::ShortPrimary && preferred)) ? size-1 : size;
     return true;
@@ -229,6 +239,33 @@ int main() {
         }
     }
     reply=Reply::Clean;
+    diagnostic=8;
+    for (auto mode : {C2Mode::ErrorBlock,C2Mode::ErrorPointers,C2Mode::PlextorD8}) {
+        ScsiDrive quick;
+        quick.Open(L'X');
+        BalanceProbeEvidence evidence;
+        ScopedBalanceReads scope(quick,&evidence,true);
+        plextor=mode==C2Mode::PlextorD8;
+        extendedOnly=mode==C2Mode::ErrorPointers;
+        reply=Reply::Clean;
+        bool valid=quick.CheckBalanceC2Support(75,&evidence) && quick.ActiveC2Mode()==mode;
+        C2ReadTrace commands;
+        C2ReadOptions options;
+        options.trace=&commands;
+        Diagnostics::PCM pcm{};
+        int bits=0;
+        for (bitmapByte=0;bitmapByte<256;++bitmapByte) {
+            valid=valid && quick.ReadSectorWithC2Ex(100,pcm.data(),nullptr,bits,nullptr,options) &&
+                bits==std::popcount(static_cast<unsigned>(bitmapByte)) && commands.Usable(bits);
+        }
+        bitmapByte=-1;
+        check(valid,"all 256 byte patterns at the bitmap tail count set bits without summary or pad bytes");
+        reply=Reply::Short;
+        check(!quick.ReadSectorWithC2Ex(100,pcm.data(),nullptr,bits,nullptr,options) &&
+            commands.failures>0 && commands.commands[0].shortTransfer,
+            "a short transfer retains the failed attempt even with sense zero");
+    }
+    plextor=false;
     diagnostic=26;
     for (bool extended:{false,true}) {
         extendedOnly=extended;

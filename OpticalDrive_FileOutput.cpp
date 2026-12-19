@@ -2,6 +2,7 @@
 #include "OpticalDrive.h"
 #include "CopyQRecovery.h"
 #include "ScanMeasurementReporting.h"
+#include "QuickC2Report.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
@@ -268,6 +269,7 @@ bool OpticalDrive::StageImage(const DiscInfo& disc, const std::wstring& base,
 }
 
 bool OpticalDrive::SaveBlerLog(const BlerResult& result, const std::wstring& filename) {
+    if (result.quickC2) return QuickC2::Save(result,filename);
 	std::ofstream log(std::filesystem::path(filename), std::ios::out | std::ios::trunc);
 	if (!log) return false;
 

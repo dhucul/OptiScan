@@ -3,6 +3,7 @@
 #include "../PioneerVendor.h"
 #include "../InterruptHandler.h"
 #include "../DiscRotQuality.h"
+#include "../QuickC2Report.h"
 #include "../ComprehensiveQuality.h"
 #include "../ConsoleColor.h"
 #include "../BalanceMeasurements.h"
@@ -26,7 +27,19 @@ enum class Radial { Off, Good, Warming, StartRejected, OpcodeRejected, LaterReje
     DelayedTE, Overlap, Missed, LateFailure, StopFailure, Cancel, Early, LateByOne, NeverReady,
     DeferredStart, DeferredRead, DeferredReady, ReadFieldRejected, LaterReadRejected,
     MediumError, LaterMediumError, MediaChange };
+enum class QuickReply { None, Quiet, Media, Hardware, Short, Recovered, Retry, Conflict, Replaced, Change, Cancel, Swap, LateFailure };
+std::filesystem::path c2ProfileFolder;
 struct DriveState {
+    QuickReply quick=QuickReply::None;
+    std::vector<DWORD> quickReads,quickProbes;
+    bool failFirstProbe=false;
+    size_t failValidationAt=0;
+    bool conflictingValidation=false;
+    C2Mode quickMode=C2Mode::ErrorBlock;
+    enum class Validation { Clean, Match, Ambiguous, Miss, Change, Cancel, Fallback } validation=Validation::Clean;
+    std::vector<DWORD> validationReads;
+    std::string serial,firmware="1.00";
+    bool variableSpeed=false,formatFallback=false;
     Radial radial=Radial::Off;
     int cdStarts=0,cdStops=0,cdSeeks=0,cdReady=0;
     bool cdPending=false;
@@ -107,7 +120,7 @@ struct DriveState {
 }
 // Transport doubles never open a physical device. The actual Q-Check workflow
 // and reporting code run against a deterministic audio disc.
-bool ScsiDrive::Open(wchar_t) {m_handle=reinterpret_cast<HANDLE>(1);return true;}
+bool ScsiDrive::Open(wchar_t) {++m_openSession;m_handle=reinterpret_cast<HANDLE>(1);return true;}
 void ScsiDrive::Close() {if(IsOpen())++state.closes;m_handle=INVALID_HANDLE_VALUE;state.active=false;}
 bool ScsiDrive::PreventMediumRemoval(bool lock) {
     if (!lock && state.swapOnUnlock) ++state.generation;
@@ -127,6 +140,9 @@ bool ScsiDrive::SeekToLBA(DWORD at) {
 }
 bool ScsiDrive::GetModePage2A(std::vector<BYTE>& page) {
     if(state.active)Unexpected();page.assign(16,0);page[0]=0x2A;page[1]=14;page[12]=2;return true;
+}
+bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE* audio,C2ReadTrace*) {
+    return ReadSectorsAudioOnly(at,count,audio);
 }
 bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE*) {
     if (!state.c2Locations.empty() && state.pass)
@@ -164,8 +180,72 @@ bool ScsiDrive::ReadSectorAudioOnly(DWORD at,BYTE* audio,C2ReadTrace* trace) {
         m_balanceReads->Failure(BalanceProbeEvidence::Phase::Fingerprint,125,3,0x11,0);
     std::memset(audio,state.fingerprintConflict && state.audioReads==2 ? 1 : 0,AUDIO_SECTOR_SIZE);return true;
 }
-bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& c2,BYTE*,
+bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& c2,BYTE* bitmap,
     const C2ReadOptions& options,BYTE*,BYTE*,BYTE*,int*,int*) {
+    if (state.quick!=QuickReply::None) {
+        if (!options.trace || options.countBytes || options.multiPass || options.defeatCache || !m_balanceReads)
+            Unexpected();
+        auto& trace=*options.trace;
+        const BYTE flags=m_c2Mode==C2Mode::ErrorPointers ? 0xfc : m_c2Mode==C2Mode::PlextorD8 ? 2 : 0xfa;
+        if (bitmap) {
+            using Validation=DriveState::Validation;
+            state.validationReads.push_back(lba);
+            if (state.validationReads.size()==state.failValidationAt) {
+                if (state.conflictingValidation) {
+                    trace.Record({flags,true,0,0,0,0,1});
+                    return true;
+                }
+                trace.Record({flags,false,3,0x11,0});
+                return false;
+            }
+            const auto test=state.validation;
+            const bool first=state.validationReads.size()==1;
+            if (test==Validation::Cancel) g_interrupt.SetInterrupted(true);
+            if (test==Validation::Change) ++state.generation;
+            c2=first && (test==Validation::Match || test==Validation::Ambiguous || test==Validation::Fallback);
+            if (c2) bitmap[0]=0x80;
+            if (first && test!=Validation::Ambiguous && (c2 || test==Validation::Miss)) audio[0]=42;
+            if (test==Validation::Fallback) trace.Record({0xfc,false,5,0x24,0});
+            trace.Record({flags,true,0,0,0,c2});
+            return true;
+        }
+        state.quickReads.push_back(lba);
+        c2=std::find(state.c2Locations.begin(),state.c2Locations.end(),lba)!=state.c2Locations.end()
+            ? state.c2PerWindow : 0;
+        if (lba==state.sectors-1) {
+            if (state.quick==QuickReply::Cancel) g_interrupt.SetInterrupted(true);
+            if (state.quick==QuickReply::Swap) ++state.generation;
+            if (state.quick==QuickReply::LateFailure) {
+                trace.Record({0xfa,false,3,0x11,0});return false;
+            }
+        }
+        if (lba==5) {
+            switch (state.quick) {
+            case QuickReply::Media: trace.Record({0xfa,false,3,0x11,0});return false;
+            case QuickReply::Hardware: trace.Record({0xfa,false,4,0x44,0});return false;
+            case QuickReply::Short: {
+                C2ReadTrace::Command cmd{0xfa,false,0,0,0};
+                cmd.shortTransfer=true;trace.Record(cmd);return false;
+            }
+            case QuickReply::Retry: trace.Record({0xfc,false,3,0x11,0});break;
+            case QuickReply::Recovered: trace.Record({0xfa,true,1,0,0,c2});return true;
+            case QuickReply::Conflict: trace.Record({0x02,true,0,0,0,0,1});return true;
+            case QuickReply::Replaced:
+                trace.Record({0xfc,true,0,0,0,8});
+                trace.Record({0x14,true,0,0,0,0});
+                return true;
+            case QuickReply::Change:
+                m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,6,0x28,0);
+                return false;
+            default: break;
+            }
+        }
+        if (state.formatFallback && lba==5) {
+            trace.Record({0xfc,false,5,0x24,0});
+            trace.Record({0xfa,true,0,0,0,c2});
+        } else trace.Record({flags,true,0,0,0,c2});
+        return true;
+    }
     if (state.balance) {
         if (!options.trace) Unexpected();
         if (state.mmcRetry || (state.recoveredDissent && state.requested==4 && state.requests[4]==1 && lba==0)) {
@@ -242,6 +322,16 @@ bool ScsiDrive::CheckC2SupportAt(DWORD at,bool balance,BalanceProbeEvidence* evi
         if (state.changeAtProbe) evidence->Failure(BalanceProbeEvidence::Phase::C2,at,6,0x28,0);
         if (state.probePointers) evidence->pointers=evidence->blocks=1;
     }
+    if (state.quick!=QuickReply::None) {
+        if (!balance || !evidence) Unexpected();
+        state.quickProbes.push_back(at);
+        if (state.failFirstProbe && state.quickProbes.size()==1) {
+            evidence->Failure(BalanceProbeEvidence::Phase::C2,at,3,0x11,0);
+            return false;
+        }
+        m_c2Mode=state.quickMode;
+        return true;
+    }
     if (state.balance!=balance) Unexpected();
     state.c2ProbeLBA=at;
     if (state.allCav) state.lastTarget=at;
@@ -250,7 +340,15 @@ bool ScsiDrive::CheckC2SupportAt(DWORD at,bool balance,BalanceProbeEvidence* evi
     m_c2Mode=state.noC2 ? C2Mode::NotSupported : C2Mode::ErrorPointers;
     return !state.noC2;
 }
+std::wstring GetDriveCharacterizationProfilePath() {
+    if (c2ProfileFolder.empty()) Unexpected();
+    return (c2ProfileFolder/L"drive_profiles.tsv").wstring();
+}
 bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
+    if (state.quick!=QuickReply::None) {
+        caps.vendor="TEST";caps.model="MMC";caps.firmware=state.firmware;caps.serialNumber=state.serial;
+        return true;
+    }
     if (!state.balance || state.requested || state.pioneerProbes || state.liteOnProbes) Unexpected();
     if (state.changeAtMetadata) m_balanceReads->mediumChanged=true;
     ++state.metadataQueries;
@@ -272,7 +370,12 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 bool ScsiDrive::SpinDown() {++state.spinDowns;return true;}
 bool OpticalDrive::DetectDriveCapabilities(DriveCapabilities& caps) {return m_drive.DetectCapabilities(caps);}
 bool OpticalDrive::DefeatDriveCache(DWORD,DWORD) {return true;}
-DWORD OpticalDrive::CalculateTotalAudioSectors(const DiscInfo& disc) const {return disc.leadOutLBA;}
+bool ScsiDrive::IsPioneer() {return state.pioneer;}
+bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
+    vendor=state.pioneer?"PIONEER":"TEST";
+    model=state.pioneer?"BDR-TEST":"MMC";
+    return true;
+}
 bool ScsiDrive::SupportsQCheck(DWORD,DWORD) {return false;}
 std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {return MediaIdentity{1,state.generation};}
 bool ScsiDrive::TestUnitReady() {return IsOpen();}
@@ -318,6 +421,10 @@ bool ScsiDrive::RequestSpeed(int multiplier,int writeMultiplier) {
     return true;
 }
 bool ScsiDrive::GetActualSpeed(WORD& read,WORD& write) {
+    if (state.quick!=QuickReply::None) {
+        read=state.variableSpeed ? (m_currentSpeed==CD_SPEED_MAX ? WORD(24*CD_SPEED_1X) : m_currentSpeed) : WORD(10*CD_SPEED_1X);
+        write=0;return true;
+    }
     if (state.balance && state.requested>0) {
         ++state.speedPolls;
         if (state.extremeRecheck && state.pass==2 && state.active) {read=8000;write=0;return true;}
@@ -608,6 +715,392 @@ int main() {
     int failures=0;
     auto check=[&](bool ok,const char* text) {std::cout<<(ok?"[PASS] ":"[FAIL] ")<<text<<'\n';if(!ok)++failures;};
     DiscInfo disc;disc.leadOutLBA=150;TrackInfo track;track.trackNumber=1;track.endLBA=149;disc.tracks.push_back(track);
+    {
+        const auto savedDisc=disc;
+        BlerResult result;
+        std::string output;
+        auto setupQuick=[&](QuickReply reply,DWORD sectors=150) {
+            g_interrupt.SetInterrupted(false);
+            state={};state.quick=reply;state.sectors=sectors;
+            disc=savedDisc;disc.leadOutLBA=sectors;disc.tracks.front().endLBA=sectors-1;
+        };
+        auto runQuick=[&](int speed=4,OpticalDrive* existing=nullptr) {
+            OpticalDrive local;
+            if (!existing) local.Open(L'X');
+            auto& drive=existing ? *existing : local;
+            std::ostringstream text;
+            auto* original=std::cout.rdbuf(text.rdbuf());
+            bool ok=drive.RunC2Scan(disc,result,speed);
+            std::cout.rdbuf(original);output=text.str();
+            return ok;
+        };
+        wchar_t folder[MAX_PATH],filename[MAX_PATH];
+        if (!GetTempPathW(MAX_PATH,folder) || !GetTempFileNameW(folder,L"c2q",0,filename))
+            throw std::runtime_error("Cannot create option 8 report");
+        const std::filesystem::path path(filename);
+        auto contents=[&] {
+            std::ifstream in(path);
+            std::ostringstream text;text<<in.rdbuf();return text.str();
+        };
+        auto save=[&] {
+            if (!QuickC2::Save(result,path)) throw std::runtime_error("Cannot save option 8 report");
+            return contents();
+        };
+
+        setupQuick(QuickReply::Quiet);
+        check(runQuick() && state.quickReads.size()==150 && result.perSecondC2.size()==2 &&
+            result.c2Unverified && result.qualityRating=="UNVERIFIED" &&
+            output.find("perfect condition")==std::string::npos &&
+            output.find("Zero pointers")!=std::string::npos,
+            "8: single pass has no phantom final second and no perfect verdict for zero-only readings");
+        setupQuick(QuickReply::Quiet,299110);
+        check(runQuick(10) && result.qualityRating=="UNVERIFIED" &&
+            output.find("[OK] All 299,110 audio sectors were readable.")<output.find("Audio checked") &&
+            output.find("Audio checked       66:28.133")!=std::string::npos &&
+            output.find("10x requested, ~10x reported")!=std::string::npos &&
+            output.find("Read failures       0")!=std::string::npos &&
+            output.find("C2 pointers         0\n")!=std::string::npos &&
+            output.find("C2 reporting        INCONCLUSIVE")!=std::string::npos &&
+            output.find("This scan can't tell which.")!=std::string::npos &&
+            output.find("Scan details")==std::string::npos && output.find("Assessment:")==std::string::npos,
+            "8: 299110 readable sectors get a concise report with exact duration and one zero-count explanation");
+        const auto quietCsv=save();
+        check(quietCsv.find("# [OK] All 299,110 audio sectors were readable.")!=std::string::npos &&
+            quietCsv.find("# Assessment: UNVERIFIED")!=std::string::npos &&
+            quietCsv.find("Interval,66:28.000,,299100,10,0")!=std::string::npos,
+            "8: the plain summary and the precise measurement limits survive in the CSV");
+        setupQuick(QuickReply::Conflict);
+        check(runQuick() && result.quickC2->conflicts==1 && result.qualityRating=="NOT RATED" &&
+            output.find("[CAUTION] The drive returned conflicting C2 readings.")!=std::string::npos &&
+            output.find("[OK] All")==std::string::npos &&
+            save().find("Counters disagree")!=std::string::npos,
+            "8: a positive block count with no pointers is independently visible and limits confidence");
+        setupQuick(QuickReply::Replaced);
+        check(runQuick() && result.totalC2Errors==8 && result.totalC2Sectors==1 &&
+            result.quickC2->conflicts==1 && !result.CanAssessC2() && result.qualityRating=="NOT RATED" &&
+            save().find("Command,00:00.067,1,5,1,8")!=std::string::npos,
+            "8: a replacement buffer cannot erase positive pointers or double-count one sector");
+        setupQuick(QuickReply::Quiet);state.probePointers=true;
+        check(runQuick() && result.totalC2Errors==0 && result.qualityRating=="NOT RATED" &&
+            output.find("Probe LBA 0: 1 C2 pointer")!=std::string::npos &&
+            save().find("Probe LBA 0: 1 C2 pointer")!=std::string::npos,
+            "8: discovery warnings are separate from primary counts on screen and in CSV");
+        setupQuick(QuickReply::Quiet);state.failFirstProbe=true;
+        check(runQuick() && state.quickProbes==std::vector<DWORD>{0,75} && result.quickC2->probe.mediumErrors==1 &&
+            state.quickReads.front()==0 && result.qualityRating=="NOT RATED",
+            "8: a damaged first probe retries at another audio site and retains the earlier warning");
+        setupQuick(QuickReply::Quiet);
+        disc.tracks[0].isAudio=false;disc.tracks[0].endLBA=99;
+        TrackInfo second=track;second.trackNumber=2;second.startLBA=second.pregapLBA=100;
+        disc.tracks.push_back(second);
+        check(runQuick() && state.quickProbes==std::vector<DWORD>{100} && state.quickReads.size()==50 &&
+            state.quickReads.front()==100 && result.totalSectors==50,
+            "8: data-first discs are probed and read only within audio");
+        setupQuick(QuickReply::Recovered);state.c2Locations={5};state.c2PerWindow=7;
+        check(runQuick() && result.totalC2Errors==7 && result.recoveredC2Errors==7 &&
+            result.quickC2->intervals.front().errors==7 && output.find("C2 Pointer Distribution")!=std::string::npos &&
+            output.find("safe to rip")==std::string::npos && output.find("Uncorrectable data corruption")==std::string::npos &&
+            save().find("Sector,00:00.067,1,5,1,7,,Drive reported recovery")!=std::string::npos,
+            "8: recovered pointers are included once in the graph and sector export without a copy verdict");
+        setupQuick(QuickReply::Media);
+        check(runQuick() && result.qualityRating=="BAD" && result.quickC2->readable==149 &&
+            output.find("[BAD] The drive could not read some audio sectors.")!=std::string::npos &&
+            output.find("Zero pointers can mean")==std::string::npos &&
+            result.quickC2->intervals[0].sectors==5 && result.quickC2->intervals[1].lba==6,
+            "8: a failed sector splits measured coverage even when every returned pointer is zero");
+        const auto failLog=save();
+        check(failLog.find("Medium read failure")!=std::string::npos && failLog.find("03/11/00")!=std::string::npos &&
+            failLog.find("read cleanly")==std::string::npos && failLog.find("No errors detected")==std::string::npos,
+            "8: the export cannot erase a read failure with an all-clear footer");
+        for (auto reply : {QuickReply::Hardware,QuickReply::Short}) {
+            setupQuick(reply);
+            check(runQuick() && result.qualityRating=="NOT RATED" && result.quickC2->otherFailures==1 &&
+                !result.HasConfirmedFailure() && result.errorClusters.empty() &&
+                output.find(reply==QuickReply::Short ? "Short transfer":"Hardware error")!=std::string::npos,
+                "8: missing device data leaves an unmeasured gap without inventing disc damage");
+        }
+        setupQuick(QuickReply::Retry);
+        check(runQuick() && result.totalReadFailures==0 && result.quickC2->retries==1 &&
+            result.qualityRating=="NOT RATED" && save().find("03/11/00")!=std::string::npos,
+            "8: an alternate read cannot conceal the first medium error");
+        setupQuick(QuickReply::Quiet,600);state.c2Locations={74,75,76};
+        disc.tracks[0].endLBA=74;second.startLBA=second.pregapLBA=75;second.endLBA=599;
+        disc.tracks.push_back(second);
+        check(runQuick() && result.consecutiveErrorSectors==3 && !result.CanAssessC2() &&
+            result.qualityRating=="NOT RATED",
+            "8: adjacent tracks share a run of pointers even when too little audio prevents validation");
+        setupQuick(QuickReply::Quiet,76);state.c2Locations={75};
+        check(runQuick() && std::abs(result.avgC2PerSecond-75.0/76)<1e-8 && result.maxC2PerSecond==75 &&
+            result.quickC2->intervals.back().sectors==1 && save().find("75,1,1,75.00000")!=std::string::npos,
+            "8: the final partial interval uses its exact duration for rates");
+        setupQuick(QuickReply::Quiet,1114);state.c2Locations={35,1000};
+        disc.tracks[0].endLBA=35;
+        auto data=track;data.trackNumber=2;data.isAudio=false;data.startLBA=36;data.endLBA=999;
+        second.trackNumber=3;second.startLBA=second.pregapLBA=1000;second.endLBA=1113;
+        disc.tracks.push_back(data);disc.tracks.push_back(second);
+        check(runQuick() && result.consecutiveErrorSectors==1 && result.quickC2->intervals[1].lba==1000 &&
+            result.quickC2->intervals[0].sectors==36 && result.errorClusters.size()==2 &&
+            save().find("Sector,00:13.333,3,1000,1,1")!=std::string::npos,
+            "8: a gap splits windows and events retain absolute disc times and track numbers");
+        setupQuick(QuickReply::LateFailure,600);
+        for (DWORD sector=0;sector<501;++sector) state.c2Locations.push_back(sector);
+        check(runQuick() && result.quickC2->events.size()==502 &&
+            output.find("showing 500 of 502")!=std::string::npos &&
+            output.find("Medium read failure")<output.find("  C2 pointer\n") &&
+            output.find("  C2 pointer\n")!=std::string::npos,
+            "8: failures at the end of a disc outrank earlier warnings in the bounded preview");
+        const auto fullLog=save();
+        check(fullLog.find("Sector,00:06.667,1,500,1,1")!=std::string::npos &&
+            fullLog.find("Sector,00:07.987,1,599,1,,,Medium read failure")!=std::string::npos,
+            "8: sector CSV retains late failures and pointers beyond the preview limit");
+        setupQuick(QuickReply::Quiet);state.rejectTarget=true;state.c2Locations={5,10};
+        check(runQuick() && result.errorClusters.size()==1 && output.find("4x requested")!=std::string::npos &&
+            output.find("failed or rejected")!=std::string::npos && output.find("~10x reported")!=std::string::npos,
+            "8: rejected requests are identified and cluster spacing uses measured speed");
+        g_interrupt.SetInterrupted(true);
+        check(!QuickC2::Save(result,path) && contents()==fullLog,"8: cancellation before export preserves the previous CSV");
+        for (auto reply : {QuickReply::Change,QuickReply::Swap,QuickReply::Cancel}) {
+            setupQuick(reply);
+            check(!runQuick() && result.mediumChanged==(reply!=QuickReply::Cancel) &&
+                state.quickReads.size()==(reply==QuickReply::Change?6u:150u) &&
+                output.find("C2 ERROR SCAN REPORT")==std::string::npos &&
+                !result.CanAssessC2() && !QuickC2::Save(result,path) && contents()==fullLog,
+                "8: disc change, identity mismatch or final-read cancellation prevents publication");
+        }
+        // A private profile directory lets the real validator and the real
+        // sweep exchange evidence across different OpticalDrive instances.
+        using Validation=DriveState::Validation;
+        c2ProfileFolder=path.wstring()+L".profiles";
+        if (!std::filesystem::create_directory(c2ProfileFolder)) Unexpected();
+        auto setupTest=[&](Validation kind,const std::string& serial="DRIVE01") {
+            setupQuick(QuickReply::Quiet,12000);
+            state.variableSpeed=true;state.validation=kind;state.serial=serial;
+        };
+        auto run22=[&](bool forRip=false) {
+            OpticalDrive drive;drive.Open(L'Y');
+            std::ostringstream text;auto* original=std::cout.rdbuf(text.rdbuf());
+            auto test=drive.ValidateC2Accuracy(disc,forRip);
+            std::cout.rdbuf(original);output=text.str();
+            return test;
+        };
+        auto has=[&](const char* phrase){return output.find(phrase)!=std::string::npos;};
+        setupTest(Validation::Match);
+        check(run22().advisory && has("CONFIRMED") && has("Saved for C2 Error Scan"),
+            "22: positive flags matching independently changed bytes persist for this device and method");
+        setupTest(Validation::Clean);
+        ++state.generation;
+        check(runQuick(10) && state.validationReads.empty() && result.CanAssessC2() &&
+            has("C2 reporting        CONFIRMED") && has("Previous validation") &&
+            has("[OK] No C2 pointers detected during this scan.") && !has("Zero pointers") &&
+            save().find("# C2 reporting        CONFIRMED")!=std::string::npos,
+            "8: another disc on the same drive reuses option 22 evidence in both the report and CSV");
+        setupTest(Validation::Clean,"DRIVE02");
+        check(runQuick() && state.validationReads.size()==15 && !result.CanAssessC2() &&
+            has("INCONCLUSIVE") && !has("CONFIRMED"),
+            "8: the same model with another serial cannot inherit confirmation");
+        setupTest(Validation::Clean,"DRIVE02");
+        check(runQuick() && state.validationReads.empty() && has("INCONCLUSIVE") && result.quickC2->reused,
+            "8: quiet samples retain an inconclusive finding without repeating the speed test");
+        setupTest(Validation::Match,"DRIVE02");state.c2Locations={387,9801};
+        check(runQuick() && !state.validationReads.empty() && state.validationReads.front()==387 &&
+            std::count(state.validationReads.begin(),state.validationReads.end(),9801UL)==5 &&
+            state.quickReads.size()==12000 && result.totalC2Errors==2 && result.totalC2Sectors==2 &&
+            has("CONFIRMED") && has("Validation on this disc") && !has("Previous validation"),
+            "8: new pointers target the independent reads without adding samples to scan totals");
+        setupTest(Validation::Clean,"DRIVE02");
+        check(runQuick() && state.validationReads.empty() && has("Previous validation") && has("CONFIRMED"),
+            "8: automatic validation persists across drive opens");
+        setupTest(Validation::Clean);state.firmware="1.01";
+        check(runQuick() && !state.validationReads.empty() && !has("CONFIRMED"),
+            "8: a firmware change requires a new comparison");
+        for (const auto method : {C2Mode::ErrorPointers,C2Mode::PlextorD8}) {
+            setupTest(Validation::Ambiguous);state.quickMode=method;
+            check(runQuick() && !state.validationReads.empty() && has("C2 reporting        ACTIVE") &&
+                !has("CONFIRMED") && !result.CanAssessC2() && !result.totalC2Errors,
+                "8: a different C2 method is tested separately and ambiguous flags only prove activity");
+        }
+        setupTest(Validation::Clean);state.quickMode=C2Mode::ErrorPointers;
+        check(runQuick() && state.validationReads.empty() && has("ACTIVE") && has("Previous validation"),
+            "8: evidence of activity remains distinct from a positive accuracy check");
+        setupTest(Validation::Clean);state.formatFallback=true;
+        check(runQuick() && has("switched C2 formats") && !has("CONFIRMED") && !result.CanAssessC2(),
+            "8: a changed bitmap layout during the sweep suppresses prior confidence");
+        const auto changed=save();
+        check(result.quickC2->events.size()==1 && result.quickC2->readable==12000 &&
+            !result.totalC2Errors && !result.totalReadFailures &&
+            changed.find("Sector,00:00.067,1,5,1,0,,C2 format changed")!=std::string::npos &&
+            changed.find("Command,00:00.067,1,5,1,,,Command rejected,1,0xfc,05/24/00")!=std::string::npos &&
+            changed.find("Command,00:00.067,1,5,1,0,,Read,2,0xfa")!=std::string::npos,
+            "8: zero-pointer format fallback retains the LBA and both commands without inventing failures");
+        setupTest(Validation::Clean);state.quick=QuickReply::Conflict;
+        check(runQuick() && !has("CONFIRMED") && !result.CanAssessC2(),
+            "8: conflicting counters cannot borrow a prior confirmation");
+        setupTest(Validation::Clean);
+        check(run22().Completed() && has("Prior evidence retained") && has("CONFIRMED"),
+            "22: a later clean disc cannot disprove an earlier successful validation");
+        setupTest(Validation::Miss);
+        check(!run22().advisory && has("UNRELIABLE"),
+            "22: missed changes supersede earlier confirmation");
+        setupTest(Validation::Clean);
+        check(runQuick() && state.validationReads.empty() && has("C2 reporting        UNRELIABLE") &&
+            has("without a C2 pointer") && !has("[OK]") && !result.CanAssessC2() &&
+            result.qualityRating=="NOT RATED" && save().find("UNRELIABLE")!=std::string::npos,
+            "8: retained unflagged changes prevent a clean verdict on zero readings");
+        setupTest(Validation::Clean);state.c2Locations={5};
+        check(runQuick() && result.totalC2Errors==1 && !result.CanAssessC2() && has("UNRELIABLE"),
+            "8: new pointer activity alone cannot overrule a missed change");
+        setupTest(Validation::Fallback,"DRIVE03");
+        check(runQuick() && !result.CanAssessC2() && !has("CONFIRMED") && has("switched C2 formats"),
+            "8: a format switch in the validator cannot establish a reusable match");
+        const auto validationFallback=save();
+        check(result.quickC2->events.empty() && result.qualityRating=="NOT RATED" &&
+            validationFallback.find("ValidationCommand,00:26.667,,2000,1,,,Command rejected,1,0xfc")!=std::string::npos &&
+            validationFallback.find("ValidationCommand,00:26.667,,2000,1,1,,Read,2,0xfa")!=std::string::npos,
+            "8: fallback during independent validation is logged outside the sweep counts");
+        setupTest(Validation::Clean,"DRIVE03");state.variableSpeed=false;
+        check(runQuick() && !state.validationReads.empty() && has("INCONCLUSIVE") &&
+            has("distinct speeds") && !has("CONFIRMED"),
+            "8: a drive locked to one speed still returns its sweep without a validation claim");
+        setupTest(Validation::Match,"DRIVE03");state.variableSpeed=false;
+        check(runQuick() && has("C2 reporting        ACTIVE") && has("Validation incomplete") &&
+            !result.CanAssessC2() && !result.totalC2Errors,
+            "8: partial validation can show activity but cannot confirm accuracy or replace a saved result");
+        setupTest(Validation::Match,"DRIVE03");
+        check(runQuick() && !state.validationReads.empty() && has("CONFIRMED") && !result.totalC2Errors,
+            "8: an incomplete comparison is retried and validation pointers stay outside sweep totals");
+        setupTest(Validation::Clean,"DRIVE03");state.quick=QuickReply::Media;
+        check(runQuick() && has("[BAD]") && !has("[OK]") && has("Previous validation") &&
+            !result.CanAssessC2() && result.qualityRating=="BAD",
+            "8: saved validation cannot turn a medium read failure into a clean scan");
+        for (auto interrupted : {Validation::Cancel,Validation::Change}) {
+            setupTest(interrupted,"DRIVE04");
+            check(!runQuick() && result.mediumChanged==(interrupted==Validation::Change) &&
+                state.validationReads.size()==1 && !result.CanAssessC2() &&
+                !has("C2 ERROR SCAN REPORT") && !QuickC2::Save(result,path),
+                "8: validation-time cancellation or media change discards the report");
+        }
+        setupTest(Validation::Clean,"DRIVE04");
+        check(runQuick() && state.validationReads.size()==15 && has("INCONCLUSIVE"),
+            "8: an interrupted test leaves no saved verdict");
+        using ValidationStatus=OpticalDrive::C2Validation::Status;
+        setupTest(Validation::Match,"RUNCOUNT");
+        state.c2Locations={74,75,76};
+        disc.tracks[0].endLBA=74;second.trackNumber=2;
+        second.startLBA=second.pregapLBA=75;second.endLBA=11999;
+        disc.tracks.push_back(second);
+        check(runQuick() && result.consecutiveErrorSectors==3 && result.qualityRating=="ACCEPTABLE" &&
+            result.CanAssessC2() && result.totalC2Errors==3,
+            "8: confirmed adjacent-track pointers keep the original assessment and exclude validation counts");
+
+        setupTest(Validation::Match,"FIXEDMISS");
+        check(run22().advisory,"22: establish a prior match before a fixed-speed retest");
+        setupTest(Validation::Miss,"FIXEDMISS");state.variableSpeed=false;
+        check(run22().status==ValidationStatus::Mismatch && has("distinct speeds") && has("UNRELIABLE") &&
+            has("without matching C2 flags at LBA 2000"),
+            "22: a fixed speed cannot hide an unflagged change");
+        setupTest(Validation::Clean,"FIXEDMISS");
+        check(runQuick() && state.validationReads.empty() && has("UNRELIABLE") && !result.CanAssessC2(),
+            "8: a fixed-speed mismatch replaces an older confirmation");
+        setupTest(Validation::Miss,"FAILLATE");state.c2Locations={305};state.failValidationAt=14;
+        check(runQuick() && has("UNRELIABLE") && has("Unflagged audio change at LBA 305") &&
+            has("Validation incomplete") && result.qualityRating=="NOT RATED" && !result.CanAssessC2(),
+            "8: a late validation failure cannot erase an earlier unflagged change");
+        setupTest(Validation::Clean,"FAILLATE");
+        check(runQuick() && has("UNRELIABLE") && !result.CanAssessC2() && state.validationReads.empty(),
+            "8: the later failed read does not discard the earlier mismatch across opens");
+
+        setupTest(Validation::Match,"PROBEFAIL");state.failFirstProbe=true;
+        check(runQuick() && state.quickProbes.size()==2 && has("probing encountered read errors") &&
+            !has("CONFIRMED") && result.qualityRating=="NOT RATED" && !result.CanAssessC2(),
+            "8: an earlier probe fault survives the successful retry and blocks confirmation");
+        setupTest(Validation::Match,"PROBEFAIL");state.failFirstProbe=true;
+        check(run22().status==ValidationStatus::Incomplete && has("probing encountered read errors"),
+            "22: a preliminary failure has the same effect as automatic validation");
+        setupTest(Validation::Match,"PROBEFAIL");
+        check(runQuick() && has("CONFIRMED") && !state.validationReads.empty(),
+            "8: a failed probe leaves no reusable positive comparison");
+        setupTest(Validation::Match,"PROBEFAIL");state.failFirstProbe=true;
+        check(runQuick() && !has("CONFIRMED") && !result.CanAssessC2(),
+            "8: prior confirmation cannot mask a current discovery fault");
+
+        for (bool conflict : {false,true}) {
+            setupTest(Validation::Clean,conflict?"BADCOUNTER":"BADREAD");
+            state.failValidationAt=14;state.conflictingValidation=conflict;state.c2Locations={305};
+            check(runQuick() && state.validationReads.size()==14 && !result.CanAssessC2() &&
+                result.qualityRating=="NOT RATED" && has("ACTIVE") && has("Validation incomplete") &&
+                !result.totalReadFailures && result.totalC2Errors==1 &&
+                save().find("# Validation: tested this scan (INCOMPLETE)")!=std::string::npos,
+                "8: validation failures and counter conflicts block a grade without changing sweep totals");
+        }
+        for (bool probe : {false,true}) {
+            const char* serial=probe?"PROBEONLY":"SWEEPONLY";
+            setupTest(Validation::Clean,serial);
+            if (probe) state.probePointers=true;
+            else state.c2Locations={305};
+            check(runQuick() && has("ACTIVE") && result.totalC2Errors==(probe?0:1) &&
+                !result.CanAssessC2() && !has("CONFIRMED"),
+                "8: observed pointers show activity but a quiet comparison cannot verify accuracy");
+            setupTest(Validation::Clean,serial);
+            check(runQuick() && state.validationReads.empty() && has("ACTIVE") && !result.totalC2Errors &&
+                save().find("# Validation: previous test")!=std::string::npos,
+                "8: probe-only and sweep-only activity survive a new disc and connection");
+        }
+        setupTest(Validation::Clean,"SWEEPONLY");state.c2Locations={305};
+        check(runQuick() && state.validationReads.size()==15 && has("ACTIVE") &&
+            has("Earlier evidence was retained") &&
+            save().find("# Validation: tested this scan (INCONCLUSIVE), prior evidence retained")!=std::string::npos,
+            "8: the report distinguishes a fresh comparison from the evidence retained");
+        setupTest(Validation::Clean,"PROBERETEST");
+        check(run22().status==ValidationStatus::Consistent,"22: establish clean samples for the probe retest");
+        setupTest(Validation::Match,"PROBERETEST");state.probePointers=true;
+        check(runQuick() && !state.validationReads.empty() && has("CONFIRMED") && !result.totalC2Errors,
+            "8: a fresh probe pointer triggers independent reads after inconclusive sampling");
+
+        OpticalDrive stillOpen;stillOpen.Open(L'X');
+        setupTest(Validation::Match,"SHAREDDRIVE");
+        check(runQuick(4,&stillOpen) && result.CanAssessC2(),"8: establish confirmation on the first connection");
+        setupTest(Validation::Miss,"SHAREDDRIVE");
+        check(run22().status==ValidationStatus::Mismatch,"22: another connection detects an unflagged change");
+        setupTest(Validation::Clean,"SHAREDDRIVE");
+        check(runQuick(4,&stillOpen) && has("UNRELIABLE") && !result.CanAssessC2() && state.validationReads.empty(),
+            "8: an already open connection sees new negative evidence from another handle");
+        setupTest(Validation::Match,"SHAREDDRIVE");
+        check(run22().advisory,"22: a fresh decisive test can restore confidence");
+        setupTest(Validation::Clean,"SHAREDDRIVE");
+        check(runQuick(4,&stillOpen) && has("CONFIRMED") && state.validationReads.empty(),
+            "8: an open connection also sees new positive evidence");
+        setupTest(Validation::Miss,"SHAREDDRIVE");
+        check(run22(true).status==ValidationStatus::Mismatch && !state.validationReads.empty(),
+            "secure and recovery validation check fresh audio even with a saved confirmation");
+        setupTest(Validation::Clean,"SHAREDDRIVE");
+        check(runQuick(4,&stillOpen) && has("UNRELIABLE") && !result.CanAssessC2() && state.validationReads.empty(),
+            "8: a rip-time mismatch invalidates earlier confirmation for that method");
+        setupTest(Validation::Match,"SHAREDDRIVE");
+        check(run22(true).advisory,"rip validation can use its own fresh match for tie-breaking");
+        setupTest(Validation::Clean,"SHAREDDRIVE");
+        check(runQuick() && has("UNRELIABLE") && !result.CanAssessC2(),
+            "8: a positive rip check alone cannot clear the warning saved for diagnostics");
+        for (const char* serial : {"","00000000","UNKNOWN"}) {
+            setupTest(Validation::Match,serial);
+            OpticalDrive drive;drive.Open(L'X');
+            std::ostringstream text;auto* original=std::cout.rdbuf(text.rdbuf());
+            const auto tested=drive.ValidateC2Accuracy(disc);
+            state.validationReads.clear();state.validation=Validation::Clean;
+            const bool reused=drive.RunC2Scan(disc,result,4) && state.validationReads.empty() && result.CanAssessC2();
+            drive.Close();drive.Open(L'X');
+            const bool fresh=drive.RunC2Scan(disc,result,4) && !state.validationReads.empty() && !result.CanAssessC2();
+            std::cout.rdbuf(original);
+            check(tested.advisory && reused && fresh && text.str().find("limited to this connection")!=std::string::npos,
+                "8: no usable serial limits reuse to the same open device");
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(c2ProfileFolder))
+            std::filesystem::remove(entry.path());
+        std::filesystem::remove(c2ProfileFolder);
+        c2ProfileFolder.clear();
+        std::filesystem::remove(path);
+        g_interrupt.SetInterrupted(false);
+        state={};disc=savedDisc;
+    }
     auto run=[&](QCheckResult& result,std::string& output) {
         if(!state.mixed && disc.tracks.size()==1) {disc.leadOutLBA=state.sectors;disc.tracks.front().endLBA=state.sectors-1;}
         OpticalDrive drive;drive.Open(L'D');

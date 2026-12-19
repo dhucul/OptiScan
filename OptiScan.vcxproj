@@ -154,6 +154,9 @@
     <ClInclude Include="CdScanInterval.h" />
     <ClInclude Include="ComprehensiveQuality.h" />
     <ClInclude Include="ScanResults.h" />
+    <ClInclude Include="DriveProfileLock.h" />
+    <ClInclude Include="QuickC2.h" />
+    <ClInclude Include="QuickC2Report.h" />
     <ClInclude Include="DiagnosticAssessment.h" />
     <ClInclude Include="DiscBalanceAssessment.h" />
     <ClInclude Include="DiagnosticHistory.h" />

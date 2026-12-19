@@ -9,6 +9,7 @@
 #include "ScanTelemetry.h"
 #include "DiagnosticHistory.h"
 #include "QualityScanPreparation.h"
+#include "QuickC2.h"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -701,6 +702,8 @@ struct FeTeResult {
 // Captures the output of a detailed error-rate scan.  BLER measures raw error
 // frequency before ECC correction.  Whole-scan averages are not a Red Book compliance test.
 struct BlerResult {
+    std::optional<QuickC2::Evidence> quickC2; // Option 8 only. BLER and Pioneer have different counter semantics.
+    bool mediumChanged = false;
 	DWORD totalSectors = 0;
 	int totalSeconds = 0;
 	std::string measurementMethod;             // READ CD C2 or vendor quality backend
@@ -778,6 +781,7 @@ struct BlerResult {
 	// Confirmed failure takes precedence over missing C1/C2 channels in every
 	// downstream summary, including independent Pioneer CD Check evidence.
 	bool HasConfirmedFailure() const {
+        if (quickC2) return quickC2->mediaFailures>0;
 		return totalReadFailures > 0 || qualityRating == "BAD" ||
 			HasPioneerCdCheckLoss(*this);
 	}

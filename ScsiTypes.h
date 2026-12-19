@@ -97,6 +97,7 @@ struct C2ReadTrace {
         unsigned char key, asc, ascq;
         int pointers = 0, blocks = -1; // Vendor D8 only.
         MmcC2Summary mmc;
+        bool shortTransfer = false;
         bool AudioOnly() const { return (flags & 6) == 0; }
         bool ErrorBlock() const { return (flags & 6) == 2; }
     };
@@ -119,7 +120,7 @@ struct C2ReadTrace {
             const auto& cmd = commands[i];
             if (cmd.ok) {
                 if (cmd.pointers != pointers) return false;
-            } else if (cmd.key != 5 || (cmd.asc != 0x20 && cmd.asc != 0x24) || cmd.ascq) {
+            } else if (cmd.shortTransfer || cmd.key != 5 || (cmd.asc != 0x20 && cmd.asc != 0x24) || cmd.ascq) {
                 return false;
             }
         }

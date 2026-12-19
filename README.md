@@ -162,7 +162,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 ### Disc Quality
 - **Check CD against AccurateRip** — standalone full-track verification without saving rip files; uses the lowest drive-supported read speed and temporarily disables Pioneer PureRead and Real-Time PureRead
 - **Hardware quality scan** — Plextor Q-Check, Pioneer, or LiteOn/MediaTek scanning with backend-accurate graphs (Pioneer reports C1/BLER plus diagnostic E22, not verified C2/CU)
-- **C2 error scan** — quick pass/fail quality check
+- **C2 error scan** — checks audio readability and C2 pointers in one pass, with separate sample reads to validate drive reporting when needed
 - **BLER scan** — detailed observed error rates with shared C1 rating bands
 - **Disc rot detection** — vendor quality measurements, audio and C2 coverage, adaptive rereads and targeted confirmation
 - **[Disc surface map](#disc-surface-map)** — interactive radial view of audio reads, optional photo comparison, PNG export and a CSV of problem sectors
@@ -179,7 +179,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 ### Drive Diagnostics
 - **Drive capabilities & characterization** — active BE/D8, C2/subchannel layout, cache, and lead-area probes with per-firmware cached profiles
 - **Drive offset detection** — auto-detects read offset via AccurateRip database or pregap analysis
-- **C2 validation test** — compares audio and C2 flags across the selected program at drive-reported speeds. Consistent clean reads leave error detection unverified. C2 activity can indicate a real disc error. An unflagged audio change calls for independent rereads.
+- **C2 validation test** — refreshes the evidence used by option 8 by comparing audio and C2 flags across the selected program at drive-reported speeds. Consistent clean reads leave error detection unverified. C2 activity can indicate a real disc error. An unflagged audio change calls for independent rereads.
 - **Speed comparison test** — compares C2 pointers at matched audio positions using two verified read settings
 - **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
 - **Chipset identification** — identifies the drive's internal chipset/controller, interface type, and USB bridge
@@ -399,24 +399,26 @@ The console and CSV show confirmed sectors and the first unverified range for ea
 
 ### C2 Error Scan (Quick)
 
-**Question answered:** *"Does this disc have uncorrectable errors?"*
+Option 8 reads the selected audio ranges once, including audio pregaps. It asks for a C2 pointer bitmap and counts each set bit as one flagged audio byte. A pointer marks suspect audio. Only a separate verification can establish whether a rip is accurate. Hardware Quality Scan uses separate C2 correction and CU counters.
 
-A CD drive performs two internal error-correction stages. **C1** corrects minor errors transparently. **C2** is the second and final stage — a C2 error means the drive's hardware could not fully correct the data and the returned audio samples may be wrong.
+**C2 reporting** describes what the drive has demonstrated. The pointer count covers only the current scan.
 
-This scan reads every audio sector once and asks the drive to report C2 error pointers. It supports four sensitivity modes:
+| Result | Meaning |
+| --- | --- |
+| **CONFIRMED** | C2 pointers matched audio bytes that changed during independent sample reads. This evidence applies to the tested drive and read method. |
+| **ACTIVE** | The drive returned pointers. Their accuracy remains unconfirmed. |
+| **INCONCLUSIVE** | The test lacked evidence to verify detection. Identical clean reads alone cannot establish that the drive would flag a problem. |
+| **UNRELIABLE** | Audio changed without a matching pointer. Verify the audio by rereading it. |
 
-| Mode | Behavior |
-|---|---|
-| **Standard** | Single pass, byte-level C2 counting |
-| **PlexTools-style** | Single pass with cache defeat, then conditional re-read of error sectors |
-| **Multi-pass** | Two-pass scan without cache defeat (faster) |
-| **Paranoid** | Cache defeat + conditional three-pass re-read of error sectors |
+When no result is available, option 8 runs the option 22 comparison after the sweep. It clears the drive buffer with unrelated audio and samples three parts of the program at multiple speed settings, preferring flagged positions. These reads stay outside the sweep totals. A pointer from the preliminary read or sweep counts as activity even if the independent samples are quiet. Fresh pointers trigger another comparison after an inconclusive or activity-only result. Option 22 always runs a fresh test. Clean samples preserve earlier evidence of confirmed or missed changes. A new decisive comparison replaces that evidence.
 
-Optionally performs **dual-speed validation** — re-reads error sectors at a different speed to distinguish real media errors from speed-dependent read artifacts.
+A preliminary read failure, conflicting counters or an incomplete comparison prevents a positive grade. A valid unflagged change still counts as a miss if the drive runs at only one speed or a later read fails. The report shows how much audio was readable even when it cannot rate C2 reporting.
 
-**Output:** Total C2 count, per-sector error counts, error LBA list, and a CSV log (`c2_scan.csv`).
+OptiScan saves completed comparisons locally under `%LOCALAPPDATA%\OptiScan` by vendor, model, serial number, firmware and C2 format (MMC 294, MMC 296 or Plextor D8). Open connections check for updates before reusing saved evidence. Without a usable device identity, reuse lasts only while the drive stays open. A format change prevents confirmation for the scan. Secure and recovery extraction still run their own checks. An unflagged change found during extraction invalidates an earlier confirmation for that method. Successful extraction checks leave the diagnostic result unchanged.
 
-**When to use:** Quick check before ripping to decide whether standard or secure mode is needed.
+The report separates medium errors, drive and transfer faults, recovered reads and inconsistent counters. Supported Pioneer drives use the hardware quality scan because their READ CD bitmap may be unreliable.
+
+The console prioritizes failed reads and previews up to 500 flagged sectors. The saved `c2_scan.csv` identifies fresh tests and any earlier evidence retained. It includes each measured interval, every flagged sector and the commands behind format changes, even if the fallback returned zero pointers. `ValidationCommand` rows record independent read faults and format changes outside the sweep totals. Rates use readable audio duration. Disc time is measured from LBA 0. A cancelled scan leaves the previous completed report intact.
 
 ---
 
