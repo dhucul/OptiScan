@@ -6,6 +6,7 @@
 #include "../TrackFileOutput.h"
 #include "../NumericInput.h"
 #include "../OpticalDrive.h"
+#include "../MainMenu.h"
 #include "../GuiWorker.h"
 #include "../Recording.h"
 #include "../InterruptHandler.h"
@@ -36,6 +37,16 @@ std::string Get(const std::filesystem::path& path) {
 
 int RunAuditRegressionTests() {
     {
+        constexpr int warning = MenuOutcome::LeadArea(OpticalDrive::LeadAreaResult::CompletedWithWarnings);
+        Check(CompletionOutcome(warning, true) == 2 && !HasRecordedDisc(warning),
+              "Cancellation takes precedence over an optional overread warning");
+        for (int stop : {1, 2, 3, 4, 5, 99}) {
+            const int result = MenuOutcome::AfterStep(warning, stop);
+            Check(result == stop && !MenuOutcome::Completed(result),
+                  "A terminal step after a warning stops the batch with its own outcome");
+        }
+    }
+    {
         BatchPrescan batch;
         wchar_t drive = L'D';
         bool hasTOC = true;
@@ -58,8 +69,8 @@ int RunAuditRegressionTests() {
         Check(prepare() && scans == 1, "Batch establishes a new shared prescan");
         Check(disc.mediaIdentity && disc.mediaIdentity->changeCount == 0,
             "Zero media-change count is a valid identity");
-        batch.FinishStep(14, drive, hasTOC, true);
-        Check(prepare() && scans == 1, "Options 16 then 17 share one unchanged-disc prescan");
+        batch.FinishStep(14, drive, hasTOC, MenuOutcome::Completed(MenuOutcome::CompletedWithWarnings));
+        Check(prepare() && scans == 1, "An option 16 warning preserves the unchanged-disc prescan for option 17");
         batch.FinishStep(15, drive, hasTOC, true);
         Check(prepare() && scans == 1, "Further read-only steps retain the shared prescan");
         batch.FinishStep(27, drive, hasTOC, true);

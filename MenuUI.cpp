@@ -246,7 +246,9 @@ void PrintHelpMenu() {
 	PrintEntry({ "16. Lead Area Check",
 		"Checks drive-reported lead-in TOC records against the disc layout.\n"
 		"   Samples audio boundaries and tries up to 150 sectors of lead-out\n"
-		"   overread. Reports C2 measurements and readability separately.",
+		"   overread. Reports C2 measurements and readability separately.\n"
+		"   Optional overread failures and C2 activity warn and allow the batch\n"
+		"   to continue. Failed audio reads and conflicting counters stop it.",
 		"Investigating read problems near the recorded audio boundaries." });
 
 	PrintEntry({ "17. Subchannel Integrity Check",

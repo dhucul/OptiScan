@@ -172,6 +172,7 @@
     <ClCompile Include="OptiScanUiLayout.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OptiScanUiMenu.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OptiScanUiPaint.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="OptiScanMenu.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OptiScanWorkflowHost.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="AudioFileSource.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CueSheetImport.cpp"><Filter>Source Files</Filter></ClCompile>

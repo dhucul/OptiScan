@@ -5,8 +5,6 @@
 #include "OptiScan.h"
 #include "OptiScanUi.h"
 #include "OptiScanWorkflowHost.h"
-#include "BatchPrescan.h"
-#include "Recording.h"
 
 #include "AccessibleAnnounce.h"
 #include "Drive.h"
@@ -60,26 +58,6 @@ static void NotifyCompletion(HWND window, uint64_t id, int outcome) {
     }
     // The UI timer also checks the mailbox if the queue rejects this wakeup.
     PostMessageW(window, WM_APP_WORKER_DONE, 0, 0);
-}
-
-
-// Keep each batch result visibly separate, including its name and outcome.
-// AppendInfoText shares the stream's FIFO and accessible output mirror.
-static void AppendBatchBoundary(size_t step, size_t total, int choice,
-                                const wchar_t* outcome = nullptr)
-{
-    if (choice < 1 || choice > 34) return;
-    std::wstring label = CommandLabels[choice - 1];
-    const size_t last = label.find_last_not_of(L" *");
-    if (last != std::wstring::npos) label.resize(last + 1);
-    const std::wstring rule(64, L'\x2550');
-    std::wstring text = L"\r\n\r\n" + rule + L"\r\n";
-    text += outcome ? L"END OF BATCH STEP " : L"BATCH STEP ";
-    text += std::to_wstring(step) + L" OF " + std::to_wstring(total) + L"\r\n";
-    text += label + L"\r\n";
-    if (outcome) text += L"Status: " + std::wstring(outcome) + L"\r\n";
-    text += rule + L"\r\n\r\n";
-    AppendInfoText(hInfoEdit, text.c_str());
 }
 
 // Forward declarations of functions kept in this code module:
@@ -774,122 +752,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         GuiWorker::SetOutcome(2);
                                         return;
                                     }
-                                    std::vector<int> choices = ParseBatchChoices(raw);
-                                    if (choices.empty()) {
-                                        Console::Error("No valid menu numbers in input. Batch cancelled.\n");
-                                        return;
-                                    }
-
-                                    {
-                                        std::string summary = "Batch will run, in order: ";
-                                        for (size_t i = 0; i < choices.size(); i++) {
-                                            if (i > 0) summary += ", ";
-                                            summary += std::to_string(choices[i]);
-                                        }
-                                        summary += "\n";
-                                        Console::Info(summary.c_str());
-                                    }
-
-                                    // Prepare each step when it begins. A file-write step
-                                    // can therefore precede a read of the newly written disc.
-
-                                    // How the loop ended, so the closing line reports what actually
-                                    // happened. This used to print "Batch complete." unconditionally
-                                    // — including after a cancel or an abort, which read as success.
-                                    enum class BatchEnd { Completed, Cancelled, DiscGone, StepFailed };
-                                    BatchEnd batchEnd = BatchEnd::Completed;
-                                    int stopStatus = 1;
-                                    size_t stepsRun = 0;
-                                    BatchPrescan batchPrescan;
-
-                                    for (size_t i = 0; i < choices.size(); i++) {
-                                        if (g_interrupt.IsInterrupted()) {
-                                            Console::Warning("Batch cancelled by user.\n");
-                                            batchEnd = BatchEnd::Cancelled;
-                                            break;
-                                        }
-                                        int choice = choices[i];
-                                        AppendBatchBoundary(i + 1, choices.size(), choice);
-                                        // `choice` is the displayed button number; map it to
-                                        // the stable op id the dispatcher expects.
-                                        const int batchOpId = ButtonToMenuChoice(choice - 1);
-                                        ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), batchOpId);
-                                        bool freshlyScanned = false;
-                                        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
-                                            const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
-                                            if (!EnsureDriveOpen(hWndCopy, &freshlyScanned, needsAudio, needsAudio)) {
-                                                batchEnd = g_interrupt.IsInterrupted()
-                                                    ? BatchEnd::Cancelled : BatchEnd::StepFailed;
-                                                AppendBatchBoundary(i + 1, choices.size(), choice,
-                                                    g_interrupt.IsInterrupted() ? L"CANCELLED" : L"NOT RUN");
-                                                break;
-                                            }
-                                        }
-                                        // EnsureDriveOpen can supply the shared scan even when
-                                        // the opening step is a drive-information operation.
-                                        if (freshlyScanned && ButtonNeedsAudioDisc(choice - 1) && g_hasTOC)
-                                            batchPrescan.RecordFreshScan(g_audioDrive);
-                                        if (ButtonNeedsPrescan(choice - 1)) {
-                                            const bool prepared = batchPrescan.Prepare(freshlyScanned,
-                                                g_audioDrive, g_hasTOC, g_disc.mediaIdentity,
-                                                [] { return g_interrupt.IsInterrupted()
-                                                    ? std::optional<MediaIdentity>{}
-                                                    : g_copier.GetDriveRef().ReadMediaIdentity(); },
-                                                [] { return !g_interrupt.IsInterrupted() &&
-                                                    ReselectSourceDriveIfMultiple() && RefreshDisc(); });
-                                            if (!prepared || g_interrupt.IsInterrupted() || !g_hasTOC) {
-                                                batchEnd = g_interrupt.IsInterrupted()
-                                                    ? BatchEnd::Cancelled : BatchEnd::DiscGone;
-                                                AppendBatchBoundary(i + 1, choices.size(), choice,
-                                                    g_interrupt.IsInterrupted() ? L"CANCELLED" : L"NOT RUN");
-                                                break;
-                                            }
-                                        }
-                                        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1))
-                                            PrintDriveIdentity(g_audioDrive);
-                                        int stepStatus =
-                                            DispatchMenuChoice(g_copier, g_disc, g_workDir,
-                                                               g_audioDrive, g_hasTOC,
-                                                               batchOpId);
-                                        AppendBatchBoundary(i + 1, choices.size(), choice,
-                                            CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2 ? L"CANCELLED"
-                                                : (stepStatus == 0 ? L"COMPLETED" : stepStatus == 3 ? L"RECORDED WITH DIFFERENCES" :
-                                                   stepStatus == 4 ? L"RECORDED, VERIFICATION INCONCLUSIVE" :
-                                                   stepStatus == 5 ? L"SAO LAYOUT AND COMPARED AUDIO MATCH, ARCHIVE UNVERIFIED" : L"FAILED"));
-                                        batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
-                                            stepStatus == 0 && !g_interrupt.IsInterrupted());
-                                        if (batchOpId == 25) {
-                                            g_driveOpen = g_copier.GetDriveRef().IsOpen();
-                                            if (g_driveOpen && g_workDir.empty()) g_workDir = GetWorkingDirectory();
-                                        }
-                                        stepsRun = i + 1;
-                                        if (stepStatus != 0) {
-                                            stopStatus = stepStatus;
-                                            batchEnd = CompletionOutcome(stepStatus, g_interrupt.IsInterrupted()) == 2
-                                                ? BatchEnd::Cancelled
-                                                : BatchEnd::StepFailed;
-                                            break;
-                                        }
-                                    }
-                                    if (g_interrupt.IsInterrupted() && !HasRecordedDisc(stopStatus)) batchEnd = BatchEnd::Cancelled;
-                                    GuiWorker::SetOutcome(batchEnd == BatchEnd::Completed ? 0 :
-                                        (batchEnd == BatchEnd::Cancelled ? 2 : stopStatus));
-                                    Console::Info("\n");
-                                    if (batchEnd == BatchEnd::Completed) {
-                                        Console::Success("Batch complete.\n");
-                                    } else {
-                                        std::string msg = std::to_string(stepsRun) + " of " +
-                                            std::to_string(choices.size()) +
-                                            " steps ran; the rest were skipped.\n";
-                                        if (batchEnd == BatchEnd::Cancelled)
-                                            Console::Warning(("Batch cancelled — " + msg).c_str());
-                                        else if (HasRecordedDisc(stopStatus))
-                                            Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
-                                        else if (batchEnd == BatchEnd::StepFailed)
-                                            Console::Error(("Batch stopped after a failed step — " + msg).c_str());
-                                        else
-                                            Console::Error(("Batch stopped — " + msg).c_str());
-                                    }
+                                    RunMenuBatch(hWndCopy, raw);
                                 }, [hWndCopy](uint64_t id, int outcome) {
                                     NotifyCompletion(hWndCopy, id, outcome);
                                 });
@@ -1094,8 +957,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         SetMenuButtonsEnabled(true);
-        if (completed.outcome == 0) ShowCompletedSurfaceMap(hWnd);
+        if (MenuOutcome::Completed(completed.outcome)) ShowCompletedSurfaceMap(hWnd);
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
+            completed.outcome == MenuOutcome::CompletedWithWarnings ? L"Operation completed with warnings. See the output." :
             completed.outcome == 2 ? L"Operation cancelled." :
             completed.outcome == 3 ? L"Disc recorded with verification differences." :
             completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :

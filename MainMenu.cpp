@@ -740,7 +740,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			   // ── 14. Lead area check ───────────────────────────────────
 		case 14: {
 			int speed = copier.SelectScanSpeed();
-			if (!copier.CheckLeadAreas(disc, speed)) dispatchStatus = 1;
+			dispatchStatus = MenuOutcome::LeadArea(copier.CheckLeadAreas(disc, speed));
 			break;
 		}
 
@@ -1238,17 +1238,18 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
+	bool settingsRestored = true;
 	if (isPioneer && pioneerPolicy == PioneerMenuReadPolicy::StrictContent &&
 		!strictPureRead.Restore()) {
 		Console::Error("Failed to restore the previous Pioneer PureRead state.\n");
-		dispatchStatus = 1;
+		settingsRestored = false;
 	}
 	if (isPioneer && pioneerPolicy == PioneerMenuReadPolicy::RawMeasurement &&
 		!rawMeasurementPureRead.Restore()) {
 		Console::Error("Failed to restore the previous Pioneer PureRead state "
 			"after the diagnostic.\n");
-		dispatchStatus = 1;
+		settingsRestored = false;
 	}
 
-	return CompletionOutcome(dispatchStatus, g_interrupt.IsInterrupted());
+	return MenuOutcome::Finish(dispatchStatus, settingsRestored, g_interrupt.IsInterrupted());
 }

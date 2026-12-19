@@ -131,8 +131,9 @@ struct PlainLeadOutReader {
 	size_t form = 0;
 	BoundaryReading Read(ScsiDrive& drive, DWORD lba, BYTE* buf, const BalanceProbeEvidence& evidence) {
 		static constexpr BYTE forms[][2] = {{4,0x10}, {0,0x10}, {4,0xf8}, {0,0xf8}};
-		BoundaryReading sample;
 		for (;;) {
+			// A rejected form says nothing about the next transfer at this LBA.
+			BoundaryReading sample;
 			BYTE cdb[12] = {SCSI_READ_CD, forms[form][0], BYTE(lba >> 24), BYTE(lba >> 16),
 				BYTE(lba >> 8), BYTE(lba), 0, 0, 1, forms[form][1], 0, 0};
 			BYTE key = 0, asc = 0, ascq = 0;
@@ -167,7 +168,7 @@ BoundaryReading ReadBoundarySector(ScsiDrive& drive, int lba, BYTE* buf, bool op
 	for (int i = 0; i < trace.attempts; ++i) {
 		const auto& cmd = trace.commands[i];
 		if (!cmd.ok) {
-			if (!RejectedBoundaryRead(cmd.key, cmd.asc)) sample.failedCommand = true;
+			if (cmd.shortTransfer || !RejectedBoundaryRead(cmd.key, cmd.asc)) sample.failedCommand = true;
 			continue;
 		}
 		// A successful alternate form must not erase the first response.
@@ -182,10 +183,16 @@ BoundaryReading ReadBoundarySector(ScsiDrive& drive, int lba, BYTE* buf, bool op
 
 struct BoundaryCounts {
 	int read = 0, failed = 0, pointers = 0, blocks = 0, conflicts = 0;
-	int firstFailure = 0;
+	int firstFailure = 0, recovered = 0, firstRecovered = 0;
+	bool ReadProblem() const { return failed || recovered; }
 	void Add(const BoundaryReading& sample, int lba) {
-		if (sample.read) ++read;
-		if (sample.failedCommand || (!sample.read && !sample.unavailable)) {
+		if (sample.read) {
+			++read;
+			if (sample.failedCommand) {
+				if (!recovered) firstRecovered = lba;
+				++recovered;
+			}
+		} else if (!sample.unavailable) {
 			if (!failed) firstFailure = lba;
 			++failed;
 		}
@@ -203,9 +210,9 @@ struct BoundaryCounts {
 			<< std::setw(18) << c2 << "\n";
 		std::cout << row.str();
 	}
-	void Print(const char* label, BoundaryRange range, int audioOnly = 0) const {
+	void Print(const char* label, BoundaryRange range, int audioOnly = 0, bool optional = false) const {
 		const int measured = read - audioOnly;
-		const char* status = failed ? "[FAIL]" : Activity() ? "[WARN]" :
+		const char* status = ReadProblem() && !optional ? "[FAIL]" : (ReadProblem() || Activity()) ? "[WARN]" :
 			(audioOnly || read < range.Size()) ? "[INFO]" : "[OK]";
 		Row(status, label, std::to_string(range.first) + " to " + std::to_string(range.last),
 			std::to_string(read) + "/" + std::to_string(range.Size()),
@@ -220,16 +227,16 @@ struct BoundaryCounts {
 };
 }
 
-bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
+OpticalDrive::LeadAreaResult OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 	std::cout << "\n=== Lead Area Check ===\n";
 	BoundaryRange inner{}, outer{};
 	if (!PlanAudioBoundaries(disc, inner, outer)) {
 		std::cout << "  [WARN] INCOMPLETE - No valid audio boundaries in the track layout.\n";
-		return false;
+		return LeadAreaResult::Failed;
 	}
 
 	auto cancelled = [] { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); };
-	if (cancelled()) return false;
+	if (cancelled()) return LeadAreaResult::Failed;
 	BalanceProbeEvidence evidence;
 	ScopedBalanceReads monitor(m_drive, &evidence);
 	ScopedLeadAreaReadForm originalForm(m_drive);
@@ -246,17 +253,17 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 		std::cout << "Lead area check cancelled.\n";
 		return true;
 	};
-	if (stopped(!media)) return false;
+	if (stopped(!media)) return LeadAreaResult::Failed;
 
 	// Full TOC is a separate read of the lead-in Q descriptors. Never use
 	// program-area C2, or a negative-LBA audio read, as proof of TOC integrity.
 	using LeadArea::TocState;
 	const auto toc = LeadArea::ReadFullToc(m_drive, disc);
-	if (stopped(true)) return false;
+	if (stopped(true)) return LeadAreaResult::Failed;
 	if (toc.state == TocState::Invalid) {
 		std::cout << "  [WARN] INCOMPLETE - Lead-in TOC validation failed.\n"
 			<< "  [FAIL] " << toc.detail << ".\n  No sectors were sampled.\n";
-		return false;
+		return LeadAreaResult::Failed;
 	}
 	const bool matched = toc.state == TocState::Matched;
 	const auto audio = std::find_if(disc.tracks.rbegin(), disc.tracks.rend(),
@@ -268,12 +275,12 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 		// already provided its A2 and matched it to the scanned lead-out.
 		if (!matched) {
 			const auto end = LeadArea::CheckDiscEnd(m_drive, disc);
-			if (stopped(true)) return false;
+			if (stopped(true)) return LeadAreaResult::Failed;
 			if (end.state == TocState::Invalid || end.state == TocState::ReadFailure) {
 				std::cout << "  [WARN] INCOMPLETE - Could not confirm the lead-out.\n"
 					<< "  [INFO] Lead-in TOC unverified. " << toc.detail << ".\n"
 					<< "  [FAIL] " << end.detail << ".\n";
-				return false;
+				return LeadAreaResult::Failed;
 			}
 			if (end.state == TocState::Unsupported) skipped = end.detail;
 		}
@@ -304,7 +311,7 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 		evidence.lba = *at;
 		supported = m_drive.CheckBalanceC2Support(*at, &evidence) &&
 			m_drive.ActiveC2Mode() != C2Mode::NotSupported;
-		if (stopped(true)) return false;
+		if (stopped(true)) return LeadAreaResult::Failed;
 		if (supported || (evidence.mediumErrors == errors && evidence.faults.size() == faults)) break;
 		std::cout << "  [WARN] C2 probe failed at audio LBA " << *at
 			<< (evidence.mediumErrors > errors ? " (medium error).\n" : " (command failure).\n");
@@ -316,7 +323,7 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 	{
 		ScopedDriveSpeed restoreSpeed(m_drive);
 		m_drive.SetSpeed(scanSpeed);
-		if (stopped()) return false;
+		if (stopped()) return LeadAreaResult::Failed;
 		std::array<BYTE, AUDIO_SECTOR_SIZE> buf{};
 		auto overreadC2 = [&](int lba, ScopedLeadAreaReadForm& form, BoundaryReading& sample) {
 			for (;;) {
@@ -355,30 +362,30 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 				// addresses contribute their measurements before the proxy.
 				for (int lba = pre.last; lba >= pre.first; --lba) {
 					BoundaryReading sample;
-					if (!overreadC2(lba, preForm, sample)) return false;
+					if (!overreadC2(lba, preForm, sample)) return LeadAreaResult::Failed;
 					negative.Add(sample, lba);
 					if (!sample.read) break;
 				}
 			}
-			if (negative.read != pre.Size() && !scan(inner, start)) return false;
-			if (!scan(outer, end)) return false;
+			if (negative.read != pre.Size() && !scan(inner, start)) return LeadAreaResult::Failed;
+			if (!scan(outer, end)) return LeadAreaResult::Failed;
 		}
 
 		if (leadOut) {
-			if (stopped(true)) return false;
+			if (stopped(true)) return LeadAreaResult::Failed;
 			bool useC2 = supported;
 			ScopedLeadAreaReadForm leadOutForm(m_drive);
 			PlainLeadOutReader plain;
 			for (int lba = leadOut->first; lba <= leadOut->last; ++lba) {
-				if (stopped()) return false;
+				if (stopped()) return LeadAreaResult::Failed;
 				BoundaryReading sample;
 				if (useC2) {
-					if (!overreadC2(lba, leadOutForm, sample)) return false;
+					if (!overreadC2(lba, leadOutForm, sample)) return LeadAreaResult::Failed;
 					if (sample.unavailable) useC2 = false;
 				}
 				if (!useC2) {
 					sample = plain.Read(m_drive, lba, buf.data(), evidence);
-					if (stopped(!sample.read || sample.failedCommand)) return false;
+					if (stopped(!sample.read || sample.failedCommand)) return LeadAreaResult::Failed;
 				}
 				overread.Add(sample, lba);
 				if (!sample.read) break;
@@ -389,41 +396,68 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 
 	// Include cancellation or a media change during the last read or speed
 	// restoration. Never publish an apparently clean result for a stale TOC.
-	if (stopped(true)) return false;
+	if (stopped(true)) return LeadAreaResult::Failed;
 	const bool probeConflict = evidence.mmc.Mismatch() ||
 		(evidence.blocks >= 0 && (evidence.pointers > 0) != (evidence.blocks > 0));
 	const bool conflict = probeConflict || negative.conflicts || start.conflicts || end.conflicts || overread.conflicts;
-	const bool failed = negative.failed || start.failed || end.failed || overread.failed;
-	const bool complete = supported && !conflict && !failed && toc.state != TocState::ReadFailure;
-	const bool warning = negative.Activity() || start.Activity() || end.Activity() || overread.Activity() || evidence.ReadWarning();
+	// The overreads are optional. The audio probe and every required audio
+	// sample must still succeed, including the fallback at the inner edge.
 	const bool useInner = supported && negative.read != pre.Size();
+	// Some drives reject the CD-DA sector type and accept the alternate form.
+	// Excuse only command negotiation at the LBA where support was established.
+	// Never discard short transfers, medium errors or faults at earlier LBAs.
+	const auto negotiated = std::count_if(evidence.faults.begin(), evidence.faults.end(),
+		[&](const BalanceProbeEvidence::Fault& fault) {
+			using Phase = BalanceProbeEvidence::Phase;
+			return supported && fault.at == evidence.lba && !fault.shortTransfer &&
+				(fault.phase == Phase::AudioForm || fault.phase == Phase::C2) &&
+				fault.key == 5 && fault.asc == 0x64 && fault.ascq == 0;
+		});
+	const auto probeFailures = evidence.faults.size() - negotiated;
+	const bool probeFailed = evidence.mediumErrors || probeFailures;
+	const bool complete = supported && !probeFailed && !conflict && toc.state != TocState::ReadFailure &&
+		!start.ReadProblem() && !end.ReadProblem() && (!useInner || start.read == inner.Size()) && end.read == outer.Size();
+	const bool optionalProblem = negative.ReadProblem() || overread.ReadProblem();
+	const bool probeActivity = evidence.pointers || evidence.blocks > 0 || probeConflict;
+	const bool activity = negative.Activity() || start.Activity() || end.Activity() || overread.Activity() || probeActivity;
 	const bool showLeadOut = leadOut && (overread.read || overread.failed);
 
 	std::cout << "\n--- Lead Area Results ---\n";
-	if (!complete) {
-		bool first = true;
+	if (!complete || optionalProblem) {
+		bool first = !complete;
 		auto issue = [&]() -> std::ostream& {
 			std::cout << (first ? "  [WARN] INCOMPLETE - " : "  [WARN] ");
 			first = false;
 			return std::cout;
 		};
-		auto failure = [&](const char* area, const BoundaryCounts& counts) {
-			if (!counts.failed) return;
-			issue() << area << " read failed at LBA " << counts.firstFailure;
-			if (counts.failed > 1) std::cout << " (" << counts.failed << " sectors affected)";
-			std::cout << ".\n";
+		auto reportReads = [&](const char* area, const BoundaryCounts& counts) {
+			if (counts.failed) {
+				issue() << area << " read failed at LBA " << counts.firstFailure;
+				if (counts.failed > 1) std::cout << " (" << counts.failed << " sectors affected)";
+				std::cout << ".\n";
+			}
+			if (counts.recovered) {
+				issue() << area << " read recovered at LBA " << counts.firstRecovered
+					<< ". One command failed, another returned the sector.";
+				if (counts.recovered > 1) std::cout << " " << counts.recovered << " sectors recovered.";
+				std::cout << "\n";
+			}
 		};
 		if (conflict) issue() << "C2 counters disagree. Results are uncertain.\n";
-		failure("Pre-program", negative);
-		failure("Inner audio", start);
-		failure("Outer audio", end);
-		failure("Lead-out", overread);
+		if (probeFailed) issue() << "C2 probing encountered an audio read failure.\n";
+		reportReads("Inner audio", start);
+		reportReads("Outer audio", end);
 		if (toc.state == TocState::ReadFailure) issue() << toc.detail << ".\n";
 		if (!supported) issue() << "C2 measurement unavailable at audio LBA " << evidence.lba << ".\n";
-	} else if (warning)
-		std::cout << "  [WARN] C2 activity or probe errors detected. Cause unknown.\n";
-	else
+		reportReads("Pre-program", negative);
+		reportReads("Lead-out", overread);
+	}
+	if (activity && !conflict)
+		std::cout << "  [WARN] C2 activity detected. Cause unknown.\n";
+	else if (complete && !optionalProblem)
 		std::cout << "  [OK]   No C2 activity reported in the measured sectors.\n";
+	if (negotiated)
+		std::cout << "  [INFO] The drive accepted an alternate read format at audio LBA " << evidence.lba << ".\n";
 
 	if (matched)
 		std::cout << "  [OK]   Lead-in TOC matches the scanned layout (" << toc.detail << ").\n";
@@ -437,10 +471,10 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 	if (supported || showLeadOut) {
 		std::cout << "\n";
 		BoundaryCounts::Row("Status", "Area", "Target LBAs", "Read", "With C2 pointers");
-		if (negative.read || negative.failed) negative.Print("Pre-program", pre);
+		if (negative.read || negative.failed) negative.Print("Pre-program", pre, 0, true);
 		if (useInner) start.Print("Inner audio", inner);
 		if (supported) end.Print("Outer audio", outer);
-		if (showLeadOut) overread.Print("Lead-out", *leadOut, audioOnly);
+		if (showLeadOut) overread.Print("Lead-out", *leadOut, audioOnly, true);
 		std::cout << "\n";
 	}
 
@@ -460,15 +494,16 @@ bool OpticalDrive::CheckLeadAreas(DiscInfo& disc, int scanSpeed) {
 			<< " checked for readability only.\n";
 	if (showLeadOut && overread.read < leadOut->Size() && !overread.failed)
 		std::cout << "  [INFO] Lead-out sampling stopped at LBA " << leadOut->first + overread.read << ".\n";
-	if (evidence.ReadWarning()) {
+	if (probeFailed || probeActivity) {
 		std::cout << "  [WARN] C2 probe totals (last LBA " << evidence.lba << ")\n"
-			<< "         " << evidence.pointers << " pointers";
-		if (evidence.blocks >= 0) std::cout << ", " << evidence.blocks << " D8 blocks";
-		std::cout << ", " << evidence.mediumErrors << " medium errors, "
-			<< evidence.faults.size() << " other failed commands.\n";
+			<< "         " << evidence.pointers << (evidence.pointers == 1 ? " pointer" : " pointers");
+		if (evidence.blocks >= 0) std::cout << ", " << evidence.blocks << (evidence.blocks == 1 ? " D8 block" : " D8 blocks");
+		std::cout << ", " << evidence.mediumErrors << (evidence.mediumErrors == 1 ? " medium error, " : " medium errors, ")
+			<< probeFailures << (probeFailures == 1 ? " other failed command.\n" : " other failed commands.\n");
 	}
 	std::cout << "  Only the drive-reported TOC and sampled sectors were checked.\n";
-	return complete;
+	if (!complete) return LeadAreaResult::Failed;
+	return (optionalProblem || activity) ? LeadAreaResult::CompletedWithWarnings : LeadAreaResult::Completed;
 }
 
 namespace {

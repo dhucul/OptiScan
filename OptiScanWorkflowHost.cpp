@@ -133,58 +133,6 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     return true;
 }
 
-// Write Disc (option 3) burns from .bin/.cue/.sub files on disk — it does not
-// need an audio CD in the drive, so it should skip EnsureDriveOpen's 30-second
-// "wait for audio disc" path when no audio CD is present.
-bool ButtonNeedsAudioDisc(int btnIndex) {
-    // Button index 2 == menu choice 3 == Write Disc.
-    // Buttons that don't touch the drive at all (handled by ButtonNeedsDrive)
-    // also don't need an audio disc.
-    if (btnIndex == 2) return false;
-    // Button index 4 == op id 33 == Write disc from CUE sheet. Its whole point
-    // is that no source disc is involved, so waiting for one would be absurd.
-    if (btnIndex == 4) return false;
-    if (btnIndex == 27 || btnIndex == 28) return false;  // Check updates / Help
-    if (btnIndex == 31) return false;                    // Erase CD-RW (any RW disc, may be full)
-    return true;
-}
-
-// Check-for-updates (menu 26) and Help (menu 27) don't touch the drive at all
-// — they just hit the network / print text. Skip EnsureDriveOpen entirely so
-// the user isn't forced to insert a disc to read the help screen.
-bool ButtonNeedsDrive(int btnIndex) {
-    // Button index 27 == Check for updates (op id 26).
-    // Button index 28 == Help (op id 27).
-    return btnIndex != 27 && btnIndex != 28;
-}
-
-// Check-for-updates (menu 26) and Help (menu 27) are quick, drive-free
-// operations — there's no need to grey out the rest of the menu while they
-// run. The worker's IsRunning() guard still prevents overlapping workflows.
-bool ButtonDisablesMenu(int btnIndex) {
-    return btnIndex != 27 && btnIndex != 28;  // Check updates / Help
-}
-
-// A trailing "*" in CommandLabels[] marks a workflow that depends on the source
-// disc — its TOC, its pregaps, or its surface. Those must re-offer the drive
-// selector and re-read the disc before running; without it they operate on
-// whatever disc was last scanned, in whatever drive it was last seen in, and
-// quietly report results for the wrong disc.
-//
-// This is derived from the label rather than listed separately on purpose. It
-// used to be a hand-maintained parallel array of button indices, and every
-// workflow added after it was written — Pioneer CD Check, the LiteOn jitter and
-// FE/TE scans, the fingerprint and lead-area checks — was missed, so none of
-// them ever refreshed the disc. One source of truth can't drift.
-bool ButtonNeedsPrescan(int btnIndex) {
-    if (btnIndex < 0 || btnIndex >= COMMAND_BUTTON_COUNT) return false;
-
-    std::wstring_view label(CommandLabels[btnIndex]);
-    while (!label.empty() && label.back() == L' ')
-        label.remove_suffix(1);
-    return !label.empty() && label.back() == L'*';
-}
-
 // Re-runs the TOC + pregap probe and refreshes the cached disc state.
 // Used before asterisked workflows so they see up-to-date pregap layout
 // even if the user has swapped discs since the last scan.
@@ -306,50 +254,4 @@ bool ReselectSourceDriveIfMultiple() {
     if (!pick) return false;
     g_audioDrive = pick;
     return true;
-}
-
-// Translate a GUI button index (0-based) to the DispatchMenuChoice case.
-// `choice` is a stable legacy op id (see MainMenu.h), NOT the displayed button
-// number. The Recovery rip is shown as button 5 (Ripping section) but carries
-// op id 30 so the existing 1..29 cases didn't have to be renumbered; the
-// buttons after it keep their original op ids while their *display* numbers
-// shift up by one.
-// Returns -1 if no dispatch is required (Batch/Clear/Exit are handled separately).
-int ButtonToMenuChoice(int btnIndex) {
-    if (btnIndex >= 0 && btnIndex <= 3) return btnIndex + 1;  // Copy/Rip/Write/WriteTracks → 1..4
-    if (btnIndex == 4) return 33;                             // Write disc from CUE → op id 33
-    if (btnIndex == 5) return 30;                             // Recovery rip → op id 30
-    if (btnIndex >= 6 && btnIndex <= 30) return btnIndex - 1; // shifted display, original op id
-    if (btnIndex == 31) return 31;                            // Erase CD-RW → op id 31
-    if (btnIndex == 32) return 32;                            // FE/TE servo scan → op id 32
-    if (btnIndex == kAccurateRipButtonIndex) return 34;       // AccurateRip check → op id 34
-    return -1;                                                // Batch/Clear/Exit
-}
-
-// Parse a space- or comma-separated list of menu numbers (1..34) into a vector
-// of valid choices, in the user's listed order with duplicates dropped. Returns
-// empty if the input has nothing recognisable.
-std::vector<int> ParseBatchChoices(const std::string& input) {
-    std::vector<int> out;
-    std::string token;
-    auto flush = [&](void) {
-        if (token.empty()) return;
-        try {
-            int v = std::stoi(token);
-            if (v >= 1 && v <= 34 &&
-                std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
-            }
-        } catch (...) {}
-        token.clear();
-    };
-    for (char c : input) {
-        if (std::isdigit(static_cast<unsigned char>(c))) {
-            token.push_back(c);
-        } else {
-            flush();
-        }
-    }
-    flush();
-    return out;
 }

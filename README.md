@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.60 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.61 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.60-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.61-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.61**
+
+- Lead Area Check keeps the batch running when only optional overreads fail. The report distinguishes recovered sectors from unread sectors, and the batch summary retains warnings about C2 activity.
+- Quality Scan, Disc Rot Detection and Disc Balance recheck only the ranges flagged for C2 corrections. Reports show uncorrectable errors separately.
+- C2 Error Scan reuses validation evidence for the same drive and read method. Secure ripping requires matching audio reads even when the drive reports no C2 pointers.
 
 **New in 3.60**
 
@@ -689,6 +695,7 @@ The diagnostic menu distinguishes a completed observation from unavailable or in
 - **16 — Lead area check** requests a fresh drive-reported Full TOC (MMC format 2). It compares each session’s first track, last track and lead-out (A0/A1/A2), track types, audio pre-emphasis flags and start positions with the scanned layout. It validates the A0 disc type for each session. A match checks the decoded TOC. Firmware may cache these records, so a match cannot certify the physical lead-in.
   - OptiScan keeps the pre-program and audio boundary checks. When audio begins at zero, the check works outward from LBA −1 to −150. If the first audio sector cannot be read, it retries C2 detection at up to two other audio positions and retains the original error. Partial evidence is retained when the check uses an inner audio proxy. Overlapping windows on short discs share reads.
   - The lead-out check starts at the confirmed audio session lead-out and samples up to 150 sectors. When Full TOC is unavailable, a fresh track AA descriptor can confirm the final session’s lead-out. Reads stop before any later data track. The check tries alternate MMC C2 commands when the drive rejects its usual command. Overread settings stay local to each boundary. A drive that rejects C2 overread may still return audio. Those sectors count only toward readability. Unsupported and partial results remain distinct from a complete C2 sample.
+  - When the required checks succeed, C2 activity or a failed or recovered optional overread gives **COMPLETED WITH WARNINGS**. The report distinguishes unread sectors from sectors recovered by another command. The batch continues and keeps the warning in its final summary. A drive that simply rejects an overread leaves that area unverified. A rejected command format followed by a successful alternative at the same address is informational. Required audio read faults, TOC errors or mismatches, conflicting C2 counters, disc changes, failed drive settings restoration and cancellation still stop the batch.
 - **17 — Subchannel integrity:** aborting after 200 consecutive errors returns an incomplete result. Cancellation during the final control-field check also propagates to the caller.
 - **18 — Subchannel burn status** offers a [quick or full read-only check](#verify-subchannel-burn-status). The report separates Q recovery, P and R–W observations, and original SUB fidelity.
 - **19 — Copy-protection check:** informational observations do not count as weak evidence. A likely-protection verdict requires two strong indicators, or one strong indicator plus two warning-level indicators.

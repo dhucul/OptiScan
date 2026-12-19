@@ -249,6 +249,7 @@
     <ClCompile Include="OptiScanUiLayout.cpp" />
     <ClCompile Include="OptiScanUiMenu.cpp" />
     <ClCompile Include="OptiScanUiPaint.cpp" />
+    <ClCompile Include="OptiScanMenu.cpp" />
     <ClCompile Include="OptiScanWorkflowHost.cpp" />
     <ClCompile Include="CopyWorkflow.cpp" />
     <ClCompile Include="CopyQRecovery.cpp" />

@@ -24,3 +24,4 @@ bool RefreshDisc();
 bool ReselectSourceDriveIfMultiple();
 int ButtonToMenuChoice(int btnIndex);
 std::vector<int> ParseBatchChoices(const std::string& input);
+void RunMenuBatch(HWND owner, const std::string& raw);

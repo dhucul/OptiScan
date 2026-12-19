@@ -164,7 +164,8 @@ public:
 	// Additional disc rot detection
 	bool RunSpeedComparisonTest(DiscInfo& disc, std::vector<SpeedComparisonResult>& results,
 		SpeedComparisonSummary* summary = nullptr);
-	bool CheckLeadAreas(DiscInfo& disc, int scanSpeed = 4);
+	enum class LeadAreaResult { Failed, Completed, CompletedWithWarnings };
+	LeadAreaResult CheckLeadAreas(DiscInfo& disc, int scanSpeed = 4);
 	bool GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed = 8);
 
 	// Additional error detection methods

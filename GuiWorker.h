@@ -14,7 +14,7 @@
 namespace GuiWorker {
     using Job = std::function<void()>;
     using Completion = std::function<void(uint64_t, int)>;
-    // Outcome codes: 0 completed, 1 failed, 2 cancelled.
+    // Menu outcomes include completion with warnings and recorded-disc results.
     // Early returns default to failure unless cancellation was requested.
     void SetOutcome(int outcome);
     uint64_t CurrentJobId();

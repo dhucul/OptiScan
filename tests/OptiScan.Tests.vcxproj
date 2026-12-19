@@ -76,6 +76,8 @@
     <ClCompile Include="DiscRotTests.cpp" />
     <ClCompile Include="DiagnosticEvidenceTests.cpp" />
     <ClCompile Include="MenuDiagnosticTests.cpp" />
+    <ClCompile Include="MenuBatchTests.cpp" />
+    <ClCompile Include="..\OptiScanMenu.cpp" />
     <ClCompile Include="BalanceAssessmentTests.cpp" />
     <ClCompile Include="HardwareSweepTests.cpp" />
     <ClCompile Include="SpeedReportTests.cpp" />

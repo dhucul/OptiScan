@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../MainMenu.h"
 #include "../RecoveryCheckpoint.h"
 #include "../GuiSink.h"
 #include "../SurfaceMapPlot.h"
@@ -10,6 +11,7 @@
 #include "../DiagnosticAssessment.h"
 #include "../ProtectionCheck.h"
 #include "../InterruptHandler.h"
+#include "../Recording.h"
 #include "../BurnFidelity.h"
 #include "../PioneerVendor.h"
 #include <filesystem>
@@ -1745,6 +1747,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
 }
 }
 
+int RunMenuBatchTests(const DiscInfo& disc, bool c2Only);
+
 int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     logRoot=folder/L"menu17";
     int failures=0;
@@ -2310,7 +2314,19 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     failures+=RunSpeedChecks(drive);
     {
         auto sample=disc;
-        auto run=[&] {text=Capture([&]{ok=drive.CheckLeadAreas(sample,4);});};
+        int status=1;
+        auto run=[&] {
+            text=Capture([&]{
+                const auto result=drive.CheckLeadAreas(sample,4);
+                status=MenuOutcome::Finish(MenuOutcome::LeadArea(result),true,g_interrupt.IsInterrupted());
+            });
+            ok=MenuOutcome::Completed(status);
+        };
+        auto warned=[&] {
+            return ok && status==MenuOutcome::CompletedWithWarnings &&
+                text.find("COMPLETED WITH WARNINGS")!=std::string::npos &&
+                text.find("INCOMPLETE")==std::string::npos && text.find("[FAIL]")==std::string::npos;
+        };
         auto clean=[&] {return text.find("No C2 activity")!=std::string::npos;};
         // Match the cells independently of padding in other columns.
         auto row=[&](const std::string& expected) {
@@ -2330,7 +2346,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         auto released=[] {return trayDepth==0 && lockCalls==1 && unlockCalls==1;};
         Reset(Mode::Good);
         run();
-        check(ok && clean() && released() && leadProbe==0 && leadReads.size()==301 &&
+        check(status==0 && clean() && released() && leadProbe==0 && leadReads.size()==301 &&
             leadReads[0]==-1 && leadReads[1]==0 && leadReads[150]==149 && leadReads[151]==850 &&
             leadReads.back()==999 && text.find("Lead-in TOC unverified")!=std::string::npos,
             "16: an unsupported C2 overread falls back to bounded proxies without certifying lead areas");
@@ -2356,14 +2372,14 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         };
         onPlainOverread=[](DWORD,auto& cmd){cmd={0x10,false,5,0x21,0};};
         run();
-        check(!ok && !clean() && text.find("Lead Area Results ---\n  [WARN] INCOMPLETE - Pre-program read failed at LBA -1.")!=std::string::npos &&
+        check(warned() && !clean() && released() && text.find("Pre-program read failed at LBA -1.")!=std::string::npos &&
             text.find("Lead-in TOC matches the scanned layout (19 tracks in 1 session).")!=std::string::npos &&
             text.find("Lead-out unverified. Drive rejected overread at LBA 299110.")!=std::string::npos &&
-            row("[FAIL] Pre-program -150 to -1 0/150 Not measured") &&
+            row("[WARN] Pre-program -150 to -1 0/150 Not measured") &&
             row("[OK] Inner audio 0 to 149 150/150 0 of 150") &&
             row("[OK] Outer audio 298960 to 299109 150/150 0 of 150") &&
             text.find("fallback")!=std::string::npos,
-            "16: distinguish a failed first overread from good audio samples and a rejected lead-out");
+            "16: warn and continue after LBA -1 fails with a matching 19-track TOC, readable audio and rejected lead-out");
         const auto heading=text.find("Target LBAs");
         bool aligned=heading!=std::string::npos;
         for(const auto& address : {"-150 to -1","0 to 149","298960 to 299109"}) {
@@ -2373,13 +2389,83 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         }
         check(aligned && text.find("With C2 pointers")!=std::string::npos,
             "16: six-digit and negative target LBAs align under the same heading");
+        failures+=RunMenuBatchTests(sample,false);
         sample=disc;
         Reset(Mode::Good);
         allowNegative=true;
         run();
-        check(ok && clean() && leadReads.size()==300 && leadReads.front()==-1 &&
+        check(status==0 && clean() && leadReads.size()==300 && leadReads.front()==-1 &&
             leadReads[149]==-150 && leadReads[150]==850 && leadReads.back()==999,
             "16: a full C2 overread samples each negative address once and uses the final audio sectors");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==999)cmd.pointers=1;};
+        run();
+        check(warned() && !clean() && row("[WARN] Outer audio 850 to 999 150/150 1 of 150") &&
+            text.find("Optional overread failed")==std::string::npos,
+            "16: C2 activity by itself is a completion warning");
+        failures+=RunMenuBatchTests(sample,true);
+        Reset(Mode::Good);
+        onLeadProbe=[](auto& e){e.pointers=1;};
+        run();
+        check(warned() && !clean() && text.find("1 pointer,")!=std::string::npos,
+            "16: a C2 pointer in the capability probe alone carries a warning");
+        Reset(Mode::Good);
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){
+            if(at==-1)cmd={0x02,false,3,0x11,0};
+            if(at==999)cmd.pointers=1;
+        };
+        run();
+        check(warned() && text.find("Pre-program read failed at LBA -1")!=std::string::npos &&
+            text.find("C2 activity detected")!=std::string::npos,
+            "16: an optional overread failure does not mask C2 activity");
+        for (auto phase : {BalanceProbeEvidence::Phase::AudioForm, BalanceProbeEvidence::Phase::C2}) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            onLeadProbe=[phase](auto& e){e.Failure(phase,leadProbe,5,0x64,0);};
+            run();
+            check(status==0 && clean() && released() &&
+                text.find("accepted an alternate read format at audio LBA 0")!=std::string::npos &&
+                text.find("INCOMPLETE")==std::string::npos,
+                "16: a rejected sector type followed by successful negotiation at the same LBA is informational");
+        }
+        for (int fault : {0,1,2,3,4}) {
+            Reset(Mode::Good);
+            onLeadProbe=[fault](auto& e){
+                using Phase=BalanceProbeEvidence::Phase;
+                if (fault==0) e.Failure(Phase::C2,leadProbe,5,0x64,0,true);
+                if (fault==1) e.Failure(Phase::AudioForm,leadProbe,5,0x64,1);
+                if (fault==2) e.Failure(Phase::C2,leadProbe,4,0x44,0);
+                if (fault==3) e.Failure(Phase::AudioForm,leadProbe,3,0x11,0);
+                if (fault==4 && !leadProbe) {
+                    e.Failure(Phase::C2,leadProbe,5,0x64,0);
+                    surfaceC2=false;
+                } else surfaceC2=true;
+            };
+            run();
+            check(status==1 && !clean() && released() &&
+                text.find("C2 probing encountered an audio read failure")!=std::string::npos,
+                "16: probe transfer, media, device and unresolved address faults remain blocking");
+        }
+        for (int recovered : {-1,1000}) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            allowNegative=true;
+            onLeadRead=[recovered](int at,auto& cmd,auto& trace){
+                if (at==recovered) {
+                    trace.Record({0xfa,false,3,0x11,0});
+                    cmd.flags=0x12;
+                }
+            };
+            run();
+            check(warned() && !clean() && released() && text.find("read failed at LBA")==std::string::npos &&
+                text.find("read recovered at LBA "+std::to_string(recovered))!=std::string::npos &&
+                row(recovered<0 ? "[WARN] Pre-program -150 to -1 150/150 0 of 150" :
+                    "[WARN] Lead-out 1000 to 1149 150/150 0 of 150"),
+                "16: successful optional retries retain full coverage without reporting an unread sector");
+        }
         Reset(Mode::Good);
         allowNegative=true;
         onLeadRead=[](int at,auto& cmd,auto&){
@@ -2387,7 +2473,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             if(at < -2) cmd={0x02,false,5,0x21,0};
         };
         run();
-        check(ok && !clean() && leadReads.size()==303 && leadReads[0]==-1 &&
+        check(warned() && !clean() && leadReads.size()==303 && leadReads[0]==-1 &&
             leadReads[1]==-2 && leadReads[2]==-3 && leadReads[3]==0 &&
             row("[WARN] Pre-program -150 to -1 2/150 1 of 2") &&
             text.find("overread stopped at LBA -3")!=std::string::npos &&
@@ -2397,7 +2483,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         allowNegative=true;
         onLeadRead=[](int at,auto& cmd,auto&){if(at==-1)cmd={0x02,false,3,0x11,0};};
         run();
-        check(!ok && !clean() && leadReads.size()==301 && text.find("INCOMPLETE")!=std::string::npos,
+        check(warned() && !clean() && leadReads.size()==301 && text.find("Pre-program read failed at LBA -1")!=std::string::npos,
             "16: a medium error on a negative read is not excused as unsupported overread");
         Reset(Mode::Good);
         allowNegative=true;
@@ -2408,14 +2494,15 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             }
         };
         run();
-        check(!ok && !clean() && text.find("INCOMPLETE")!=std::string::npos,
+        check(warned() && !clean() && text.find("Pre-program read failed at LBA -1")!=std::string::npos,
             "16: an unsupported alternate cannot disguise a failed pre-program read");
         Reset(Mode::Good);
         onLeadRead=[](int at,auto&,auto& trace){
             if(at==999) trace.Record({0xfc,false,3,0x11,0});
         };
         run();
-        check(!ok && !clean() && text.find("Outer audio read failed at LBA 999")!=std::string::npos,
+        check(!ok && !clean() && text.find("Outer audio read recovered at LBA 999")!=std::string::npos &&
+            text.find("Outer audio read failed")==std::string::npos,
             "16: an alternate command recovering the final sector retains the initial medium error");
         Reset(Mode::NoAudio);
         run();
@@ -2450,7 +2537,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             if(!surfaceC2) evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
         };
         run();
-        check(!clean() && leadProbes==std::vector<DWORD>{0,149,999} && leadReads.back()==999 &&
+        check(!ok && !clean() && leadProbes==std::vector<DWORD>{0,149,999} && leadReads.back()==999 &&
             text.find("2 medium errors")!=std::string::npos,
             "16: both failed inner probes remain visible after discovery at the outer audio sector");
         Reset(Mode::Good);
@@ -2466,7 +2553,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             if(!surfaceC2) evidence.Failure(BalanceProbeEvidence::Phase::C2,leadProbe,3,0x11,0);
         };
         run();
-        check(!clean() && leadProbes==std::vector<DWORD>{0,89,44} && leadReads.size()==91,
+        check(!ok && !clean() && leadProbes==std::vector<DWORD>{0,89,44} && leadReads.size()==91,
             "16: a short disc with two damaged endpoints can establish support inside its audio");
         sample=disc;
         Reset(Mode::Good);
@@ -2505,7 +2592,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             if(at==900) trace.Record({0xfc,true,0,0,0,1,-1,{1,1}});
         };
         run();
-        check(ok && !clean() && row("[WARN] Inner audio 0 to 149 150/150 1 of 150") &&
+        check(warned() && !clean() && row("[WARN] Inner audio 0 to 149 150/150 1 of 150") &&
             row("[WARN] Outer audio 850 to 999 150/150 1 of 150"),
             "16: MMC pointer activity survives a successful silent alternate in the outer window");
         Reset(Mode::Good);
@@ -2607,7 +2694,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         SingleSessionToc();
         onLeadRead=[](int at,auto& cmd,auto&){if(at==1149)cmd.pointers=1;};
         run();
-        check(ok && !clean() && row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
+        check(warned() && !clean() && row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
             "16: activity at the final lead-out address cannot be hidden by clean program sectors");
         Reset(Mode::Good);
         SingleSessionToc();
@@ -2624,7 +2711,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
                 else if(at==1000)cmd.pointers=1;
             };
             run();
-            check(ok && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
+            check(warned() && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
                 std::count(leadReads.begin(),leadReads.end(),1000)==2 &&
                 std::count(leadReads.begin(),leadReads.end(),1001)==1 &&
                 row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
@@ -2637,7 +2724,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             else if(at==1001){cmd.pointers=1;cmd.mmc={1,1};}
         };
         run();
-        check(ok && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
+        check(warned() && !clean() && plainOverreads.empty() && leadReads.back()==1149 &&
             row("[WARN] Lead-out 1000 to 1149 150/150 1 of 150"),
             "16: extended MMC C2 is tried before audio-only lead-out reads");
         Reset(Mode::Good);
@@ -2647,7 +2734,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
                 C2ReadTrace::Command{cmd.flags,false,3,0x11,0};
         };
         run();
-        check(!ok && !clean() && plainOverreads.empty() && std::count(leadReads.begin(),leadReads.end(),1000)==2 &&
+        check(warned() && !clean() && plainOverreads.empty() && std::count(leadReads.begin(),leadReads.end(),1000)==2 &&
             text.find("Lead-out read failed at LBA 1000")!=std::string::npos,
             "16: a medium error on an alternate C2 command stops negotiation without losing the failure");
         Reset(Mode::Good);
@@ -2667,7 +2754,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         };
         onPlainOverread=[](DWORD at,auto& cmd){if(at==1004)cmd={0x10,false,5,0x21,0};};
         run();
-        check(ok && !clean() && plainOverreads==std::vector<DWORD>{1002,1003,1004} &&
+        check(warned() && !clean() && plainOverreads==std::vector<DWORD>{1002,1003,1004} &&
             row("[WARN] Lead-out 1000 to 1149 4/150 1 of 2") &&
             text.find("2 lead-out sectors were checked for readability only")!=std::string::npos &&
             text.find("sampling stopped at LBA 1004")!=std::string::npos,
@@ -2684,10 +2771,74 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         SingleSessionToc();
         onLeadRead=[](int at,auto& cmd,auto&){if(at==1005)cmd={0x02,false,3,0x11,0};};
         run();
-        check(!ok && !clean() && leadReads.back()==1005 && plainOverreads.empty() &&
-            row("[FAIL] Lead-out 1000 to 1149 5/150 0 of 5") &&
+        check(warned() && !clean() && leadReads.back()==1005 && plainOverreads.empty() &&
+            row("[WARN] Lead-out 1000 to 1149 5/150 0 of 5") &&
             text.find("Lead-out read failed at LBA 1005")!=std::string::npos,
             "16: an actual lead-out medium error cannot turn into an unsupported or plain read");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        shortPlain=true;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at>=1000)cmd={0x02,false,5,0x21,0};};
+        run();
+        check(warned() && !clean() && plainOverreads.size()==1 &&
+            row("[WARN] Lead-out 1000 to 1149 0/150 Not measured"),
+            "16: a short plain lead-out read warns when the required C2 checks succeeded");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        shortPlain=true;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at>=1000)cmd={0x02,false,5,0x21,0};};
+        onPlainOverread=[](DWORD,auto& cmd){if(plainOverreads.size()==1)cmd={0x10,false,5,0x24,0};};
+        run();
+        check(warned() && !clean() && plainOverreads==std::vector<DWORD>{1000,1000} &&
+            row("[WARN] Lead-out 1000 to 1149 0/150 Not measured") &&
+            text.find("Lead-out read failed at LBA 1000")!=std::string::npos &&
+            text.find("Drive rejected overread")==std::string::npos,
+            "16: a short lead-out transfer after command rejection is still a warning");
+        Reset(Mode::Good);
+        SingleSessionToc();
+        allowNegative=true;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==-1 || at==1000)cmd={0x02,false,3,0x11,0};};
+        run();
+        check(warned() && !clean() && released() &&
+            text.find("Pre-program read failed at LBA -1.")!=std::string::npos &&
+            text.find("Lead-out read failed at LBA 1000.")!=std::string::npos,
+            "16: both optional failures are reported without stopping the batch");
+        for (int failedAudio : {0,999}) {
+            Reset(Mode::Good);
+            SingleSessionToc();
+            allowNegative=true;
+            onLeadRead=[failedAudio](int at,auto& cmd,auto&){
+                if(at==-1 || at==failedAudio)cmd={0x02,false,3,0x11,0};
+            };
+            run();
+            check(status==1 && !clean() && released() && text.find("INCOMPLETE")!=std::string::npos &&
+                text.find("COMPLETED WITH WARNINGS")==std::string::npos &&
+                row(failedAudio==0 ? "[FAIL] Inner audio 0 to 149 149/150 0 of 149" :
+                    "[FAIL] Outer audio 850 to 999 149/150 0 of 149"),
+                "16: an optional failure cannot hide a failed inner fallback or outer audio read");
+        }
+        Reset(Mode::Good);
+        allowNegative=true;
+        failFullToc=true;aaAddress=1000;
+        onLeadRead=[](int at,auto& cmd,auto&){if(at==-1)cmd={0x02,false,3,0x11,0};};
+        run();
+        check(status==1 && !clean() && text.find("Full TOC read failed")!=std::string::npos &&
+            text.find("COMPLETED WITH WARNINGS")==std::string::npos,
+            "16: an optional failure cannot hide a failed Full TOC read");
+        for (bool cancel : {false,true}) {
+            Reset(Mode::Good);
+            allowNegative=true;
+            onLeadRead=[cancel](int at,auto& cmd,auto&){
+                if(at==-1) {
+                    cmd={0x02,false,3,0x11,0};
+                    if(cancel) g_interrupt.SetInterrupted(true);
+                    else ++surfaceMedia->changeCount;
+                }
+            };
+            run();
+            check(noReport() && released() && status==(cancel ? 2 : 1) && leadReads.size()==1,
+                "16: a disc change or cancellation during an optional failure stops the batch");
+        }
         Reset(Mode::Good);
         SingleSessionToc();
         surfaceC2=false;
