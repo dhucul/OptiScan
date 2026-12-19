@@ -223,6 +223,8 @@ void ScsiDrive::EnsureCddaReadForm(DWORD lba) {
 		cdb[10] = 0x00;  // main channel only — no subchannel needed to probe form
         bool shortTransfer=false;
 		if (ReadExact(*this, cdb, 12, tmp, AUDIO_SECTOR_SIZE, &sk, &asc, &ascq, 60, &shortTransfer)) {
+            if (m_balanceReads && sk==1)
+                m_balanceReads->recoveries.push_back({BalanceProbeEvidence::Phase::AudioForm,lba,asc,ascq});
 			m_cddaSectorType = f.sectorType;
 			m_cddaMainChannelFlags = f.mainChannel;
 			m_cddaFormDiscovered = true;

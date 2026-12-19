@@ -813,6 +813,18 @@ struct BlerResult {
 
 	bool CanAssessC2() const { return !aborted && !mediumChanged && c2PointerDataRecorded && !c2Unverified; }
 
+    const QuickC2::Evidence* SectorEvidence() const {
+        if (blerScan) return &*blerScan;
+        return quickC2 ? &*quickC2 : nullptr;
+    }
+
+    // A drive can pass the independent comparison even when the sweep has
+    // missing sectors or warning responses that preclude a disc grade.
+    QuickC2::Reporting DriveC2Reporting() const {
+        const auto* scan=SectorEvidence();
+        return scan ? scan->ReportingForScan(totalC2Errors!=0) : QuickC2::Reporting::Unknown;
+    }
+
 	const char* C1MeasurementLabel() const {
 		if (!HasC1Observations()) return "NOT MEASURED - NO C1 READINGS RECORDED";
 		if (!hasC1Data || !c1.verified) return "RECORDED - MEASUREMENT UNVERIFIED";
@@ -822,6 +834,9 @@ struct BlerResult {
 
 	const char* C2MeasurementLabel() const {
 		if (!c2PointerDataRecorded) return "NOT MEASURED - NO C2 READINGS RECORDED";
+        if (SectorEvidence() && totalReadFailures) return "REPORTED - INCOMPLETE COVERAGE";
+        if (c2Unverified && DriveC2Reporting()==QuickC2::Reporting::Confirmed)
+            return "REPORTED - READ WARNINGS";
 		if (c2Unverified) return "REPORTED - DETECTION NOT INDEPENDENTLY VERIFIED";
 		return "MEASURED";
 	}

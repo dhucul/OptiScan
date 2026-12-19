@@ -52,8 +52,14 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* prefi
         out<<prefix<<"Observed C2 band: "<<result.observedC2Band<<" (pointer activity only)\n";
     if (scan.changedFormat) out<<prefix<<"A fallback changed the C2 format. Coverage is unverified.\n";
     out<<prefix<<"Quality rating: "<<result.qualityRating<<'\n';
-    if (!result.CanAssessC2() && !result.HasConfirmedFailure())
-        out<<prefix<<"The scan lacks verified C2 coverage for an overall grade.\n";
+    if (!result.CanAssessC2() && !result.HasConfirmedFailure()) {
+        if (result.totalReadFailures)
+            out<<prefix<<"Incomplete audio coverage prevents an overall grade.\n";
+        else if (result.DriveC2Reporting()==QuickC2::Reporting::Confirmed)
+            out<<prefix<<"Read warnings prevent an overall grade.\n";
+        else
+            out<<prefix<<"The scan lacks verified C2 coverage for an overall grade.\n";
+    }
     else if (!result.hasC1Data && !result.HasConfirmedFailure())
         out<<prefix<<"C1 was unavailable. Only C2 observations can be assessed.\n";
     out<<prefix<<"Verify extracted audio independently.\n"<<prefix<<'\n';

@@ -117,6 +117,8 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
             if (!ok || transferred!=size) {
                 evidence->Failure(BalanceProbeEvidence::Phase::C2,audioLBA,*sk,*asc,*ascq,ok);
             } else {
+                if (*sk==1)
+                    evidence->recoveries.push_back({BalanceProbeEvidence::Phase::C2,audioLBA,*asc,*ascq});
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
                 const bool d8 = cdb[0] == 0xD8;
                 evidence->blocks = d8 ? counters[295] : -1;

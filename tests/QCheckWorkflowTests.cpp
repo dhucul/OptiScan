@@ -68,6 +68,7 @@ struct DriveState {
     bool failCdRestore=false, rawMediumError=false;
     int cdPolls=0, cdCheckErrors=9;
     DWORD generation=7;
+    bool noGeneration=false, swapDuringPioneerPoll=false, swapReported=false;
     bool repeatCu=false, cancelCu=false;
     bool rejectTarget=false, swap=false, swapOnUnlock=false, cdConflict=false, cdGap=false, cdLate=false;
     bool c1Spike=false, fasterRecheck=false, tenC2=false, resetOnVerification=false;
@@ -377,7 +378,10 @@ bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
     return true;
 }
 bool ScsiDrive::SupportsQCheck(DWORD,DWORD) {return false;}
-std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {return MediaIdentity{1,state.generation};}
+std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
+    if (state.noGeneration) return std::nullopt;
+    return MediaIdentity{1,state.generation};
+}
 bool ScsiDrive::TestUnitReady() {return IsOpen();}
 bool ScsiDrive::SupportsPioneerScan(const DiscRot::AudioRanges& ranges) {
     if(state.mixed && ranges!=DiscRot::AudioRanges{{0,149}} && ranges!=DiscRot::AudioRanges{{0,99},{250,349}}) Unexpected();
@@ -590,6 +594,14 @@ bool ScsiDrive::PlextorQCheckPoll(int&,int&,int&,DWORD&,bool&) {Unexpected();}
 bool ScsiDrive::PlextorQCheckStop() {Unexpected();}
 bool ScsiDrive::PioneerScanStart(DWORD first,DWORD last) {return LiteOnScanStart(first,last);}
 bool ScsiDrive::PioneerScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,bool* valid,DWORD* sectors) {
+    if (state.swapDuringPioneerPoll && !state.swapReported) {
+        // The new disc is ready before the next command. Only this poll sees unit attention.
+        if (!m_balanceReads) Unexpected();
+        state.swapReported=true;
+        ++state.generation;
+        m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,75,6,0x28,0);
+        return false;
+    }
     return LiteOnScanPoll(c1,c2,cu,lba,done,sectors,valid);
 }
 bool ScsiDrive::PioneerScanStop() {return LiteOnScanStop();}
@@ -746,6 +758,24 @@ int main() {
             if (!QuickC2::Save(result,path)) throw std::runtime_error("Cannot save option 8 report");
             return contents();
         };
+        // Exercise both production workflows, including the nested hardware scan monitor.
+        for (bool noGeneration : {true,false}) {
+            state={};state.pioneer=true;state.cdCheckUnsupported=true;
+            state.noGeneration=noGeneration;
+            OpticalDrive drive;drive.Open(L'X');
+            disc.mediaIdentity=drive.GetDriveRef().ReadMediaIdentity();
+            BlerResult bler;
+            check(drive.RunBlerScan(disc,bler,4) && bler.pioneerVendorQuality && !bler.mediumChanged &&
+                drive.SaveBlerLog(bler,path.wstring()),"9: a completed Pioneer scan publishes its report");
+            const auto prior=contents();
+            state.swapDuringPioneerPoll=true;
+            check(!drive.RunBlerScan(disc,bler,4) && state.swapReported && bler.aborted &&
+                bler.mediumChanged && bler.qualityRating.empty() && !drive.SaveBlerLog(bler,path.wstring()) &&
+                !prior.empty() && contents()==prior, noGeneration
+                ? "9: Pioneer unit attention invalidates the cached TOC without a generation counter"
+                : "9: Pioneer unit attention invalidates the cached TOC with a generation counter");
+        }
+        disc=savedDisc;state={};
 
         setupQuick(QuickReply::Quiet);
         check(runQuick() && state.quickReads.size()==150 && result.perSecondC2.size()==2 &&

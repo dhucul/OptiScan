@@ -413,7 +413,7 @@ void OpticalDrive::PrintC2ScanReport(const BlerResult& result, const DiscInfo&, 
     std::cout<<"\n"<<std::string(64,'=')<<"\n                 C2 ERROR SCAN REPORT\n"
              <<std::string(64,'=')<<'\n';
     QuickC2::Summary(std::cout,result,"  ");
-    if (!result.quickC2->events.empty() || result.quickC2->probe.ReadWarning()) {
+    if (!result.quickC2->events.empty() || result.quickC2->ProbeWarning() || result.quickC2->ValidationRecovered()) {
         std::cout<<"\n  Scan details ("<<result.qualityRating<<")\n";
         QuickC2::Details(std::cout,result,"  ");
     }

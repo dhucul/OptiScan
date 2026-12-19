@@ -6,11 +6,15 @@
 #include <iomanip>
 
 namespace QuickC2 {
-inline std::string Sense(const C2ReadTrace::Command& cmd) {
+inline std::string Sense(BYTE key,BYTE asc,BYTE ascq) {
     std::ostringstream out;
-    out<<std::hex<<std::uppercase<<std::setfill('0')<<std::setw(2)<<int(cmd.key)
-       <<'/'<<std::setw(2)<<int(cmd.asc)<<'/'<<std::setw(2)<<int(cmd.ascq);
+    out<<std::hex<<std::uppercase<<std::setfill('0')<<std::setw(2)<<int(key)
+       <<'/'<<std::setw(2)<<int(asc)<<'/'<<std::setw(2)<<int(ascq);
     return out.str();
+}
+
+inline std::string Sense(const C2ReadTrace::Command& cmd) {
+    return Sense(cmd.key,cmd.asc,cmd.ascq);
 }
 
 inline const char* CommandStatus(const C2ReadTrace::Command& cmd) {
@@ -126,7 +130,7 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
             out<<indent<<"Counters disagree. The pointer total is uncertain.\n";
         if (result.totalC2Errors)
             out<<indent<<"A C2 pointer marks a suspect audio byte. It does not prove data loss.\n";
-        if (scan.probe.ReadWarning() || scan.retries || scan.recoveredReads || result.totalC2Errors)
+        if (scan.ProbeWarning() || scan.ValidationRecovered() || scan.retries || scan.recoveredReads || result.totalC2Errors)
             out<<indent<<"Use secure extraction and verify the affected audio.\n";
     }
     out.flags(flags);
@@ -139,7 +143,7 @@ inline void Details(std::ostream& out,const BlerResult& result,const char* inden
     const auto flags=out.flags();
     const auto precision=out.precision();
     out<<std::dec<<std::fixed<<std::setprecision(2);
-    if (probe.ReadWarning()) {
+    if (scan.ProbeWarning()) {
         out<<indent<<"Preliminary reads (outside scan totals)\n"
            <<indent<<"  Probe LBA "<<probe.lba<<": "<<probe.pointers<<(probe.pointers==1?" C2 pointer":" C2 pointers");
         if (probe.blocks>=0) out<<", D8 blocks "<<probe.blocks;
@@ -150,6 +154,20 @@ inline void Details(std::ostream& out,const BlerResult& result,const char* inden
         for (const auto& fault : probe.faults)
             out<<indent<<"  LBA "<<fault.at<<"  "<<(fault.shortTransfer ? "Short transfer" : "Command fault")
                <<"  sense "<<std::hex<<int(fault.key)<<'/'<<int(fault.asc)<<'/'<<int(fault.ascq)<<std::dec<<'\n';
+        for (const auto& read : probe.recoveries)
+            out<<indent<<"  "<<(read.phase==BalanceProbeEvidence::Phase::AudioForm ? "Audio format probe" : "C2 probe")
+               <<" at LBA "<<read.at<<" recovered (sense "<<Sense(1,read.asc,read.ascq)<<").\n";
+    }
+    if (scan.ValidationRecovered()) {
+        out<<indent<<"Recovered validation reads (outside scan totals)\n";
+        for (const auto& event : scan.validationEvents) {
+            for (int i=0;i<event.trace.attempts;++i) {
+                const auto& cmd=event.trace.commands[i];
+                if (cmd.ok && cmd.key==1)
+                    out<<indent<<"  "<<(cmd.AudioOnly() ? "Validation cache read" : "Validation sample")
+                       <<" at LBA "<<event.lba<<" recovered (sense "<<Sense(cmd)<<").\n";
+            }
+        }
     }
 
     if (scan.readable) {
@@ -175,7 +193,7 @@ inline void Details(std::ostream& out,const BlerResult& result,const char* inden
     if (scan.retries) out<<indent<<"Reads with command faults: "<<scan.retries<<'\n';
     if (scan.conflicts) out<<indent<<"Counter conflicts: "<<scan.conflicts<<'\n';
     if (result.consecutiveErrorSectors) {
-        out<<indent<<"Longest run of flagged sectors: "<<result.consecutiveErrorSectors<<'\n'
+        out<<indent<<"Longest run of sectors with C2 pointers or medium errors: "<<result.consecutiveErrorSectors<<'\n'
            <<indent<<"Clusters: "<<result.errorClusters.size()<<" | Largest span: "<<result.largestClusterSize<<" sectors\n";
         const auto& z=result.zoneStats;
         out<<indent<<"Flagged / observed by zone (pointers or medium errors)\n"
@@ -201,10 +219,10 @@ inline void Preview(std::ostream& out,const Evidence& scan) {
         if (a->pointers!=b->pointers) return a->pointers>b->pointers;
         return a->lba<b->lba;
     });
-    out<<"\n  Flagged sectors (showing "<<shown<<" of "<<rows.size();
+    out<<"\n  Sectors with pointers, warnings or failures (showing "<<shown<<" of "<<rows.size();
     if (scan.mediaFailures || scan.otherFailures) out<<", failures first";
     out<<")\n";
-    if (rows.size()>shown) out<<"  "<<rows.size()-shown<<" omitted here. The CSV includes every flagged sector.\n";
+    if (rows.size()>shown) out<<"  "<<rows.size()-shown<<" omitted here. The CSV includes all of these sectors.\n";
     out<<"  Track    Disc time      LBA  Pointers  Status\n";
     const auto flags=out.flags();
     out<<std::right;
@@ -223,8 +241,8 @@ inline void Preview(std::ostream& out,const Evidence& scan) {
 
 inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence& scan) {
     if (!scan.validationEvents.empty())
-        out<<"# ValidationCommand rows show independent retries and faults outside sweep totals.\n";
-    out<<"# Intervals cover readable audio only. Sector rows contain the counts once per flagged LBA.\n"
+        out<<"# ValidationCommand rows show independent retries, recoveries and faults outside sweep totals.\n";
+    out<<"# Intervals cover readable audio only. Sector rows list pointers, warnings and failures once per LBA.\n"
        <<"# Command rows retain individual attempts. Do not add them to the sector totals.\n"
        <<"Record,DiscTime,Track,LBA,Sectors,PointerBits,PointersPerSecond,Status,Attempt,Flags,Sense,Blocks,MmcSummary,BitmapOr\n";
     out<<std::fixed<<std::setprecision(5);
@@ -242,8 +260,8 @@ inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence&
             const auto& cmd=e.trace.commands[i];
             out<<(validation ? "ValidationCommand," : "Command,")<<pos<<',';
             if (!validation) out<<e.track;
-            out<<','<<e.lba<<",1,";
-            if (cmd.ok) out<<cmd.pointers;
+            out<<','<<e.lba<<','<<e.sectors<<',';
+            if (cmd.ok && !cmd.AudioOnly()) out<<cmd.pointers;
             out<<",,"<<CommandStatus(cmd)<<','<<i+1<<",0x"<<std::hex<<int(cmd.flags)<<std::dec
                <<','<<Sense(cmd)<<',';
             if (cmd.blocks>=0) out<<cmd.blocks;

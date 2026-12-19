@@ -3,6 +3,7 @@
 #include "../PioneerVendor.h"
 #include "../InterruptHandler.h"
 #include "../ComprehensiveQuality.h"
+#include "../ScanMeasurementReporting.h"
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -19,8 +20,12 @@ enum class Reply {
     Retry, Fallback, Change, Swap, UnlockSwap, Cancel, Split, Run, TailRate, Gap, Cluster,
     BadProbe, Confirm, Miss, Vendor, NoData
 };
+enum class Recovery { None, AudioProbe, C2Probe, CacheRead, Comparison, Sweep };
 struct Device {
     Reply reply=Reply::Zero;
+    Recovery recover=Recovery::None;
+    DWORD recoveryLba=MAXDWORD, recoverySectors=0;
+    bool hardwareGap=false, pointerAfterFailure=false;
     bool d8=false, extended=false, rejectSpeed=false, missingSpeed=false, drift=false;
     int actual=10, requests=0, readbacks=0, restores=0, validationReads=0;
     DWORD generation=1;
@@ -105,13 +110,24 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
     const DWORD at=cmd[5]|DWORD(cmd[4])<<8|DWORD(cmd[3])<<16|DWORD(cmd[2])<<24;
     b[0]=1;
     const bool d8=cmd[0]==0xd8;
-    if (!d8 && !(cmd[9]&6)) return true; // Audio-form probe and cache preparation.
+    auto recover=[&](Recovery phase) {
+        if (phase==dev.recover && dev.recoveryLba==MAXDWORD) {
+            dev.recoveryLba=at;
+            dev.recoverySectors=n/AUDIO_SECTOR_SIZE;
+            *key=1; *asc=0x17;
+        }
+    };
+    if (!d8 && !(cmd[9]&6)) {
+        recover(dev.validating() ? Recovery::CacheRead : Recovery::AudioProbe);
+        return true;
+    }
     const bool extended=!d8 && (cmd[9]&6)==4;
     auto fail=[&](BYTE sk,BYTE a) {
         *key=sk;*asc=a;*transferred=0;
         return false;
     };
     if (!dev.requests) {
+        recover(Recovery::C2Probe);
         dev.probes.push_back(at);
         if (dev.reply==Reply::BadProbe && at==0) return fail(3,0x11);
         if (dev.extended && !extended) return fail(5,0x24);
@@ -121,6 +137,7 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
     BYTE* field=b+AUDIO_SECTOR_SIZE;
     BYTE* bits=field+(extended?2:0);
     if (dev.validating()) {
+        recover(Recovery::Comparison);
         if (++dev.validationReads==1) {
             b[0]=42;
             if (dev.reply!=Reply::Miss) {
@@ -135,6 +152,8 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
     if (at==1499 && dev.reply==Reply::Cancel) g_interrupt.SetInterrupted(true);
     if (at==1499 && dev.reply==Reply::Swap) ++dev.generation;
     if (at==751) {
+        recover(Recovery::Sweep);
+        if (dev.hardwareGap) return fail(4,0x44);
         switch (dev.reply) {
         case Reply::Change: return fail(6,0x28);
         case Reply::Hardware: return fail(4,0x44);
@@ -150,6 +169,7 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
         default: break;
         }
     }
+    if (dev.pointerAfterFailure && at==752) {bits[0]=1; field[295]=1;}
     if (dev.reply==Reply::Fallback && extended && at!=3) return fail(5,0x24);
     if ((dev.reply==Reply::Tail || dev.reply==Reply::Fallback) && at==3) field[0]=field[294]=1;
     if (dev.reply==Reply::Run && at>=749 && at<=751) bits[0]=1;
@@ -276,6 +296,73 @@ int main() {
             r.qualityRating==(confirmed?"EXCELLENT":"NOT RATED") &&
             both(confirmed?"Drive C2 reporting  CONFIRMED":"Drive C2 reporting  UNRELIABLE"),
             "independent samples validate the method or expose a missed flag without adding sweep pointers");
+    }
+    for (auto [phase,label] : {
+        std::pair{Recovery::AudioProbe,"Audio format probe"},
+        std::pair{Recovery::C2Probe,"C2 probe"},
+        std::pair{Recovery::CacheRead,"Validation cache read"},
+        std::pair{Recovery::Comparison,"Validation sample"},
+        std::pair{Recovery::Sweep,"Sweep"}}) {
+        setup(Reply::Confirm,phase!=Recovery::AudioProbe);
+        dev.recover=phase;
+        const bool ok=run();
+        const bool sweep=phase==Recovery::Sweep;
+        const auto warning=std::string(label)+" at LBA "+std::to_string(dev.recoveryLba);
+        const auto name=std::string("recovery during ")+label+" withholds the grade and preserves the sense code";
+        const auto cacheRow=","+std::to_string(dev.recoveryLba)+","+std::to_string(dev.recoverySectors)+",,,Recovered,";
+        check(ok && dev.recoveryLba!=MAXDWORD && !r.totalReadFailures && !r.totalC2Errors &&
+            !r.recoveredC2Errors && r.blerScan->recoveredReads==(sweep?1:0) &&
+            !r.CanAssessC2() && r.qualityRating=="NOT RATED" && both("Drive C2 reporting  CONFIRMED") &&
+            both("01/17/00") && (sweep ? both("Recovered reads: 1") : both(warning.c_str())) &&
+            (phase!=Recovery::CacheRead || contains(csv,cacheRow.c_str())) &&
+            (phase!=Recovery::Comparison || (contains(csv,"ValidationCommand,") &&
+                contains(csv,",1,1,,Recovered,1,0x2,01/17/00,1,"))) &&
+            both("Read warnings prevent an overall grade.") && !contains(csv,"Quality rating: EXCELLENT"),name.c_str());
+    }
+    ComprehensiveScanResult combined;
+    combined.bler=r;
+    std::ostringstream warningSummary;
+    PrintUnverifiedC2Summary(warningSummary,r);
+    check(contains(warningSummary.str(),"Drive C2 reporting: CONFIRMED") &&
+        contains(warningSummary.str(),"1500 of 1500 sectors") && contains(warningSummary.str(),"READ WARNINGS") &&
+        contains(ComprehensiveQuality::MissingMeasurements(combined),"read warnings limited the C2 assessment"),
+        "a complete sweep with a recovery keeps confirmed reporting and explains the missing grade");
+    setup(Reply::Medium,true);
+    dev.recover=Recovery::C2Probe;
+    check(run() && r.qualityRating=="BAD" && r.HasConfirmedFailure() && both("C2 probe at LBA 0 recovered") &&
+        both("Medium errors: 1") && !r.totalC2Errors,
+        "a confirmed medium failure takes precedence over a recovered probe");
+    setup(Reply::Confirm,true);
+    dev.hardwareGap=true;
+    const bool gapOk=run();
+    combined.bler=r;
+    ComprehensiveQuality::Finalize(combined);
+    check(gapOk && combined.overallRating=="INCOMPLETE" && contains(combined.summary,"C2 coverage was incomplete") &&
+        !contains(combined.summary,"C2 was unavailable or unverified"),
+        "the overall assessment attributes the incomplete grade to missing coverage");
+    std::ostringstream console,reportFile;
+    PrintUnverifiedC2Summary(console,r);
+    reportFile<<r.C2MeasurementLabel()<<'\n';
+    PrintUnverifiedC2Summary(reportFile,r,"",false);
+    for (const auto* output : {&console,&reportFile}) {
+        const auto text=output->str();
+        check(gapOk && r.qualityRating=="NOT RATED" && both("Drive C2 reporting  CONFIRMED") &&
+            contains(text,"Drive C2 reporting: CONFIRMED") && contains(text,"INCOMPLETE COVERAGE") &&
+            contains(text,"1499 of 1500 sectors") && !contains(text,"NOT INDEPENDENTLY VERIFIED") &&
+            !contains(text,"has not independently"),
+            output==&console ? "comprehensive console keeps confirmed detection with incomplete coverage"
+                             : "comprehensive file keeps confirmed detection with incomplete coverage");
+    }
+    for (bool adjacent : {false,true}) {
+        setup(Reply::Medium,true);
+        dev.pointerAfterFailure=adjacent;
+        check(run() && r.qualityRating=="BAD" && r.totalC2Sectors==int(adjacent) &&
+            r.tracks[1].flagged==int(adjacent) && r.consecutiveErrorSectors==1+int(adjacent) &&
+            both(adjacent ? "Longest run of sectors with C2 pointers or medium errors: 2"
+                          : "Longest run of sectors with C2 pointers or medium errors: 1") &&
+            both("Flagged counts sectors with C2 pointers") && !contains(csv,"Longest run of flagged sectors"),
+            adjacent ? "a medium failure and adjacent pointer extend the run with just one flagged sector"
+                     : "a single medium failure contributes to the labelled run with zero flagged sectors");
     }
     setup(Reply::Split);
     check(run() && r.tracks.size()==2 && !r.tracks[0].pointers && r.tracks[1].pointers==1 &&

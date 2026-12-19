@@ -8,7 +8,7 @@ namespace QuickC2 {
 // READ CD reports suspect audio bytes. A D8 block count and the optional
 // MMC summary are independent consistency checks, never extra pointers.
 struct Event {
-    DWORD lba = 0;
+    DWORD lba = 0, sectors = 1; // Validation cache reads may span multiple sectors.
     int track = 0;
     int pointers = 0;
     bool readable = false, medium = false, recovered = false, retryFault = false;
@@ -79,6 +79,11 @@ struct Evidence {
     // Contiguous measured windows only, split at data tracks and failed
     // reads. Durations are the exact number of sectors, including tails.
     std::vector<ScanQuality::C1Interval> intervals;
+    bool ProbeWarning() const { return probe.ReadWarning() || !probe.recoveries.empty(); }
+    bool ValidationRecovered() const {
+        return std::any_of(validationEvents.begin(),validationEvents.end(),
+            [](const Event& event) { return event.trace.Recovered(); });
+    }
     bool ProbeConflict() const {
         return probe.mmc.Mismatch() || (probe.blocks>=0 && (probe.blocks>0)!=(probe.pointers>0));
     }
@@ -98,8 +103,8 @@ struct Evidence {
         return Reporting::Inconclusive;
     }
     bool Limited() const {
-        return otherFailures || conflicts || retries || probe.ReadWarning() || changedFormat ||
-            validationFault || validation==Reporting::Unreliable;
+        return otherFailures || conflicts || retries || ProbeWarning() || changedFormat ||
+            validationFault || ValidationRecovered() || validation==Reporting::Unreliable;
     }
 };
 } // namespace QuickC2

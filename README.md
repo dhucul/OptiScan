@@ -446,9 +446,10 @@ For additional hardware counters, try **Quality Scan (option 7)**. C1 availabili
 
 #### Reading the results
 
-- **Readability** shows how many sectors returned audio. A recovered read contributes its pointers once. A failed command leaves a gap in the measured rates. The report lists hardware and transfer problems separately from medium errors.
+- **Readability** shows how many sectors returned audio. A recovered read during the sweep contributes its pointers once. A sector that remains unreadable leaves a gap in the measured rates. The report lists hardware and transfer problems separately from medium errors.
+- **Drive C2 reporting** can be **CONFIRMED** even if the drive could only read part of the disc. In that case the report shows incomplete coverage and the number of sectors read. A disc swap stops the scan and invalidates the cached track layout, including during a Pioneer hardware scan.
 - **Rates** use the actual duration of readable audio, with 75 sectors per second. Each measured interval spans up to 75 contiguous sectors and ends at a track boundary or a gap. A partial interval retains its raw count and exact length. For example, one pointer in 15 sectors gives a rate of five pointers per second.
-- **Tracks and clusters** use the actual sector address. Runs continue across adjacent audio tracks and stop at gaps. Cluster spacing and speed cautions use stable drive readbacks. When speed is unknown, the scan uses three-sector spacing.
+- **Tracks and clusters** use the actual sector address. The track table's **Flagged** column counts sectors with C2 pointers. The longest run and clusters include sectors with pointers or medium read failures. Runs continue across adjacent audio tracks and stop at gaps. Cluster spacing and speed cautions use stable drive readbacks. When speed is unknown, the scan uses three-sector spacing.
 - **Graphs** place observed rates at their disc positions and mark gaps in coverage. The density table counts complete seconds only.
 
 #### Shared C1 Assessment Scale
@@ -471,6 +472,8 @@ limits and consistent use by Q-Check, BLER, Disc Rot and Disc Balance.
 #### Overall Quality Rating
 
 A confirmed medium read failure takes precedence and gives **BAD**. Device failures, conflicting counters, recovered reads and incomplete or unverified C2 evidence withhold the overall grade. The report can still show a descriptive band for observed pointer activity. A separate C1 band describes the measured C1 rate.
+
+Recovery warnings also count during probing, cache preparation and independent validation. The report and CSV identify the phase, sector address and drive sense code. Only the sweep contributes to the disc totals. A successful comparison can still confirm the drive's C2 reporting while recovery warnings leave the overall grade **NOT RATED**.
 
 For a complete, validated sector scan, OptiScan applies the first matching row and combines it with the C1 band. A measured C1 band can lower the result.
 

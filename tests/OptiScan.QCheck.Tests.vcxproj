@@ -27,6 +27,11 @@
     <ClCompile Include="..\OpticalDrive_QCheck.cpp" />
     <ClCompile Include="..\OpticalDrive_C2Scan.cpp" />
     <ClCompile Include="..\OpticalDrive_C2Validation.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerScan.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerAnalysis.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerReport.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerGraph.cpp" />
+    <ClCompile Include="..\OpticalDrive_BlerLog.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
     <ClCompile Include="..\OpticalDrive_DiscRot.cpp" />
     <ClCompile Include="..\OpticalDrive_DiscBalance.cpp" />

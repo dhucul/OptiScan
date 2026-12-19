@@ -311,6 +311,16 @@ OpticalDrive::C2Validation OpticalDrive::MeasureC2(const DiscInfo& disc, bool fo
 	};
 	C2Validation result{Status::Incomplete};
 	std::ostringstream report;
+	// A recovered read can still match a changed audio byte. Retain its
+	// evidence for drive validation but withhold the scan's overall grade.
+	auto recordValidation = [&](DWORD lba, DWORD count, const C2ReadTrace& trace, bool fault) {
+		if (!scan || (!fault && !trace.Recovered())) return;
+		auto& event = scan->validationEvents.emplace_back();
+		event.lba = lba;
+		event.sectors = count;
+		event.trace = trace;
+		scan->validationFault |= fault;
+	};
 	auto measure = [&]() -> std::string {
 		// The sector sweep has already negotiated the method on this disc.
 		bool available = scan && m_drive.ActiveC2Mode() != C2Mode::NotSupported;
@@ -359,8 +369,11 @@ OpticalDrive::C2Validation OpticalDrive::MeasureC2(const DiscInfo& disc, bool fo
 			const bool cleared = DiscRot::ReadEvictionSpace(space, required,
 				[&](DWORD at, DWORD count, BYTE* data) {
 					C2ReadTrace trace;
-					return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, data, &trace) &&
+					if (stopped()) return false;
+					const bool valid = m_drive.ReadSectorsAudioOnly(at, count, data, &trace) &&
 						(!trace.attempts || trace.Usable(0));
+					recordValidation(at, count, trace, !valid);
+					return valid;
 				}, stopped);
 			evidence.audioPhase = BalanceProbeEvidence::Phase::Sweep;
 			if (!cleared || faults != evidence.faults.size()) {
@@ -391,13 +404,7 @@ OpticalDrive::C2Validation OpticalDrive::MeasureC2(const DiscInfo& disc, bool fo
 				const bool valid = m_drive.ReadCheckedC2(site.lba, sample.audio.data(), nullptr,
 					sample.pointers, sample.bitmap.data(), &trace);
 				result.changedFormat |= trace.ChangedFormat() || m_drive.ActiveC2Mode() != result.method;
-				if (scan && (!valid || trace.ChangedFormat())) {
-					QuickC2::Event event;
-					event.lba = site.lba;
-					event.trace = trace;
-					scan->validationEvents.push_back(event);
-					scan->validationFault = true;
-				}
+				recordValidation(site.lba, 1, trace, !valid || trace.ChangedFormat());
 				if (!valid)
 					return "Read failure or conflicting C2 data at LBA " + std::to_string(site.lba) + ".";
 				if (!present()) return {};

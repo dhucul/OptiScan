@@ -19,12 +19,23 @@ inline void PrintMethodC1Summary(std::ostream& out, const BlerResult& result,
 inline void PrintUnverifiedC2Summary(std::ostream& out, const BlerResult& result,
     const char* indent = "  ", bool includeStatus = true) {
     if (includeStatus) out << indent << "Status: " << result.C2MeasurementLabel() << "\n";
+    const auto* scan=result.SectorEvidence();
+    if (scan) {
+        out << indent << "Drive C2 reporting: " << QuickC2::Name(result.DriveC2Reporting()) << '\n'
+            << indent << "C2 coverage: " << scan->readable << " of " << result.totalSectors << " sectors\n";
+    }
     if (result.c2PointerDataRecorded) {
         out << indent << "C2 activity reported: " << result.totalC2Errors << "\n";
         out << indent << "Recovered C2 activity reported: " << result.recoveredC2Errors << "\n";
-        ScanQuality::PrintWrapped(out, "These are readings returned by this method. "
-            "OptiScan has not independently validated its C2 error detection. "
-            "A zero reading alone cannot establish that the disc is error-free.", indent);
+        if (result.DriveC2Reporting()==QuickC2::Reporting::Confirmed) {
+            out << indent << (result.totalReadFailures
+                ? "C2 counts cover only the audio the drive could read.\n"
+                : "Read warnings prevent an overall C2 assessment.\n");
+        } else {
+            ScanQuality::PrintWrapped(out, "These are readings returned by this method. "
+                "OptiScan has not independently validated its C2 error detection. "
+                "A zero reading alone cannot establish that the disc is error-free.", indent);
+        }
     } else {
         ScanQuality::PrintWrapped(out, "No C2 pointer readings were recorded in this scan. "
             "C2 totals and rates are unavailable.", indent);
@@ -34,5 +45,6 @@ inline void PrintUnverifiedC2Summary(std::ostream& out, const BlerResult& result
         out << indent << "Assessment: BAD - confirmed read failure or data loss.\n";
     ScanQuality::PrintWrapped(out, "Hardware quality scan (option 7) uses a separate method. "
         "C1/C2/CU availability can differ between methods on the same drive.", indent);
-    ScanQuality::PrintWrapped(out, "Missing or unverified C2 readings cannot establish a clean-disc result.", indent);
+    if (result.DriveC2Reporting()!=QuickC2::Reporting::Confirmed)
+        ScanQuality::PrintWrapped(out, "Missing or unverified C2 readings cannot establish a clean-disc result.", indent);
 }

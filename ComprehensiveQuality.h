@@ -39,7 +39,11 @@ inline bool IsIncomplete(const ComprehensiveScanResult& result) {
 inline std::string MissingMeasurements(const ComprehensiveScanResult& result) {
 	const bool c1Missing = C1Assessment(result) == ScanQuality::C1Rating::Unrated;
 	std::string missing;
-	if (c1Missing && !result.bler.CanAssessC2()) missing = "C1 and C2 were unavailable or unverified";
+	if (!result.bler.CanAssessC2() && result.bler.DriveC2Reporting()==QuickC2::Reporting::Confirmed) {
+		if (c1Missing) missing = "C1 was unavailable or unverified; ";
+		missing += result.bler.totalReadFailures ? "C2 coverage was incomplete" : "read warnings limited the C2 assessment";
+	}
+	else if (c1Missing && !result.bler.CanAssessC2()) missing = "C1 and C2 were unavailable or unverified";
 	else if (c1Missing) missing = "C1 was unavailable or unverified";
 	else if (!result.bler.CanAssessC2()) missing = "C2 was unavailable or unverified";
 	if (DiscRot::HasLimitedReadConfidence(result.rot)) {

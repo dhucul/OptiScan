@@ -62,6 +62,14 @@ struct BalanceProbeEvidence {
         bool shortTransfer;
     };
     std::vector<Fault> faults;
+    // A successful probe can carry recovered-error sense. Keep that separate
+    // from failed commands and from the subsequent sector sweep.
+    struct Recovery {
+        Phase phase;
+        unsigned long at;
+        unsigned char asc, ascq;
+    };
+    std::vector<Recovery> recoveries;
     Phase audioPhase = Phase::Sweep;
     bool mediumChanged = false;
     bool incompleteHead = false, headReadFailed = false, invalidPosition = false;
@@ -125,6 +133,11 @@ struct C2ReadTrace {
             }
         }
         return true;
+    }
+    bool Recovered() const {
+        for (int i=0; i<attempts; ++i)
+            if (commands[i].ok && commands[i].key==1) return true;
+        return false;
     }
     bool ChangedFormat() const {
         return attempts > 1 && commands.front().ErrorBlock() != commands[attempts-1].ErrorBlock();

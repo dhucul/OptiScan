@@ -537,6 +537,10 @@ public:
         if (evidence) drive.m_balanceReads=evidence;
     }
     ~ScopedBalanceReads() {
+        // A nested hardware scan may consume the only unit attention on a
+        // drive without a media generation counter. The outer TOC is stale too.
+        if (previous && drive.m_balanceReads && drive.m_balanceReads->mediumChanged)
+            previous->mediumChanged=true;
         // The outer sweep owns its preferred format. Nested probes must
         // leave it selected until the sweep finishes, including retries.
         if (restoreMode && drive.IsOpen() && drive.m_openSession==session &&
