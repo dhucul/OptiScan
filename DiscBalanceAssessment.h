@@ -969,13 +969,13 @@ inline std::string BalanceExtractionGuidance(const BalanceAssessment& assessment
     if (assessment.readEvidence.probePointers>0)
         return "Caution - preliminary C2 pointers observed. Verify with secure extraction";
     if (assessment.readEvidence.unratedTargetC2Total>0)
-        return "Caution - hardware C2 observed in an unrated pass; verify independently";
+        return "Caution - hardware C2 corrections reported in an unrated pass; verify independently";
     if (assessment.readEvidence.readCdC2Total>0)
-        return "Caution - READ CD C2 observed; verify with secure extraction";
+        return "Caution - READ CD C2 pointers reported; verify with secure extraction";
     if (assessment.firstC2WarningSpeed>0)
-        return "Caution - C2 warning at ~"+std::to_string(assessment.firstC2WarningSpeed)+"x";
+        return "Caution - C2 corrections at ~"+std::to_string(assessment.firstC2WarningSpeed)+"x";
     if(assessment.readEvidence.startupC2Total>0)
-        return "Caution - startup C2 observed; independent confirmation needed";
+        return "Caution - startup C2 corrections reported. Verify independently";
     if (assessment.firstInsufficientReadSpeed>0)
         return "Caution - insufficient readable samples at ~"+std::to_string(assessment.firstInsufficientReadSpeed)+"x";
     if (assessment.recommendationLimitation)
@@ -1001,22 +1001,22 @@ inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessm
         return;
     }
     if (assessment.readEvidence.unratedTargetC2Total>0) {
-        out<<"  Suggested rip setting: NOT ESTABLISHED - hardware C2 observed in an unrated pass.\n"
-            <<"  Target C2 raw count in unrated passes: "<<assessment.readEvidence.unratedTargetC2Total<<".\n"
+        out<<"  Suggested rip setting: NOT ESTABLISHED - hardware C2 corrections reported in an unrated pass.\n"
+            <<"  Target C2 corrections in unrated passes: "<<assessment.readEvidence.unratedTargetC2Total<<".\n"
             <<"  A missing rate or speed does not erase these errors; verify with secure extraction.\n";
         out.flags(flags);return;
     }
     if(assessment.readEvidence.readCdC2Total>0) {
-        out<<"  Suggested rip setting: NOT ESTABLISHED - READ CD C2 activity needs independent confirmation.\n"
-            <<"  READ CD C2 observed across successful reads: "<<assessment.readEvidence.readCdC2Total
+        out<<"  Suggested rip setting: NOT ESTABLISHED - READ CD C2 pointers need independent confirmation.\n"
+            <<"  READ CD C2 pointers reported across successful reads: "<<assessment.readEvidence.readCdC2Total
             <<" (includes repeats and the timing re-test).\n"
             <<"  Use secure extraction and independently verify the recovered audio.\n";
         out.flags(flags);return;
     }
     if(assessment.readEvidence.startupC2Total>0) {
-        out<<"  Suggested rip setting: NOT ESTABLISHED - startup C2 activity needs independent confirmation.\n"
-            <<"  Startup C2 raw count: "<<assessment.readEvidence.startupC2Total<<"; retained separately from target counts.\n";
-        if(assessment.firstC2WarningSpeed>0)out<<"  Target C2 warning also observed at ~"<<assessment.firstC2WarningSpeed<<"x.\n";
+        out<<"  Suggested rip setting: NOT ESTABLISHED - startup C2 corrections need independent confirmation.\n"
+            <<"  Startup C2 corrections: "<<assessment.readEvidence.startupC2Total<<"; retained separately from target counts.\n";
+        if(assessment.firstC2WarningSpeed>0)out<<"  Target C2 corrections also reported at ~"<<assessment.firstC2WarningSpeed<<"x.\n";
         out.flags(flags);return;
     }
     if (assessment.readEvidence.failedReads>0) {
@@ -1035,14 +1035,14 @@ inline void PrintBalanceRipRecommendation(std::ostream& out,const BalanceAssessm
         out<<"  Suggested rip setting: NOT ESTABLISHED - "<<assessment.recommendationLimitation<<".\n";
     else if (assessment.firstInsufficientReadSpeed>0)
         out<<"  Suggested rip setting: NOT ESTABLISHED - no usable measured speed below the read-coverage limit.\n";
-    else out<<"  Suggested rip setting: NOT ESTABLISHED - no lower measured speed passed the C2 warning limit.\n";
+    else out<<"  Suggested rip setting: NOT ESTABLISHED - no lower measured speed passed the C2 correction limit.\n";
     if (assessment.recommendationAvailable)
         out<<"  Manual setting only. OptiScan Copy and Rip Tracks automatically use the drive minimum.\n";
     if (assessment.firstInsufficientReadSpeed>0)
         out<<"  Insufficient readable samples at ~"<<assessment.firstInsufficientReadSpeed
             <<"x; this limits the recommendation even when that timing row was excluded.\n";
     if (assessment.firstC2WarningSpeed>0)
-        out<<"  Hardware C2 warning at ~"<<assessment.firstC2WarningSpeed
+        out<<"  Hardware C2 corrections at ~"<<assessment.firstC2WarningSpeed
             <<"x; this limits the recommendation independently of the mechanical score.\n";
     out.flags(flags);
 }

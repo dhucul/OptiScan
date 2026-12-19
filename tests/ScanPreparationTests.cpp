@@ -88,9 +88,9 @@ int RunScanPreparationTests() {
         "Startup counters and duration stay separate without losing any C1/C2/CU evidence");
     std::ostringstream output;
     Diagnostics::PrintHardwareSweepEvidence(output,pass,16,16,"C2");
-    check(output.str().find("Startup raw counts: C1 49, C2 18, CU 3")!=std::string::npos &&
+    check(output.str().find("Startup raw counts: C1 49, C2 corrections 18, CU 3")!=std::string::npos &&
         output.str().find("Total C1 observed: 30")!=std::string::npos &&
-        output.str().find("C2 observed total: 1")!=std::string::npos,
+        output.str().find("C2 corrections: 1")!=std::string::npos,
         "The report shows both startup observations and the target's independent totals");
     state={};auto atLimit=run(state,-1,-1,false,false,-1,-1,5645);
     check(atLimit.Qualified() && atLimit.speed.maximumKB==5645 && state.polls==25 && state.stops==1,
@@ -202,7 +202,7 @@ int RunScanPreparationTests() {
     }
     auto flagged=Diagnostics::AssessBalance(rows,50,25,false,false,{0,0,18});
     output.str("");output.clear();Diagnostics::PrintBalanceRipRecommendation(output,flagged);
-    check(!flagged.recommendationAvailable && output.str().find("Startup C2 raw count: 18")!=std::string::npos &&
+    check(!flagged.recommendationAvailable && output.str().find("Startup C2 corrections: 18")!=std::string::npos &&
         Diagnostics::BalanceExtractionGuidance(flagged).find("startup C2")!=std::string::npos,
         "Moving a C2 spike into startup cannot silently restore a reassuring extraction recommendation");
     return failures;

@@ -65,20 +65,24 @@ void PrintQCheckCoverage(std::ostream& out, const QCheckResult& result, const ch
     }
 }
 
+std::string C2CorrectionCount(int n) {
+    return std::to_string(n)+(n==1 ? " C2 correction" : " C2 corrections");
+}
+
 const char* C2StabilityText(QCheckC2Stability stability, const QCheckResult& result) {
 	switch (stability) {
 	case QCheckC2Stability::Intermittent: return "INTERMITTENT READ INSTABILITY";
 	case QCheckC2Stability::Unrecoverable: return "UNRECOVERABLE ACTIVITY ON VERIFICATION PASS";
-	case QCheckC2Stability::OverlapUnverified: return "C2 IN OVERLAPPING WINDOWS, REPEATABILITY UNVERIFIED";
-    case QCheckC2Stability::ConditionsUnverified: return "C2 NOT OBSERVED ON RECHECK, CONDITIONS NOT COMPARABLE";
-    case QCheckC2Stability::Reproducible: return "REPRODUCIBLE C2 ACTIVITY IN OVERLAPPING WINDOWS";
-	case QCheckC2Stability::DifferentWindows: return "C2 ON BOTH PASSES IN DIFFERENT WINDOWS";
-	case QCheckC2Stability::LocationUnknown: return "C2 ON BOTH PASSES, LOCATION MATCH UNVERIFIED";
-	case QCheckC2Stability::RecheckCountersUnverified: return "C2 ACTIVITY OBSERVED; RECHECK COUNTERS UNVERIFIED";
-	case QCheckC2Stability::RecheckIncomplete: return "C2 ACTIVITY OBSERVED; RECHECK INCOMPLETE";
-	case QCheckC2Stability::RecheckUnverified: return "C2 ACTIVITY OBSERVED; RECHECK FRESHNESS UNVERIFIED";
+	case QCheckC2Stability::OverlapUnverified: return "C2 CORRECTIONS IN OVERLAPPING WINDOWS, REPEATABILITY UNVERIFIED";
+    case QCheckC2Stability::ConditionsUnverified: return "NO C2 CORRECTIONS REPORTED ON RECHECK, CONDITIONS NOT COMPARABLE";
+    case QCheckC2Stability::Reproducible: return "REPRODUCIBLE C2 CORRECTIONS IN OVERLAPPING WINDOWS";
+	case QCheckC2Stability::DifferentWindows: return "C2 CORRECTIONS ON BOTH PASSES IN DIFFERENT WINDOWS";
+	case QCheckC2Stability::LocationUnknown: return "C2 CORRECTIONS ON BOTH PASSES, LOCATION MATCH UNVERIFIED";
+	case QCheckC2Stability::RecheckCountersUnverified: return "C2 CORRECTIONS REPORTED. RECHECK COUNTERS UNVERIFIED";
+	case QCheckC2Stability::RecheckIncomplete: return "C2 CORRECTIONS REPORTED. RECHECK INCOMPLETE";
+	case QCheckC2Stability::RecheckUnverified: return "C2 CORRECTIONS REPORTED. RECHECK FRESHNESS UNVERIFIED";
 	default: return result.c1Unverified ? "COUNTER REPORTING UNVERIFIED" :
-		PrimaryCoverageComplete(result) ? "NO C2 ACTIVITY OBSERVED" : "NO C2 REPORTED IN AVAILABLE SAMPLES";
+		PrimaryCoverageComplete(result) ? "NO C2 CORRECTIONS REPORTED" : "NO C2 CORRECTIONS REPORTED IN AVAILABLE SAMPLES";
 	}
 }
 
@@ -204,7 +208,6 @@ void C2VerificationReport::Build(const QCheckResult& scan, const Diagnostics::Ba
     auto label=[&](const char* name) -> std::ostream& {
         return out << std::left << std::setw(22) << name;
     };
-    auto errors=[](int n) { return std::to_string(n)+(n==1 ? " C2 error" : " C2 errors"); };
 
     // Totals cover all ranges. Bound the list on badly damaged discs. The
     // saved observation rows still contain every original and repeated LBA.
@@ -218,11 +221,11 @@ void C2VerificationReport::Build(const QCheckResult& scan, const Diagnostics::Ba
     if (scan.recheckRanges.size()>shown)
         out << "Showing " << shown << " of " << scan.recheckRanges.size()
             << " flagged ranges. Totals include all ranges.\n";
-    label("Original scan") << errors(scan.totalC2) << (primaryComplete ? "" : " (partial)") << '\n';
+    label("Original scan") << C2CorrectionCount(scan.totalC2) << (primaryComplete ? "" : " (partial)") << '\n';
     label("Targeted rescan");
     if (!scan.c2RecheckAttempted) out << "Not performed\n";
     else if (!haveRescan) out << "No usable readings\n";
-    else out << errors(scan.c2RecheckTotal) << (complete ? "" : " (partial)") << '\n';
+    else out << C2CorrectionCount(scan.c2RecheckTotal) << (complete ? "" : " (partial)") << '\n';
     label("Uncorrectable errors");
     if (!scan.cuMeasured) out << "Not measured\n";
     else if (scan.totalCU || scan.c2RecheckTotalCU) {
@@ -244,30 +247,38 @@ void C2VerificationReport::Build(const QCheckResult& scan, const Diagnostics::Ba
             out << "Skipped " << scan.unlocatedC2Windows
                 << (scan.unlocatedC2Windows==1 ? " interval" : " intervals") << " of unknown length.\n";
         if (scan.c2RecheckTotal)
-            out << "[CAUTION] The partial rescan also found C2 errors.\n";
+            out << "[CAUTION] The partial rescan also reported C2 corrections.\n";
         else
             out << "[CAUTION] C2 verification is incomplete.\n";
-        out << "The original errors remain on record.\n";
+        out << "The original correction count still applies.\n";
     } else if (scan.c2RecheckTotal) {
         if (status==QCheckC2Stability::Reproducible)
-            out << "[CAUTION] C2 errors recurred in the same area.\n"
+            out << "[CAUTION] C2 corrections recurred in the same area.\n"
                 << "The exact sectors are unknown.\n";
         else if (status==QCheckC2Stability::DifferentWindows)
-            out << "[CAUTION] C2 errors appeared in different areas.\n";
+            out << "[CAUTION] C2 corrections occurred in different areas.\n";
         else if (!critical)
-            out << "[CAUTION] Both scans reported C2 errors.\n"
+            out << "[CAUTION] Both scans reported C2 corrections.\n"
                 << "Repeatability could not be confirmed.\n";
     } else if (!critical) {
-        out << "[CAUTION] C2 errors were not reproduced.\n";
+        out << "The drive reported corrections on the first read.\n";
         if (scan.cuMeasured && primaryComplete)
-            out << "No uncorrectable errors were detected.\n";
-        if (status==QCheckC2Stability::RecheckCountersUnverified)
-            out << "Counter activity during the recheck was\n"
-                << "insufficient to confirm repeatability.\n";
-        else if (status==QCheckC2Stability::Intermittent)
-            out << "The original C2 activity appears intermittent.\n";
-        else
-            out << "Repeatability could not be confirmed.\n";
+            out << "Neither read reported uncorrectable errors.\n";
+        if (status==QCheckC2Stability::RecheckCountersUnverified) {
+            if (scan.c2RecheckTotalC1)
+                out << "[CAUTION] All counters were zero in at least\n"
+                    << "one rescan range. Its result is uncertain.\n";
+            else
+                out << "[CAUTION] All rescan counters were zero.\n";
+            out << "The drive may have needed no corrections,\n"
+                << "or the counters may have been inactive.\n";
+        } else {
+            out << "[CAUTION] The rescan reported no C2 corrections.\n";
+            if (status==QCheckC2Stability::Intermittent)
+                out << "The need for corrections appears intermittent.\n";
+            else
+                out << "Repeatability could not be confirmed.\n";
+        }
     }
     if (complete && scan.silentRecheckRanges && scan.c2RecheckTotal)
         out << "Some ranges had no counter activity.\n"
@@ -304,7 +315,7 @@ bool OpticalDrive::RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::Qu
     };
     result.c2RecheckAttempted=true;
     const auto [first,last]=targets.front();
-    std::cout << "\n  C2 detected. Rechecking " << result.recheckSectors << " of "
+    std::cout << "\n  C2 corrections reported. Rechecking " << result.recheckSectors << " of "
               << result.totalSectors << " audio sectors in " << targets.size()
               << " flagged range(s).\n";
     // Allow the stopped drive to settle once, even for many isolated ranges.
@@ -418,7 +429,7 @@ bool OpticalDrive::RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::Qu
     }
     result.c2RecheckCompleted=done && !failed && !result.unlocatedC2Windows && AudioScanCoverage(result,true).Complete();
     if (!result.c2RecheckCompleted)
-        std::cout << "\n  Verification incomplete. Original C2 findings retained.\n";
+        std::cout << "\n  Verification incomplete. Original C2 correction count retained.\n";
     if (result.c2RecheckTotalCU)
         std::cout << "\n  [BAD] The rescan found uncorrectable errors.\n";
     else std::cout << '\n';
@@ -544,6 +555,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 	result.cuMeasured = usePlextor || (useLiteOn && m_drive.LiteOnScanMeasuresCu());
 
 	std::cout << "Using " << result.scanMethod << "\n";
+	if (!usePioneer) std::cout << Diagnostics::kHardwareC2Legend << "\n";
 
 	// ── Determine scan range ─────────────────────────────────
 	// Scan all audio sectors on the disc, starting from LBA 0 for track 1
@@ -673,7 +685,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
 
         if (!pollOk && useLiteOn && sampleValid && !evidence.mediumChanged &&
             RecordQualityPacket(result,primary,currentLBA,measuredSectors,c1,c2,cu,false,true,requestedSectors)) {
-            std::cout << "\nCounter reset failed. Retained the final primary packet (C2 "
+            std::cout << "\nCounter reset failed. Retained the final primary packet (C2 corrections "
                       << c2 << ", CU " << cu << "). Scan incomplete.\n";
             break;
         }
@@ -1645,7 +1657,7 @@ bool OpticalDrive::RunPioneerCdCheckCrosscheck(const DiscInfo& disc, QCheckResul
 //   1. Scan metadata (samples, duration, sectors)
 //   2. Observed C1 error rates using shared OptiScan bands
 //   3. Average and sustained C1 observed-rate tiers
-//   4. C2 error analysis with severity classification
+//   4. C2 correction analysis with severity classification
 //   5. CU (uncorrectable) count
 //   6. Per-metric bar graphs (C1, C2, CU, and Pioneer E22 when available)
 //   7. Combined absolute-threshold health map, including diagnostic E22*
@@ -1697,13 +1709,11 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	ScanQuality::PrintC1Summary(std::cout, result.c1, result.totalSectors);
 	ScanQuality::PrintC1Policy(std::cout);
 
-	// ── Section 5: C2 errors ─────────────────────────────────
-	// C2 errors indicate the first-level (C1) correction failed and the
-	// drive needed the second Reed-Solomon stage.  Any non-zero C2 count
-	// is a concern; sustained high C2 rates indicate significant damage.
+	// Hardware C2 counts describe second-stage correction activity on each
+	// read. CU is reported separately, and Pioneer reports diagnostic E22.
 	if (pioneerScan) {
-		std::cout << "\n--- Verified C2 Errors ---\n";
-		std::cout << "  Verified C2 in Q-Check: NOT CHECKED by Pioneer vendor scan\n";
+		std::cout << "\n--- C2 Corrections ---\n";
+		std::cout << "  C2 corrections: NOT MEASURED by Pioneer vendor scan\n";
 		std::cout << "  Copy decision:          Requires CD Check, secure extraction/AccurateRip,\n";
 		std::cout << "                          or another drive that reports verified C2/CU.\n";
 		std::cout << "\n--- Pioneer E22 Diagnostic (Not a copy trigger) ---\n";
@@ -1747,9 +1757,9 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 				ScanQuality::UnratedNote("E22", result.peaks.scanSpeedX), "  ");
 	}
 	else {
-		std::cout << "\n--- C2 Errors ---\n";
+		std::cout << "\n--- C2 Corrections ---\n";
 		std::cout << "  Primary pass total:   " << result.totalC2 << "\n";
-		ScanQuality::PrintCounterSummary(std::cout, "Primary C2", c2Graph);
+		ScanQuality::PrintCounterSummary(std::cout, "Primary C2 correction", c2Graph);
 
 		// Classify C2 severity by average rate.
 		if (result.totalC2 > 0 && c2Graph.RateAvailable()) {
@@ -1758,7 +1768,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			else if (c2Graph.average < 10.0)
 				std::cout << "  (moderate spike activity)";
 			else
-				std::cout << "  (significant, sustained errors)";
+				std::cout << "  (frequent, sustained corrections)";
 		}
 		std::cout << "\n";
 
@@ -1772,8 +1782,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
     }
 
 	// ── Section 6: CU (uncorrectable errors) ─────────────────
-	// CU means both C1 and C2 correction failed — the original data is
-	// lost.  Any CU > 0 means audible glitches or interpolated samples.
+	// CU records uncorrectable errors. A counter alone cannot establish audibility.
 	std::cout << "\n--- CU (Uncorrectable) ---\n";
 	if (cuMeasured) {
 		std::cout << "  Primary pass total: " << result.totalCU << "\n";
@@ -1880,10 +1889,10 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			if (c2Graph.valid && (peakC2 > 0 || c2Graph.rawCounts)) {
 				const auto& buckets = c2Graph.values;
 				Console::GraphOptions opts;
-				opts.title = "C2 Error Distribution - Primary Pass";
+				opts.title = "C2 Corrections - Primary Pass";
 				opts.unitSuffix = "/sec";
-				opts.subtitle = c2Graph.rawCounts ? "Recorded C2 counts per sample; per-second rate unavailable"
-					: "Columns follow disc position; height = measured C2 rate";
+				opts.subtitle = c2Graph.rawCounts ? "C2 corrections per sample. Per-second rate unavailable"
+					: "Columns follow disc position. Height shows C2 corrections per second";
 				opts.width = GRAPH_WIDTH;
 				opts.height = GRAPH_HEIGHT;
 				opts.severityLowThreshold = 5;
@@ -1896,7 +1905,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 			}
 			else if (c2Graph.valid && PrimaryCoverageComplete(result)) {
 				Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
-				std::cout << "\n  " << Console::Sym::Check << " No C2 errors on primary pass.\n";
+				std::cout << "\n  " << Console::Sym::Check << " No C2 corrections reported on the first pass.\n";
 				Console::Reset();
 			}
 		}
@@ -2058,7 +2067,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	Console::Reset();
 
 	if (!pioneerScan && result.totalC2 > 0) {
-		std::cout << "  C2 Primary:    ";
+		std::cout << "  C2 corrections: ";
 		if (!c2Graph.RateAvailable() || c2Graph.average < 1.0)
 			Console::SetColorRGB(Console::Theme::YellowR, Console::Theme::YellowG, Console::Theme::YellowB);
 		else
@@ -2119,9 +2128,8 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		std::cout << "  Coverage is incomplete or unverified. The measurements apply only to the observed windows.\n";
 	}
 	else if (!pioneerScan && c2Stability == QCheckC2Stability::Intermittent) {
-		std::cout << "  C2 activity did not reproduce, but the disc/drive/speed combination was\n"
-			<< "  not fully repeatable. Clean the disc and use Safe mode or verified\n"
-			<< "  re-reading. A C2-free recheck does not validate an earlier copy.\n";
+		std::cout << "  Only the original scan reported C2 corrections.\n"
+			<< "  Use Safe mode and verify the rip independently.\n";
 	}
 	else if (qr == "EXCELLENT") {
 		if (pioneerScan && !result.pioneerCdCheckRun)
@@ -2137,7 +2145,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	}
 	else if (qr == "FAIR") {
 		if (result.totalC2 > 0)
-			std::cout << "  C2 correction activity detected. Clean and verify with another scan.\n";
+			std::cout << "  C2 corrections were reported. Verify the rip independently.\n";
 		else
 			std::cout << "  Elevated C1 rate. Consider cleaning the disc.\n";
 	}
@@ -2234,14 +2242,14 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
         Diagnostics::PrintQualityStartup(log,result.recheckStartup,"C2",result.cuMeasured,true,"# ");
     }
 	log << "#\n";
-	log << "# --- C2 Statistics ---\n";
+	log << "# --- C2 Corrections ---\n";
 	if (pioneerScan) {
-		log << "# Verified C2:           Not checked by Pioneer Q-Check vendor scan\n";
+		log << "# C2 corrections: Not measured by Pioneer Q-Check vendor scan\n";
 	}
 	else {
         result.verification.Print(log,"# ");
-		log << "# Primary Pass Total C2: " << result.totalC2 << "\n";
-		ScanQuality::PrintCounterSummary(log, "Primary C2", c2Graph, "# ");
+		log << "# Primary C2 corrections: " << result.totalC2 << "\n";
+		ScanQuality::PrintCounterSummary(log, "Primary C2 correction", c2Graph, "# ");
 
 		if (result.totalC2 > 0) {
 			log << "# Primary Affected:      ";
@@ -2259,9 +2267,9 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 				<< (result.c2RecheckCompleted ? "COMPLETE" : "INCOMPLETE") << "\n";
 			if (result.c2RecheckCompleted) {
 				log << "# Verification Total C1: " << result.c2RecheckTotalC1 << "\n";
-				log << "# Verification Total C2: " << result.c2RecheckTotal << "\n";
+				log << "# Verification C2 corrections: " << result.c2RecheckTotal << "\n";
 				log << "# Verification Total CU: " << (result.cuMeasured ? std::to_string(result.c2RecheckTotalCU) : "NOT MEASURED") << "\n";
-				ScanQuality::PrintCounterSummary(log, "Verification C2", recheckGraph, "# ");
+				ScanQuality::PrintCounterSummary(log, "Verification C2 correction", recheckGraph, "# ");
 
 				if (result.c2RecheckTotal > 0 || result.c2RecheckTotalCU > 0) {
 					log << "# Verification Affected: ";
@@ -2269,7 +2277,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 					for (const auto& te : result.c2RecheckErrorTracks) {
 						if (te.c2Count == 0 && te.cuCount == 0) continue;
 						log << (first ? "" : ", ") << te.Label() << "(";
-						if (te.c2Count > 0) log << te.c2Count << " C2";
+						if (te.c2Count > 0) log << C2CorrectionCount(te.c2Count);
 						if (te.c2Count > 0 && te.cuCount > 0) log << ", ";
 						if (te.cuCount > 0) log << te.cuCount << " CU";
 						log << ")";
@@ -2281,16 +2289,16 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 			}
 			else {
 				log << "# Verification Partial C1: " << result.c2RecheckTotalC1 << "\n";
-				log << "# Verification Partial C2: " << result.c2RecheckTotal << "\n";
+				log << "# Verification C2 corrections (partial): " << result.c2RecheckTotal << "\n";
 				log << "# Verification Partial CU: " << (result.cuMeasured ? std::to_string(result.c2RecheckTotalCU) : "NOT MEASURED") << "\n";
-				ScanQuality::PrintCounterSummary(log, "Verification partial C2", recheckGraph, "# ");
+				ScanQuality::PrintCounterSummary(log, "Verification partial C2 correction", recheckGraph, "# ");
 				if (!result.c2RecheckErrorTracks.empty()) {
 					log << "# Partial Pass Affected: ";
 					bool first = true;
 					for (const auto& te : result.c2RecheckErrorTracks) {
 						if (te.c2Count == 0 && te.cuCount == 0) continue;
 						log << (first ? "" : ", ") << te.Label() << "(";
-						if (te.c2Count > 0) log << te.c2Count << " C2";
+						if (te.c2Count > 0) log << C2CorrectionCount(te.c2Count);
 						if (te.c2Count > 0 && te.cuCount > 0) log << ", ";
 						if (te.cuCount > 0) log << te.cuCount << " CU";
 						log << ")";

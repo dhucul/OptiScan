@@ -191,7 +191,7 @@ int RunDiscRotTests() {
     uniform.zones.outerErrors = uniform.zones.outerSectors = 10200;
     uniform.rotRiskLevel = DiscRot::AssessPatternRisk(uniform);
     DiscRot::Finalize(uniform);
-    check(uniform.rotRiskLevel == "MODERATE" && uniform.readabilityStatus == "C2 ACTIVITY OBSERVED",
+    check(uniform.rotRiskLevel == "MODERATE" && uniform.readabilityStatus == "C2 POINTERS REPORTED",
         "Uniform C2 activity with matching rereads cannot receive NONE");
     auto singleC2 = base();
     singleC2.phase1C2Sectors = 1;
@@ -215,7 +215,7 @@ int RunDiscRotTests() {
                 r.qualityScanComplete == complete, "Vendor CU survives complete/partial scans and later clean reads");
             std::ostringstream report;
             DiscRot::PrintReadEvidence(report, r, "# ");
-            check(report.str().find("observed CU count: 2") != std::string::npos &&
+            check(report.str().find("uncorrectable errors (CU): 2") != std::string::npos &&
                 report.str().find(DiscRot::kCaveat) != std::string::npos &&
                 (complete || report.str().find("partial") != std::string::npos),
                 "Report preserves vendor CU, completion state and the heuristic caveat");
@@ -234,8 +234,13 @@ int RunDiscRotTests() {
     auto r = base();
     DiscRot::RecordQualityEvidence(onlyC2, true, r);
     DiscRot::Finalize(r);
-    check(r.rotRiskLevel == "MODERATE" && r.qualityCUCount == 0 && !DiscRot::HasConfirmedFailure(r),
+    check(r.rotRiskLevel == "MODERATE" && r.readabilityStatus == "C2 CORRECTIONS REPORTED" &&
+        r.qualityCUCount == 0 && !DiscRot::HasConfirmedFailure(r),
         "C2-only vendor observations warn without inventing CU");
+    r.phase1C2Sectors = 1;
+    DiscRot::Finalize(r);
+    check(r.readabilityStatus == "C2 CORRECTIONS AND POINTERS REPORTED" && r.rotRiskLevel == "MODERATE",
+        "Disc Rot distinguishes hardware corrections from READ CD pointers when both are present");
     onlyC2.scanMethod = "Pioneer (0x3B/0x3C)";
     r = base();
     DiscRot::RecordQualityEvidence(onlyC2, true, r);

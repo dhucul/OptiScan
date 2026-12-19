@@ -114,18 +114,20 @@ inline void Finalize(DiscRotAnalysis& result) {
         if (RiskRank(result.rotRiskLevel) < RiskRank(risk)) result.rotRiskLevel = risk;
     };
     if (result.rotRiskLevel.empty()) result.rotRiskLevel = "NONE";
+    const bool corrections = result.qualityC2Count > 0 || result.qualityProbe.c2 > 0;
+    const bool pointers = result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.maxC2InSingleSector > 0;
     if (HasConfirmedFailure(result)) {
         atLeast("HIGH");
         result.readabilityStatus = "READ FAILURE OR UNCORRECTABLE ERRORS OBSERVED";
         result.recommendation = "Back up immediately using secure extraction and independent verification. "
             "Failed reads or uncorrectable errors were observed; the physical cause is unconfirmed.";
     }
-    else if (result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.qualityC2Count > 0 || result.qualityProbe.c2 > 0 ||
-        result.maxC2InSingleSector > 0) {
+    else if (corrections || pointers) {
         atLeast("MODERATE");
-        result.readabilityStatus = "C2 ACTIVITY OBSERVED";
+        result.readabilityStatus = corrections && pointers ? "C2 CORRECTIONS AND POINTERS REPORTED" :
+            corrections ? "C2 CORRECTIONS REPORTED" : "C2 POINTERS REPORTED";
         result.recommendation = "Back up promptly and verify the extraction independently. "
-            "C2 activity was observed even if subsequent reads matched; chemical rot is not established.";
+            "Matching rereads do not erase the original warning. The cause remains unknown.";
     }
     else if (result.inconsistentSectors > 0 || result.targetMismatches > 0) {
         atLeast("LOW");
@@ -165,7 +167,7 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << prefix << "Phase 1 failed primary reads (after any retry): " << result.totalReadFailures << '\n'
         << prefix << "Phase 1 initial failures recovered on retry: " << result.recoveredReadFailures << '\n'
         << prefix << "Phase 1 failed C2 verification reads: " << result.verificationReadFailures << '\n'
-        << prefix << "Phase 1 sectors with observed C2: "
+        << prefix << "Phase 1 sectors with C2 pointers: "
         << (result.c2Unavailable ? "NOT MEASURED (audio-only mode)" : std::to_string(result.phase1C2Sectors)) << '\n'
         << prefix << "Reread samples with failed reads: " << result.consistencyReadFailures << '\n'
         << prefix << "Reread errors recovered on audio-only retry: " << result.consistencyRecoveredReadFailures << '\n'
@@ -188,7 +190,7 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         << (result.c2Unavailable ? "NOT MEASURED" : std::to_string(result.recurringC2)) << '\n'
         << prefix << "Independent audio consensus: " << result.confirmedAudio << " / " << result.targeted
         << " | differing audio " << result.targetMismatches << " | read failures " << result.targetFailures << '\n'
-        << prefix << "Follow-up C2-positive sectors: " << (result.c2Unavailable ? "NOT MEASURED" : std::to_string(result.targetC2)) << '\n'
+        << prefix << "Follow-up sectors with C2 pointers: " << (result.c2Unavailable ? "NOT MEASURED" : std::to_string(result.targetC2)) << '\n'
         << prefix << "Follow-up requested/reported speeds: " << (result.followUpSpeeds.empty() ? "not needed" : result.followUpSpeeds) << '\n'
         << prefix << "Sampled raw Q CRC/address anomalies: " << result.rawQErrors << " / " << result.rawQChecked
         << " | unavailable " << result.rawQMissing << " | coincident audio/C2 issues " << result.correlatedQ << '\n'
@@ -204,8 +206,8 @@ inline void PrintReadEvidence(std::ostream& out, const DiscRotAnalysis& result, 
         if (!result.c1.RateAvailable())
             out << prefix << "Phase 0 NOT RATED - coverage or counter reporting unverified.\n";
         if (result.qualityScanMethod.find("Pioneer") == std::string::npos) {
-            out << prefix << "Phase 0 observed C2 count: " << result.qualityC2Count << '\n'
-                << prefix << "Phase 0 observed CU count: ";
+            out << prefix << "Phase 0 C2 corrections: " << result.qualityC2Count << '\n'
+                << prefix << "Phase 0 uncorrectable errors (CU): ";
             if (result.qualityCuMeasured) out << result.qualityCUCount << '\n';
             else out << "NOT MEASURED\n";
         }

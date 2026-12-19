@@ -1037,7 +1037,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
             summary<<"  [WARN] Hardware at request "<<speeds[i]<<"x: "<<pass.coverage.covered
                    <<"/"<<pass.coverage.requested<<" sectors confirmed.\n";
         if (hasLiteOnHwC1 && pass.Qualified() && pass.secondStageTotal>0)
-            summary<<"  Hardware C2 at ~"<<pass.ActualSpeed()<<"x: "<<pass.secondStageTotal
+            summary<<"  Hardware C2 corrections at ~"<<pass.ActualSpeed()<<"x: "<<pass.secondStageTotal
                    <<" in the target window.\n";
     }
     if (repeatedHardware)
@@ -1130,7 +1130,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
         if (hasReadCdC2) {
             report << "  Failed reads are not clean zeros.\n"
                 << "  Totals count repeated observations, not unique damaged bytes.\n"
-                << "  Confirmation and retest C2: " << observations.extraC2 << " across "
+                << "  Confirmation and retest C2 pointers: " << observations.extraC2 << " across "
                     << observations.extraPositive << " positive reads.\n"
                 << "  READ CD pointers and hardware decoder counters are separate measurements.\n";
         }

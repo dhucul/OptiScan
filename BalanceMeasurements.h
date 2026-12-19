@@ -443,7 +443,7 @@ struct BalanceMeasurements {
             out<<". Verify the audio independently.\n";
         }
         if (probe.liteOnC2 || probe.liteOnCu)
-            out<<"  [WARN] LiteOn preliminary probe: C2 "<<probe.liteOnC2<<", CU "<<probe.liteOnCu
+            out<<"  [WARN] "<<QualityProbeCounts(probe.liteOnC2,probe.liteOnCu)
                <<" (excluded from target rates). Verify the audio independently.\n";
         if (probe.mediumErrors)
             out<<"  [WARN] C2 probe at "<<locations(probe.lba)<<": "<<probe.mediumErrors
@@ -491,7 +491,7 @@ struct BalanceMeasurements {
             out<<"  Follow-up timing variations: "<<followUpOutliers<<" (first at "<<locations(*firstFollowUpOutlier)<<")\n";
         if (extraFailures || extraPositive || followUpDifferences) {
             if (extraFailures) out<<"  [WARN] Failed follow-up reads: "<<extraFailures<<"\n";
-            if (extraPositive) out<<"  [WARN] Follow-up reads with C2 errors: "<<extraPositive<<"\n";
+            if (extraPositive) out<<"  [WARN] Follow-up reads with C2 pointers: "<<extraPositive<<"\n";
             if (followUpDifferences) out<<"  [WARN] Follow-up samples with audio differences: "<<followUpDifferences<<"\n";
         } else if (firstFollowUpOutlier) out<<"  No read errors or audio differences observed during follow-up.\n";
         if (incompleteFollowUp) out<<"  Follow-up timing coverage incomplete.\n";

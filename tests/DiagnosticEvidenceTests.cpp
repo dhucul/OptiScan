@@ -307,7 +307,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     check(bad.raw.c2Total==7 && bad.different && !bad.preparedDifferent && bad.timed.c2Total==0 && bad.timed.successfulReads==3 &&
         faults.sites.at(0)==(FollowUpIssue|FollowUpC2|FollowUpDifferent|FollowUpFailure|FollowUpTiming) &&
         mixedSummary.str().find("Failed follow-up reads: 1")!=std::string::npos &&
-        mixedSummary.str().find("with C2 errors: 1")!=std::string::npos &&
+        mixedSummary.str().find("with C2 pointers: 1")!=std::string::npos &&
         mixedSummary.str().find("audio differences: 1")!=std::string::npos && mixedSummary.str().find("No read errors")==std::string::npos,
         "26: warm-up C2 and dissent survive alongside follow-up timing and failed reads");
     BalanceMeasurements aborted;
@@ -724,7 +724,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
             summary.find("Balance_")==std::string::npos && summary.find("97 previously, 99 now (+2 points)")!=std::string::npos,
             "26: show the intact baseline's local date and time and signed score change");
         check(summary.find("24 primary, 10 confirmation")!=std::string::npos &&
-            summary.find("[OK] Shared primary locations: no failed reads, C2 errors, unstable timing or audio differences.")!=std::string::npos &&
+            summary.find("[OK] Shared primary locations: no failed reads, C2 pointers, unstable timing or audio differences.")!=std::string::npos &&
             summary.find("Repeated faults at shared locations: none in either scan")!=std::string::npos &&
             summary.find("[WARN] Follow-up checks: same location flagged in both scans.")!=std::string::npos &&
             summary.find("LBA 0 (first sector): timing variation in both scans")!=std::string::npos &&
@@ -764,7 +764,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         "26: recover old LBA 0 timing labels only from matching well-formed follow-up rows");
     prior.sites[0]|=FollowUpFailure|FollowUpC2;
     summary=CompareHistory(prior,h);
-    check(summary.find("previously failed read, C2 error, now timing variation")!=std::string::npos,
+    check(summary.find("previously failed read, C2 pointers, now timing variation")!=std::string::npos,
         "26: same location can change from a read issue to timing only");
     prior.sites[0]=Sampled;
     prior.sites[7]|=FollowUpIssue|FollowUpDifferent;
@@ -789,7 +789,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     summary=CompareHistory(prior,h);
     check(summary.find("(-1 point)")!=std::string::npos && summary.find("[ERROR]")!=std::string::npos &&
         summary.find("Failed reads: 1 previously, 1 now (1 new)")!=std::string::npos &&
-        summary.find("C2 errors: 0 previously, 1 now")!=std::string::npos &&
+        summary.find("Locations with C2 pointers: 0 previously, 1 now")!=std::string::npos &&
         summary.find("Unstable timing: 0 previously, 1 now")!=std::string::npos &&
         summary.find("Faults repeated during confirmation: 0 previously, 1 now")!=std::string::npos &&
         summary.find("Audio differences:")==std::string::npos,
@@ -805,7 +805,7 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     h.sites={{123,Sampled}};
     summary=CompareHistory(prior,h);
     check(summary.find("No shared primary")!=std::string::npos && summary.find("no shared confirmation")!=std::string::npos &&
-        summary.find("C2 errors: not measured")!=std::string::npos && summary.find("[OK]")==std::string::npos,
+        summary.find("C2 pointers: not measured")!=std::string::npos && summary.find("[OK]")==std::string::npos,
         "26: do not describe missing coverage or unavailable C2 as clean");
     check(ExcessiveDrift(2.0) && ExcessiveDrift(0.69) && !ExcessiveDrift(1.30) &&
         !ExcessiveDrift(0.70),"26: large drift limits timing confidence and disables history");

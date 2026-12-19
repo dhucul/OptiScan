@@ -151,7 +151,7 @@ std::string FollowUpReason(unsigned flags) {
     };
     add(FollowUpTiming,"timing variation");
     add(FollowUpFailure,"failed read");
-    add(FollowUpC2,"C2 error");
+    add(FollowUpC2,"C2 pointers");
     add(FollowUpDifferent,"audio mismatch");
     return text.empty() ? "flagged (type unknown)" : text;
 }
@@ -241,17 +241,17 @@ std::string CompareBalance(const History& old,const History& now) {
     if (!primary) out<<"  [WARN] No shared primary locations to compare.\n";
     else if (!failed.before && !failed.after && !pointers.before && !pointers.after &&
              !timing.before && !timing.after && !audio.before && !audio.after) {
-        out<<"  [OK] Shared primary locations: no failed reads, "<<(c2 ? "C2 errors, " : "")
+        out<<"  [OK] Shared primary locations: no failed reads, "<<(c2 ? "C2 pointers, " : "")
            <<"unstable timing or audio differences.\n";
     } else {
         out<<(failed.after>failed.both || audio.after>audio.both ? "  [ERROR] New read failures or audio differences.\n" :
             "  [WARN] Primary checks flagged issues at shared locations.\n");
         describe("Failed reads",failed);
-        describe("C2 errors",pointers);
+        describe("Locations with C2 pointers",pointers);
         describe("Unstable timing",timing);
         describe("Audio differences",audio);
     }
-    if (!c2) out<<"  C2 errors: not measured.\n";
+    if (!c2) out<<"  C2 pointers: not measured.\n";
     if (!confirmed) out<<"  Repeated faults: no shared confirmation locations.\n";
     else if (!repeated.before && !repeated.after) out<<"  Repeated faults at shared locations: none in either scan.\n";
     else describe("Faults repeated during confirmation",repeated);

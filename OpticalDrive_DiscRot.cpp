@@ -354,7 +354,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 			c1Progress.Finish(stopped && !c1Cancelled && covered, static_cast<int>(c1Result.totalSectors));
 			if (!stopped || c1Cancelled) {
 				if (result.qualityCUCount || result.qualityC2Count) {
-					std::cout << "\nWARNING: Partial quality scan recorded C2=" << result.qualityC2Count
+					std::cout << "\nWARNING: Partial quality scan recorded C2 corrections=" << result.qualityC2Count
 						<< ", CU=" << (result.qualityCuMeasured ? std::to_string(result.qualityCUCount) : "unmeasured")
 						<< ". Back up and verify the audio.\n";
 				}
@@ -462,7 +462,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 
 	if (cancelled() || !m_drive.IsOpen()) return false;
 	const auto primaryStart = Diagnostics::ScanNowMs();
-    std::cout<<(hasC2 ? "Phase 1: C2 error distribution scan...\n" : "Phase 1: audio readability scan...\n");
+    std::cout<<(hasC2 ? "Phase 1: C2 pointer distribution scan...\n" : "Phase 1: audio readability scan...\n");
 	m_drive.SetSpeed(scanSpeed);
 
 	ProgressIndicator progress(40);
@@ -670,8 +670,8 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	int peakDiscRotC2 = *std::max_element(discRotC2PerSecond.begin(), discRotC2PerSecond.end());
 	if (peakDiscRotC2 > 0) {
 		Console::GraphOptions graphOptions;
-		graphOptions.title = "Disc Rot C2 Distribution";
-		graphOptions.subtitle = "Retained C2 error-pointer activity per second during Phase 1";
+		graphOptions.title = "Disc Rot C2 Pointer Distribution";
+		graphOptions.subtitle = "Retained C2 pointer activity per second during Phase 1";
 		graphOptions.width = 60;
 		graphOptions.height = 10;
 		graphOptions.unitSuffix = "/sec";
@@ -693,7 +693,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	}
 	else {
 		Console::SetColorRGB(Console::Theme::GreenR, Console::Theme::GreenG, Console::Theme::GreenB);
-		std::cout << "\n  " << Console::Sym::Check << " No C2 activity during Disc Rot Phase 1; graph omitted.\n";
+		std::cout << "\n  " << Console::Sym::Check << " No C2 pointers reported during Disc Rot Phase 1; graph omitted.\n";
 		Console::Reset();
 	}
 

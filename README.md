@@ -379,7 +379,11 @@ Three command sets are supported:
 
 If none of these command sets is supported, the hardware scan reports that limitation. On drives with functional C2 error pointers, **C2 error scan** (option 8) and **BLER scan (detailed)** (option 9) can collect read-based error measurements. The LiteOn backend checks probe and sample response lengths before using their counters.
 
-**Quality Scan, Disc Rot and Disc Balance recheck only the audio intervals that reported C2.** A host-driven LiteOn/MediaTek scan usually measures 75 sectors at a time, or one second of audio. A count applies to the whole interval. OptiScan merges adjacent flagged intervals, skips clean gaps and stops at audio boundaries. If a read fails, OptiScan can retry the exact interval the host requested while keeping the original coverage incomplete. Position-only readings from native Plextor Q-Check and LiteOn F3 have no known interval length. Their warnings remain unverified.
+**How to read C2 verification in Quality Scan, Disc Rot and Disc Balance**
+
+Hardware **C2 corrections** count correction activity during each read. **CU** counts uncorrectable errors separately. For example, 21 C2 corrections on the original scan and zero on the targeted rescan means the drive reported those corrections on the first read. The rescan checks the same audio for repeat activity. If all rescan counters are zero, the drive may have needed no corrections or its counters may have been inactive. Even with zero CU reported, the scan cannot verify a rip. Separate READ CD checks report **C2 pointers**, which flag suspect data.
+
+**OptiScan rechecks only the audio intervals that reported C2 corrections.** A host-driven LiteOn/MediaTek scan usually measures 75 sectors at a time, or one second of audio. A count applies to the whole interval. OptiScan merges adjacent flagged intervals, skips clean gaps and stops at audio boundaries. If a read fails, OptiScan can retry the exact interval the host requested while keeping the original coverage incomplete. Position-only readings from native Plextor Q-Check and LiteOn F3 have no known interval length. Their warnings remain unverified.
 
 Recheck progress counts the targeted sectors. Cache preparation may read other audio. Each restarted range must show counter activity before a C2-free recheck can establish intermittent activity. Both passes also need complete coverage, comparable speeds and successful cache preparation. The reports keep verification observations separate from primary rates. Uncorrectable errors on either pass remain critical.
 

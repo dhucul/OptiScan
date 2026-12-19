@@ -125,7 +125,7 @@ int RunHardwareSweepTests() {
         std::ostringstream rawReport;
         Diagnostics::PrintHardwareSweepEvidence(rawReport,raw,16,16,"C2");
         check(rawReport.str().find("CU observed total: 7")!=std::string::npos &&
-            rawReport.str().find("C2 observed total: "+std::to_string(expectedC2))!=std::string::npos &&
+            rawReport.str().find("C2 corrections: "+std::to_string(expectedC2))!=std::string::npos &&
             rawReport.str().find("EXCELLENT")==std::string::npos && rawReport.str().find("NOT RATED")!=std::string::npos,
             "The report retains unknown-duration C2/CU counts and clearly withholds the rate");
     }
@@ -248,7 +248,7 @@ int RunHardwareSweepTests() {
     check(c2WithoutSpeed.secondStageTotal==150 && !c2WithoutSpeed.Qualified() &&
         c2Evidence.unratedTargetC2Total==150 && warned.score==noWarning.score &&
         warned.firstC2WarningSpeed==0 && !warned.recommendationAvailable && warned.suggestedSpeed==0 &&
-        Diagnostics::BalanceExtractionGuidance(warned).find("hardware C2 observed")!=std::string::npos &&
+        Diagnostics::BalanceExtractionGuidance(warned).find("hardware C2 corrections reported")!=std::string::npos &&
         recommendation.str().find("unrated passes: 150")!=std::string::npos,
         "150 target C2 survive a missing speed readback without inventing a speed limit or changing the score");
     SweepDrive evictionDrive;evictionDrive.evictionFails=true;

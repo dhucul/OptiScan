@@ -3,6 +3,7 @@
 #include "DiscRotReadConsistency.h"
 #include "QualityScanSession.h"
 #include "MediaIdentity.h"
+#include <string_view>
 
 namespace Diagnostics {
 inline constexpr DWORD kQualityIntervalSectors=75;
@@ -29,6 +30,12 @@ inline void PrintQualitySpeed(std::ostream& out,const char* prefix,int selected,
             accepted ? "accepted by drive" : "failed or rejected") << '\n';
 }
 
+inline constexpr char kHardwareC2Legend[] = "C2 = corrections during the read. CU = uncorrectable errors.";
+
+inline std::string QualityProbeCounts(int c2, int cu) {
+    return "LiteOn preliminary probe: C2 corrections " + std::to_string(c2) + ", CU " + std::to_string(cu);
+}
+
 struct QualityProbe {
     int c2 = 0, cu = 0;
     bool incomplete = false;
@@ -41,7 +48,7 @@ struct QualityProbe {
     bool Warning() const { return c2 || cu || incomplete; }
     void Print(std::ostream& out, const char* prefix) const {
         if (!Warning()) return;
-        out << prefix << "LiteOn preliminary probe: C2 " << c2 << ", CU " << cu
+        out << prefix << QualityProbeCounts(c2,cu)
             << (incomplete ? ", coverage unverified" : "")
             << " (separate from scan totals).\n";
         if (cu) out << prefix << "WARNING: Uncorrectable activity during discovery. Verify recovery.\n";
@@ -161,6 +168,11 @@ bool PrepareTargetedCache(Drive& drive, const DiscRot::AudioRanges& audio,
         [&](DWORD lba,DWORD count,BYTE* data) {return drive.ReadSectorsAudioOnly(lba,count,data);},cancelled);
 }
 
+// Only hardware quality counters use this label. READ CD reports pointers.
+inline const char* HardwareCounterLabel(const char* name) {
+    return std::string_view(name)=="C2" ? "C2 corrections" : name;
+}
+
 inline void PrintQualityStartup(std::ostream& out,const QualityStartupSummary& startup,
     const char* secondStage,bool cuMeasured,bool includedInTotals,const char* indent="  ") {
     if(startup.plannedSectors==0)return;
@@ -170,7 +182,7 @@ inline void PrintQualityStartup(std::ostream& out,const QualityStartupSummary& s
         <<std::fixed<<std::setprecision(2)<<startup.plannedSectors/75.0<<" seconds of requested audio).\n";
     if(startup.samples==0)out<<indent<<"Startup observations: NOT MEASURED.\n";
     else {
-        out<<indent<<"Startup raw counts: C1 "<<startup.c1<<", "<<secondStage<<' '<<startup.secondStage<<", CU ";
+        out<<indent<<"Startup raw counts: C1 "<<startup.c1<<", "<<HardwareCounterLabel(secondStage)<<' '<<startup.secondStage<<", CU ";
         if(cuMeasured)out<<startup.cu;else out<<"NOT MEASURED";
         out<<"; "<<(startup.Complete()?"complete coverage":"partial or unverified coverage")<<".\n";
     }

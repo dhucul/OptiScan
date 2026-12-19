@@ -150,8 +150,9 @@ void PrintHelpMenu() {
 		"Performs a hardware-driven CIRC quality measurement: the drive enters a\n"
 		"   dedicated scan mode and reports backend-specific counters per time\n"
 		"   slice. Reports show confirmed sector coverage and the first gap.\n"
-		"   Plextor/LiteOn C2 activity triggers a verification pass. The report\n"
-		"   compares measured windows across passes when durations are known.\n"
+		"   On Plextor/LiteOn, C2 counts corrections made during each read.\n"
+		"   CU counts uncorrectable errors. OptiScan rechecks only the audio\n"
+		"   intervals with C2 corrections when their length is known.\n"
 		"\n"
 		"   Three hardware backends are auto-detected, in order:\n"
 		"     - Plextor Q-Check (0xE9/0xEB): classic Plextor drives -\n"
@@ -190,7 +191,8 @@ void PrintHelpMenu() {
 		"Professional-grade disc quality analysis with C1/C2 breakdown." });
 
 	PrintEntry({ "10. Disc Rot Detection",
-		"Checks audio readability, C2 where available, and sampled raw Q.\n"
+		"Checks audio readability and sampled raw Q. Where available, it reports\n"
+		"   hardware C2 corrections separately from READ CD pointers.\n"
 		"   Rechecks suspect sectors and neighbors at multiple speed settings.\n"
 		"   Saves a sector map and compares compatible scans. Cause remains unknown.",
 		"Investigating repeat read problems and prioritizing verified backups." });
@@ -335,6 +337,8 @@ void PrintHelpMenu() {
 	PrintEntry({ "26. Disc Balance Check",
 		"Reads up to 50 sites spaced by radius, three times per speed up to 40x.\n"
 		"   Checks for normal CLV and CAV timing changes across the disc.\n"
+		"   Reports hardware C2 corrections and uncorrectable errors by speed\n"
+		"   when the drive supplies those counters.\n"
 		"   Rechecks flagged sectors and all three regions at multiple settings.\n"
 		"   Scores read stability and flags limits on manual speed advice.",
 		"Checking speed-dependent read stability and comparing earlier scans." });

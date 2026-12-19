@@ -296,14 +296,14 @@ inline void PrintHardwareSweepEvidence(std::ostream& out, const HardwareSweepPas
             <<indent<<"C1 band unavailable: these zero counts do not establish counter activity.\n";
     }
     else ScanQuality::PrintC1Summary(out,pass.c1,0,indent);
-    out<<indent<<secondStage<<" observed total: ";
+    out<<indent<<(std::string_view(secondStage)=="C2" ? "C2 corrections: " : "E22 observed total: ");
     if (pass.intervals.empty()) out<<"unavailable (no observations)";
     else out<<pass.secondStageTotal;
     if (pass.Qualified()) out<<"; average "<<std::fixed<<std::setprecision(2)
         <<pass.secondStageTotal/pass.c1.MeasuredSeconds()<<"/sec of measured audio\n";
     else out<<"; rate unavailable (unverified measurement)\n";
     if (pass.Qualified() && pass.secondStageTotal==0)
-        out<<indent<<"No "<<secondStage<<" reported in this target; errors outside this window are not measured.\n";
+        out<<indent<<"No "<<HardwareCounterLabel(secondStage)<<" reported in this target. Other areas were not measured.\n";
     if (pass.cuTotal>0) out<<indent<<"CU observed total: "<<pass.cuTotal<<'\n';
     out.flags(flags);out.precision(precision);
 }
@@ -370,6 +370,7 @@ inline void PrintHardwareSweepSummary(std::ostream& out,
     const std::vector<HardwareSweepReportRow>& rows, const char* secondStage) {
     const auto flags=out.flags(); const auto precision=out.precision(); const auto fill=out.fill();
     out<<std::dec<<std::setfill(' ')<<std::right;
+    if (std::string_view(secondStage)=="C2") out<<"  "<<kHardwareC2Legend<<'\n';
     out<<std::setw(8)<<"Request"<<std::setw(10)<<"Readback"
         <<std::setw(11)<<"C1 total"<<std::setw(9)<<"C1/sec"
         <<"  "<<std::left<<std::setw(11)<<"C1 band"<<std::right
@@ -488,7 +489,7 @@ inline void PrintHardwareSweepGroups(std::ostream& out,
                 }
                 else out<<"NOT RATED";
             }
-            out<<"\n    Target "<<secondStage<<" raw totals by pass: ";
+            out<<"\n    Target "<<(std::string_view(secondStage)=="C2" ? "C2 corrections" : "E22 raw totals")<<" by pass: ";
             for (size_t i=0;i<group.rows.size();++i) {
                 const auto& pass=rows[attempted[group.rows[i]]].pass;
                 if (i>0) out<<"; ";

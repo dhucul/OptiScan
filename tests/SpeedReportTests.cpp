@@ -25,7 +25,7 @@ int RunSpeedReportTests() {
     std::ostringstream report;
     Diagnostics::PrintHardwareSweepGroups(report,{{first,4,10},{second,8,10}},"C2");
     auto text=report.str();
-    check(text.find("No C2 reported in this target; errors outside this window are not measured.")!=std::string::npos,
+    check(text.find("No C2 corrections reported in this target. Other areas were not measured.")!=std::string::npos,
         "A sampled hardware zero cannot be read as a whole-disc C2 total");
     check(text.find("~10x hardware observations - repeated measurements (2 passes)")!=std::string::npos &&
         text.find("4x hardware observations")==std::string::npos && text.find("8x hardware observations")==std::string::npos,
@@ -34,7 +34,7 @@ int RunSpeedReportTests() {
         text.find("EXCELLENT is below 5.00/sec; GOOD is 5.00 to below 50.00/sec")!=std::string::npos &&
         text.find("show that the disc deteriorated or that a higher requested speed made it worse")!=std::string::npos,
         "The user's EXCELLENT/GOOD example explains its numeric cutoff without diagnosing deterioration");
-    check(text.find("C2 raw totals by pass: 0; 15")!=std::string::npos &&
+    check(text.find("C2 corrections by pass: 0; 15")!=std::string::npos &&
         text.find("does not cancel the positive observation")!=std::string::npos &&
         text.find("average 1.00/sec")!=std::string::npos && text.find("average 0.50/sec")==std::string::npos,
         "Zero and positive C2 observations remain separate instead of being averaged into a quieter result");
@@ -44,7 +44,7 @@ int RunSpeedReportTests() {
     report.str("");report.clear();
     Diagnostics::PrintHardwareSweepGroups(report,{{second,8,10},{first,4,10}},"C2");
     check(report.str().find("Requested: 8x")<report.str().find("Requested: 4x") &&
-        report.str().find("C2 raw totals by pass: 15; 0")!=std::string::npos,
+        report.str().find("C2 corrections by pass: 15; 0")!=std::string::npos,
         "Reverse acquisition order is retained within an actual-speed group");
     auto rate=[](WORD kb) {
         Diagnostics::HardwareSpeedEvidence e;
@@ -79,14 +79,14 @@ int RunSpeedReportTests() {
     text=report.str();
     check(text.find("actual speed UNVERIFIED (2 passes)")!=std::string::npos &&
         text.find("repeated measurements")==std::string::npos && text.find("~0x")==std::string::npos &&
-        text.find("NOT RATED")!=std::string::npos && text.find("C2 observed total: 9")!=std::string::npos,
+        text.find("NOT RATED")!=std::string::npos && text.find("C2 corrections: 9")!=std::string::npos,
         "Unknown speed captures are not asserted to be repeats at a shared physical speed");
     const auto unrated=capture(0,0,10,false);
     report.str("");report.clear();
     Diagnostics::PrintHardwareSweepGroups(report,{{first,4,10},{unrated,8,10}},"C2");
     text=report.str();
     check(text.find("C1 by pass: 4.07/sec [EXCELLENT]; NOT RATED")!=std::string::npos &&
-        text.find("C2 raw totals by pass: 0; 0 (unrated)")!=std::string::npos &&
+        text.find("C2 corrections by pass: 0; 0 (unrated)")!=std::string::npos &&
         text.find("0.00/sec [EXCELLENT]")==std::string::npos && text.find("C1 label explanation")==std::string::npos,
         "Unrated captures retain their limitations without creating a clean average or a false band change");
     report.str("");report.clear();
@@ -98,7 +98,7 @@ int RunSpeedReportTests() {
     report.str("");report.clear();
     Diagnostics::PrintHardwareSweepGroups(report,{{first,4,10},{second,8,10}},"E22");
     check(report.str().find("E22 raw totals by pass: 0; 15")!=std::string::npos &&
-        report.str().find("C2 raw totals")==std::string::npos,
+        report.str().find("C2 corrections")==std::string::npos,
         "Grouping preserves Pioneer E22 counter identity");
     const Diagnostics::HardwareSweepPass notRun;
     report.str("");report.clear();
@@ -106,13 +106,13 @@ int RunSpeedReportTests() {
     text=report.str();
     check(text.find("repeated measurements (2 passes)")!=std::string::npos &&
         text.find("Requested 32x: NOT MEASURED")!=std::string::npos &&
-        text.find("C2 raw totals by pass: 0; 15")!=std::string::npos,
+        text.find("C2 corrections by pass: 0; 15")!=std::string::npos,
         "Unrun settings are excluded from repeat counts while source indices remain correctly paired");
     report.str("");report.clear();report<<std::hex<<std::scientific<<std::setprecision(7);
     const auto flags=report.flags();const auto precision=report.precision();
     Diagnostics::PrintHardwareSweepGroups(report,{{first,4,10},{second,8,10}},"C2");
     check(report.flags()==flags && report.precision()==precision &&
-        report.str().find("C2 raw totals by pass: 0; 15")!=std::string::npos,
+        report.str().find("C2 corrections by pass: 0; 15")!=std::string::npos,
         "Grouped reports render decimal observations and restore caller stream formatting");
     report.str("");report.clear();
     Diagnostics::PrintHardwareSweepSummary(report,{{first,4,10},{second,8,10}},"C2");

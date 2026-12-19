@@ -252,7 +252,7 @@ int RunBalanceAssessmentTests() {
     Diagnostics::PrintBalanceRipRecommendation(c2Report,observedC2);
     check(observedC2.available && observedC2.score==90 && observedC2.fullScore==90 && !observedC2.recommendationAvailable &&
         observedC2.suggestedSpeed==0 &&
-        Diagnostics::BalanceExtractionGuidance(observedC2).find("READ CD C2 observed")!=std::string::npos &&
+        Diagnostics::BalanceExtractionGuidance(observedC2).find("READ CD C2 pointers reported")!=std::string::npos &&
         c2Report.str().find("successful reads: 18")!=std::string::npos,
         "26: positive sample C2 limits otherwise perfect timing and blocks advice");
     {

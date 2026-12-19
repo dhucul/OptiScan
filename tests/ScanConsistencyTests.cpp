@@ -80,8 +80,8 @@ int RunScanConsistencyTests() {
     check(assessment.suggestedSpeed==8 && assessment.suggestedActualSpeed==10 &&
         report.str().find("request 8x (drive-reported speed ~10x)")!=std::string::npos,
         "A clamped 8x recommendation explicitly states the drive actually reported 10x");
-    check(Diagnostics::BalanceExtractionGuidance(assessment).find("Caution - C2 warning at ~16x")!=std::string::npos &&
-        report.str().find("C2 warning at ~16x")!=std::string::npos,
+    check(Diagnostics::BalanceExtractionGuidance(assessment).find("Caution - C2 corrections at ~16x")!=std::string::npos &&
+        report.str().find("C2 corrections at ~16x")!=std::string::npos,
         "A good mechanical score cannot produce reassuring extraction advice at a speed with a C2 warning");
 
     report.str("");report.clear();report<<std::hex<<std::scientific<<std::setprecision(6);
