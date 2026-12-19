@@ -390,6 +390,7 @@ static void PrintSlowdownReport(const std::vector<SlowdownEvent>& slowdowns,
 // ═════════════════════════════════════════════════════════════════════════════
 bool OpticalDrive::ScanDiscWithoutTOC(DiscInfo& disc, int scanSpeed)
 {
+	disc.track1PregapAnchor.reset();
 	Console::Heading("\n=== TOC-less Disc Scan ===\n\n");
 	ScopedDriveSpeed restoreSpeed(m_drive);
 

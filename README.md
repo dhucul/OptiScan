@@ -1210,6 +1210,8 @@ The screen shows the result first, followed by the disc layout, audio readabilit
 
 Pre-emphasis, verified track-one pregap samples, C2 pointers and lead-in access are optional diagnostics. They cannot change the protection verdict. Two failed lead-in attempts leave drive support unknown. Successful checks of silent audio can require two commands and carry no warning when the results agree.
 
+When audio track 1 starts at LBA 300 or later, the checker can sample 15 sectors in the two seconds before it. The prescan must confirm the transition from INDEX 00 to INDEX 01, and the Q positions and countdown must agree at the start of the sampling window. Unconfirmed pregaps are skipped. These samples are reported separately and leave any hidden audio and track boundaries intact.
+
 A failed C2 request is retried with plain audio. Rejected formats, short transfers, hardware faults and recovered reads cannot establish a pattern of unreadable audio. A later full raw read with a valid Q position matching the requested sector resolves an earlier medium error before scoring. If the Q clock never advances, timing coverage is incomplete.
 
 **Skipped** checks do not apply or have no safe target. **Unavailable** and **incomplete** checks supply no votes. A cancelled check, a changed disc or a failed save leaves the previous `protection_check.txt` in place. The saved report includes command details for read problems.

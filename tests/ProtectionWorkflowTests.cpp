@@ -20,6 +20,9 @@ enum class Fault { None, NoRaw, Hardware, Short, Recovered, Two, Uniform, Single
     Balanced, C2Conflict, ProbeRetry, RetryEvery, SwapRaw, CancelProbe, CancelQ, NotReady,
     ShortLead, SwapLead, Revisited, WrongAddress };
 enum class Format { None, Compact, CompactZero, Extended, D8 };
+enum class Prefix { Clean, EndsAtOne, Short, NoVotes, BadAnchor, Shifted, Data, BadClock,
+    WrongIndex, BadStart, BadCountdown, LostSector, Swap, Cancel, CancelPrescan, SwapAtCheck };
+fs::path prescanRoot;
 struct Device {
     Fault fault=Fault::None;
     Format format=Format::None;
@@ -28,6 +31,11 @@ struct Device {
     DWORD generation=1;
     int afterChange=0, lead=0, restored=0, locks=0, probes=0;
     std::vector<DWORD> audio, raw, c2, discovery;
+    DWORD start=0;
+    Prefix prefix=Prefix::Clean;
+    bool prescan=false;
+    int prefixChecks=0;
+    std::vector<DWORD> pregap;
 } dev;
 
 DiscInfo Disc() {
@@ -77,8 +85,33 @@ void WriteQ(BYTE* sub,DWORD at,size_t i) {
         if (q[bit/8] & (0x80>>(bit%8))) sub[bit]|=0x40;
 }
 
+// Supply the raw Q packets to ReadTOC and the subsequent diagnostic. Keep
+// prescan reads distinct from the exact LBAs sampled by the protection check.
+void PrefixQ(BYTE* sub,DWORD at,bool anchor) {
+    const bool gap=at<dev.start;
+    const bool ones=dev.prefix==Prefix::EndsAtOne;
+    const DWORD relative=gap ? dev.start-at-(ones ? 0u : 1u) : at-dev.start;
+    DWORD absolute=at+150;
+    if (anchor && dev.prefix==Prefix::Shifted) ++absolute;
+    const bool wrong=dev.prefix==Prefix::WrongIndex && anchor && at==dev.start;
+    const bool noGap=dev.prefix==Prefix::NoVotes && !anchor;
+    const bool data=dev.prefix==Prefix::Data && anchor;
+    const DWORD clock=relative+((dev.prefix==Prefix::BadClock && anchor) ||
+        (dev.prefix==Prefix::BadCountdown && !dev.prescan) ? 3u : 0u);
+    BYTE q[12]{};
+    BuildPositionQ(q,data ? 4 : 0,1,wrong ? 2 : gap && !noGap ? 0 : 1,
+        BYTE(clock/4500),BYTE((clock/75)%60),BYTE(clock%75),
+        BYTE(absolute/4500),BYTE((absolute/75)%60),BYTE(absolute%75));
+    if ((anchor && dev.prefix==Prefix::BadAnchor && at==dev.start) ||
+        (!dev.prescan && dev.prefix==Prefix::BadStart)) q[11]^=1;
+    for (int bit=0;bit<96;++bit)
+        if (q[bit/8] & (0x80>>(bit%8))) sub[bit]|=0x40;
+}
+
 [[noreturn]] void Unexpected() {throw std::runtime_error("Unexpected command in menu 19 test");}
 }
+std::wstring GetWorkingDirectory() {return prescanRoot.wstring();}
+bool OpticalDrive::DetectHiddenTrack(DiscInfo&) {return false;}
 namespace Accessibility {bool IsEnabled(){return true;}}
 bool PioneerVendor::IsPioneerDrive() {
     return dev.fault==Fault::PioneerChange || dev.fault==Fault::PioneerFailed || dev.fault==Fault::PioneerUnavailable;
@@ -119,7 +152,22 @@ bool ScsiDrive::TrySetSpeedAndVerify(int speed,int,WORD*,WORD*) {
     m_currentSpeed=speed>0 ? WORD(speed*CD_SPEED_1X) : CD_SPEED_MAX;
     return true;
 }
-bool ScsiDrive::SendSCSI(void*,BYTE,void*,DWORD,bool,DWORD){Unexpected();}
+bool ScsiDrive::SendSCSI(void* command,BYTE,void* data,DWORD bytes,bool,DWORD) {
+    const auto cdb=static_cast<const BYTE*>(command);
+    if (!dev.prescan || cdb[0]!=0x43) Unexpected();
+    if (cdb[2]!=0) return false;
+    if (bytes<20) Unexpected();
+    auto b=static_cast<BYTE*>(data);
+    memset(b,0,bytes);
+    b[1]=18;b[2]=b[3]=1;
+    for (int i=0;i<2;++i) {
+        BYTE* entry=b+4+8*i;
+        entry[1]=0x10;entry[2]=i ? 0xaa : 1;
+        const DWORD at=i ? 10000 : dev.start;
+        entry[4]=BYTE(at>>24);entry[5]=BYTE(at>>16);entry[6]=BYTE(at>>8);entry[7]=BYTE(at);
+    }
+    return true;
+}
 bool ScsiDrive::SendSCSIWithDetails(void*,BYTE,void*,DWORD,ScsiCommandSense&,bool,DWORD,DWORD*){Unexpected();}
 bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE* asc,BYTE* ascq,
     bool,DWORD,DWORD* transferred) {
@@ -145,6 +193,21 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
         return false;
     };
     b[0]=dev.silentPrefix && at<5 ? 0 : 1;
+    if (dev.prescan || (dev.start && at<dev.start && cmd[10]==1)) {
+        if (!cmd[10] && dev.prescan) return true; // CD-DA form discovery
+        if (cmd[10]!=1 || n!=DWORD(cmd[8])*RAW_SECTOR_SIZE) Unexpected();
+        if (!dev.prescan) {
+            ++dev.prefixChecks;
+            if (at!=dev.start-150 || cmd[8]!=3) Unexpected();
+            if (dev.prefix==Prefix::SwapAtCheck) {dev.changed=true;return fail(6,0x28);}
+        }
+        const bool anchor=dev.prescan && cmd[8]>1;
+        if (dev.prefix==Prefix::CancelPrescan && anchor) g_interrupt.SetInterrupted(true);
+        if (dev.prefix==Prefix::Short && anchor) *transferred=n-1;
+        for (DWORD i=0;i<cmd[8];++i)
+            PrefixQ(b+i*RAW_SECTOR_SIZE+AUDIO_SECTOR_SIZE,at+i,anchor);
+        return true;
+    }
     if (at==MAXDWORD) {
         if (d8 || cmd[9]!=0x10 || cmd[10] || n!=AUDIO_SECTOR_SIZE) Unexpected();
         ++dev.lead;
@@ -182,6 +245,12 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
     }
     if (!m_cddaFormDiscovered && !dev.probes) dev.discovery.push_back(at);
     else dev.audio.push_back(at);
+    if (at<dev.start) {
+        dev.pregap.push_back(at);
+        if (dev.prefix==Prefix::LostSector && at==dev.start-100) return fail(3,0x11);
+        if (dev.prefix==Prefix::Cancel) g_interrupt.SetInterrupted(true);
+        if (dev.prefix==Prefix::Swap) {dev.changed=true;return fail(6,0x28);}
+    }
     if (at==2 && dev.fault==Fault::CancelRead) g_interrupt.SetInterrupted(true);
     if (at==4 && dev.fault==Fault::Swap) {
         dev.changed=true;++dev.generation;
@@ -205,6 +274,7 @@ int main() {
     if (!GetTempPathW(MAX_PATH,temp) || !GetTempFileNameW(temp,L"opc",0,unique) ||
         !DeleteFileW(unique) || !CreateDirectoryW(unique,nullptr)) return 2;
     const fs::path dir(unique), file=dir/L"protection_check.txt";
+    prescanRoot=dir;
     const std::string previous="previous completed report\r\n";
     int failed=0;
     auto check=[&](bool ok,const char* name) {
@@ -236,6 +306,20 @@ int main() {
     };
     auto has=[&](const char* s) {return report.find(s)!=std::string::npos;};
     auto shown=[&](const char* s) {return screen.find(s)!=std::string::npos;};
+    auto prescan=[&](DWORD start,Prefix prefix,bool skip=false) {
+        dev.start=start;dev.prefix=prefix;dev.prescan=true;
+        OpticalDrive reader;
+        reader.Open(L'X');
+        std::ostringstream text;
+        std::wostringstream paths;
+        auto prior=std::cout.rdbuf(text.rdbuf());
+        auto wide=std::wcout.rdbuf(paths.rdbuf());
+        const bool ok=reader.ReadTOC(d,skip);
+        std::cout.rdbuf(prior);
+        std::wcout.rdbuf(wide);
+        dev.prescan=false;
+        return ok;
+    };
     auto incomplete=[&]() {return has("Protection likely: INCOMPLETE");};
     auto withheld=[&]() {
         return report==previous && !shown("Protection likely:") && !shown("Result:");
@@ -528,6 +612,61 @@ int main() {
     CloseHandle(lock);
     check(std::distance(fs::directory_iterator(dir),fs::directory_iterator{})==1,
         "aborted transaction leaves no staging artifacts");
+    for (DWORD start : {300u,450u,750u}) {
+        setup();
+        std::vector<DWORD> expected;
+        for (DWORD offset=150;offset;offset-=10) expected.push_back(start-offset);
+        check(prescan(start,start==450 ? Prefix::EndsAtOne : Prefix::Clean) &&
+            d.tracks.size()==1 && d.tracks.front().pregapLBA==0 && d.tracks.front().startLBA==start &&
+            d.tracks.front().index01LBA==start && !d.tracks.front().qIndexes && run() &&
+            dev.prefixChecks==1 && dev.pregap==expected && !dev.raw.empty() && dev.raw.front()==start &&
+            has("15/15 readable") && shown("15/15 readable in the two seconds before track 1") &&
+            has("13/13 readable") && has("Protection likely: NO") && !dev.warnings,
+            start==300 ? "prescan enables the exact minimum track 1 prefix" :
+            start==450 ? "prescan accepts a countdown ending at one" :
+                         "a long hidden-audio prefix retains the original TOC origin");
+    }
+    auto skipped=[&](Prefix prefix,DWORD start=450,int expectedChecks=0) {
+        setup();
+        return prescan(start,prefix) && run() && dev.prefixChecks==expectedChecks && dev.pregap.empty() &&
+            has("[SKIPPED] Pregap") && has("13/13 readable") && has("Protection likely: NO");
+    };
+    check(skipped(Prefix::Clean,299),"a shorter track 1 prefix retains the existing eligibility cutoff");
+    check(skipped(Prefix::NoVotes),"an anchor alone cannot authorize a pregap without a voted INDEX 00");
+    check(skipped(Prefix::Short),"a short raw anchor reply cannot verify the pregap");
+    check(skipped(Prefix::BadAnchor),"bad anchor CRC cannot verify the pregap");
+    check(skipped(Prefix::Shifted),"displaced Q cannot verify the track 1 transition");
+    check(skipped(Prefix::Data),"a data control bit vetoes a track 1 audio pregap");
+    check(skipped(Prefix::BadClock),"a bad relative clock vetoes the track 1 anchor");
+    check(skipped(Prefix::WrongIndex),"INDEX 02 cannot substitute for the program transition");
+    check(skipped(Prefix::BadStart,450,1),"bad CRC at the start of the sample window blocks audio reads");
+    check(skipped(Prefix::BadCountdown,450,1),"an inconsistent countdown blocks pregap samples");
+    setup();
+    check(prescan(450,Prefix::Clean) && d.track1PregapAnchor && prescan(450,Prefix::Clean,true) &&
+        !d.track1PregapAnchor && run() && dev.pregap.empty() && !dev.prefixChecks,
+        "a TOC-only refresh cannot reuse a previous track 1 anchor");
+    setup();
+    check(prescan(450,Prefix::Clean) && d.track1PregapAnchor && !prescan(450,Prefix::CancelPrescan) &&
+        !d.track1PregapAnchor,"cancelled prescan cannot retain or publish a track 1 anchor");
+    setup();
+    check(prescan(450,Prefix::LostSector) && run() && dev.pregap.size()==15 && dev.warnings &&
+        has("[INCOMPLETE] Pregap") && shown("Pregap read incomplete") && has("14/15 readable") && has("13/13 readable") &&
+        has("0 unresolved medium errors") && has("Protection likely: NO"),
+        "a failed pregap sample stays separate from program audio and protection scoring");
+    setup();
+    check(prescan(450,Prefix::Cancel) && !run() && withheld() && dev.pregap.size()==1 &&
+        dev.raw.empty() && !dev.lead,"cancelling a pregap sample preserves the previous report");
+    setup();
+    check(prescan(450,Prefix::SwapAtCheck) && !run() && withheld() && d.tracks.empty() &&
+        !dev.afterChange && dev.pregap.empty(),"media change during window verification stops before sampling");
+    setup();
+    check(prescan(450,Prefix::Swap) && !run() && withheld() && d.tracks.empty() &&
+        !dev.afterChange && dev.pregap.size()==1,"media change during pregap sampling invalidates the TOC");
+    const auto logs=dir/L"PregapLogs";
+    if (fs::exists(logs)) {
+        for (const auto& log : fs::directory_iterator(logs)) fs::remove(log.path());
+        fs::remove(logs);
+    }
     fs::remove(file);
     fs::remove(dir);
     return failed ? 1 : 0;

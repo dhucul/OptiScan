@@ -1722,14 +1722,14 @@ struct FirstTrackScan : PregapReader {
 
 // The normal long-gap scan examines the leading edge only. Sample the TOC
 // anchor separately without changing the audio split or inferring a new start.
-static void CheckLongGapAnchor(ScsiDrive& drive, const TrackInfo& track,
+static std::optional<Track1PregapAnchor> CheckLongGapAnchor(ScsiDrive& drive, const TrackInfo& track,
     SubchannelWarnings& warnings, std::ostream& details) {
     const DWORD start = track.startLBA;
-    if (g_interrupt.IsInterrupted() || start < 5 || track.endLBA < start) return;
+    if (g_interrupt.IsInterrupted() || start < 5 || track.endLBA < start) return {};
     ScsiDrive::PregapReadStats stats;
     const auto data = drive.ReadPregapQBlock(start - 5,
         6 + std::min<DWORD>(4, track.endLBA - start), Form::RawPW, stats);
-    if (g_interrupt.IsInterrupted()) return;
+    if (g_interrupt.IsInterrupted()) return {};
     const Record* before = nullptr;
     const Record* at = nullptr;
     bool split = false;
@@ -1743,7 +1743,7 @@ static void CheckLongGapAnchor(ScsiDrive& drive, const TrackInfo& track,
     if (split || !before || !at || before->track != track.trackNumber ||
         at->track != track.trackNumber || before->displacement != at->displacement) {
         details << " unchecked (missing or conflicting Q).\n";
-        return;
+        return {};
     }
     details << " Q indexes " << before->index << " -> " << at->index;
     if ((before->index >= 1 && at->index >= 1) || (!before->index && !at->index)) {
@@ -1753,6 +1753,13 @@ static void CheckLongGapAnchor(ScsiDrive& drive, const TrackInfo& track,
         details << " (unchecked transition)";
     }
     details << ".\n";
+    // A label-only match is not enough to authorize reads before track 1.
+    // Require the exact two requested audio positions and their clocks.
+    if (track.trackNumber != 1 || before->displacement || at->displacement ||
+        ((before->control | at->control) & 4) || before->index != 0 || at->index != 1 ||
+        before->relativeFrames < 0 || before->relativeFrames > 1 || at->relativeFrames != 0)
+        return {};
+    return Track1PregapAnchor{start, before->relativeFrames};
 }
 
 // Diagnose unresolved regions without treating readable audio as proof of
@@ -1890,6 +1897,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	int unverifiedCount = 0, conflictingCount = 0, reconstructedCount = 0, qConfirmedCount = 0;
 	SubchannelWarnings warnings;
 	const char* firstStatus = "TOC";
+	bool votedFirstPregap = false;
+	std::optional<Track1PregapAnchor> firstAnchor;
 	m_drive.SetSpeed(4);
 
 	constexpr bool USE_COARSE_PREGAP_SCAN = true;
@@ -2059,6 +2068,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				// Track 1 has no preceding program track. The trusted TOC
 				// already defines its full program-area prefix, including HTOA.
 				disc.tracks[0].pregapLBA = 0;
+				votedFirstPregap = !trackSkipped && foundIndex0 && consecutiveIndex0 >= 3 &&
+					track1Start >= 150 && firstIndex0 <= track1Start - 150;
 				if (trackSkipped && !g_interrupt.IsInterrupted())
 					details << "Track 1: Q scan incomplete, preserving " << track1Start
 						<< " frames before INDEX 01 from the TOC\n";
@@ -2075,8 +2086,10 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	if (!disc.tracks.empty() && disc.tracks.front().isAudio &&
 		(!disc.tocRepaired || disc.tocLBAsRecovered) && !g_interrupt.IsInterrupted()) {
 		const auto& t = disc.tracks.front();
-		if (t.startLBA > SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession))
-			CheckLongGapAnchor(m_drive, t, warnings, details);
+		if (t.startLBA > SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession)) {
+			const auto anchor = CheckLongGapAnchor(m_drive, t, warnings, details);
+			if (votedFirstPregap) firstAnchor = anchor;
+		}
 		if (t.startLBA <= SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession)) {
 			int matches = 0;
 			for (int pass = 0; pass < 3 && matches < 2 && !g_interrupt.IsInterrupted(); ++pass) {
@@ -2425,10 +2438,13 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		DetectHiddenTrack(disc);
 	}
 
-	return !g_interrupt.IsInterrupted();
+	if (g_interrupt.IsInterrupted()) return false;
+	disc.track1PregapAnchor = firstAnchor;
+	return true;
 }
 
 bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
+	disc.track1PregapAnchor.reset();
 	BYTE sessionCdb[10] = { 0x43, 0x00, 1, 0, 0, 0, 0, 0, 12, 0 };
 	std::vector<BYTE> sessionBuf(12);
 	if (m_drive.SendSCSI(sessionCdb, 10, sessionBuf.data(), 12)) {

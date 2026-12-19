@@ -43,6 +43,13 @@ struct QTrackIndexes {
 	DWORD index01LBA;
 };
 
+// Track 1 can have more leading audio than the prescan searches. The
+// transition confirms the end of INDEX 00, without claiming its beginning.
+struct Track1PregapAnchor {
+	DWORD index01LBA;
+	int lastCountdown; // Relative time at INDEX 01 minus one, either 0 or 1.
+};
+
 // ── Track descriptor ────────────────────────────────────────────────────────
 // Describes a single track from the disc's Table of Contents (TOC).
 struct TrackInfo {
@@ -127,6 +134,7 @@ struct DiscInfo {
 	std::string pregapDiagnostics; // Detailed Q/P scan evidence for rip log headers
 	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
+	std::optional<Track1PregapAnchor> track1PregapAnchor;
 };
 
 // ── TrackInfo ───────────────────────────────────────────────────────────

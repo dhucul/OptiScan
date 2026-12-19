@@ -309,22 +309,51 @@ void AssessAudio(Scan& scan, const AudioRanges& ranges, AudioStats& s) {
         Coverage::Complete, true});
 }
 
-bool CheckPregap(Scan& scan, const DiscInfo& disc) {
+constexpr DWORD PregapWindow = 150;
+
+bool ConfirmPregap(Scan& scan, const DiscInfo& disc) {
     const auto& t = disc.tracks.front();
     if (t.trackNumber != 1 || !t.isAudio || (disc.selectedSession && t.session != disc.selectedSession) ||
-        !t.qIndexes || t.qIndexes->index01LBA != t.startLBA || t.startLBA < 300 ||
-        t.qIndexes->index00LBA > t.startLBA - 150) {
+        t.startLBA < 300 || t.pregapLBA > t.startLBA - PregapWindow) return false;
+    const DWORD first = t.startLBA - PregapWindow;
+    if (t.qIndexes)
+        return t.qIndexes->index01LBA == t.startLBA && t.qIndexes->index00LBA <= first;
+
+    // The prescan verified the transition but need not have found the
+    // beginning of hidden audio. Confirm the other end of our two-second
+    // window with address-checked Q and the same countdown convention.
+    const auto& anchor = disc.track1PregapAnchor;
+    if (!anchor || anchor->index01LBA != t.startLBA || t.index01LBA != t.startLBA || !scan.Active())
+        return false;
+    ScsiDrive::PregapReadStats stats;
+    constexpr DWORD count = 3;
+    const auto positions = scan.drive.ReadPregapQBlock(first, count, ScsiDrive::PregapRead::RawPW, stats);
+    if (positions.size() != count) return false;
+    for (DWORD i = 0; i < count; ++i) {
+        const auto& q = positions[i];
+        if (!q.crcChecked || q.displacement || q.lba != first + i || q.track != 1 || q.index != 0 ||
+            (q.control & 4) || q.relativeFrames != anchor->lastCountdown + int(PregapWindow - 1 - i))
+            return false;
+    }
+    return true;
+}
+
+bool CheckPregap(Scan& scan, const DiscInfo& disc) {
+    const bool confirmed = ConfirmPregap(scan, disc);
+    if (!scan.Active()) return false;
+    if (!confirmed) {
         scan.result.indicators.push_back({"Pregap", "No eligible confirmed track 1 audio pregap.",
             false, 0, Coverage::Skipped});
         return true;
     }
+    const auto& t = disc.tracks.front();
     int readable = 0;
-    for (DWORD offset = 150; offset > 0; offset -= 10) {
+    for (DWORD offset = PregapWindow; offset > 0; offset -= 10) {
         if (!scan.Active()) return false;
         if (Sample(scan, t.startLBA - offset, nullptr) == Read::Audio) ++readable;
     }
     scan.result.indicators.push_back({"Pregap", to_string(readable) +
-        "/15 readable. Excluded from the audio pattern.", false, 0,
+        "/15 readable in the two seconds before track 1. Does not affect the verdict.", false, 0,
         readable == 15 ? Coverage::Complete : Coverage::Incomplete, true});
     return scan.Active();
 }
@@ -507,8 +536,9 @@ void WriteReport(std::ostream& out, const ProtectionCheckResult& result, int ses
             out << "\n  The optional lead-in read was unavailable. It does not affect this result.\n";
         if (row.name == "C2 pointers" && (row.detected || row.coverage == Coverage::Incomplete))
             out << "\n  C2 pointers: " << row.description << " C2 alone cannot establish copy protection.\n";
-        if (row.name == "Pregap" && row.coverage == Coverage::Incomplete)
-            out << "\n  Pregap read incomplete. " << row.description << '\n';
+        if (console && row.name == "Pregap" && row.coverage != Coverage::Skipped)
+            out << "\n  " << (row.coverage == Coverage::Incomplete ? "Pregap read incomplete. " : "Pregap         ")
+                << row.description << '\n';
     }
     if (console) {
         if (!result.readNotes.empty())

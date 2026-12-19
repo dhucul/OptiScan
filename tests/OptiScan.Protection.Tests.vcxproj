@@ -26,6 +26,8 @@
     <ClCompile Include="ProtectionWorkflowTests.cpp" />
     <ClCompile Include="..\ProtectionCheck.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
+    <ClCompile Include="..\OpticalDrive_TOC.cpp" />
+    <ClCompile Include="..\ScsiDrive.Pregap.cpp" />
     <ClCompile Include="..\ScsiDrive.Read.cpp" />
     <ClCompile Include="..\ScsiDrive.Probes.cpp" />
   </ItemGroup>
