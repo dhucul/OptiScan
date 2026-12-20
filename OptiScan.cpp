@@ -831,7 +831,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     const bool readTocOnOpen = needsAudioDisc;
                                     ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), choice);
                                     ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), choice);
-                                    if (EnsureDriveOpen(hWndCopy, &freshlyScanned, needsAudioDisc, readTocOnOpen, choice == 18)) {
+                                    if (EnsureDriveOpen(hWndCopy, &freshlyScanned, needsAudioDisc, readTocOnOpen, InspectionForOperation(choice))) {
                                         // Bail if cancellation was requested (Cancel button or
                                         // window close) during the drive-open + TOC/pregap scan,
                                         // rather than pressing on into the prescan and workflow.

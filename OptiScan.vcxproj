@@ -131,6 +131,7 @@
     <ClInclude Include="LiteOnPacketChecks.h" />
     <ClInclude Include="LiteOnMeasurementWorkflow.h" />
     <ClInclude Include="DriveTypes.h" />
+    <ClInclude Include="StorageDescriptor.h" />
     <ClInclude Include="Preservation.h" />
     <ClInclude Include="RecoveryCheckpoint.h" />
     <ClInclude Include="ErrorTypes.h" />
@@ -218,6 +219,7 @@
     <ClCompile Include="OpticalDrive_DiscBalance.cpp" />
     <ClCompile Include="OpticalDrive_DiscRot.cpp" />
     <ClCompile Include="OpticalDrive_DriveCapabilities.cpp" />
+    <ClCompile Include="OpticalDrive_Chipset.cpp" />
     <ClCompile Include="OpticalDrive_FileOutput.cpp" />
     <ClCompile Include="OpticalDrive_Fingerprinting.cpp" />
     <ClCompile Include="OpticalDrive_HiddenTracks.cpp" />

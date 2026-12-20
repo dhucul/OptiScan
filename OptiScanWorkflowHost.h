@@ -2,6 +2,7 @@
 
 #include "framework.h"
 #include "OpticalDrive.h"
+#include "DriveSelection.h"
 #include <string>
 #include <vector>
 
@@ -13,8 +14,15 @@ extern wchar_t g_audioDrive;
 extern bool g_hasTOC;
 extern bool g_driveOpen;
 
+constexpr DriveInspection InspectionForOperation(int operation) {
+    // Stable dispatcher IDs for buttons 20 and 25.
+    if (operation == 18) return DriveInspection::Capabilities;
+    if (operation == 23) return DriveInspection::Chipset;
+    return DriveInspection::None;
+}
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned = nullptr,
-                     bool needAudioDisc = true, bool readToc = true, bool selectHardware = false);
+                     bool needAudioDisc = true, bool readToc = true,
+                     DriveInspection inspection = DriveInspection::None);
 bool ButtonNeedsAudioDisc(int btnIndex);
 bool ButtonNeedsDrive(int btnIndex);
 bool ButtonDisablesMenu(int btnIndex);

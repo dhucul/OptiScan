@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#include <sstream>
+#include "ScsiFieldPointer.h"
 #include <iomanip>
 
 namespace {
@@ -160,32 +160,27 @@ bool ScsiDrive::SetSilentMode(bool enable) {
 //   [8]  0x10                (transfer length, 16 bytes)
 // Response (16 bytes): null-padded ASCII TLA code (e.g. "0301").
 bool ScsiDrive::GetPlextorTLA(std::string& tla) {
-	tla.clear();
-	if (!IsOpen() || !IsPlextor()) return false;
+    tla.clear();
+    // Separate, explicit feature call. Menu 25 never reads the EEPROM.
+    const auto session = OpenSession();
+    ChipsetInfo identity;
+    if (m_qcheckProbed != 1 || !DetectChipset(identity) ||
+        identity.family != ChipsetFamily::Plextor || !IsOpen() ||
+        OpenSession()!=session || MonitoredReadStopped()) return false;
 
-	BYTE cdb[12] = {};
-	cdb[0] = OP_PLEXTOR_EEPROM;
-	cdb[1] = EEPROM_MODE_TLA;
-	cdb[8] = 0x10;
-
-	BYTE buf[16] = {};
-	BYTE sk = 0, asc = 0, ascq = 0;
-	if (!SendSCSIWithSense(cdb, 12, buf, sizeof(buf), &sk, &asc, &ascq, /*dataIn=*/true)) {
-		return false;
-	}
-
-	// Extract printable ASCII run from the start of the response
-	std::ostringstream oss;
-	for (BYTE b : buf) {
-		if (b < 0x20 || b >= 0x7F) break;
-		oss << static_cast<char>(b);
-	}
-	tla = oss.str();
-
-	// Trim trailing whitespace
-	while (!tla.empty() && (tla.back() == ' ' || tla.back() == '\t')) tla.pop_back();
-
-	return !tla.empty();
+    BYTE cdb[12]{OP_PLEXTOR_EEPROM, EEPROM_MODE_TLA};
+    BYTE buf[16]{};
+    cdb[8] = sizeof(buf);
+    ScsiCommandSense sense;
+    DWORD bytes = 0;
+    if (!SendSCSIWithDetails(cdb,12,buf,sizeof(buf),sense,true,10,&bytes) ||
+        bytes!=sizeof(buf) || sense.key>1 || ((sense.key || sense.response) && !sense.Current()) ||
+        !IsOpen() || OpenSession()!=session || MonitoredReadStopped()) return false;
+    // The documented code is four decimal digits followed by padding.
+    for (size_t i=0; i<4; ++i) if (buf[i]<'0' || buf[i]>'9') return false;
+    for (size_t i=4; i<sizeof(buf); ++i) if (buf[i] && buf[i]!=' ') return false;
+    tla.assign(reinterpret_cast<const char*>(buf),4);
+    return true;
 }
 
 // ─── TestWrite ─────────────────────────────────────────────────────────────

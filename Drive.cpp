@@ -8,6 +8,7 @@
 #include <ntddcdrm.h>
 #include <chrono>
 #include <cstddef>
+#include "StorageDescriptor.h"
 
 HANDLE OpenDriveHandle(wchar_t letter) {
 	std::wstring devPath = L"\\\\.\\" + std::wstring(1, letter) + L":";
@@ -15,42 +16,21 @@ HANDLE OpenDriveHandle(wchar_t letter) {
 		FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 }
 
+DWORD StorageDescriptor::Query(HANDLE drive, STORAGE_PROPERTY_ID property, std::span<BYTE> buffer) {
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = property;
+    query.QueryType = PropertyStandardQuery;
+    DWORD count = 0;
+    if (!DeviceIoControl(drive, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+            buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr)) return 0;
+    return count;
+}
+
 std::string GetDriveName(HANDLE h) {
-	STORAGE_PROPERTY_QUERY query = {};
-	query.PropertyId = StorageDeviceProperty;
-	query.QueryType = PropertyStandardQuery;
-
-	BYTE buffer[1024] = {};
-	DWORD ret;
-	if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
-		buffer, sizeof(buffer), &ret, nullptr)) {
-		return "CD/DVD drive";
-	}
-
-	auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buffer);
-	if (ret < offsetof(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties))
-		return "CD/DVD drive";
-	std::string name;
-
-	const size_t responseBytes = (std::min)(static_cast<size_t>(ret), sizeof(buffer));
-	auto appendTrimmed = [&](DWORD offset) {
-		if (offset && offset < responseBytes && buffer[offset]) {
-			const char* text = reinterpret_cast<const char*>(buffer + offset);
-			const size_t maxLength = responseBytes - offset;
-			std::string part(text, strnlen_s(text, maxLength));
-			while (!part.empty() && part.back() == ' ')
-				part.pop_back();
-			if (!part.empty()) {
-				if (!name.empty()) name += " ";
-				name += part;
-			}
-		}
-		};
-
-	appendTrimmed(desc->VendorIdOffset);
-	appendTrimmed(desc->ProductIdOffset);
-
-	return name.empty() ? "CD/DVD drive" : name;
+    BYTE buffer[4096]{};
+    const DWORD count = StorageDescriptor::Query(h, StorageDeviceProperty, buffer);
+    auto name = StorageDescriptor::DeviceName(buffer, count);
+    return name.empty() ? "CD/DVD drive" : name;
 }
 
 std::string GetDriveDisplayName(wchar_t letter) {
@@ -196,23 +176,23 @@ constexpr int SCAN_SPINUP_AFTER_HIT_MS = 750;
 
 }  // namespace
 
+std::vector<wchar_t> EnumerateOpticalDrives() {
+    std::vector<wchar_t> drives;
+    const DWORD mask = GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if (!(mask & (1UL << (letter - L'A')))) continue;
+        const wchar_t root[]{letter, L':', L'\\', 0};
+        if (GetDriveTypeW(root) == DRIVE_CDROM) drives.push_back(letter);
+    }
+    return drives;
+}
+
 std::vector<wchar_t> ScanDrives(std::vector<wchar_t>& audioDrives, bool verbose) {
-	std::vector<wchar_t> cdDrives;
-	audioDrives.clear();
-	DWORD driveMask = GetLogicalDrives();
-
-	// ── Pass 1: probe every drive, no spin-up wait ───────────
-	std::vector<DriveProbe> probes;
-	for (wchar_t letter = L'A'; letter <= L'Z'; letter++) {
-		if (!(driveMask & (1 << (letter - L'A'))))
-			continue;
-
-		std::wstring root = std::wstring(1, letter) + L":\\";
-		if (GetDriveTypeW(root.c_str()) != DRIVE_CDROM)
-			continue;
-
-		cdDrives.push_back(letter);
-
+    const auto cdDrives = EnumerateOpticalDrives();
+    audioDrives.clear();
+    // Pass 1 probes each drive without waiting for spin-up.
+    std::vector<DriveProbe> probes;
+    for (wchar_t letter : cdDrives) {
 		DriveProbe p;
 		p.letter = letter;
 

@@ -27,6 +27,8 @@ void PrintDriveIdentity(wchar_t letter, const char* action = "Using drive");
 int GetAudioTrackCount(HANDLE h, int notReadyWaitMs = 0);
 bool WaitForMediaReady(HANDLE h, int maxWaitMs = 5000);
 bool CheckForAudioTracks(HANDLE h);
+// Enumerate drive letters without querying media or waiting for spin-up.
+std::vector<wchar_t> EnumerateOpticalDrives();
 // Enumerate CD/DVD drives. `audioDrives` is filled with drives that currently
 // contain an audio CD. When `verbose` is true (the default) the scan also
 // prints a per-drive line with vendor/model and media status; pass false when

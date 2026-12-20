@@ -17,7 +17,8 @@ bool g_driveOpen = true;
 HWND hInfoEdit = nullptr;
 
 namespace {
-enum class Scenario { Normal, FailNext, CancelNext, RestoreFailure, OpenFailure, CapabilityWarning, CapabilityFailure };
+enum class Scenario { Normal, FailNext, CancelNext, RestoreFailure, OpenFailure, CapabilityWarning, CapabilityFailure,
+                      Chipset, CancelChipset, FailChipset };
 Scenario scenario;
 std::vector<int> dispatched;
 std::wstring boundaries;
@@ -27,8 +28,16 @@ bool selectedHardware;
 
 void AppendInfoText(HWND, LPCWSTR text) { boundaries += text; }
 void PrintDriveIdentity(wchar_t, const char*) {}
-bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, bool hardware) {
-    if (hardware) { selectedHardware = !audio && !toc; g_hasTOC = false; g_disc = {}; }
+bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, DriveInspection inspection) {
+    if (inspection!=DriveInspection::None) {
+        selectedHardware = !audio && !toc;
+        g_hasTOC = false;
+        g_disc = {};
+        if (inspection==DriveInspection::Chipset && scenario==Scenario::CancelChipset) {
+            GuiWorker::RequestCancel();
+            return false;
+        }
+    }
     *freshlyScanned = false;
     return scenario != Scenario::OpenFailure || dispatched.size() != 2;
 }
@@ -43,6 +52,7 @@ bool RefreshDisc() {
 // Replace unrelated menu operations and supply the outcome of drive cleanup.
 int DispatchMenuChoice(OpticalDrive& drive, DiscInfo& disc, const std::wstring&, wchar_t&, bool&, int op) {
     dispatched.push_back(op);
+    if (op == 23) return scenario==Scenario::FailChipset || g_hasTOC ? 1 : 0;
     if (op == 18) return scenario == Scenario::CapabilityFailure ? 1 : MenuOutcome::CompletedWithWarnings;
     if (op == 14) {
         const auto result = drive.CheckLeadAreas(disc, 4);
@@ -73,8 +83,12 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
         std::ostringstream output;
         auto* previous = std::cout.rdbuf(output.rdbuf());
         const bool started = GuiWorker::RunAsync(
-            [] { RunMenuBatch(nullptr, scenario == Scenario::CapabilityWarning ||
-                scenario == Scenario::CapabilityFailure ? "20,17" : "15, 16 17, 18 19"); },
+            [] {
+                if (scenario==Scenario::Chipset || scenario==Scenario::CancelChipset || scenario==Scenario::FailChipset)
+                    RunMenuBatch(nullptr,"25,17");
+                else RunMenuBatch(nullptr, scenario == Scenario::CapabilityWarning ||
+                    scenario == Scenario::CapabilityFailure ? "20,17" : "15, 16 17, 18 19");
+            },
             [&](uint64_t, int status) { outcome = status; });
         if (started && !GuiWorker::WaitAndJoin(5000)) {
             GuiWorker::RequestCancel();
@@ -125,5 +139,16 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
     check(unsafe==1 && selectedHardware && scans==0 && dispatched==std::vector<int>{18} &&
         unsafeText.find("Batch stopped after a failed step")!=std::string::npos,
         "20 failed settings restoration stops the batch before the next operation");
+    check(ButtonToMenuChoice(24)==23 && InspectionForOperation(23)==DriveInspection::Chipset &&
+          ButtonNeedsDrive(24) && !ButtonNeedsAudioDisc(24) && !ButtonNeedsPrescan(24),
+          "25 selects hardware without waiting for an audio CD or requesting a prescan");
+    check(run(Scenario::Chipset).first==0 && selectedHardware && scans==1 &&
+          dispatched==std::vector<int>{23,15} &&
+          boundaries.find(L"25. Chipset identification\r\nStatus: COMPLETED")!=std::wstring::npos,
+          "25 clears cached TOC and the next audio workflow obtains a fresh one");
+    check(run(Scenario::CancelChipset).first==2 && selectedHardware && !scans && dispatched.empty(),
+          "25 picker cancellation stops the batch before identification");
+    check(run(Scenario::FailChipset).first==1 && !scans && dispatched==std::vector<int>{23},
+          "25 invalid hardware identity stops remaining batch work");
     return failures;
 }

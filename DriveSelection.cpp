@@ -2,18 +2,22 @@
 #include "ConsoleColors.h"
 #include "Drive.h"
 #include "MenuHelpers.h"
+#include "InterruptHandler.h"
 #include <iostream>
 #include <windows.h>
 
-wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, bool selectHardware) {
+wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, DriveInspection inspection) {
 	if (audioDrives.empty()) return 0;
+	const bool selectHardware = inspection != DriveInspection::None;
+	const bool showTrackCounts = inspection != DriveInspection::Chipset;
 	if (selectHardware) Console::Heading("\nSelect an optical drive to inspect\n");
 	else Console::Warning("\nMultiple audio CDs detected. Select drive:\n");
 	std::string msg;  // plain-text mirror of the list for the modal box
 	for (size_t i = 0; i < audioDrives.size(); i++) {
+		if (g_interrupt.IsInterrupted()) return 0;
 		HANDLE h = OpenDriveHandle(audioDrives[i]);
 		std::string name = (h != INVALID_HANDLE_VALUE) ? GetDriveName(h) : "CD/DVD drive";
-		int tracks = (h != INVALID_HANDLE_VALUE) ? GetAudioTrackCount(h) : 0;
+		int tracks = (showTrackCounts && h != INVALID_HANDLE_VALUE) ? GetAudioTrackCount(h) : 0;
 		if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 		std::cout << "  " << (i + 1) << ". [";
 		Console::SetColor(Console::Color::Yellow);
@@ -30,6 +34,7 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, bool selectHar
 		msg += "\n";
 	}
 	if (!msg.empty() && msg.back() == '\n') msg.pop_back();
+	if (g_interrupt.IsInterrupted()) return 0;
 	std::cout << "Choice: ";
 	bool ok = false;
 	int pick = GetMenuChoice(selectHardware ? "Select Optical Drive" : "Select Audio Drive", msg.c_str(),

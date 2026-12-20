@@ -856,15 +856,22 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			break;
 		}
 
-			   // ── 23. Chipset identification ────────────────────────────
+		// Button 25 uses a fresh hardware selection without a disc scan.
 		case 23: {
-			Console::Info("\nIdentifying drive chipset / controller...\n");
+			disc = {};
+			hasTOC = false;
 			ChipsetInfo chipsetInfo;
-			if (copier.DetectChipset(chipsetInfo)) {
+			const auto session = copier.GetDriveRef().OpenSession();
+			const bool identified = copier.DetectChipset(chipsetInfo);
+			if (g_interrupt.IsInterrupted()) {
+				dispatchStatus = 2;
+			}
+			else if (identified && copier.GetDriveRef().IsOpen() &&
+			         copier.GetDriveRef().OpenSession() == session) {
 				copier.PrintChipsetInfo(chipsetInfo);
 			}
 			else {
-				Console::Error("Failed to identify drive chipset.\n");
+				Console::Error("Could not verify the optical drive identity. Select the drive again.\n");
 				dispatchStatus = 1;
 			}
 			break;

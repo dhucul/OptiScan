@@ -247,7 +247,7 @@ public:
 
 	// Chipset / controller identification
 	bool DetectChipset(ChipsetInfo& info);
-	void PrintChipsetInfo(const ChipsetInfo& info);
+	static void PrintChipsetInfo(const ChipsetInfo& info);
 
 	// ── Disk Writing Operations ─────────────────────────────────────
     // For captured audio images, negotiate raw P-W on the selected recorder.

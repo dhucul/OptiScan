@@ -57,7 +57,7 @@ extern const LPCWSTR CommandLabels[COMMAND_BUTTON_COUNT] =
 // need an audio CD in the drive, so it should skip EnsureDriveOpen's 30-second
 // "wait for audio disc" path when no audio CD is present.
 bool ButtonNeedsAudioDisc(int btnIndex) {
-    if (ButtonToMenuChoice(btnIndex) == 18) return false;
+    if (InspectionForOperation(ButtonToMenuChoice(btnIndex)) != DriveInspection::None) return false;
     // Button index 2 == menu choice 3 == Write Disc.
     // Buttons that don't touch the drive at all (handled by ButtonNeedsDrive)
     // also don't need an audio disc.
@@ -210,7 +210,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
         bool freshlyScanned = false;
         if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
             const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
-            if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio, batchOpId == 18)) {
+            if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio, InspectionForOperation(batchOpId))) {
                 batchStatus = 1;
                 batchEnd = g_interrupt.IsInterrupted()
                     ? BatchEnd::Cancelled : BatchEnd::StepFailed;
@@ -240,7 +240,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
                 break;
             }
         }
-        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1))
+        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1) && !freshlyScanned)
             PrintDriveIdentity(g_audioDrive);
         const int dispatched = DispatchMenuChoice(g_copier, g_disc, g_workDir,
             g_audioDrive, g_hasTOC, batchOpId);

@@ -57,6 +57,7 @@
     <ClInclude Include="LiteOnPacketChecks.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnMeasurementWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveTypes.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="StorageDescriptor.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Preservation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="RecoveryCheckpoint.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ErrorTypes.h"><Filter>Header Files</Filter></ClInclude>
@@ -141,6 +142,7 @@
     <ClCompile Include="OpticalDrive_DiscBalance.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_DiscRot.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_DriveCapabilities.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="OpticalDrive_Chipset.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_FileOutput.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_Fingerprinting.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_HiddenTracks.cpp"><Filter>Source Files</Filter></ClCompile>

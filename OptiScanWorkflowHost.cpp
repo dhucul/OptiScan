@@ -39,10 +39,12 @@ static HWND ModalOwnerForCurrentThread(HWND hOwner) {
 // CD-RW that don't need disc contents (and where scanning pre-gaps on a disc
 // that's about to be wiped is pointless and slow).
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
-                     bool needAudioDisc, bool readToc, bool selectHardware) {
+                     bool needAudioDisc, bool readToc, DriveInspection inspection) {
     if (outFreshlyScanned) *outFreshlyScanned = false;
+    const bool selectHardware = inspection != DriveInspection::None;
+    const bool identify = inspection == DriveInspection::Chipset;
     if (selectHardware) {
-        // Option 20 can target an empty drive even when another holds audio.
+        // Both hardware reports can target an empty drive even when another holds audio.
         // Never hand the next operation a stale TOC or a structural-only scan.
         g_copier.Close();
         g_driveOpen = g_hasTOC = false;
@@ -63,7 +65,9 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     std::vector<wchar_t> audioDrives;
     // Quiet scan — per-workflow drive pickers will show the list when needed.
     // For the auto-pick branches below, we print a single concise line below.
-    std::vector<wchar_t> cdDrives = ScanDrives(audioDrives, /*verbose=*/false);
+    if (identify && g_interrupt.IsInterrupted()) return false;
+    std::vector<wchar_t> cdDrives = identify ? EnumerateOpticalDrives() : ScanDrives(audioDrives, false);
+    if (identify && g_interrupt.IsInterrupted()) return false;
     if (cdDrives.empty()) {
         MessageBoxW(ModalOwnerForCurrentThread(hOwner), L"No CD/DVD drives were found on this system.",
                     L"OptiScan", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
@@ -72,8 +76,9 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
 
     wchar_t drive = 0;
     if (selectHardware) {
-        drive = cdDrives.size() == 1 ? cdDrives.front() : SelectAudioDrive(cdDrives, true);
+        drive = cdDrives.size() == 1 ? cdDrives.front() : SelectAudioDrive(cdDrives, inspection);
         if (!drive) { g_interrupt.SetInterrupted(true); return false; }
+        if (g_interrupt.IsInterrupted()) return false;
     } else if (audioDrives.size() == 1) {
         drive = audioDrives[0];
     } else if (audioDrives.size() > 1) {
@@ -101,6 +106,7 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     g_audioDrive = drive;
     g_driveOpen = true;
     g_workDir = GetWorkingDirectory();
+    if (identify && g_interrupt.IsInterrupted()) return false;
 
     // Identify the hardware before any open-time TOC or pregap work emits
     // progress. Otherwise a fresh option (notably Drive capabilities) appears

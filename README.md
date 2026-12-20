@@ -191,7 +191,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **C2 validation test** — refreshes the evidence used by option 8 by comparing audio and C2 flags across the selected program at drive-reported speeds. Consistent clean reads leave error detection unverified. C2 activity can indicate a real disc error. An unflagged audio change calls for independent rereads.
 - **Speed comparison test** — compares C2 pointers at matched audio positions using two verified read settings
 - **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
-- **Chipset identification** — identifies the drive's internal chipset/controller, interface type, and USB bridge
+- **Chipset identification** — shows the selected drive's identity, estimates its controller family from the model and reports the Windows bus type. Works with an empty tray.
 - **Disc balance check** — compares read stability at verified speed settings with three reads at each sampled location and suggests a ripping speed when measurements support one
 
 ### Utility
@@ -666,19 +666,13 @@ See the [Disc Balance algorithm audit](docs/disc-balance-audit.md) for a worked 
 
 ## Chipset Identification
 
-**Question answered:** *"What chipset is in my drive, and does it have any known audio extraction quirks?"*
+Menu 25 lets you inspect an optical drive with or without a disc. If several drives are available, select the one you want to inspect. No disc scan, metadata lookup or vendor-specific scan command is needed.
 
-OptiScan identifies the drive's internal chipset/controller by combining:
+The report shows the vendor, model and firmware from standard SCSI INQUIRY. A matching model series gives a **likely controller family** and, when available, an OEM. For example, a PLEXTOR PX-891SAF PLUS matches the PX-891 series and suggests MediaTek and Philips-LiteOn. A model match cannot verify the exact chip. Virtual drives and unrecognized models show an unknown controller.
 
-1. **SCSI INQUIRY** vendor, model, and firmware strings
-2. **Known model-to-chipset lookup table** covering Plextor, LiteOn, Pioneer, ASUS, Samsung/TSSTcorp, Sony, NEC/Optiarc, Panasonic, LG/HLDS, Philips, and Ricoh
-3. **Firmware signature analysis** for unrecognized models
-4. **Interface type probing** — detects SATA, IDE/ATAPI, USB, or SCSI attachment via `IOCTL_STORAGE_QUERY_PROPERTY`
-5. **USB bridge identification** — recognizes JMicron, ASMedia, Realtek, and VIA bridge chips
+Windows supplies the device and adapter bus types. Missing or conflicting evidence can leave USB attachment unknown. A USB device name alone cannot establish the bridge chip.
 
-The report includes the chipset family, detection confidence, interface type, USB bridge (if applicable), and any known audio extraction quirks for the identified chipset.
-
-**When to use:** When setting up a new drive — understanding the chipset helps choose optimal extraction settings and explains drive-specific behavior (e.g., TSSTcorp drives may report inaccurate C2 data).
+Use **menu 20** to check drive capabilities and **menu 22** to validate C2 reporting. Menu 25 does not measure extraction quality.
 
 ---
 
@@ -1412,7 +1406,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and eleven test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and twelve test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1426,6 +1420,7 @@ The Release build writes `OptiScan.exe` and eleven test executables to `x64\Rele
 .\x64\Release\OptiScan.Capabilities.Tests.exe
 .\x64\Release\OptiScan.Jitter.Tests.exe
 .\x64\Release\OptiScan.FeTe.Tests.exe
+.\x64\Release\OptiScan.Chipset.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

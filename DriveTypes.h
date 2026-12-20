@@ -87,17 +87,15 @@ enum class ChipsetFamily {
 	Ricoh            // Ricoh controllers
 };
 
+// Menu 25 keeps reported identity separate from a model-based estimate.
 struct ChipsetInfo {
-	ChipsetFamily family = ChipsetFamily::Unknown;
-	std::string chipsetName;           // e.g. "MediaTek MT1959"
-	std::string detectionMethod;       // How the chipset was identified
-	std::string interfaceType;         // "SATA", "USB", "IDE/ATAPI"
-	std::string usbBridge;             // USB bridge chip if detected (e.g. "JMicron JMS578")
-	bool isUSBAttached = false;        // Drive is behind a USB bridge
-	bool knownAudioQuirks = false;     // Chipset has known audio extraction issues
-	std::string quirkDescription;      // Description of known quirks
-	int confidencePercent = 0;         // 0-100 detection confidence
-	std::string plextorTLA;            // Plextor TLA / hardware revision (e.g. "0301"); empty on non-Plextor
+    std::string vendor, model, firmware;
+    ChipsetFamily family = ChipsetFamily::Unknown;
+    std::string matchedSeries, oem;
+    std::string deviceBus, adapterBus;
+    enum class Usb { Unknown, Yes, No, Conflicting };
+    Usb usb = Usb::Unknown;
+    bool virtualDrive = false;
 };
 
 // ── Drive capabilities descriptor ───────────────────────────────────────────

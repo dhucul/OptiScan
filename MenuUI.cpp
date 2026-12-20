@@ -320,11 +320,10 @@ void PrintHelpMenu() {
 		"Finding slow or inconsistent seeks. Timing alone cannot identify the cause." });
 
 	PrintEntry({ "25. Chipset Identification",
-		"Identifies the internal chipset / controller used by your CD/DVD drive.\n"
-		"   Displays chipset vendor, model, and firmware-level details when available.\n"
-		"   Useful for determining hardware-level capabilities not exposed via standard\n"
-		"   MMC feature queries.",
-		"Identifying drive hardware for compatibility or capability research." });
+		"Choose any optical drive, even with an empty tray. Shows the model,\n"
+		"   firmware and Windows bus details. The controller family is an estimate\n"
+		"   based on the model. Use menu 20 for capabilities and menu 22 for C2.",
+		"Checking the drive identity without starting a disc scan." });
 
 	PrintEntry({ "26. Disc Balance Check",
 		"Reads up to 50 sites spaced by radius, three times per speed up to 40x.\n"
