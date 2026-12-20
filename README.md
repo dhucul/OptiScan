@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.61 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.62 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.61-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.62-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.62**
+
+- Batch Run checks the source disc before reusing a scan, reports missing diagnostic files and respects Stop during writer setup. Erase CD-RW verifies the result before reporting success.
+- BLER, C2 and copy-protection reports explain which checks completed and where the evidence was inconclusive.
+- Drive Capabilities separates advertised features from observed results. Chipset Identification uses passive queries, and the experimental LiteOn scans explain when the drive cannot provide measurements.
 
 **New in 3.61**
 
