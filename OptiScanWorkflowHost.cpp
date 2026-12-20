@@ -29,6 +29,35 @@ static HWND ModalOwnerForCurrentThread(HWND hOwner) {
     return hOwner;
 }
 
+// Certify the TOC and its metadata together. Missing optional metadata is
+// permitted, but stopping or changing discs invalidates the whole result.
+static SourceScanResult ReadSource(DiscInfo& disc, bool lookup) {
+    if (g_interrupt.IsInterrupted()) return SourceScanResult::ReadFailed;
+    return ScanWithMediaIdentity(disc,
+        [] { return g_copier.GetDriveRef().ReadMediaIdentity(); },
+        [&] {
+            if (g_interrupt.IsInterrupted() || !g_copier.ReadTOC(disc)) return false;
+            if (g_interrupt.IsInterrupted()) return false;
+            if (lookup) AccurateRip::Lookup(disc, disc.accurateRipPressings);
+            if (g_interrupt.IsInterrupted()) return false;
+            g_copier.ReadCDText(disc);
+            if (g_interrupt.IsInterrupted()) return false;
+            g_copier.ReadISRC(disc);
+            if (g_interrupt.IsInterrupted()) return false;
+            g_copier.ReadMCN(disc);
+            return !g_interrupt.IsInterrupted();
+        });
+}
+
+static bool WaitForRefresh(DWORD ms) {
+    while (ms && !g_interrupt.IsInterrupted()) {
+        const DWORD slice = (std::min)(ms, 100UL);
+        Sleep(slice);
+        ms -= slice;
+    }
+    return !g_interrupt.IsInterrupted();
+}
+
 // Lazily open the first audio CD drive on first button press that needs one.
 // Returns true if the drive is open (TOC may or may not be available). When
 // `outFreshlyScanned` is provided, it is set to true if the call completed all
@@ -41,6 +70,7 @@ static HWND ModalOwnerForCurrentThread(HWND hOwner) {
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
                      bool needAudioDisc, bool readToc, DriveInspection inspection) {
     if (outFreshlyScanned) *outFreshlyScanned = false;
+    if (g_interrupt.IsInterrupted()) return false;
     const bool selectHardware = inspection != DriveInspection::None;
     const bool identify = inspection == DriveInspection::Chipset;
     if (selectHardware) {
@@ -65,9 +95,9 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     std::vector<wchar_t> audioDrives;
     // Quiet scan — per-workflow drive pickers will show the list when needed.
     // For the auto-pick branches below, we print a single concise line below.
-    if (identify && g_interrupt.IsInterrupted()) return false;
+    if (g_interrupt.IsInterrupted()) return false;
     std::vector<wchar_t> cdDrives = identify ? EnumerateOpticalDrives() : ScanDrives(audioDrives, false);
-    if (identify && g_interrupt.IsInterrupted()) return false;
+    if (g_interrupt.IsInterrupted()) return false;
     if (cdDrives.empty()) {
         MessageBoxW(ModalOwnerForCurrentThread(hOwner), L"No CD/DVD drives were found on this system.",
                     L"OptiScan", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
@@ -91,6 +121,7 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
         // run; the workflow may pick a different one via its own selector.
         drive = cdDrives.front();
     }
+    if (g_interrupt.IsInterrupted()) return false;
     if (!drive) {
         MessageBoxW(ModalOwnerForCurrentThread(hOwner), L"No audio disc was selected.",
                     L"OptiScan", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
@@ -98,6 +129,7 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     }
 
     if (!g_copier.Open(drive)) {
+        if (g_interrupt.IsInterrupted()) return false;
         MessageBoxW(ModalOwnerForCurrentThread(hOwner), L"Failed to open the selected drive.",
                     L"OptiScan", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
         return false;
@@ -106,47 +138,17 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     g_audioDrive = drive;
     g_driveOpen = true;
     g_workDir = GetWorkingDirectory();
-    if (identify && g_interrupt.IsInterrupted()) return false;
+    if (g_interrupt.IsInterrupted()) return false;
 
     // Identify the hardware before any open-time TOC or pregap work emits
     // progress. Otherwise a fresh option (notably Drive capabilities) appears
     // to start scanning without ever saying which physical drive it selected.
     PrintDriveIdentity(g_audioDrive);
+    if (g_interrupt.IsInterrupted()) return false;
 
-    // Read TOC; failure is non-fatal (some operations don't need it). Skipped
-    // entirely when readToc is false (e.g. Erase CD-RW), so the drive opens
-    // without spending time on a TOC + pre-gap scan of a disc about to be wiped.
-    if (readToc) {
-        g_disc = DiscInfo{};
-        g_hasTOC = ScanWithMediaIdentity(g_disc,
-            [] { return g_copier.GetDriveRef().ReadMediaIdentity(); },
-            [] { return g_copier.ReadTOC(g_disc); });
-
-        // Query AccurateRip at disc open so the disc's recognition status is shown
-        // up front, without requiring a manual "Rescan disc". Mirrors the original
-        // console workflow. Network-gated and timeout-bounded inside Lookup(); the
-        // Retain the returned pressing CRCs so a later full-disc copy can
-        // verify its offset-corrected audio without another network request.
-        if (g_hasTOC) {
-            AccurateRip::Lookup(g_disc, g_disc.accurateRipPressings);
-            // Capture the disc's metadata at open so it's available to the FIRST
-            // workflow without a separate rescan. This is load-bearing: the first
-            // asterisked op after a fresh open skips Prescan()/RefreshDisc() (the
-            // `!freshlyScanned` guard in the WM_COMMAND handler), so whatever is
-            // read here is the only metadata that first op (e.g. Copy disc) sees.
-            // Reading CD-Text + ISRC here too -- not just MCN -- ensures the first
-            // copy's .cue carries TITLE/PERFORMER and per-track ISRC instead of
-            // coming out bare. (Previously only MCN was read here, so a Copy run as
-            // the very first action produced a cue with no CD-Text.)
-            g_copier.ReadCDText(g_disc);
-            g_copier.ReadISRC(g_disc);
-            g_copier.ReadMCN(g_disc);
-        }
-    } else {
-        g_disc = DiscInfo{};
-        g_hasTOC = false;
-    }
-
+    g_disc = {};
+    g_hasTOC = readToc && ReadSource(g_disc, true) == SourceScanResult::Ready;
+    if (g_interrupt.IsInterrupted()) return false;
     if (outFreshlyScanned) *outFreshlyScanned = (!readToc || g_hasTOC);
     return true;
 }
@@ -155,23 +157,8 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
 // Used before asterisked workflows so they see up-to-date pregap layout
 // even if the user has swapped discs since the last scan.
 void Prescan() {
-    DiscInfo fresh;
-    if (ScanWithMediaIdentity(fresh,
-        [] { return g_copier.GetDriveRef().ReadMediaIdentity(); },
-        [&] { return g_copier.ReadTOC(fresh); })) {
-        g_disc = fresh;
-        g_copier.ReadCDText(g_disc);
-        g_copier.ReadISRC(g_disc);
-        g_copier.ReadMCN(g_disc);
-        g_hasTOC = true;
-        return;
-    }
-    // The read failed, so whatever is cached describes a disc we can no longer
-    // see. Only writing on success left the PREVIOUS disc's TOC looking current
-    // — that is how a batch step ended up scanning a drive the disc had been
-    // taken out of, using track boundaries from the disc that was there before.
-    g_disc = DiscInfo{};
-    g_hasTOC = false;
+    g_disc = {};
+    g_hasTOC = ReadSource(g_disc, false) == SourceScanResult::Ready;
 }
 
 // Full disc refresh: close and reopen the drive (which resets every cached
@@ -181,27 +168,32 @@ void Prescan() {
 // the previous disc's TOC. Closing and reopening forces a clean re-detect, so
 // Copy disc / Rip tracks always operate on the disc currently in the drive.
 bool RefreshDisc() {
+    if (g_interrupt.IsInterrupted()) return false;
     // No known drive letter to reopen — fall back to a same-handle TOC re-read.
     if (!g_audioDrive) { Prescan(); return g_driveOpen; }
 
     PrintDriveIdentity(g_audioDrive, "Refreshing disc on drive");
+    if (g_interrupt.IsInterrupted()) return false;
     // Invalidate before changing the handle. Every failure/cancellation path
     // then remains safe without relying on each caller to inspect g_hasTOC.
     g_disc = DiscInfo{};
     g_hasTOC = false;
     g_copier.Close();
-    Sleep(1500);  // let the drive settle / spin up a freshly seated disc
+    g_driveOpen = false;
+    if (!WaitForRefresh(1500)) return false;
 
     if (!g_copier.Open(g_audioDrive)) {
         Console::Error("Failed to reopen the drive for a disc refresh.\n");
         g_driveOpen = false;
         return false;
     }
+    g_driveOpen = true;
 
     // The disc may not be ready immediately after reopen (drive spinning up),
     // so retry the TOC read a few times, bailing early on user cancellation.
     DiscInfo fresh;
     bool ok = false;
+    bool retriedIdentity = false;
     for (int attempt = 0; attempt < 10; attempt++) {
         if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
             // Abandoning the refresh must not leave the *previous* disc's TOC
@@ -209,19 +201,29 @@ bool RefreshDisc() {
             // cached DiscInfo describes a disc we can no longer vouch for.
             return false;
         }
-        if (ScanWithMediaIdentity(fresh,
-            [] { return g_copier.GetDriveRef().ReadMediaIdentity(); },
-            [&] { return g_copier.ReadTOC(fresh); })) { ok = true; break; }
+        const auto result = ReadSource(fresh, false);
+        if (g_interrupt.IsInterrupted()) return false;
+        if (result == SourceScanResult::Ready) { ok = true; break; }
+        if (result == SourceScanResult::IdentityChanged) {
+            // A readable TOC with a changing counter is not a spin-up failure.
+            // Allow one fresh scan for a transient change, without the ready wait.
+            if (retriedIdentity || attempt == 9) {
+                Console::Error("Could not confirm the source disc during refresh. "
+                               "The disc changed or its identity became unavailable. Rescan the disc.\n");
+                return false;
+            }
+            retriedIdentity = true;
+            Console::Info("Disc identity changed during the scan. Rechecking once.\n");
+            continue;
+        }
+        if (attempt == 9) break;
         Console::Info("Waiting for disc to become ready...\n");
-        Sleep(2000);
+        if (!WaitForRefresh(2000)) return false;
     }
 
     g_hasTOC = ok;
     if (ok) {
-        g_disc = fresh;
-        g_copier.ReadCDText(g_disc);
-        g_copier.ReadISRC(g_disc);
-        g_copier.ReadMCN(g_disc);
+        g_disc = std::move(fresh);
     } else {
         g_disc = DiscInfo{};
         Console::Warning("No TOC found after refresh.\n");
@@ -247,9 +249,11 @@ bool RefreshDisc() {
 // extra open/close that RefreshDisc immediately redoes). ScanDrives can probe
 // the in-use drive because g_copier opens it with FILE_SHARE_READ|WRITE.
 bool ReselectSourceDriveIfMultiple() {
+    if (g_interrupt.IsInterrupted()) return false;
     std::vector<wchar_t> audioDrives;
     // Quiet scan — SelectAudioDrive prints its own numbered list.
     ScanDrives(audioDrives, /*verbose=*/false);
+    if (g_interrupt.IsInterrupted()) return false;
 
     if (audioDrives.empty()) {
         // Keep the current drive, but say so. Silently falling through here is

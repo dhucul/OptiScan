@@ -389,47 +389,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		return;
 	}
 
-	// ── 4. Burner selection ─────────────────────────────────────────────
-	{
-		std::vector<wchar_t> audioDrives;
-		std::vector<wchar_t> cdDrives = ScanDrives(audioDrives, /*verbose=*/false);
-		if (cdDrives.empty()) {
-			Console::Error("No CD/DVD drives detected.\n");
-			return;
-		}
-
-		wchar_t pick = audioDrive;
-		if (cdDrives.size() > 1) {
-			pick = SelectWriterDrive(cdDrives, audioDrive);
-			if (!pick) { Console::Info("Write cancelled.\n"); return; }
-		}
-		else {
-			pick = cdDrives.front();
-		}
-
-		if (pick != audioDrive) {
-			copier.Close();
-			if (!copier.Open(pick)) {
-				Console::Error("Failed to open selected drive.\n");
-				// Leave the caller with a usable handle rather than a closed one.
-				copier.Open(audioDrive);
-				return;
-			}
-			audioDrive = pick;
-			PrintDriveIdentity(audioDrive);
-		}
-
-		if (!copier.GetDriveRef().TestUnitReady()) {
-			if (!GuiInput::PromptForBlankDisc(audioDrive)) {
-				Console::Info("Write cancelled.\n");
-				return;
-			}
-			if (!copier.GetDriveRef().WaitForDriveReady(30)) {
-				Console::Error("Drive did not become ready with a disc.\n");
-				return;
-			}
-		}
-	}
+	if (!PrepareFileWriter(copier, audioDrive) || g_interrupt.IsInterrupted()) return;
 
 	DriveCapabilities caps;
 	if (copier.DetectDriveCapabilities(caps)) {

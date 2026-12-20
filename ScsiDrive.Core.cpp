@@ -2,6 +2,7 @@
 // ScsiDrive.Core.cpp - Core SCSI drive communication
 // ============================================================================
 #include "ScsiDrive.h"
+#include "DriveReadiness.h"
 #include "ScsiFieldPointer.h"
 #include "EraseIdentity.h"
 #include "DriveCapabilityParsing.h"
@@ -563,41 +564,7 @@ bool ScsiDrive::TestUnitReady() {
 }
 
 bool ScsiDrive::WaitForDriveReady(int timeoutSeconds) {
-	const auto deadline = std::chrono::steady_clock::now()
-		+ std::chrono::seconds((std::max)(0, timeoutSeconds));
-
-	while (true) {
-		BYTE cdb[6] = { 0x00 };
-		BYTE dummy[4] = {};
-		BYTE senseKey = 0, asc = 0, ascq = 0;
-
-		const bool commandOk = SendSCSIWithSense(
-			cdb, 6, dummy, 0, &senseKey, &asc, &ascq, true);
-
-		if (commandOk) return true;
-
-		// Always make one readiness attempt, including for a zero-second
-		// non-blocking check, then enforce the deadline on every retry path.
-		if (std::chrono::steady_clock::now() >= deadline)
-			return false;
-
-		if (senseKey == 0x06) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			continue;
-		}
-
-		if (senseKey == 0x02 && asc == 0x04) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			continue;
-		}
-
-		if (senseKey == 0x02 && asc != 0x3A) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			continue;
-		}
-
-		std::this_thread::sleep_for(std::chrono::milliseconds(500));
-	}
+	return DriveReadiness::Wait(*this, timeoutSeconds);
 }
 
 bool ScsiDrive::GetMediaStatus(DriveHealthCheck& status) {

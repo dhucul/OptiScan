@@ -31,5 +31,10 @@ void Prescan();
 bool RefreshDisc();
 bool ReselectSourceDriveIfMultiple();
 int ButtonToMenuChoice(int btnIndex);
-std::vector<int> ParseBatchChoices(const std::string& input);
+// File-based writers choose their destination after inspecting the input files.
+constexpr bool FileWriter(int operation) { return operation == 3 || operation == 33; }
+constexpr bool OwnsDriveSelection(int operation) {
+    return FileWriter(operation) || operation == 25 || operation == 31;
+}
+std::vector<int> ParseBatchChoices(const std::string& input, std::string* error = nullptr);
 void RunMenuBatch(HWND owner, const std::string& raw);

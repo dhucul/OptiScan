@@ -42,8 +42,8 @@ std::string GetDriveDisplayName(wchar_t letter) {
 	return name;
 }
 
-void PrintDriveIdentity(wchar_t letter, const char* action) {
-	if (!letter) return;
+std::string DriveIdentityLine(wchar_t letter, const char* action) {
+	if (!letter) return {};
 	// Submit the entire announcement as one GUI-sink write. Splitting the
 	// prefix, coloured letter, and model across several writes could leave only
 	// the final "[G:] model" fragment visible when the worker completed quickly.
@@ -53,7 +53,11 @@ void PrintDriveIdentity(wchar_t letter, const char* action) {
 	line += ":] ";
 	line += GetDriveDisplayName(letter);
 	line += "\n";
-	Console::Info(line.c_str());
+	return line;
+}
+
+void PrintDriveIdentity(wchar_t letter, const char* action) {
+	if (letter) Console::Info(DriveIdentityLine(letter, action).c_str());
 }
 
 // IOCTL_STORAGE_CHECK_VERIFY reports two transient conditions that are *not*
@@ -69,12 +73,14 @@ void PrintDriveIdentity(wchar_t letter, const char* action) {
 //     still spinning up, indistinguishable at this layer. Only a bounded wait
 //     can tell them apart, so the caller supplies the budget it can afford.
 int GetAudioTrackCount(HANDLE h, int notReadyWaitMs) {
+	if (g_interrupt.IsInterrupted()) return -1;
 	DWORD ret;
 	const auto start = std::chrono::steady_clock::now();
 	int mediaChangedRetries = 4;   // bounded: never spin on a wedged device
 
 	while (!DeviceIoControl(h, IOCTL_STORAGE_CHECK_VERIFY, nullptr, 0, nullptr, 0, &ret, nullptr)) {
 		const DWORD err = GetLastError();
+		if (g_interrupt.IsInterrupted()) return -1;
 
 		if (err == ERROR_MEDIA_CHANGED) {
 			if (mediaChangedRetries-- > 0)
@@ -89,8 +95,10 @@ int GetAudioTrackCount(HANDLE h, int notReadyWaitMs) {
 		if (elapsed >= notReadyWaitMs)
 			return -1;
 		Sleep(250);
+		if (g_interrupt.IsInterrupted()) return -1;
 	}
 
+	if (g_interrupt.IsInterrupted()) return -1;
 	CDROM_TOC toc = {};
 	if (!DeviceIoControl(h, IOCTL_CDROM_READ_TOC, nullptr, 0, &toc, sizeof(toc), &ret, nullptr))
 		return -2;
@@ -118,6 +126,7 @@ bool WaitForMediaReady(HANDLE h, int maxWaitMs) {
 	auto start = std::chrono::steady_clock::now();
 	int mediaChangedRetries = 4;
 	while (true) {
+		if (g_interrupt.IsInterrupted()) return false;
 		DWORD ret;
 		if (DeviceIoControl(h, IOCTL_STORAGE_CHECK_VERIFY, nullptr, 0, nullptr, 0, &ret, nullptr)) {
 			return true;
@@ -193,6 +202,7 @@ std::vector<wchar_t> ScanDrives(std::vector<wchar_t>& audioDrives, bool verbose)
     // Pass 1 probes each drive without waiting for spin-up.
     std::vector<DriveProbe> probes;
     for (wchar_t letter : cdDrives) {
+		if (g_interrupt.IsInterrupted()) return {};
 		DriveProbe p;
 		p.letter = letter;
 
@@ -224,6 +234,7 @@ std::vector<wchar_t> ScanDrives(std::vector<wchar_t>& audioDrives, bool verbose)
 		int budget = SCAN_SPINUP_BUDGET_MS;
 		bool hit = false;
 		for (auto& p : probes) {
+			if (g_interrupt.IsInterrupted()) return {};
 			if (budget <= 0) break;
 			// A data disc (0) is a definitive answer; so is a drive we couldn't open.
 			if (!p.opened || p.audioTracks >= 0) continue;
@@ -327,6 +338,7 @@ wchar_t WaitForDisc(const std::vector<wchar_t>& cdDrives, int timeoutSeconds) {
 		}
 
 		for (wchar_t letter : cdDrives) {
+			if (g_interrupt.IsInterrupted()) return 0;
 			HANDLE h = OpenDriveHandle(letter);
 			if (h != INVALID_HANDLE_VALUE) {
 				if (WaitForMediaReady(h, 2000) && CheckForAudioTracks(h)) {

@@ -254,13 +254,15 @@ The table lists each operation by its command number. The **Operations** menu sh
 | 36 | Utilities | Clear info box |
 | 37 | Utilities | Exit |
 
-Batch runs refresh the source-disc pre-scan when the source changes, when OptiScan cannot confirm the disc is still the same, or when a previous step invalidates the scan.
+Enter menu numbers 1–34 separated by spaces or commas, for example `15, 17, 34`. Batch Run keeps the first occurrence of each number in the order entered. If any entry is invalid, the whole list returns for correction before any operation starts.
+
+Audio checks share a pre-scan while OptiScan can confirm the same source disc. It refreshes after a drive or disc change or when a step invalidates the scan. Drives without a media-change counter require a fresh scan for each audio step. File-based writes (3 and 5) select their own destination. Cancel stops pending work at the next checkpoint. A completed step retains its result. Report save warnings remain visible in the final batch status.
 
 **Clear info box** (card caption: *Clear output*) clears the console when idle and acts as a Cancel for the active workflow — or for the current step of a batch — while one is running.
 
 **ISRC scanning** is disabled by default. To read track ISRCs from a source disc, clear **Disable scanning of ISRC codes** under **Global Options**. OptiScan remembers this setting for your Windows user account. CD-Text and media catalogue number (MCN) reads remain enabled.
 
-**Check CD against AccurateRip** reads the audio session on enhanced CDs while retaining the complete TOC for the database lookup. In a batch, it refreshes the current source disc before checking, except when it is the first step immediately after a fresh open. Cancellation during checksum calculation takes effect when the existing verifier returns.
+**Check CD against AccurateRip** reads the audio session on enhanced CDs while retaining the complete TOC for the database lookup. Item 34 follows the same batch pre-scan rules as other audio checks. It can reuse a confirmed source scan, including an explicit rescan from item 27. Cancellation during checksum calculation takes effect when the existing verifier returns.
 
 ---
 

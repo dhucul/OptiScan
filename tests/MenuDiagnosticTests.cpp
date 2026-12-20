@@ -2206,6 +2206,52 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             interrupted.order.size()==3,"12: cancellation interrupts a pass immediately");
         MultiPassSummary summary;
         std::vector<MultiPassResult> rows;
+        {
+            // A regular file cannot be used as a directory, even by an administrator.
+            const auto blockedOutput=folder/L"blocked-batch-output";
+            { std::ofstream file(blockedOutput); file<<"test"; }
+            const auto originalRoot=logRoot;
+            const auto writable=folder/L"batch-output";
+            std::filesystem::create_directories(writable);
+            auto verify=[&](const std::filesystem::path& output) {
+                Reset(Mode::Good);
+                text=Capture([&]{ok=drive.RunMultiPassVerification(disc,rows,3,8,
+                    MultiPassMode::Full,&summary,output.wstring());});
+                return MenuOutcome::Diagnostic(ok,summary.saveFailed);
+            };
+            logRoot=writable;
+            check(verify(blockedOutput)==MenuOutcome::CompletedWithWarnings && summary.complete &&
+                  text.find("Could not save the multi-pass report")!=text.npos &&
+                  text.find("Subchannel log:")!=text.npos,
+                  "12: a failed multi-pass report warns even when the raw Q log saved");
+            logRoot=blockedOutput;
+            check(verify(writable)==MenuOutcome::CompletedWithWarnings && summary.complete &&
+                  text.find("Could not save the complete subchannel")!=text.npos &&
+                  text.find("Could not save the multi-pass report")==text.npos,
+                  "12: a saved report cannot hide failure to save the raw Q log");
+            bool logFailed=false;
+            int errors=0;
+            Reset(Mode::Good);
+            text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4,&logFailed);});
+            check(MenuOutcome::Diagnostic(ok,logFailed)==MenuOutcome::CompletedWithWarnings && !errors &&
+                  text.find("Could not save the complete subchannel")!=text.npos,
+                  "17: a lost integrity log warns without inventing disc errors");
+            SubchannelBurnResult burn;
+            Reset(Mode::Good);
+            logFailed=false;
+            text=Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4,false,{},&logFailed);});
+            check(MenuOutcome::Diagnostic(ok,logFailed)==MenuOutcome::CompletedWithWarnings && burn.complete,
+                  "18: a lost burn check log warns without changing coverage");
+            Reset(Mode::BadQ);
+            text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4,&logFailed);});
+            check(MenuOutcome::Diagnostic(ok,logFailed)==1 && logFailed,
+                  "17: an incomplete scan takes precedence over a log failure");
+            logRoot=originalRoot;
+            Reset(Mode::Good);
+            text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4,&logFailed);});
+            check(ok && !logFailed && verify(writable)==0,
+                  "12/17: a later successful save clears previous output warnings");
+        }
         Reset(Mode::Good);
         drive.GetDriveRef().SetSpeed(16);
         auto call=[&](int passes=3) {

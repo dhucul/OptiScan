@@ -60,7 +60,7 @@ int RunAuditRegressionTests() {
                 disc = DiscInfo{};
                 TrackInfo track; track.startLBA = 123; disc.tracks.push_back(track);
                 return true;
-            });
+            }) == SourceScanResult::Ready;
             return hasTOC;
         };
         auto prepare = [&](bool fresh = false) {
@@ -157,22 +157,23 @@ int RunAuditRegressionTests() {
             "Media swap during scan rejects its cached result");
         Check(!CommitScanIdentity(disc, first, std::nullopt) && !disc.mediaIdentity,
             "Media disappearance during scan rejects its cached result");
-        Check(CommitScanIdentity(disc, std::nullopt, first) && !disc.mediaIdentity,
-            "An after-scan counter alone cannot certify the scanned disc");
+        Check(!CommitScanIdentity(disc, std::nullopt, first) && !disc.mediaIdentity,
+            "An after-scan counter alone requires a fresh scan");
         Check(CommitScanIdentity(disc, std::nullopt, std::nullopt) && !disc.mediaIdentity,
             "Unsupported counter permits immediate scan use but not later reuse");
         disc.mediaIdentity = first;
-        Check(!ScanWithMediaIdentity(disc, [&] { return first; }, [&] {
+        Check(ScanWithMediaIdentity(disc, [&] { return first; }, [&] {
                 disc.mediaIdentity = first; disc.tocRepaired = true; return false;
-            }) && !disc.mediaIdentity && !disc.tocRepaired,
+            }) == SourceScanResult::ReadFailed && !disc.mediaIdentity && !disc.tocRepaired,
             "Failed scan cannot retain an inherited identity or stale TOC flags");
         int queries = 0;
-        Check(!ScanWithMediaIdentity(disc, [&] { return ++queries == 1 ? first : changed; },
-                [&] { disc.tracks.emplace_back(); return true; }) && !disc.mediaIdentity && disc.tracks.empty(),
+        Check(ScanWithMediaIdentity(disc, [&] { return ++queries == 1 ? first : changed; },
+                [&] { disc.tracks.emplace_back(); return true; }) == SourceScanResult::IdentityChanged &&
+                !disc.mediaIdentity && disc.tracks.empty(),
             "Scan wrapper rejects and clears media that changed during the scan callback");
         Check(ScanWithMediaIdentity(disc, [&] { return first; }, [&] {
                 disc = DiscInfo{}; return true;
-            }) && disc.mediaIdentity == first,
+            }) == SourceScanResult::Ready && disc.mediaIdentity == first,
             "Scan wrapper binds identity after replacing the disc object");
     }
     {

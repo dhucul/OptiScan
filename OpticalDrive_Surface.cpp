@@ -546,7 +546,8 @@ bool WriteSurfaceView(std::ostream& out, const DiscInfo& disc, const std::vector
 }
 }
 
-bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed) {
+bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed,
+	std::shared_ptr<const SurfaceMapPlot>* finalMap) {
 	std::cout << "\n=== Generating Disc Surface Map ===\n";
 	// Keep physical addresses intact across mixed-mode and multi-session gaps.
 	constexpr DWORD maxSectors = 450000;
@@ -780,7 +781,9 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	// Queue the picture after the reports and identity checks have succeeded.
 	// Never rescan the disc or reopen a file on the UI thread.
 	try {
-		GuiSink::AppendSurfaceMap(std::make_shared<SurfaceMapPlot>(readings, velocity, pitch));
+		auto plot = std::make_shared<SurfaceMapPlot>(readings, velocity, pitch);
+		if (finalMap) *finalMap = std::move(plot);
+		else GuiSink::AppendSurfaceMap(std::move(plot));
 	}
 	catch (const std::bad_alloc&) {
 		Console::Warning("Insufficient memory to display the disc in the console.\n");

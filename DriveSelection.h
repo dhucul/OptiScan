@@ -10,3 +10,7 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives,
 // preselected when present in the list). Returns 0 on cancel.
 wchar_t SelectWriterDrive(const std::vector<wchar_t>& cdDrives,
                           wchar_t defaultLetter = 0);
+
+class OpticalDrive;
+// Select and open the file writer, then wait for its media before recording.
+bool PrepareFileWriter(OpticalDrive& copier, wchar_t& currentDrive);

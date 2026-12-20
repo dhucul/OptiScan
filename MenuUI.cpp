@@ -420,23 +420,18 @@ void PrintHelpMenu() {
 		"   checks. The source is refreshed after a disc/drive-changing operation.",
 		"Checking an audio CD against AccurateRip without saving an image." });
 
-	PrintEntry({ "35. Batch Run (multiple ops, 1 prescan)",
-		"Runs several menu items in succession with a single shared pre-scan\n"
-		"   (TOC + CD-Text + ISRC) at the start, so the disc only spins up once\n"
-		"   for consecutive checks on the same disc. A disc/drive-changing step\n"
-		"   requires a fresh prescan before the next source-disc check.\n"
+	PrintEntry({ "35. Batch Run (multiple operations)",
+		"Audio checks share a prescan while the same disc can be confirmed.\n"
+		"   Changing discs or drives requires a fresh scan. Without a media-change\n"
+		"   counter, each audio step needs its own scan.\n"
 		"\n"
-		"   Prompts for a space- or comma-separated list of menu numbers in the\n"
-		"   supported operation range (example: \"7 8 9 10\"). Duplicates are ignored and the\n"
-		"   numbers are run in the order given. Use Clear output (View menu, or\n"
-		"   the Clear info box button) during the batch to cancel at the next\n"
-		"   operation boundary.\n"
+		"   Enter numbers 1-34 separated by spaces or commas, such as 7 8 9 10.\n"
+		"   Invalid entries must be corrected before any step runs. Duplicates\n"
+		"   are ignored. Steps run in the order entered. Use Clear output to\n"
+		"   cancel at the next checkpoint and skip the remaining steps.\n"
 		"\n"
-		"   Each step still prompts for its own per-op choices (output folder,\n"
-		"   speed, etc.) - the batch saves the pre-scan time, not the per-op\n"
-		"   interaction. Avoid mixing the write operations (options 3, 4 and 5)\n"
-		"   with other ops in one batch, since those workflows may change the\n"
-		"   active drive partway through.",
+		"   Each step asks for its own settings. File-based writes (3 and 5)\n"
+		"   let you select the writer without selecting an audio source first.",
 		"Running several quality scans or info readouts back-to-back on one disc." });
 
 	PrintEntry({ "36. Clear Info Box",

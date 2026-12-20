@@ -6,6 +6,7 @@ class BatchPrescan {
     wchar_t scannedDrive = 0;
 public:
     void RecordFreshScan(wchar_t drive) { scannedDrive = drive; }
+    bool HasScanFor(wchar_t drive) const { return drive != 0 && drive == scannedDrive; }
 
     template<class Query, class Refresh>
     bool Prepare(bool freshlyScanned, wchar_t& drive, bool& hasTOC,
@@ -13,16 +14,17 @@ public:
                  Query query, Refresh refresh) {
         const auto current = query();
         const bool sameMedia = scanIdentity && current && *scanIdentity == *current;
-        const bool usableFreshScan = freshlyScanned && (!scanIdentity || sameMedia);
+        // An unstamped scan is usable once only if the counter is still unavailable.
+        const bool usableFreshScan = freshlyScanned && scanIdentity == current;
         if (!usableFreshScan &&
-            !(scannedDrive != 0 && scannedDrive == drive && hasTOC && sameMedia)) {
+            !(HasScanFor(drive) && hasTOC && sameMedia)) {
             scannedDrive = 0;
-            if (!refresh()) return false;
+            if (!refresh()) { hasTOC = false; return false; }
             // Refresh can select another drive and replace the referenced stamp.
             const auto refreshed = query();
-            if (scanIdentity && (!refreshed || *scanIdentity != *refreshed)) return false;
+            if (scanIdentity != refreshed) { hasTOC = false; return false; }
         }
-        if (!hasTOC || drive == 0) { scannedDrive = 0; return false; }
+        if (!hasTOC || drive == 0) { scannedDrive = 0; hasTOC = false; return false; }
         RecordFreshScan(drive);
         return true;
     }

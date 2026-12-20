@@ -122,6 +122,7 @@
     <ClInclude Include="CueSheetImport.h" />
     <ClInclude Include="DiscTypes.h" />
     <ClInclude Include="Drive.h" />
+    <ClInclude Include="DriveReadiness.h" />
     <ClInclude Include="DriveOffsetDatabase.h" />
     <ClInclude Include="DriveOffsetRecord.h" />
     <ClInclude Include="DriveOffsets.h" />
@@ -272,6 +273,7 @@
     <ClCompile Include="DriveCapabilityWorkflow.cpp" />
     <ClCompile Include="DriveOffsetDatabase.cpp" />
     <ClCompile Include="DriveSelection.cpp" />
+    <ClCompile Include="FileWriterSetup.cpp" />
     <ClCompile Include="FileUtils.cpp" />
     <ClCompile Include="FontLoader.cpp" />
     <ClCompile Include="GuiInput.cpp" />

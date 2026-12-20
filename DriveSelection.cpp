@@ -45,19 +45,25 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, DriveInspectio
 
 wchar_t SelectWriterDrive(const std::vector<wchar_t>& cdDrives,
                           wchar_t defaultLetter) {
-	if (cdDrives.empty()) return 0;
+	if (cdDrives.empty() || g_interrupt.IsInterrupted()) return 0;
 
 	Console::Heading("\nSelect drive to write with:\n");
 	std::string msg;  // plain-text mirror of the list for the modal box
 	int defaultIdx = 1;
 	for (size_t i = 0; i < cdDrives.size(); i++) {
+		if (g_interrupt.IsInterrupted()) return 0;
 		wchar_t letter = cdDrives[i];
 		if (letter == defaultLetter) defaultIdx = static_cast<int>(i + 1);
 
 		HANDLE h = OpenDriveHandle(letter);
-		std::string name = (h != INVALID_HANDLE_VALUE) ? GetDriveName(h) : "CD/DVD drive";
-		int tracks = (h != INVALID_HANDLE_VALUE) ? GetAudioTrackCount(h) : -1;
-		if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+		std::string name = "CD/DVD drive";
+		int tracks = -1;
+		if (h != INVALID_HANDLE_VALUE) {
+			if (!g_interrupt.IsInterrupted()) name = GetDriveName(h);
+			if (!g_interrupt.IsInterrupted()) tracks = GetAudioTrackCount(h);
+			CloseHandle(h);
+		}
+		if (g_interrupt.IsInterrupted()) return 0;
 
 		std::cout << "  " << (i + 1) << ". [";
 		Console::SetColor(Console::Color::Yellow);
@@ -103,9 +109,10 @@ wchar_t SelectWriterDrive(const std::vector<wchar_t>& cdDrives,
 	}
 	if (!msg.empty() && msg.back() == '\n') msg.pop_back();
 
+	if (g_interrupt.IsInterrupted()) return 0;
 	bool ok = false;
 	int pick = GetMenuChoice("Select Writer Drive", msg.c_str(),
 		1, static_cast<int>(cdDrives.size()), defaultIdx, &ok);
-	if (!ok) return 0;
+	if (!ok || g_interrupt.IsInterrupted()) return 0;
 	return cdDrives[pick - 1];
 }

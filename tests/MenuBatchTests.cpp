@@ -26,10 +26,12 @@ std::wstring boundaries;
 int scans;
 int genericOpens;
 bool selectedHardware;
+DiscInfo insertedDisc;
 }
 
 void AppendInfoText(HWND, LPCWSTR text) { boundaries += text; }
 void PrintDriveIdentity(wchar_t, const char*) {}
+std::string DriveIdentityLine(wchar_t, const char*) { return {}; }
 bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, DriveInspection inspection) {
     ++genericOpens;
     if (inspection!=DriveInspection::None) {
@@ -47,13 +49,15 @@ bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, DriveInsp
 bool ReselectSourceDriveIfMultiple() { return true; }
 bool RefreshDisc() {
     ++scans;
+    g_disc = insertedDisc;
     g_disc.mediaIdentity = g_copier.GetDriveRef().ReadMediaIdentity();
     g_hasTOC = true;
     return true;
 }
 
 // Replace unrelated menu operations and supply the outcome of drive cleanup.
-int DispatchMenuChoice(OpticalDrive& drive, DiscInfo& disc, const std::wstring&, wchar_t&, bool&, int op) {
+int DispatchMenuChoice(OpticalDrive& drive, DiscInfo& disc, const std::wstring&, wchar_t&, bool&, int op,
+                       std::shared_ptr<const SurfaceMapPlot>*) {
     dispatched.push_back(op);
     if (op == 31) {
         g_hasTOC = false;
@@ -96,7 +100,7 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
         scans = 0;
         genericOpens = 0;
         selectedHardware = false;
-        g_disc = disc;
+        insertedDisc = g_disc = disc;
         int outcome = -1;
         std::ostringstream output;
         auto* previous = std::cout.rdbuf(output.rdbuf());

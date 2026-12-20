@@ -9,10 +9,12 @@
 #include "Progress.h"
 #include "ConsoleColors.h"
 #include <functional>
+#include <memory>
 #include <string>
 
 enum class PioneerCdCheckScanMode;
 struct PioneerCdCheckSummary;
+struct SurfaceMapPlot;
 namespace WriteDiscInternal { class SourceReview; }
 namespace CopyQRecovery { struct Report; }
 class RecoveryCheckpoint;
@@ -173,7 +175,8 @@ public:
 		SpeedComparisonSummary* summary = nullptr);
 	enum class LeadAreaResult { Failed, Completed, CompletedWithWarnings };
 	LeadAreaResult CheckLeadAreas(DiscInfo& disc, int scanSpeed = 4);
-	bool GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed = 8);
+	bool GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filename, int scanSpeed = 8,
+	                       std::shared_ptr<const SurfaceMapPlot>* finalMap = nullptr);
 
 	// Additional error detection methods
 	bool RunMultiPassVerification(DiscInfo& disc, std::vector<MultiPassResult>& results,
@@ -182,14 +185,15 @@ public:
 	bool AnalyzeAudioContent(DiscInfo& disc, AudioAnalysisResult& result, int scanSpeed = 1);
 	bool RunSeekTimeAnalysis(DiscInfo& disc, std::vector<SeekTimeResult>& results);
     // Reports affected sectors from the original scan. Analysis is read-only.
-    bool VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed = 8);
+    bool VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed = 8,
+        bool* logSaveFailed = nullptr);
 	bool RunComprehensiveScan(DiscInfo& disc, ComprehensiveScanResult& result, int speed = 8);
 	void PrintComprehensiveReport(const ComprehensiveScanResult& result);
 	bool SaveComprehensiveReport(const ComprehensiveScanResult& result, const std::wstring& filename);
 
 	// Subchannel burn verification
 	bool VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBurnResult& result, int scanSpeed = 8,
-		bool fullScan = false, const std::wstring& sourceSub = {});
+		bool fullScan = false, const std::wstring& sourceSub = {}, bool* logSaveFailed = nullptr);
 
 	// Enhanced error checking
 	bool ValidateDiscStructure(const DiscInfo& disc, std::vector<std::string>& issues);
@@ -326,7 +330,8 @@ private:
     bool RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::QualityMedium& medium,
         BalanceProbeEvidence& evidence, const DiscRot::AudioRanges& audio, int speedLimitKB=0);
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
-		SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* multi = nullptr);
+		SubchannelBurnResult* burn, const std::wstring& sourceSub, bool* logSaveFailed,
+		MultiPassQ* multi = nullptr);
 	ScsiDrive m_drive;
 	// A missing serial number limits reuse to this open device handle.
 	struct C2History {

@@ -72,7 +72,7 @@ bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc,std::vector<MultiPass
         }
         int rawErrors=0;
         // A failed raw channel never invalidates the audio measurement.
-        RunSubchannelScan(disc,rawErrors,scanSpeed,nullptr,{},&scan.q);
+        RunSubchannelScan(disc,rawErrors,scanSpeed,nullptr,{},&summary.saveFailed,&scan.q);
         if (stop()) return false;
         m_drive.SetSpeed(scanSpeed);
         Diagnostics::Identify(history,m_drive,caps,ranges,stop);
@@ -88,7 +88,10 @@ bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc,std::vector<MultiPass
                 [&](const auto& file){return SaveMap(file,scan,disc,summary.report);},path,comparison)) {
             std::cout<<comparison;
             std::wcout<<L"Multi-pass report: "<<path.wstring()<<L"\n";
-        } else Console::Warning("Could not save the multi-pass report.\n");
+        } else {
+            summary.saveFailed=true;
+            Console::Warning("Could not save the multi-pass report.\n");
+        }
         return summary.complete;
     } catch (const std::exception& e) {
         results.clear();

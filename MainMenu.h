@@ -8,6 +8,18 @@ namespace MenuOutcome {
 // 0 completed, 1 failed, 2 cancelled, 3-5 recording outcomes (Recording.h).
 inline constexpr int CompletedWithWarnings = 6;
 
+// Keep measurement coverage separate from the ability to save its reports.
+// Finish applies cancellation and drive cleanup after the scan returns.
+constexpr int Diagnostic(bool complete, bool saveFailed) {
+    if (!complete) return 1;
+    return saveFailed ? CompletedWithWarnings : 0;
+}
+
+inline void ReportSaveFailed(int& status, const char* message) {
+    if (status == 0) status = CompletedWithWarnings;
+    std::cout << "[WARN] " << message;
+}
+
 constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
     switch (result) {
     case OpticalDrive::LeadAreaResult::Completed: return 0;
@@ -64,4 +76,5 @@ constexpr int AfterStep(int previous, int step) {
 // The GUI maps displayed button numbers onto stable operation IDs.
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                        const std::wstring& workDir, wchar_t& audioDrive,
-                       bool& hasTOC, int choice);
+                       bool& hasTOC, int choice,
+                       std::shared_ptr<const SurfaceMapPlot>* finalMap = nullptr);

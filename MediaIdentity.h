@@ -13,22 +13,24 @@ template<class Disc>
 bool CommitScanIdentity(Disc& disc, const std::optional<MediaIdentity>& before,
                         const std::optional<MediaIdentity>& after) {
     disc.mediaIdentity.reset();
-    if (before) {
-        if (!after || *before != *after) return false;
-        disc.mediaIdentity = before;
-    }
+    // An unavailable counter on both sides permits immediate use only.
+    // A counter appearing halfway through cannot identify the scanned disc.
+    if (before != after) return false;
+    disc.mediaIdentity = before;
     return true;
 }
 
+enum class SourceScanResult { Ready, ReadFailed, IdentityChanged };
+
 template<class Disc, class Query, class Scan>
-bool ScanWithMediaIdentity(Disc& disc, Query query, Scan scan) {
+SourceScanResult ScanWithMediaIdentity(Disc& disc, Query query, Scan scan) {
     disc.mediaIdentity.reset();
     const auto before = query();
-    if (!scan() || !CommitScanIdentity(disc, before, query())) {
-        // A retry must not inherit repaired-TOC flags or partial tracks from
-        // the failed attempt, particularly if it now sees a different disc.
-        disc = Disc{};
-        return false;
-    }
-    return true;
+    const bool read = scan();
+    if (read && CommitScanIdentity(disc, before, query())) return SourceScanResult::Ready;
+
+    // A retry must not inherit repaired-TOC flags or partial tracks from
+    // the failed attempt, particularly if it now sees a different disc.
+    disc = Disc{};
+    return read ? SourceScanResult::IdentityChanged : SourceScanResult::ReadFailed;
 }

@@ -64,6 +64,7 @@ struct MultiPassQ {
 
 struct MultiPassSummary {
     bool started=false, complete=false, limited=false;
+    bool saveFailed=false; // Independent of audio and Q measurement quality.
     unsigned confirmedFailures=0, unresolved=0, warnings=0;
     std::string report;
 };

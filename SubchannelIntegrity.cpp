@@ -48,13 +48,14 @@ public:
             break;
         }
     }
-    void Finish() {
+    bool Finish() {
         file.close();
         if (!file) Console::Warning("Could not save the complete subchannel diagnostic log.\n");
         else {
             const auto u8 = path.u8string();
             std::cout << "Subchannel log: " << std::string(u8.begin(), u8.end()) << '\n';
         }
+        return bool(file);
     }
 };
 
@@ -278,21 +279,23 @@ bool Controls(ScsiDrive& drive, const DiscInfo& disc, std::ostream& log) {
 }
 } // namespace
 
-bool OpticalDrive::VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed) {
-    return RunSubchannelScan(disc,errorCount,scanSpeed,nullptr,{});
+bool OpticalDrive::VerifySubchannelIntegrity(const DiscInfo& disc, int& errorCount, int scanSpeed,
+    bool* logSaveFailed) {
+    return RunSubchannelScan(disc,errorCount,scanSpeed,nullptr,{},logSaveFailed);
 }
 
 bool OpticalDrive::VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBurnResult& result,
-    int scanSpeed, bool fullScan, const std::wstring& sourceSub) {
+    int scanSpeed, bool fullScan, const std::wstring& sourceSub, bool* logSaveFailed) {
     result={};
     result.fullScan=fullScan;
     int errors=0;
-    return RunSubchannelScan(disc,errors,scanSpeed,&result,sourceSub);
+    return RunSubchannelScan(disc,errors,scanSpeed,&result,sourceSub,logSaveFailed);
 }
 
 bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int scanSpeed,
-    SubchannelBurnResult* burn, const std::wstring& sourceSub, MultiPassQ* mp) {
+    SubchannelBurnResult* burn, const std::wstring& sourceSub, bool* logSaveFailed, MultiPassQ* mp) {
     using namespace CopyQRecovery;
+    if (logSaveFailed) *logSaveFailed=false;
     errorCount=0;
     const DWORD total=CalculateTotalAudioSectors(disc);
     if (!total || total>449850) {
@@ -328,7 +331,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         if (!check->Prepare(layout,sourceSub,total)) {
             std::cout<<burn->fidelity<<'\n';
             log.file<<burn->fidelity<<'\n';
-            log.Finish();
+            if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
             return false;
         }
         m_drive.GetMediaProfile(burn->mediaProfile,burn->mediaTypeName);
@@ -640,6 +643,6 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     }
     std::cout << out.str();
     log.file << out.str();
-    log.Finish();
+    if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
     return burn ? burn->complete : complete && (!missing || unresolved);
 }

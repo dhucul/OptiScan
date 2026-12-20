@@ -1,11 +1,13 @@
 ﻿#include "OpticalDrive.h"
 #include <iostream>
 #include "GlobalOptions.h"
+#include "InterruptHandler.h"
 #include <iomanip>
 #include <cstring>
 #include <vector>
 
 bool OpticalDrive::ReadCDText(DiscInfo& disc) {
+	if (g_interrupt.IsInterrupted()) return false;
 	// Diagnostic toggle. Flip to true to print exactly what the drive returns to
 	// the CD-Text query -- SCSI sense at each step, the drive-reported data length,
 	// and a hex preview of the payload (header packs 0x80/0x81). Confirmed the
@@ -41,7 +43,7 @@ bool OpticalDrive::ReadCDText(DiscInfo& disc) {
 			<< static_cast<int>((buf[0] << 8) | buf[1]) << "\n";
 	}
 
-	if (!ok1) return false;
+	if (!ok1 || g_interrupt.IsInterrupted()) return false;
 
 	WORD dataLen = static_cast<WORD>((buf[0] << 8) | buf[1]);
 	if (dataLen < 4) {
@@ -154,6 +156,7 @@ bool OpticalDrive::ReadCDText(DiscInfo& disc) {
 // Mirrors ReadISRC's parsing: the MCNValid flag is bit 7 of buf[8] and the
 // 13 ASCII digits follow at buf[9].
 bool OpticalDrive::ReadMCN(DiscInfo& disc) {
+	if (g_interrupt.IsInterrupted()) return false;
 	BYTE cdb[10] = { 0x42, 0x00, 0x40, 0x02, 0, 0, 0, 0, 24, 0 };
 	std::vector<BYTE> buf(24);
 
@@ -179,6 +182,7 @@ bool OpticalDrive::ReadMCN(DiscInfo& disc) {
 }
 
 bool OpticalDrive::ReadISRC(DiscInfo& disc) {
+	if (g_interrupt.IsInterrupted()) return false;
 	if (GlobalOptions::IsIsrcScanningDisabled()) {
 		std::cout << "\nISRC scanning disabled in Global Options.\n";
 		return false;
@@ -193,6 +197,7 @@ bool OpticalDrive::ReadISRC(DiscInfo& disc) {
 	int zeroPlaceholderCount = 0;
 
 	for (auto& track : disc.tracks) {
+		if (g_interrupt.IsInterrupted()) return false;
 		if (!track.isAudio) continue;
 		track.isrc.clear();
 		IsrcRow row{ track.trackNumber, "Not present" };
@@ -201,7 +206,9 @@ bool OpticalDrive::ReadISRC(DiscInfo& disc) {
 			static_cast<BYTE>(track.trackNumber), 0, 24, 0 };
 		std::vector<BYTE> buf(24);
 
-		if (!m_drive.SendSCSI(cdb, 10, buf.data(), 24)) {
+		const bool read = m_drive.SendSCSI(cdb, 10, buf.data(), 24);
+		if (g_interrupt.IsInterrupted()) return false;
+		if (!read) {
 			row.value = "Read unavailable";
 		}
 		else if (buf[8] & 0x80) {

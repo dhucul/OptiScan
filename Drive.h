@@ -14,6 +14,9 @@ std::string GetDriveName(HANDLE h);
 // remains explicit so every workflow can still identify the selected letter
 // when Windows refuses a second diagnostic handle.
 std::string GetDriveDisplayName(wchar_t letter);
+// Looking up the model touches the device. Batch Run can defer printing this
+// line until it knows that the same drive and disc will supply the operation.
+std::string DriveIdentityLine(wchar_t letter, const char* action = "Using drive");
 // Prints, for example, "Using drive [G:] PIONEER BD-RW BDR-S13U". All
 // drive-dependent menu workflows use this shared form so rescans and internal
 // writer switches cannot fall back to a bare drive letter.

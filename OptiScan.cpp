@@ -741,18 +741,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                             SetMenuButtonsEnabled(false);
                             bool started = GuiWorker::RunAsync(
                                 [hWndCopy]() {
-                                    bool ok = false;
-                                    std::string raw = GuiInput::PromptString(
-                                        "Batch run",
-                                        "Enter menu numbers to run, separated by spaces or commas\n"
-                                        "(valid range: 1-34; duplicates ignored; example: 7 8 9 10)",
-                                        std::string(), &ok);
-                                    if (!ok) {
-                                        Console::Info("Batch cancelled.\n");
-                                        GuiWorker::SetOutcome(2);
-                                        return;
+                                    std::string raw, error;
+                                    while (!g_interrupt.IsInterrupted()) {
+                                        bool ok = false;
+                                        auto message = error.empty() ? std::string{} : error + "\nNo steps have run.\n\n";
+                                        message += "Enter menu numbers from 1 to 34, separated by spaces or commas.\n"
+                                                   "Duplicates are ignored. Example: 7 8 9 10";
+                                        raw = GuiInput::PromptString("Batch run", message.c_str(), raw, &ok);
+                                        if (!ok || g_interrupt.IsInterrupted()) break;
+                                        if (!ParseBatchChoices(raw, &error).empty()) {
+                                            RunMenuBatch(hWndCopy, raw);
+                                            return;
+                                        }
                                     }
-                                    RunMenuBatch(hWndCopy, raw);
+                                    Console::Info("Batch cancelled.\n");
+                                    GuiWorker::SetOutcome(2);
                                 }, [hWndCopy](uint64_t id, int outcome) {
                                     NotifyCompletion(hWndCopy, id, outcome);
                                 });
@@ -813,8 +816,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // post-open state (g_driveOpen/g_workDir) so later
                                     // ops don't trigger another open-time scan — the
                                     // rescan can't touch these GUI-local globals itself.
-                                    // Erase also owns its picker. Never open an unrelated audio source first.
-                                    if (choice == 25 || choice == 31) {
+                                    // Erase and file-based writers also own their pickers.
+                                    if (OwnsDriveSelection(choice)) {
+                                        if (FileWriter(choice) && g_workDir.empty()) g_workDir = GetWorkingDirectory();
                                         const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir,
                                                            g_audioDrive, g_hasTOC, choice);
                                         GuiWorker::SetOutcome(status, MenuOutcome::Published(choice, status));
@@ -824,10 +828,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     }
 
                                     bool freshlyScanned = false;
-                                    // File-based writing and erase need a drive, not a source-disc
-                                    // TOC.  On a blank destination a TOC read necessarily fails;
-                                    // treating that as a non-fresh open caused the same drive to be
-                                    // announced once here and once again below.
+                                    // Hardware inspection can run on an empty drive.
                                     const bool readTocOnOpen = needsAudioDisc;
                                     ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), choice);
                                     ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), choice);

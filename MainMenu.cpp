@@ -223,7 +223,7 @@ bool RunAccurateRipCheck(OpticalDrive& copier, const DiscInfo& disc) {
 
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                        const std::wstring& workDir, wchar_t& audioDrive,
-                       bool& hasTOC, int choice) {
+                       bool& hasTOC, int choice, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     if (g_interrupt.IsInterrupted()) return 2;
 	int dispatchStatus = 0;
 	auto requiresTOC = [](int operation) {
@@ -353,7 +353,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					std::wcout << logPath << L"\n";
 				}
 				else {
-					Console::Warning("The Q-Check scan log could not be saved.\n");
+					MenuOutcome::ReportSaveFailed(dispatchStatus, "The Q-Check scan log could not be saved.\n");
 					Console::Info("Requested path: ");
 					std::wcout << logPath << L"\n";
 				}
@@ -386,7 +386,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					std::wcout << logPath << L"\n";
 				}
 				else {
-					Console::Warning("C2 scan completed, but its log could not be saved.\n");
+					MenuOutcome::ReportSaveFailed(dispatchStatus, "C2 scan completed, but its log could not be saved.\n");
 					Console::Info("Requested path: ");
 					std::wcout << logPath << L"\n";
 				}
@@ -413,7 +413,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					std::wcout << logPath << L"\n";
 				}
 				else {
-					Console::Warning("BLER scan completed, but its log could not be saved.\n");
+					MenuOutcome::ReportSaveFailed(dispatchStatus, "BLER scan completed, but its log could not be saved.\n");
 					Console::Info("Requested path: ");
 					std::wcout << logPath << L"\n";
 				}
@@ -440,7 +440,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                     [&](const auto& file){return copier.SaveDiscRotLog(result,file.wstring());},path,comparison)) {
                     std::cout<<comparison;
                     std::wcout<<L"Disc rot report saved to: "<<path.wstring()<<L"\n";
-                } else Console::Warning("Disc rot scan completed, but its report could not be saved.\n");
+                } else MenuOutcome::ReportSaveFailed(dispatchStatus, "Disc rot scan completed, but its report could not be saved.\n");
 			}
 			else {
 				Console::Error("Disc rot scan failed.\n");
@@ -453,7 +453,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 9: {
 			int speed = copier.SelectScanSpeed();
 			auto mapFile = std::filesystem::path(workDir) / L"surface_map.csv";
-			if (!copier.GenerateSurfaceMap(disc, mapFile.wstring(), speed)) dispatchStatus = 1;
+			if (!copier.GenerateSurfaceMap(disc, mapFile.wstring(), speed, finalMap)) dispatchStatus = 1;
 			break;
 		}
 
@@ -476,8 +476,10 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				2, 10, 3, &passesOk);
 			if (!passesOk) { Console::Info("Verification cancelled.\n"); dispatchStatus = 2; break; }
 			std::vector<MultiPassResult> results;
-            if (!copier.RunMultiPassVerification(disc,results,passes,copier.SelectScanSpeed(),mode,nullptr,workDir))
-                dispatchStatus=g_interrupt.IsInterrupted() ? 2 : 1;
+			MultiPassSummary summary;
+			const bool complete = copier.RunMultiPassVerification(disc, results, passes,
+				copier.SelectScanSpeed(), mode, &summary, workDir);
+			dispatchStatus = MenuOutcome::Diagnostic(complete, summary.saveFailed);
 			break;
 		}
 
@@ -725,6 +727,18 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 13: {
 			DiscFingerprint fingerprint;
 			if (copier.GenerateDiscFingerprint(disc, fingerprint)) {
+				// Computing the fingerprint can take time with cached audio. Confirm
+				// the source again before printing results or overwriting the file.
+				if (g_interrupt.IsInterrupted()) { dispatchStatus = 2; break; }
+				const auto current = copier.GetDriveRef().ReadMediaIdentity();
+				if (g_interrupt.IsInterrupted()) { dispatchStatus = 2; break; }
+				if (disc.mediaIdentity != current) {
+					disc = {};
+					hasTOC = false;
+					Console::Error("Could not confirm the source disc. Fingerprint discarded. Rescan the disc.\n");
+					dispatchStatus = 1;
+					break;
+				}
 				copier.PrintDiscFingerprint(fingerprint);
 				std::wstring fpPath = workDir + L"\\disc_fingerprint.txt";
 				if (copier.SaveDiscFingerprint(fingerprint, fpPath)) {
@@ -732,7 +746,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					std::wcout << fpPath << L"\n";
 				}
 				else {
-					Console::Warning("Fingerprint generated, but its report could not be saved.\n");
+					MenuOutcome::ReportSaveFailed(dispatchStatus, "Fingerprint generated, but its report could not be saved.\n");
 					Console::Info("Requested path: ");
 					std::wcout << fpPath << L"\n";
 				}
@@ -756,10 +770,11 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			int speed = copier.SelectScanSpeed();
 			int errorCount = 0;
 			Console::Info("\nChecking subchannel integrity...\n");
-			if (!copier.VerifySubchannelIntegrity(disc, errorCount, speed)) {
+			bool logSaveFailed = false;
+			const bool complete = copier.VerifySubchannelIntegrity(disc, errorCount, speed, &logSaveFailed);
+			dispatchStatus = MenuOutcome::Diagnostic(complete, logSaveFailed);
+			if (!complete)
 				Console::Error("Subchannel integrity scan incomplete or cancelled; see coverage above.\n");
-				dispatchStatus = 1;
-			}
 			break;
 		}
 
@@ -784,10 +799,12 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				if (source.empty()) { dispatchStatus = 2; break; }
 			}
 			SubchannelBurnResult burnResult;
-			if (!copier.VerifySubchannelBurnStatus(disc, burnResult, speed, mode == 2, source)) {
+			bool logSaveFailed = false;
+			const bool complete = copier.VerifySubchannelBurnStatus(disc, burnResult, speed, mode == 2,
+				source, &logSaveFailed);
+			dispatchStatus = MenuOutcome::Diagnostic(complete, logSaveFailed);
+			if (!complete)
 				Console::Warning("Subchannel assessment incomplete or cancelled. See the report above.\n");
-				dispatchStatus = 1;
-			}
 			break;
 		}
 
@@ -901,7 +918,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                     },path,comparison)) {
                     std::cout<<comparison;
                     std::wcout<<L"Disc balance report saved to: "<<path.wstring()<<L"\n";
-                } else Console::Warning("Could not save the disc balance report.\n");
+                } else MenuOutcome::ReportSaveFailed(dispatchStatus, "Could not save the disc balance report.\n");
             }
             break;
         }
@@ -916,6 +933,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			wchar_t newAudioDrive = 0;
 			std::vector<wchar_t> newAudioDrives;
 			std::vector<wchar_t> newCdDrives = ScanDrives(newAudioDrives);
+			if (g_interrupt.IsInterrupted()) { dispatchStatus = 2; break; }
 
 			if (newCdDrives.empty()) {
 				Console::Error("No CD/DVD drives found!\n");
@@ -944,6 +962,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				}
 			}
 
+			if (g_interrupt.IsInterrupted()) { dispatchStatus = 2; break; }
 			const bool driveChanged = newAudioDrive != audioDrive;
 			const wchar_t originalDrive = audioDrive;
 			// Always cycle the handle. A same-drive disc replacement can leave the
@@ -968,7 +987,8 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			Console::Info("Rescanning disc...\n");
 			const auto mediaBeforeScan = copier.GetDriveRef().ReadMediaIdentity();
 			disc = DiscInfo{};
-			hasTOC = copier.ReadTOC(disc);
+			hasTOC = !g_interrupt.IsInterrupted() && copier.ReadTOC(disc);
+			if (g_interrupt.IsInterrupted()) { hasTOC = false; disc = {}; dispatchStatus = 2; break; }
 			bool didTOCScan = false;
 
 			if (!hasTOC) {
@@ -998,6 +1018,11 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			}
 
 			if (hasTOC) {
+				if (!g_interrupt.IsInterrupted()) copier.ReadCDText(disc);
+				if (!g_interrupt.IsInterrupted()) copier.ReadISRC(disc);
+				if (!g_interrupt.IsInterrupted()) copier.ReadMCN(disc);
+				if (!g_interrupt.IsInterrupted()) AccurateRip::Lookup(disc, disc.accurateRipPressings);
+				if (g_interrupt.IsInterrupted()) { hasTOC = false; disc = {}; dispatchStatus = 2; break; }
 				if (!CommitScanIdentity(disc, mediaBeforeScan, copier.GetDriveRef().ReadMediaIdentity())) {
 					disc = DiscInfo{};
 					hasTOC = false;
@@ -1005,10 +1030,6 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					Console::Error("The media changed or became unavailable during the scan.\n");
 					break;
 				}
-				copier.ReadCDText(disc);
-				copier.ReadISRC(disc);
-				copier.ReadMCN(disc);
-				AccurateRip::Lookup(disc, disc.accurateRipPressings);
 				PrintDiscInfo(disc);
 				Console::Success("Disc rescan complete.\n");
 			}

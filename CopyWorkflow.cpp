@@ -748,57 +748,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
         return;
     }
 
-	// ── Burner drive selection ──────────────────────────────────────
-	// The drive opened at startup is the audio-source drive — likely not the
-	// burner. Let the user pick which CD/DVD drive to write with, defaulting
-	// to whichever is already open. Scan quietly — SelectWriterDrive will print
-	// the numbered list itself, so a verbose ScanDrives would duplicate it.
-	{
-		std::vector<wchar_t> audioDrives;
-		std::vector<wchar_t> cdDrives = ScanDrives(audioDrives, /*verbose=*/false);
-		if (cdDrives.empty()) {
-			Console::Error("No CD/DVD drives detected.\n");
-			return;
-		}
-
-		wchar_t pick = audioDrive;
-		if (cdDrives.size() > 1) {
-			pick = SelectWriterDrive(cdDrives, audioDrive);
-			if (!pick) {
-				Console::Info("Write cancelled.\n");
-				return;
-			}
-		}
-		else {
-			pick = cdDrives.front();
-		}
-
-		if (pick != audioDrive) {
-			copier.Close();
-			if (!copier.Open(pick)) {
-				Console::Error("Failed to open selected drive.\n");
-				// Try to reopen the original audio drive so subsequent menu
-				// actions still have something to work with.
-				copier.Open(audioDrive);
-				return;
-			}
-			audioDrive = pick;
-			PrintDriveIdentity(audioDrive);
-		}
-
-		// Make sure media is loaded before going further — picking the burner
-		// often means the user still needs to swap in a blank.
-		if (!copier.GetDriveRef().TestUnitReady()) {
-			if (!GuiInput::PromptForBlankDisc(audioDrive)) {
-				Console::Info("Write cancelled.\n");
-				return;
-			}
-			if (!copier.GetDriveRef().WaitForDriveReady(30)) {
-				Console::Error("Drive did not become ready with a disc.\n");
-				return;
-			}
-		}
-	}
+	if (!PrepareFileWriter(copier, audioDrive) || g_interrupt.IsInterrupted()) return;
 
 	// ── FIX #4: Early check — verify drive supports writing ─────────
 	DriveCapabilities caps;

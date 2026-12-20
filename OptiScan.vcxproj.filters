@@ -46,6 +46,7 @@
     <ClInclude Include="SubchannelBurnCheck.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Drive.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DriveReadiness.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveOffsetDatabase.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveOffsetRecord.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveOffsets.h"><Filter>Header Files</Filter></ClInclude>
@@ -197,6 +198,7 @@
     <ClCompile Include="DriveCapabilityWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveOffsetDatabase.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DriveSelection.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="FileWriterSetup.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="FileUtils.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="FontLoader.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="GuiInput.cpp"><Filter>Source Files</Filter></ClCompile>

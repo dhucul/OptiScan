@@ -1,0 +1,419 @@
+// Production Batch Run, drive preparation and worker with simulated devices.
+// A test must never open a drive, wait for hardware, show a dialog or use a network.
+#define NOMINMAX
+#include "../OptiScanWorkflowHost.h"
+#include "../OptiScanUi.h"
+#include "../GuiSink.h"
+#include "../GuiInput.h"
+#include "../GuiWorker.h"
+#include "../MainMenu.h"
+#include "../InterruptHandler.h"
+#include "../Drive.h"
+#include "../DriveReadiness.h"
+#include "../AccurateRip.h"
+#include "../SurfaceMapPlot.h"
+#include <new>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+struct Script {
+    std::string fault;
+    int scans = 0, opens = 0, picks = 0, dialogs = 0, ids = 0, reads = 0, metadata = 0;
+    int starts = 0, ends = 0, maps = 0, endsAtMap = -1;
+    std::wstring probes;
+    int names = 0, trackQueries = 0;
+    int readyChecks = 0, blankPrompts = 0;
+    int stopChecks = 0;
+    DWORD readyTimeout = 0;
+    unsigned medium = 1;
+    bool dataOnly = false, wrongSource = false, writerReady = false;
+    std::vector<int> operations;
+    std::wstring markers;
+    std::ostringstream log;
+    bool Is(const char* name) const { return fault == name; }
+} sim;
+
+void Stop() { GuiWorker::RequestCancel(); }
+void SimulatedWait(DWORD) { if (sim.Is("stop-wait")) Stop(); }
+int SimulatedDialog(HWND, LPCWSTR, LPCWSTR, UINT) { ++sim.dialogs; return IDOK; }
+}
+
+// Substitute only the two Win32 UI/wait calls made by the host.
+#define Sleep SimulatedWait
+#define MessageBoxW SimulatedDialog
+#include "../OptiScanWorkflowHost.cpp"
+#undef MessageBoxW
+#undef Sleep
+
+namespace Accessibility { bool IsEnabled() { return true; } }
+HWND hInfoEdit = nullptr;
+void AppendInfoText(HWND, LPCWSTR text) {
+    sim.markers += text;
+    if (std::wstring_view(text).find(L"END OF BATCH STEP") == std::wstring_view::npos) {
+        ++sim.starts;
+    } else {
+        ++sim.ends;
+        if (sim.Is("stop-footer")) Stop();
+    }
+}
+void GuiSink::AppendSurfaceMap(std::shared_ptr<const SurfaceMapPlot> plot) {
+    sim.endsAtMap = sim.ends;
+    if (sim.Is("map-memory")) throw std::bad_alloc{};
+    if (plot) ++sim.maps;
+}
+std::string DriveIdentityLine(wchar_t letter, const char* action) {
+    if (sim.operations == std::vector<int>{15} && std::string_view(action) == "Using drive") {
+        if (sim.Is("swap-announcement")) ++sim.medium;
+        if (sim.Is("stop-announcement")) Stop();
+    }
+    if (sim.Is("stop-writer-announcement")) Stop();
+    return std::string(action) + " [" + char(letter) + ":] Simulated drive\n";
+}
+void PrintDriveIdentity(wchar_t letter, const char* action) {
+    std::cout << DriveIdentityLine(letter,action);
+}
+std::wstring GetWorkingDirectory() { return L"simulated"; }
+bool ScsiDrive::Open(wchar_t letter) {
+    ++sim.opens;
+    if (sim.Is("unusable-source") && letter == L'D') return false;
+    if (sim.Is("writer-open-failed") && letter == L'G') return false;
+    m_driveLetter = letter;
+    ++m_openSession;
+    m_handle = nullptr;
+    if (sim.Is("stop-writer-open") && letter == L'G') Stop();
+    return true;
+}
+bool ScsiDrive::TestUnitReady() {
+    ++sim.readyChecks;
+    if (sim.Is("stop-ready")) { Stop(); return false; }
+    if (sim.Is("stop-ready-success")) Stop();
+    if (sim.Is("stop-blank") || sim.Is("cancel-blank")) return sim.readyChecks > 1;
+    if (sim.Is("stop-retry") || sim.Is("stop-retry-success")) {
+        if (sim.readyChecks == 2) Stop();
+        return sim.readyChecks > 2 || (sim.readyChecks == 2 && sim.Is("stop-retry-success"));
+    }
+    return !sim.Is("writer-spin-up") || sim.readyChecks >= 3;
+}
+bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE length, void*, DWORD bytes, BYTE* sense,
+    BYTE* asc, BYTE* ascq, bool, DWORD timeout, DWORD*) {
+    if (length != 6 || *static_cast<BYTE*>(cdb) != 0 || bytes)
+        throw std::runtime_error("Unexpected command during writer readiness");
+    sim.readyTimeout = timeout;
+    *sense = 0x06;
+    *asc = *ascq = 0;
+    return TestUnitReady();
+}
+bool GuiInput::PromptForBlankDisc(wchar_t, wchar_t) {
+    ++sim.blankPrompts;
+    if (sim.Is("stop-blank")) Stop();
+    return !sim.Is("cancel-blank");
+}
+void ScsiDrive::Close() { m_handle = INVALID_HANDLE_VALUE; }
+void ScsiDrive::SetSpeed(int, int) {}
+std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
+    ++sim.ids;
+    // Warm start queries once before refresh, then twice for each full scan.
+    if (sim.Is("unstable-counter") && sim.ids > 1 && sim.ids % 2 == 1) return {};
+    if (sim.Is("no-counter") || (sim.Is("first-missing") && sim.ids == 1) ||
+        (sim.Is("refresh-missing") && sim.ids == 2) ||
+        (sim.Is("missing-at-dispatch") && sim.ids == 4) ||
+        (sim.Is("returns-at-dispatch") && sim.ids < 3)) return {};
+    return MediaIdentity{m_openSession, sim.medium};
+}
+bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
+    ++sim.reads;
+    if (sim.Is("no-toc") || (sim.Is("spin-up") && sim.reads < 3)) return false;
+    disc.tracks.resize(sim.Is("mixed") ? 2 : 1);
+    disc.tracks.front().isAudio = !sim.dataOnly && !sim.Is("mixed");
+    if (sim.Is("mixed")) disc.tracks.back().isAudio = true;
+    disc.leadOutLBA = 10000 * sim.medium;
+    return true;
+}
+bool OpticalDrive::ReadCDText(DiscInfo&) {
+    ++sim.metadata;
+    if (sim.Is("stop-text")) Stop();
+    if (sim.Is("unstable-disc")) ++sim.medium;
+    if (sim.reads == 1 && (sim.Is("first-missing") || sim.Is("refresh-missing") ||
+                           sim.Is("returns-at-dispatch") || sim.Is("change-in-text"))) ++sim.medium;
+    return true;
+}
+bool OpticalDrive::ReadISRC(DiscInfo&) { ++sim.metadata; return true; }
+bool OpticalDrive::ReadMCN(DiscInfo&) { ++sim.metadata; return true; }
+bool AccurateRip::Lookup(DiscInfo&, std::vector<AccurateRipPressing>&) {
+    if (sim.Is("stop-lookup")) Stop();
+    return false;
+}
+std::vector<wchar_t> EnumerateOpticalDrives() {
+    if (sim.Is("single-writer")) return {L'G'};
+    return {L'D', L'G', L'J'};
+}
+std::vector<wchar_t> ScanDrives(std::vector<wchar_t>& audio, bool) {
+    ++sim.scans;
+    if (sim.Is("throw-setup")) throw std::runtime_error("simulated drive discovery failure");
+    if (sim.Is("stop-scan")) Stop();
+    if (sim.Is("multiple") || sim.Is("cancel-picker")) audio = {L'D', L'G'};
+    else if (sim.Is("warm-G") || (sim.Is("other-drive") && sim.scans > 1)) audio = {L'G'};
+    else if (!sim.dataOnly) audio = {L'D'};
+    return EnumerateOpticalDrives();
+}
+HANDLE OpenDriveHandle(wchar_t letter) {
+    sim.probes += letter;
+    if (sim.Is("stop-open")) Stop();
+    return CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
+std::string GetDriveName(HANDLE) {
+    ++sim.names;
+    if (sim.Is("stop-name")) Stop();
+    return "Simulated drive";
+}
+int GetAudioTrackCount(HANDLE, int) {
+    ++sim.trackQueries;
+    if (sim.Is("stop-tracks")) Stop();
+    return 1;
+}
+int GuiInput::PromptInt(const char* title, const char*, int, int, int, bool* ok) {
+    ++sim.picks;
+    *ok = !sim.Is("cancel-picker");
+    return std::string_view(title) == "Select Writer Drive" ? 2 : 1;
+}
+wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
+
+int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
+                       wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
+    sim.operations.push_back(op);
+    if (op == 27 || op == 26) return 0;
+    if (op == 3 || op == 33) {
+        const bool direct = folder == L"simulated" && !sim.picks && !sim.scans && !sim.opens;
+        const bool ready = PrepareFileWriter(copier,letter);
+        sim.writerReady = direct && ready;
+        hasTOC = false;
+        disc = {};
+        return ready ? 0 : 1;
+    }
+    if (op == 15 && sim.Is("throw-step")) throw std::runtime_error("simulated operation failure");
+    if (!hasTOC || disc.leadOutLBA != 10000 * sim.medium) sim.wrongSource = true;
+    if (sim.operations.size() == 1 && (sim.Is("swap") || sim.Is("data-replacement") || sim.Is("other-drive"))) {
+        ++sim.medium;
+        sim.dataOnly = sim.Is("data-replacement");
+    }
+    if (op == 9) {
+        auto plot = std::make_shared<SurfaceMapPlot>(std::span<const int>{}, 0, 0);
+        if (finalMap) *finalMap = std::move(plot);
+        else GuiSink::AppendSurfaceMap(std::move(plot));
+    }
+    if (op == 13 && sim.Is("save-failed")) {
+        int status = 0;
+        MenuOutcome::ReportSaveFailed(status, "Simulated report failure.\n");
+        return status;
+    }
+    if ((op == 10 || op == 15 || op == 16) && sim.Is("log-failed"))
+        return MenuOutcome::Diagnostic(true, true);
+    return 0;
+}
+
+namespace {
+int Run(std::string input, std::string fault = {}, bool warm = false) {
+    sim = Script{};
+    sim.fault = std::move(fault);
+    g_interrupt.SetInterrupted(false);
+    g_copier.Close();
+    g_disc = {};
+    g_workDir.clear();
+    g_audioDrive = warm ? L'D' : 0;
+    g_driveOpen = warm && g_copier.Open(L'D');
+    sim.opens = 0;
+    g_hasTOC = false;
+    int result = -1;
+    auto out = std::cout.rdbuf(sim.log.rdbuf());
+    auto err = std::cerr.rdbuf(sim.log.rdbuf());
+    const bool started = GuiWorker::RunAsync([&] { RunMenuBatch(nullptr, input); },
+        [&](uint64_t, int status) { result = status; });
+    if (started) while (!GuiWorker::WaitAndJoin(5000)) Stop();
+    std::cout.rdbuf(out);
+    std::cerr.rdbuf(err);
+    g_interrupt.SetInterrupted(false);
+    if (!started || result < 0 || sim.starts != sim.ends || sim.wrongSource)
+        throw std::runtime_error("worker, markers or source mismatch in " + input + " " + sim.fault);
+    return result;
+}
+int passed = 0;
+int CountLinesContaining(std::string_view label) {
+    std::istringstream log(sim.log.str());
+    int count = 0;
+    for (std::string line; std::getline(log,line); )
+        if (line.find(label) != std::string::npos) ++count;
+    return count;
+}
+void Check(bool ok, const std::string& label) {
+    if (!ok) throw std::runtime_error(label + "\n" + sim.log.str());
+    ++passed;
+    std::cout << "[PASS] " << label << '\n';
+}
+
+void Tests() {
+    for (auto input : {"", " ", "-32", "disc32x", "3.2", "7-10", "7+8", "15,0", "15 35 999 17",
+                       "7 9999999999999999999999 8", "29,32,", "7,,8", ",15", "7;8", "34 36 37"}) {
+        Check(Run(input) == 1 && sim.operations.empty() && !sim.starts && !sim.scans && !sim.opens,
+              std::string("Reject complete queue before I/O for [") + input + "]");
+    }
+    std::string error;
+    Check(ParseBatchChoices("7 35 99 8", &error).empty() &&
+          error.find("35") != error.npos && error.find("99") != error.npos, "All invalid choices identified");
+    Check(ParseBatchChoices(" 34 , 5,\t1 34  32\n5 ", &error) == std::vector<int>{34,5,1,32} &&
+          error.empty(), "Valid delimiters and first-occurrence order");
+    Check(Run("29,28") == 0 && !sim.scans && !sim.opens, "Drive-free batch needs no hardware");
+    Check(Run("15,17,15,34") == 0 && sim.operations == std::vector<int>{13,15,34} && sim.reads == 1,
+          "AccurateRip and earlier checks share one verified source scan");
+    Check(Run("15 34","swap") == 0 && sim.reads == 2, "AccurateRip refreshes for a changed disc");
+    Check(Run("17 15","swap-announcement") == 0 && sim.reads == 2 &&
+          sim.operations == std::vector<int>{15,13} && g_disc.leadOutLBA == 20000,
+          "Swap during the drive announcement refreshes before fingerprint dispatch");
+    Check(Run("17 15","stop-announcement") == 2 && sim.operations == std::vector<int>{15} &&
+          sim.ids == 3 && !g_hasTOC, "Stop during announcement prevents even the next identity query");
+    Check(Run("15","warm-G",true) == 0 && g_audioDrive == L'G' &&
+          sim.log.str().find("[D:]") == std::string::npos &&
+          sim.log.str().find("Refreshing disc on drive [G:]") != std::string::npos,
+          "A warm handle does not announce the previous drive before reselection");
+    Check(Run("17 15","other-drive") == 0 && g_audioDrive == L'G' && sim.reads == 2 &&
+          CountLinesContaining("Using drive [D:]") == 1 &&
+          sim.log.str().find("Refreshing disc on drive [G:]") != std::string::npos,
+          "A changed source discards the old label and announces the selected drive");
+    Check(Run("17 15") == 0 && sim.reads == 1 &&
+          CountLinesContaining("Using drive [D:]") == 2,
+          "Reusing the same scan still announces the drive for each step");
+    Check(Run("15 34","no-counter") == 0 && sim.reads == 2, "No reuse on drives without an identity counter");
+    for (auto fault : {"first-missing", "refresh-missing", "change-in-text", "returns-at-dispatch"}) {
+        Check(Run("15", fault, std::string_view(fault) == "refresh-missing") == 0 &&
+              sim.reads == 2 && sim.operations.size() == 1 && g_disc.leadOutLBA == 20000,
+              std::string(fault) + " discards the old fingerprint source");
+    }
+    Check(Run("15 17","missing-at-dispatch",true) == 1 && sim.operations.empty() && !g_hasTOC &&
+          g_disc.tracks.empty() && sim.log.str().find("confirm the source disc") != std::string::npos,
+          "Lost final identity invalidates cache and explains the aborted step");
+    Check(Run("15","no-toc") == 1 && sim.reads <= 11 && !g_hasTOC && sim.operations.empty() &&
+          sim.log.str().find("current table of contents") != std::string::npos,
+          "TOC retries are bounded");
+    Check(Run("15","spin-up",true) == 0 && sim.reads == 3 && g_hasTOC,
+          "Genuine TOC read failure allows the disc to spin up");
+    for (auto fault : {"unstable-counter", "unstable-disc"}) {
+        Check(Run("15 17",fault,true) == 1 && sim.reads == 2 && sim.operations.empty() &&
+              !g_hasTOC && g_disc.tracks.empty() && !g_disc.mediaIdentity &&
+              sim.log.str().find("confirm the source disc") != std::string::npos &&
+              sim.log.str().find("No TOC") == std::string::npos &&
+              sim.log.str().find("current table of contents") == std::string::npos &&
+              sim.log.str().find("Waiting for disc") == std::string::npos,
+              std::string(fault) + " gets one retry and a specific identity error");
+    }
+    Check(Run("17 15","data-replacement") == 1 && sim.operations == std::vector<int>{15} &&
+          !g_hasTOC && g_disc.tracks.empty(), "Data-only replacement cannot supply an audio operation");
+    Check(Run("15 17","mixed") == 0 && sim.reads == 1, "Mixed-mode disc remains eligible");
+    for (auto input : {"3", "5"}) {
+        for (auto fault : {"multiple","unusable-source"}) {
+            Check(Run(input, fault) == 0 && sim.writerReady && g_driveOpen && g_audioDrive == L'G',
+                  std::string(input) + " uses writer selection without opening source for " + fault);
+        }
+    }
+    Check(Run("5 17") == 0 && sim.writerReady && sim.reads == 1 && g_audioDrive == L'D',
+          "Reading after a file writer obtains a new source");
+    Check(Run("5 15") == 0 && sim.writerReady && g_audioDrive == L'D' &&
+          CountLinesContaining("Using drive [G:]") == 1 &&
+          sim.log.str().find("Refreshing disc on drive [D:]") != std::string::npos,
+          "The fingerprint step never announces the preceding writer as its source");
+    for (auto input : {"3 15", "5 15"}) {
+        for (auto fault : {"stop-writer-open","stop-writer-announcement","stop-ready","stop-ready-success",
+                           "stop-blank","cancel-blank","stop-retry","stop-retry-success"}) {
+            const std::string_view where(fault);
+            const bool beforeReady = where == "stop-writer-open" || where == "stop-writer-announcement";
+            const bool retry = where == "stop-retry" || where == "stop-retry-success";
+            const bool prompt = retry || where == "stop-blank" || where == "cancel-blank";
+            Check(Run(input,fault) == 2 && sim.operations.size() == 1 && !sim.writerReady &&
+                  sim.readyChecks == (beforeReady ? 0 : retry ? 2 : 1) && sim.blankPrompts == int(prompt) &&
+                  (where != "stop-writer-open" || sim.log.str().find("Using drive") == std::string::npos) &&
+                  sim.log.str().find("did not become ready") == std::string::npos &&
+                  g_audioDrive == L'G' && g_driveOpen && !g_hasTOC,
+                  std::string(input) + " " + fault + " stops before further checks, prompts or queued steps");
+        }
+    }
+    Check(Run("3","writer-spin-up") == 0 && sim.writerReady && sim.blankPrompts == 1 &&
+          sim.readyChecks == 3 && sim.readyTimeout == 2,
+          "Writer readiness retries can succeed after inserting media");
+    Check(DriveReadiness::RetryDelayMs(6,0) == 100 && DriveReadiness::RetryDelayMs(2,4) == 250 &&
+          DriveReadiness::RetryDelayMs(2,0x3a) == 500 && DriveReadiness::RetryDelayMs(0,0) == 500,
+          "Readiness retains the original retry timing for each drive response");
+    sim = Script{};
+    sim.fault = "writer-spin-up";
+    Check(!DriveReadiness::Wait(g_copier.GetDriveRef(),30,[] { return ++sim.stopChecks == 3; }) &&
+          sim.readyChecks == 1, "Stop during readiness backoff prevents the next probe");
+    sim = Script{};
+    g_interrupt.SetInterrupted(true);
+    Check(DriveReadiness::Wait(g_copier.GetDriveRef(),0) && sim.readyChecks == 1 && sim.readyTimeout == 60,
+          "A required cleanup probe can still run after Stop");
+    g_interrupt.SetInterrupted(false);
+    Check(Run("5","single-writer") == 0 && sim.writerReady && !sim.picks && sim.readyChecks == 1,
+          "A single writer still skips the picker and checks the media");
+    Check(Run("3 15","writer-open-failed",true) == 1 && sim.opens == 2 && sim.operations.size() == 1 &&
+          !sim.readyChecks && !sim.blankPrompts && g_driveOpen && g_audioDrive == L'D',
+          "Failed writer open restores the original drive and stops the batch");
+    for (auto fault : {"stop-open", "stop-name", "stop-tracks"}) {
+        const std::string_view at(fault);
+        Check(Run("3 15",fault) == 2 && sim.operations == std::vector<int>{3} &&
+              sim.probes == L"D" && !sim.picks && sim.names == (at == "stop-open" ? 0 : 1) &&
+              sim.trackQueries == (at == "stop-tracks" ? 1 : 0),
+              std::string(fault) + " prevents further writer probes, prompts and batch steps");
+    }
+    Check(Run("5","writer-picker") == 0 && sim.probes == L"DGJ" && sim.picks == 1 &&
+          sim.names == 3 && sim.trackQueries == 3, "Uninterrupted writer selection still lists every drive");
+    Check(Run("15 17","save-failed") == 6 && sim.operations.size() == 2 &&
+          sim.log.str().find("Batch completed with warnings") != std::string::npos,
+          "Report save warning survives a subsequent successful operation");
+    for (auto input : {"12 15", "17 15", "18 15"}) {
+        Check(Run(input,"log-failed") == MenuOutcome::CompletedWithWarnings &&
+              sim.operations.size() == 2 && sim.markers.find(L"COMPLETED WITH WARNINGS") != std::wstring::npos &&
+              sim.log.str().find("Batch completed with warnings") != std::string::npos,
+              std::string(input) + " preserves a diagnostic save warning across later steps");
+    }
+    Check(MenuOutcome::Diagnostic(false, true) == 1 &&
+          MenuOutcome::Finish(MenuOutcome::Diagnostic(true, true),true,true) == 2,
+          "A missing diagnostic cannot override scan failure or cancellation");
+    int failure = 1;
+    MenuOutcome::ReportSaveFailed(failure, "Simulated secondary report failure.\n");
+    Check(failure == 1, "Report warning never replaces a failed operation");
+    for (auto fault : {"cancel-picker","stop-scan","stop-wait","stop-lookup","stop-text"}) {
+        const std::string_view name(fault);
+        Check(Run("15 17", fault, name == "stop-wait") == 2 && sim.operations.empty() && !sim.dialogs &&
+              sim.opens == (name == "stop-lookup" || name == "stop-text" ? 1 : 0) &&
+              sim.metadata == (name == "stop-text" ? 1 : 0) && !g_hasTOC,
+              std::string(fault) + " stops before the next command or dialog");
+    }
+    Check(Run("15","stop-footer") == 0 && sim.log.str().find("Batch complete.") != std::string::npos,
+          "Stop after the final marker leaves both outcome and summary complete");
+    Check(Run("15 17","stop-footer") == 2 && sim.operations.size() == 1,
+          "Stop after the first marker cancels queued work");
+    Check(Run("15 17","throw-setup") == 1 && sim.operations.empty() && sim.ends == 1 &&
+          sim.markers.find(L"NOT RUN") != std::wstring::npos && sim.log.str().find("0 of 2") != std::string::npos,
+          "Setup exception closes the marker and identifies unstarted work");
+    Check(Run("15 17 19","throw-step") == 1 && sim.ends == 2 && sim.operations.size() == 2 &&
+          sim.markers.find(L"FAILED") != std::wstring::npos && sim.log.str().find("2 of 3") != std::string::npos,
+          "Dispatch exception closes the failed step and reports the skipped work");
+    Check(Run("11") == 0 && sim.maps == 1 && sim.endsAtMap == 1, "Sole map follows its batch footer");
+    Check(Run("15 11") == 0 && sim.maps == 1 && sim.endsAtMap == 2, "Final map remains the last output");
+    Check(Run("11 15") == 0 && sim.maps == 1 && sim.endsAtMap == 0, "Earlier map stays with its own step");
+    Check(Run("11","map-memory") == 0 && sim.endsAtMap == 1 && !sim.maps &&
+          sim.log.str().find("Batch complete.") != std::string::npos &&
+          sim.log.str().find("Insufficient memory to display") != std::string::npos &&
+          sim.log.str().find("failed unexpectedly") == std::string::npos,
+          "Final map allocation failure keeps the published scan and worker outcome consistent");
+}
+}
+
+int main() {
+    try {
+        Tests();
+        std::cout << passed << " Batch Run checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "[FAIL] " << error.what() << '\n';
+        return 1;
+    }
+}

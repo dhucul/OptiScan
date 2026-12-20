@@ -6,10 +6,13 @@
 #include "Drive.h"
 #include "FileUtils.h"
 #include "GuiWorker.h"
+#include "GuiSink.h"
 #include "InterruptHandler.h"
 #include "MainMenu.h"
 #include <algorithm>
-#include <cctype>
+#include <charconv>
+#include <exception>
+#include <new>
 #include <string_view>
 
 extern const LPCWSTR CommandLabels[COMMAND_BUTTON_COUNT] =
@@ -118,34 +121,51 @@ int ButtonToMenuChoice(int btnIndex) {
     return -1;                                                // Batch/Clear/Exit
 }
 
-// Parse a space- or comma-separated list of menu numbers (1..34) into a vector
-// of valid choices, in the user's listed order with duplicates dropped. Returns
-// empty if the input has nothing recognisable.
-std::vector<int> ParseBatchChoices(const std::string& input) {
-    std::vector<int> out;
-    std::string token;
-    auto flush = [&](void) {
-        if (token.empty()) return;
-        try {
-            int v = std::stoi(token);
-            if (v >= 1 && v <= kBatchButtonIndex &&
-                std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
+// Validate the entire queue before opening a drive. A stray digit inside a
+// name, decimal or range must never select a write or erase operation.
+std::vector<int> ParseBatchChoices(const std::string& input, std::string* error) {
+    if (error) error->clear();
+    std::vector<int> choices;
+    std::string invalid;
+    const std::string_view list(input);
+    constexpr auto spaces = " \t\r\n\f\v";
+    const auto first = list.find_first_not_of(spaces);
+    bool afterComma = false;
+    size_t pos = 0;
+    while ((pos = list.find_first_not_of(spaces, pos)) != list.npos) {
+        if (list[pos] == ',') {
+            if (afterComma || pos == first) {
+                if (error) *error = "A menu number is missing before a comma.";
+                return {};
             }
-        } catch (...) {}
-        token.clear();
-    };
-    for (char c : input) {
-        if (std::isdigit(static_cast<unsigned char>(c))) {
-            token.push_back(c);
-        } else {
-            flush();
+            afterComma = true;
+            ++pos;
+            continue;
         }
+        afterComma = false;
+        const auto end = list.find_first_of(", \t\r\n\f\v", pos);
+        const auto token = list.substr(pos, end - pos);
+        int value = 0;
+        const auto last = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), last, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != last || value < 1 || value > kBatchButtonIndex) {
+            if (invalid.size() < 120) {
+                if (!invalid.empty()) invalid += ", ";
+                invalid += token.substr(0, 40);
+                if (token.size() > 40) invalid += "...";
+            }
+        } else if (std::find(choices.begin(), choices.end(), value) == choices.end()) {
+            choices.push_back(value);
+        }
+        pos += token.size();
     }
-    flush();
-    return out;
+    if (!invalid.empty() || afterComma || choices.empty()) {
+        if (error) *error = !invalid.empty() ? "Invalid menu numbers: " + invalid :
+            afterComma ? "A menu number is missing after the last comma." : "Enter at least one menu number.";
+        return {};
+    }
+    return choices;
 }
-
 // Keep each batch result visibly separate, including its name and outcome.
 // AppendInfoText shares the stream's FIFO and accessible output mirror.
 static void AppendBatchBoundary(size_t step, size_t total, int choice,
@@ -165,117 +185,134 @@ static void AppendBatchBoundary(size_t step, size_t total, int choice,
     AppendInfoText(hInfoEdit, text.c_str());
 }
 
-void RunMenuBatch(HWND owner, const std::string& raw)
-{
-    const auto choices = ParseBatchChoices(raw);
+// The caller owns cache invalidation on all preparation failures, including
+// cancellation and a media change after metadata was read.
+static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& prescan) {
+    if (g_interrupt.IsInterrupted()) return false;
+    if (OwnsDriveSelection(op)) {
+        if (g_workDir.empty()) g_workDir = GetWorkingDirectory();
+        return !g_interrupt.IsInterrupted();
+    }
+    if (!ButtonNeedsDrive(index)) return true;
+
+    bool fresh = false;
+    const bool audio = ButtonNeedsAudioDisc(index);
+    if (!EnsureDriveOpen(owner, &fresh, audio, audio, InspectionForOperation(op)) ||
+        g_interrupt.IsInterrupted()) return false;
+
+    if (ButtonNeedsPrescan(index)) {
+        // The model lookup opens another handle. Do it before validation, but
+        // only print the line if this scan survives. Refresh announces its own drive.
+        std::string announcement;
+        if (!fresh && prescan.HasScanFor(g_audioDrive) && g_hasTOC && g_disc.mediaIdentity) {
+            announcement = DriveIdentityLine(g_audioDrive);
+            if (g_interrupt.IsInterrupted()) return false;
+        }
+        bool refreshedTOC = false;
+        const bool prepared = prescan.Prepare(fresh, g_audioDrive, g_hasTOC, g_disc.mediaIdentity,
+            [] { return g_interrupt.IsInterrupted()
+                ? std::optional<MediaIdentity>{}
+                : g_copier.GetDriveRef().ReadMediaIdentity(); },
+            [&] {
+                if (g_interrupt.IsInterrupted() || !ReselectSourceDriveIfMultiple() ||
+                    g_interrupt.IsInterrupted() || !RefreshDisc()) return false;
+                refreshedTOC = g_hasTOC;
+                if (!refreshedTOC && !g_interrupt.IsInterrupted())
+                    Console::Error("Could not obtain a current table of contents. Check the source disc and rescan.\n");
+                return refreshedTOC;
+            });
+        if (g_interrupt.IsInterrupted()) return false;
+        if (!prepared) {
+            if (refreshedTOC)
+                Console::Error("Could not confirm the source disc after refresh. The disc changed or its identity is unavailable.\n");
+            return false;
+        }
+        if (audio && std::none_of(g_disc.tracks.begin(), g_disc.tracks.end(),
+                                  [](const auto& track) { return track.isAudio; })) {
+            Console::Error("The selected disc has no audio tracks. Insert an audio CD and retry.\n");
+            return false;
+        }
+        if (!refreshedTOC && !announcement.empty()) Console::Info(announcement.c_str());
+    } else if (!fresh) {
+        PrintDriveIdentity(g_audioDrive);
+    }
+    return !g_interrupt.IsInterrupted();
+}
+
+void RunMenuBatch(HWND owner, const std::string& raw) {
+    std::string error;
+    const auto choices = ParseBatchChoices(raw, &error);
     if (choices.empty()) {
-        Console::Error("No valid menu numbers in input. Batch cancelled.\n");
+        Console::Error((error + " No batch steps were run.\n").c_str());
         GuiWorker::SetOutcome(1);
         return;
     }
 
-    {
-        std::string summary = "Batch will run, in order: ";
-        for (size_t i = 0; i < choices.size(); i++) {
-            if (i > 0) summary += ", ";
-            summary += std::to_string(choices[i]);
-        }
-        summary += "\n";
-        Console::Info(summary.c_str());
+    std::string summary = "Batch will run, in order: ";
+    for (size_t i = 0; i < choices.size(); ++i) {
+        if (i) summary += ", ";
+        summary += std::to_string(choices[i]);
     }
+    Console::Info((summary + "\n").c_str());
 
-    // Prepare each step when it begins. A file-write step
-    // can therefore precede a read of the newly written disc.
-
-    enum class BatchEnd { Completed, Cancelled, DiscGone, StepFailed };
-    BatchEnd batchEnd = BatchEnd::Completed;
     int batchStatus = 0;
-    bool finalStepPublished = false;
     size_t stepsRun = 0;
-    BatchPrescan batchPrescan;
-
-    for (size_t i = 0; i < choices.size(); i++) {
+    BatchPrescan prescan;
+    std::shared_ptr<const SurfaceMapPlot> finalMap;
+    for (size_t i = 0; i < choices.size(); ++i) {
         if (g_interrupt.IsInterrupted()) {
-            Console::Warning("Batch cancelled by user.\n");
-            batchEnd = BatchEnd::Cancelled;
+            batchStatus = 2;
             break;
         }
-        int choice = choices[i];
+        const int choice = choices[i];
+        const int op = ButtonToMenuChoice(choice - 1);
         AppendBatchBoundary(i + 1, choices.size(), choice);
-        // `choice` is the displayed button number; map it to
-        // the stable op id the dispatcher expects.
-        const int batchOpId = ButtonToMenuChoice(choice - 1);
-        ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), batchOpId);
-        ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), batchOpId);
-        bool freshlyScanned = false;
-        const bool ownsPicker = batchOpId == 25 || batchOpId == 31;
-        if (!ownsPicker && ButtonNeedsDrive(choice - 1)) {
-            const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
-            if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio, InspectionForOperation(batchOpId))) {
-                batchStatus = 1;
-                batchEnd = g_interrupt.IsInterrupted()
-                    ? BatchEnd::Cancelled : BatchEnd::StepFailed;
-                AppendBatchBoundary(i + 1, choices.size(), choice,
-                    g_interrupt.IsInterrupted() ? L"CANCELLED" : L"NOT RUN");
-                break;
+        bool dispatched = false;
+        int step = 1;
+        try {
+            ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), op);
+            ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), op);
+            if (PrepareBatchStep(owner, choice - 1, op, prescan) && !g_interrupt.IsInterrupted()) {
+                dispatched = true;
+                ++stepsRun;
+                const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir, g_audioDrive,
+                    g_hasTOC, op, op == 9 && i + 1 == choices.size() ? &finalMap : nullptr);
+                step = MenuOutcome::StepOutcome(op, status, g_interrupt.IsInterrupted());
+            } else if (g_interrupt.IsInterrupted()) {
+                step = 2;
             }
+        } catch (const std::exception& ex) {
+            std::cerr << "Batch step " << i + 1 << " failed unexpectedly: " << ex.what() << "\n";
+        } catch (...) {
+            std::cerr << "Batch step " << i + 1 << " failed with an unexpected exception.\n";
         }
-        // EnsureDriveOpen can supply the shared scan even when
-        // the opening step is a drive-information operation.
-        if (freshlyScanned && ButtonNeedsAudioDisc(choice - 1) && g_hasTOC)
-            batchPrescan.RecordFreshScan(g_audioDrive);
-        if (ButtonNeedsPrescan(choice - 1)) {
-            const bool prepared = batchPrescan.Prepare(freshlyScanned,
-                g_audioDrive, g_hasTOC, g_disc.mediaIdentity,
-                [] { return g_interrupt.IsInterrupted()
-                    ? std::optional<MediaIdentity>{}
-                    : g_copier.GetDriveRef().ReadMediaIdentity(); },
-                [] { return !g_interrupt.IsInterrupted() &&
-                    ReselectSourceDriveIfMultiple() && RefreshDisc(); });
-            if (!prepared || g_interrupt.IsInterrupted() || !g_hasTOC) {
-                batchStatus = 1;
-                batchEnd = g_interrupt.IsInterrupted()
-                    ? BatchEnd::Cancelled : BatchEnd::DiscGone;
-                AppendBatchBoundary(i + 1, choices.size(), choice,
-                    g_interrupt.IsInterrupted() ? L"CANCELLED" : L"NOT RUN");
-                break;
-            }
+
+        if (!MenuOutcome::Completed(step)) {
+            g_disc = {};
+            g_hasTOC = false;
         }
-        if (!ownsPicker && ButtonNeedsDrive(choice - 1) && !freshlyScanned)
-            PrintDriveIdentity(g_audioDrive);
-        const int dispatched = DispatchMenuChoice(g_copier, g_disc, g_workDir,
-            g_audioDrive, g_hasTOC, batchOpId);
-        const int stepStatus = MenuOutcome::StepOutcome(batchOpId, dispatched, g_interrupt.IsInterrupted());
-        finalStepPublished = i+1==choices.size() && MenuOutcome::Published(batchOpId,stepStatus);
-        AppendBatchBoundary(i + 1, choices.size(), choice, MenuOutcome::BatchLabel(stepStatus));
-        batchStatus = MenuOutcome::AfterStep(batchStatus, stepStatus);
-        batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
-            MenuOutcome::Completed(stepStatus));
-        if (ownsPicker) {
-            g_driveOpen = g_copier.GetDriveRef().IsOpen();
-            if (g_driveOpen && g_workDir.empty()) g_workDir = GetWorkingDirectory();
-        }
-        stepsRun = i + 1;
-        if (!MenuOutcome::Completed(batchStatus)) {
-            batchEnd = batchStatus == 2 ? BatchEnd::Cancelled : BatchEnd::StepFailed;
-            break;
-        }
+        g_driveOpen = g_copier.GetDriveRef().IsOpen();
+        prescan.FinishStep(op, g_audioDrive, g_hasTOC, MenuOutcome::Completed(step));
+        batchStatus = MenuOutcome::AfterStep(batchStatus, step);
+        AppendBatchBoundary(i + 1, choices.size(), choice,
+            !dispatched && step == 1 ? L"NOT RUN" : MenuOutcome::BatchLabel(step));
+        if (!MenuOutcome::Completed(step)) break;
+        // Stop after a published step applies at the next iteration only.
     }
-    if (g_interrupt.IsInterrupted() && !finalStepPublished && !HasRecordedDisc(batchStatus) &&
-        !EraseStoppedWork(batchStatus))
-        batchEnd = BatchEnd::Cancelled;
-    GuiWorker::SetOutcome(batchEnd == BatchEnd::Cancelled ? 2 : batchStatus, finalStepPublished);
+
+    // The terminal result has been published. A later Stop must not contradict
+    // the last marker or change the worker's completion notification.
+    GuiWorker::SetOutcome(batchStatus, true);
     Console::Info("\n");
-    if (batchEnd == BatchEnd::Completed) {
+    if (MenuOutcome::Completed(batchStatus)) {
         if (batchStatus == MenuOutcome::CompletedWithWarnings)
             Console::Warning("Batch completed with warnings.\n");
         else
             Console::Success("Batch complete.\n");
     } else {
-        std::string msg = std::to_string(stepsRun) + " of " +
-            std::to_string(choices.size()) +
-            " steps ran; the rest were skipped.\n";
-        if (batchEnd == BatchEnd::Cancelled)
+        std::string msg = std::to_string(stepsRun) + " of " + std::to_string(choices.size()) +
+            " steps ran" + (stepsRun < choices.size() ? "; the rest were skipped.\n" : ".\n");
+        if (batchStatus == 2)
             Console::Warning(("Batch cancelled — " + msg).c_str());
         else if (batchStatus == EraseUnconfirmed)
             Console::Warning(("Batch stopped. Erase unconfirmed, drive may still be busy. " + msg).c_str());
@@ -283,9 +320,17 @@ void RunMenuBatch(HWND owner, const std::string& raw)
             Console::Warning(("Batch stopped. Erase verified, drive cleanup failed. " + msg).c_str());
         else if (HasRecordedDisc(batchStatus))
             Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
-        else if (batchEnd == BatchEnd::StepFailed)
-            Console::Error(("Batch stopped after a failed step — " + msg).c_str());
         else
-            Console::Error(("Batch stopped — " + msg).c_str());
+            Console::Error(("Batch stopped after a failed step — " + msg).c_str());
+    }
+    // Keep the final plot last in the UI queue. The existing map controls
+    // then respect scroll position and accessibility mode as in a single scan.
+    if (finalMap) {
+        try {
+            GuiSink::AppendSurfaceMap(std::move(finalMap));
+        } catch (const std::bad_alloc&) {
+            // Display is optional. The scan reports and outcome are already published.
+            Console::Warning("Insufficient memory to display the disc in the console.\n");
+        }
     }
 }

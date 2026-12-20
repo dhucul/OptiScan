@@ -555,6 +555,8 @@ namespace GuiInput {
     bool PromptForBlankDisc(wchar_t writer, wchar_t source) {
         const auto message = BlankDiscPrompt::Message(writer, source);
         return BlankDiscPrompt::Accepted(RunOnOwnerThread([&]() {
+            // Stop may have arrived while the request was queued for the UI.
+            if (g_interrupt.IsInterrupted()) return IDCANCEL;
             return MessageBoxW(ModalOwnerWindow(), message.c_str(), L"Insert blank disc",
                 BlankDiscPrompt::Buttons);
         }));
