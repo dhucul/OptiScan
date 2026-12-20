@@ -1,4 +1,5 @@
 #include "MainMenu.h"
+#include "CdRwErase.h"
 #include "Recording.h"
 #include "AccurateRip.h"
 #include "CopyWorkflow.h"
@@ -1049,118 +1050,9 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
             else { disc = DiscInfo{}; hasTOC = false; }
 			break;
 
-			// ── 31. Erase CD-RW (rewritable) ────────────────────────
-			// Erases a rewritable disc, with a Quick/Full choice. A disc that already
-			// reports blank is skipped (nothing to do). Crucially, when the disc type
-			// can't be read at all -- a botched/unreadable burn -- it offers to force a
-			// blank anyway: BLANK does not need to read the disc, so a full erase can
-			// often recover a CD-RW, and on a write-once CD-R it just fails harmlessly.
-			// No TOC pre-scan: contents are about to be wiped. Surfaced as GUI button
-			// 31; dispatcher op id 31 (mapped from button index 30 by ButtonToMenuChoice).
-		case 31: {
-			Console::Heading("\n=== Erase CD-RW ===\n");
-
-			// Erase is destructive and, unlike every other write path, used to run
-			// against whatever drive happened to be open — the audio-source drive
-			// after any earlier scan, or an arbitrary one on a fresh launch. Pick
-			// the target the way Copy disc / Write tracks do, defaulting to the
-			// drive already open.
-			{
-				std::vector<wchar_t> eraseAudioDrives;
-				// Quiet scan — SelectWriterDrive prints the numbered list itself.
-				std::vector<wchar_t> eraseCdDrives =
-					ScanDrives(eraseAudioDrives, /*verbose=*/false);
-				if (eraseCdDrives.empty()) {
-					Console::Error("No CD/DVD drives detected.\n");
-					dispatchStatus = 1;
-					break;
-				}
-
-				wchar_t pick = eraseCdDrives.front();
-				if (eraseCdDrives.size() > 1) {
-					Console::Info("\nPick the drive holding the disc to erase.\n");
-					pick = SelectWriterDrive(eraseCdDrives, audioDrive);
-					if (!pick) { Console::Info("Erase cancelled.\n"); dispatchStatus = 2; break; }
-				}
-
-				if (pick != audioDrive) {
-					copier.Close();
-					if (!copier.Open(pick)) {
-						Console::Error("Failed to open the selected drive.\n");
-						if (!copier.Open(audioDrive))
-							Console::Error("Failed to reopen the original drive.\n");
-						dispatchStatus = 1;
-						break;
-					}
-					audioDrive = pick;
-					// The cached TOC describes the disc in the drive we just left.
-					disc = DiscInfo{};
-					hasTOC = false;
-				}
-
-				PrintDriveIdentity(audioDrive, "Erasing in drive");
-			}
-
-			bool isFull = false, isRewritable = false, isBlank = false;
-			bool detected = copier.CheckRewritableDisk(isFull, isRewritable, false, &isBlank);
-
-			bool forceUnreadable = false;
-			if (!detected) {
-				// Bad / unreadable disc -- the type probe failed. A mis-burned CD-RW can
-				// land here. Offer to blank it anyway; a full erase can often recover it.
-				Console::Warning("Could not read the disc type - it may be a bad/unreadable copy.\n");
-				if (!GuiInput::PromptYesNo("Force erase unreadable disc?",
-					"The disc type couldn't be read (e.g. a bad burn).\n\n"
-					"Attempt to blank it anyway?  This recovers a CD-RW; on a write-once\n"
-					"CD-R it will simply fail without doing any harm.")) {
-					Console::Info("Erase cancelled.\n");
-                    dispatchStatus = 2;
-					break;
-				}
-				forceUnreadable = true;
-			}
-			else if (!isRewritable) {
-				Console::Error("The inserted disc is not rewritable - it cannot be erased.\n");
-				Console::Info("Only CD-RW media can be blanked. CD-R is write-once.\n");
-				dispatchStatus = 1;
-				break;
-			}
-			else if (isBlank) {
-				Console::Success("CD-RW is already blank - nothing to erase.\n");
-				break;
-			}
-
-			// Quick vs full. Quick clears the TOC/PMA (fast, makes the disc writable
-			// again); full erases the entire recorded surface (slow, and the more
-			// reliable choice for recovering a bad/unreadable disc).
-			int mode = GuiInput::PromptYesNoCancel("Erase CD-RW",
-				"Quick erase is fast and makes the disc writable again.\n"
-				"Full erase wipes the entire surface and takes much longer\n"
-				"(more reliable for recovering a bad/unreadable disc).\n\n"
-				"Yes = Quick erase    No = Full erase    Cancel = abort");
-			if (mode == -1) { Console::Info("Erase cancelled.\n"); dispatchStatus = 2; break; }
-			bool quickBlank = (mode == 1);
-
-			int speed = copier.SelectWriteSpeed();
-
-			if (forceUnreadable)
-				Console::Info("Forcing blank on an unreadable disc...\n");
-
-			// skipConfirm=true: the Quick/Full choice above (and the force prompt for
-			// an unreadable disc) already confirm this destructive action.
-			const bool erased = copier.BlankRewritableDisk(
-				speed, quickBlank, /*skipConfirm=*/true);
-			if (!erased) dispatchStatus = 1;
-
-			// The disc's contents are gone, so any cached TOC for it is now a
-			// lie. Drop it rather than let a later operation act on a layout
-			// that no longer exists on the medium.
-			// Once BLANK has been submitted, a reported failure can still mean the
-			// medium was partially modified. Its previous TOC is no longer safe.
-			disc = DiscInfo{};
-			hasTOC = false;
+		case 31:
+			dispatchStatus = CdRwErase::RunMenu(copier, disc, audioDrive, hasTOC);
 			break;
-		}
 
 		default:
 			Console::Warning("Unknown option.\n");

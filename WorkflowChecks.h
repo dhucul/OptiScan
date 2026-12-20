@@ -33,9 +33,13 @@ inline bool DiscSessionComplete(const BYTE* data, size_t size) {
         (data[2] & 3) == 2 && ((data[2] >> 2) & 3) == 3;
 }
 inline bool SimulationRequested() {
-    char value[8]{};
-    const DWORD length = GetEnvironmentVariableA("OPTISCAN_SIMULATE_WRITE", value, sizeof(value));
-    return length > 0 && length < sizeof(value) && value[0] != '0';
+    // Only an absent setting or the exact value "0" permits real media changes.
+    // Longer, empty, malformed or unreadable settings must fail closed.
+    wchar_t value[2]{};
+    SetLastError(ERROR_SUCCESS);
+    const DWORD length = GetEnvironmentVariableW(L"OPTISCAN_SIMULATE_WRITE", value, 2);
+    if (!length) return GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    return length != 1 || value[0] != L'0';
 }
 class ScanProgressWatch {
     bool observed = false;

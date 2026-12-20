@@ -49,6 +49,9 @@ namespace GuiInput {
     // Yes/no prompt. Returns true on Yes.
     bool PromptYesNo(const char* title, const char* message, bool defaultNo = false);
 
+    // Default Cancel, including Escape, closing the dialog or a failed invocation.
+    bool ConfirmErase(const std::string& message);
+
     // Replaces _getch() "press any key" pauses. Shows an info MessageBox.
     void WaitForKey(const char* message = nullptr);
 

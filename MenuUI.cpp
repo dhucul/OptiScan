@@ -385,19 +385,17 @@ void PrintHelpMenu() {
 		"Inspect raw drive responses, positions and audio coverage." });
 
 	PrintEntry({ "32. Erase CD-RW (Rewritable)",
-		"Blanks a rewritable (CD-RW) disc so it can be written again. No TOC\n"
-		"   pre-scan is performed - the disc's current contents are erased, so\n"
-		"   they don't need to be read first, even if the disc is full.\n"
+		"Select the drive holding the CD-RW. OptiScan checks the disc without\n"
+		"   scanning audio tracks. Check the drive, disc and mode in the final\n"
+		"   confirmation. Cancel is the default.\n"
 		"\n"
-		"   Checks that the media is actually rewritable (CD-R is write-once and\n"
-		"   cannot be blanked), then offers:\n"
-		"     Quick erase - clears the TOC/PMA only. Fast (typically under a\n"
-		"                   minute) and makes the disc writable again.\n"
-		"     Full erase  - wipes the entire recorded surface. Much slower\n"
-		"                   (several minutes), but overwrites all old data.\n"
+		"   Quick erase prepares the disc for reuse. Old data may remain.\n"
+		"   Full erase takes longer and can also be requested on a CD-RW that\n"
+		"   appears empty. Neither result guarantees secure disposal.\n"
 		"\n"
-		"   A final confirmation is required before anything is erased.",
-		"Reusing a CD-RW, or fully wiping one before disposal." });
+		"   Once erasing starts, Cancel stops monitoring only. If the result is\n"
+		"   unconfirmed, let the drive finish and check the disc before reuse.",
+		"Preparing a CD-RW for reuse." });
 
 	PrintEntry({ "33. FE/TE Servo Scan (LiteOn, experimental)",
 		"Probes the drive for focus and tracking error readings. If the probe\n"

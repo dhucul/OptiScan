@@ -18,17 +18,20 @@ HWND hInfoEdit = nullptr;
 
 namespace {
 enum class Scenario { Normal, FailNext, CancelNext, RestoreFailure, OpenFailure, CapabilityWarning, CapabilityFailure,
-                      Chipset, CancelChipset, FailChipset };
+                      Chipset, CancelChipset, FailChipset, Erase, EraseUnknown, EraseLateStop, EraseStopQueue,
+                      EraseUnlock, WriteUnlock, WritePending, TracksPending, CuePending, WriteEraseOnly };
 Scenario scenario;
 std::vector<int> dispatched;
 std::wstring boundaries;
 int scans;
+int genericOpens;
 bool selectedHardware;
 }
 
 void AppendInfoText(HWND, LPCWSTR text) { boundaries += text; }
 void PrintDriveIdentity(wchar_t, const char*) {}
 bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, DriveInspection inspection) {
+    ++genericOpens;
     if (inspection!=DriveInspection::None) {
         selectedHardware = !audio && !toc;
         g_hasTOC = false;
@@ -52,6 +55,20 @@ bool RefreshDisc() {
 // Replace unrelated menu operations and supply the outcome of drive cleanup.
 int DispatchMenuChoice(OpticalDrive& drive, DiscInfo& disc, const std::wstring&, wchar_t&, bool&, int op) {
     dispatched.push_back(op);
+    if (op == 31) {
+        g_hasTOC = false;
+        if (scenario != Scenario::Erase) GuiWorker::RequestCancel();
+        if (scenario == Scenario::EraseUnlock) return EraseCleanupFailed;
+        return scenario == Scenario::EraseUnknown ? EraseUnconfirmed : 0;
+    }
+    if (op == 3 || op == 4 || op == 33) {
+        GuiWorker::RequestCancel();
+        if (scenario == Scenario::WriteEraseOnly) return EraseOnlyVerified;
+        int outcome = 1;
+        ContinueAfterErase(scenario == Scenario::WriteUnlock ? EraseResult::CleanupFailed :
+                                                              EraseResult::Unconfirmed, &outcome);
+        return outcome;
+    }
     if (op == 23) return scenario==Scenario::FailChipset || g_hasTOC ? 1 : 0;
     if (op == 18) return scenario == Scenario::CapabilityFailure ? 1 : MenuOutcome::CompletedWithWarnings;
     if (op == 14) {
@@ -77,6 +94,7 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
         dispatched.clear();
         boundaries.clear();
         scans = 0;
+        genericOpens = 0;
         selectedHardware = false;
         g_disc = disc;
         int outcome = -1;
@@ -84,7 +102,20 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
         auto* previous = std::cout.rdbuf(output.rdbuf());
         const bool started = GuiWorker::RunAsync(
             [] {
-                if (scenario==Scenario::Chipset || scenario==Scenario::CancelChipset || scenario==Scenario::FailChipset)
+                if (scenario == Scenario::WriteUnlock || scenario == Scenario::WritePending)
+                    RunMenuBatch(nullptr, "3,17");
+                else if (scenario == Scenario::TracksPending)
+                    RunMenuBatch(nullptr, "4,17");
+                else if (scenario == Scenario::CuePending)
+                    RunMenuBatch(nullptr, "5,17");
+                else if (scenario == Scenario::WriteEraseOnly)
+                    RunMenuBatch(nullptr, "3");
+                else if (scenario == Scenario::EraseLateStop)
+                    RunMenuBatch(nullptr, "32");
+                else if (scenario == Scenario::Erase || scenario == Scenario::EraseUnknown ||
+                         scenario == Scenario::EraseStopQueue || scenario == Scenario::EraseUnlock)
+                    RunMenuBatch(nullptr, "32,17");
+                else if (scenario==Scenario::Chipset || scenario==Scenario::CancelChipset || scenario==Scenario::FailChipset)
                     RunMenuBatch(nullptr,"25,17");
                 else RunMenuBatch(nullptr, scenario == Scenario::CapabilityWarning ||
                     scenario == Scenario::CapabilityFailure ? "20,17" : "15, 16 17, 18 19");
@@ -150,5 +181,34 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
           "25 picker cancellation stops the batch before identification");
     check(run(Scenario::FailChipset).first==1 && !scans && dispatched==std::vector<int>{23},
           "25 invalid hardware identity stops remaining batch work");
+    check(ButtonToMenuChoice(31) == 31 && !ButtonNeedsPrescan(31) && !ButtonNeedsAudioDisc(31) &&
+          run(Scenario::Erase).first == 0 && scans == 1 && genericOpens == 1 &&
+          dispatched == std::vector<int>{31,15},
+          "32 owns target selection and 17 obtains a fresh TOC afterwards");
+    check(run(Scenario::EraseUnknown).first == EraseUnconfirmed && !genericOpens &&
+          dispatched == std::vector<int>{31} && boundaries.find(L"ERASE UNCONFIRMED") != std::wstring::npos,
+          "32 interrupted monitoring stops the queue and preserves the unconfirmed outcome");
+    check(run(Scenario::EraseLateStop).first == 0 && !genericOpens && !scans &&
+          boundaries.find(L"Status: COMPLETED") != std::wstring::npos,
+          "32 verified final erase survives late cancellation in the worker");
+    check(run(Scenario::EraseStopQueue).first == 2 && dispatched == std::vector<int>{31} &&
+          boundaries.find(L"Status: COMPLETED") != std::wstring::npos,
+          "32 late stop preserves the verified step but cancels queued operations");
+    for (auto failure : {Scenario::EraseUnlock, Scenario::WriteUnlock}) {
+        check(run(failure).first == EraseCleanupFailed && dispatched.size() == 1 &&
+              boundaries.find(L"ERASE VERIFIED - DRIVE CLEANUP FAILED") != std::wstring::npos,
+              failure == Scenario::EraseUnlock ? "32 failed cleanup stops the batch despite late Stop" :
+                                                 "3 failed cleanup stops the batch despite late Stop");
+    }
+    for (auto pending : {Scenario::WritePending, Scenario::TracksPending, Scenario::CuePending}) {
+        check(run(pending).first == EraseUnconfirmed && dispatched.size() == 1 &&
+              boundaries.find(L"ERASE UNCONFIRMED") != std::wstring::npos,
+              pending == Scenario::WritePending ? "3 preserves an unresolved pre-write erase" :
+              pending == Scenario::TracksPending ? "4 preserves an unresolved pre-write erase" :
+                                                   "5 preserves an unresolved pre-write erase");
+    }
+    check(run(Scenario::WriteEraseOnly).first == 0 && dispatched == std::vector<int>{3} &&
+          boundaries.find(L"Status: ERASE VERIFIED") != std::wstring::npos,
+          "3 verified erase-only result survives a late interrupt");
     return failures;
 }

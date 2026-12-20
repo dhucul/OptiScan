@@ -813,13 +813,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // post-open state (g_driveOpen/g_workDir) so later
                                     // ops don't trigger another open-time scan — the
                                     // rescan can't touch these GUI-local globals itself.
-                                    if (choice == 25) {
-                                        GuiWorker::SetOutcome(DispatchMenuChoice(g_copier, g_disc, g_workDir,
-                                                           g_audioDrive, g_hasTOC, choice));
-                                        if (g_audioDrive) {
-                                            g_driveOpen = g_copier.GetDriveRef().IsOpen();
-                                            if (g_workDir.empty()) g_workDir = GetWorkingDirectory();
-                                        }
+                                    // Erase also owns its picker. Never open an unrelated audio source first.
+                                    if (choice == 25 || choice == 31) {
+                                        const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir,
+                                                           g_audioDrive, g_hasTOC, choice);
+                                        GuiWorker::SetOutcome(status, MenuOutcome::Published(choice, status));
+                                        g_driveOpen = g_copier.GetDriveRef().IsOpen();
+                                        if (g_driveOpen && g_workDir.empty()) g_workDir = GetWorkingDirectory();
                                         return;
                                     }
 
@@ -963,6 +963,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
             completed.outcome == MenuOutcome::CompletedWithWarnings ? L"Operation completed with warnings. See the output." :
             completed.outcome == 2 ? L"Operation cancelled." :
+            completed.outcome == EraseUnconfirmed ? L"Erase unconfirmed. The drive may still be busy. See the output." :
+            completed.outcome == EraseCleanupFailed ? L"Erase verified. Drive cleanup failed. See the output." :
+            completed.outcome == EraseOnlyVerified ? L"CD-RW erase verified." :
             completed.outcome == 3 ? L"Disc recorded with verification differences." :
             completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :
             completed.outcome == 5 ? L"Disc recorded. CUE layout and compared audio match. SAO regenerated subchannels." :

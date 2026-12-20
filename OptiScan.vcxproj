@@ -86,6 +86,8 @@
     <ClInclude Include="TrackFileOutput.h" />
     <ClInclude Include="NumericInput.h" />
     <ClInclude Include="WorkflowChecks.h" />
+    <ClInclude Include="CdRwErase.h" />
+    <ClInclude Include="EraseIdentity.h" />
     <ClInclude Include="BatchPrescan.h" />
     <ClInclude Include="MediaIdentity.h" />
     <ClInclude Include="ImageSource.h" />
@@ -249,6 +251,7 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Helpers.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc_IMAPI.cpp" />
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp" />
+    <ClCompile Include="CdRwErase.cpp" />
     <ClCompile Include="BurnSource.cpp" />
     <ClCompile Include="BurnFidelity.cpp" />
     <ClCompile Include="BurnVerification.cpp" />

@@ -26,6 +26,7 @@ struct ScsiCommandSense;
 class ScsiDrive {
 private:
 	HANDLE m_handle = INVALID_HANDLE_VALUE;
+	bool m_eraseVolumeLocked = false;
 	uint64_t m_openSession = 0;
 	wchar_t m_driveLetter = 0;   // remembered on Open() so Reopen() can re-target
 	WORD m_currentSpeed = CD_SPEED_MAX;
@@ -440,7 +441,9 @@ public:
 	// it. Eject() force-clears the lock first, so an intentional eject always works.
 	bool PreventMediumRemoval(bool prevent);
 	bool GetMediaProfile(WORD& profileCode, std::string& profileName);
-	bool RequestSenseProgress(BYTE& senseKey, BYTE& asc, BYTE& ascq, int& progressPercent);
+	bool LockEraseTarget(const MediaIdentity& expected);
+	bool ReleaseEraseTarget();
+    std::optional<MediaIdentity> ReadEraseIdentity(DWORD budgetMs);
 
 	// ── MMC disc structure queries (no sector I/O) ───────────
 	bool ReadDiscCapacity(DWORD& lastLBA, int& sessions, int& lastTrack);

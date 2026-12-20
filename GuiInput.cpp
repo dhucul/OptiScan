@@ -543,6 +543,15 @@ namespace GuiInput {
         return -1;
     }
 
+    bool ConfirmErase(const std::string& message) {
+        const auto text = ToWide(message.c_str());
+        if (text.empty()) return false;
+        return RunOnOwnerThread([&]() {
+            return MessageBoxW(ModalOwnerWindow(), text.c_str(), L"Confirm CD-RW erase",
+                MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND);
+        }) == IDOK;
+    }
+
     bool PromptForBlankDisc(wchar_t writer, wchar_t source) {
         const auto message = BlankDiscPrompt::Message(writer, source);
         return BlankDiscPrompt::Accepted(RunOnOwnerThread([&]() {

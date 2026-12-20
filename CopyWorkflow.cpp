@@ -843,8 +843,6 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		return;
 	}
 
-	// Track speed selected during erase so we can reuse it for writing
-	int eraseSpeed = -1;
 	bool wasBlanked = false;
 
 	// Offer to erase only if the disc is actually CD-RW
@@ -867,8 +865,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		}
 
 		bool quickBlank = (choice == 1);
-		eraseSpeed = copier.SelectWriteSpeed();
-		if (!copier.BlankRewritableDisk(eraseSpeed, quickBlank)) {
+		if (!ContinueAfterErase(copier.BlankRewritableDisk(quickBlank), outStatus) || g_interrupt.IsInterrupted()) {
 			return;
 		}
 		wasBlanked = true;
@@ -904,16 +901,14 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 				"2. Full erase (thorough)",
 				1, 2, 1, &eraseOk);
 			if (!eraseOk) { Console::Info("Cancelled\n"); return; }
-			int speed = copier.SelectWriteSpeed();
-			const bool erased = copier.BlankRewritableDisk(speed, eraseType == 1);
-			if (outStatus) *outStatus = erased ? 0 : 1;
+			const auto erased = copier.BlankRewritableDisk(eraseType == 1);
+			if (outStatus) *outStatus = erased == EraseResult::Verified ? EraseOnlyVerified : EraseOutcome(erased);
 			return;
 		}
 
 		if (choice == 2 || choice == 3) {
 			bool quickBlank = (choice == 2);
-			eraseSpeed = copier.SelectWriteSpeed();
-			if (!copier.BlankRewritableDisk(eraseSpeed, quickBlank)) {
+			if (!ContinueAfterErase(copier.BlankRewritableDisk(quickBlank), outStatus) || g_interrupt.IsInterrupted()) {
 				return;
 			}
 			wasBlanked = true;
@@ -922,16 +917,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		}
 	}
 
-	// ── FIX #2: Reuse erase speed if already selected, else prompt ──
-	int speed;
-	if (wasBlanked) {
-		Console::Info("Using previously selected write speed (");
-		std::cout << eraseSpeed << "x)\n";
-		speed = eraseSpeed;
-	}
-	else {
-		speed = copier.SelectWriteSpeed();
-	}
+	int speed = copier.SelectWriteSpeed();
 
 	// Ask about power calibration
 	Console::Info("\nUse power calibration?\n1. Yes (recommended)\n2. No\nChoice: ");

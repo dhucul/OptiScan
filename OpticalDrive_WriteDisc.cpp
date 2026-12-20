@@ -109,34 +109,19 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
     const bool needsDeinterleave = false;
 
 	bool blankedForThisWrite = discAlreadyBlanked;
+	Recording preparationFailure = Recording::Failed;
 
 	auto readDiscState = [&](BYTE& discStatus, bool& isErasable) -> bool {
 		if (!WriteDiscInternal::WaitForDriveReady(m_drive, 15)) {
 			Console::Error("Drive did not become ready for media validation\n");
 			return false;
 		}
-
-		BYTE discInfoCmd[10] = {
-			0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFC, 0x00
-		};
-		BYTE discInfoResp[252] = { 0 };
-		BYTE sk = 0, asc = 0, ascq = 0;
-		if (!m_drive.SendSCSIWithSense(discInfoCmd, sizeof(discInfoCmd),
-			discInfoResp, sizeof(discInfoResp), &sk, &asc, &ascq, true)) {
-			Console::Error("Could not read disc status (");
-			std::cout << m_drive.GetSenseDescription(sk, asc, ascq) << ")\n";
+		bool full = false, blank = false;
+		if (!CheckRewritableDisk(full, isErasable, true, &blank)) {
+			Console::Error("Could not verify a writable CD and its recording status.\n");
 			return false;
 		}
-
-		const WORD responseLength =
-			(static_cast<WORD>(discInfoResp[0]) << 8) | discInfoResp[1];
-		if (responseLength < 1) {
-			Console::Error("Drive returned incomplete disc-status data\n");
-			return false;
-		}
-
-		discStatus = discInfoResp[2] & 0x03;
-		isErasable = (discInfoResp[2] & 0x10) != 0;
+		discStatus = blank ? 0 : full ? 2 : 1;
 		return true;
 	};
 
@@ -177,18 +162,13 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		Console::Warning(discStatus == 0x01
 			? "CD-RW disc has an incomplete session\n"
 			: "CD-RW disc is fully written\n");
-		if (!GuiInput::PromptYesNo("Blank disc?",
-			"The disc must be blanked before writing. Erase all data now?")) {
-			Console::Info("Write operation cancelled\n");
+		if (simulate) return false;
+		const auto erased = BlankRewritableDisk(true);
+		if (!CanWriteAfterErase(erased)) {
+			preparationFailure = StoppedByErase(erased);
 			return false;
 		}
-
-		// The caller just confirmed, so suppress BlankRewritableDisk's second
-		// confirmation prompt.
-		if (!BlankRewritableDisk(speed, true, true)) {
-			Console::Error("Failed to blank disc\n");
-			return false;
-		}
+		if (g_interrupt.IsInterrupted()) return false;
 		blankedForThisWrite = true;
 
 		if (!readDiscState(discStatus, isErasable) || discStatus != 0x00) {
@@ -251,7 +231,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	Console::Info("Checking disc media status...\n");
 	if (!ensureBlankWritableMedia(!discAlreadyBlanked && !simulate, true) ||
 		!verifyCapacity()) {
-		return Recording::Failed;
+		return preparationFailure;
 	}
 
 	// ── Check CD-Text write capability early (before write mode setup) ──

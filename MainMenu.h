@@ -16,10 +16,11 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
     }
 }
 
-// These scans return 0 only once the completed CSV has replaced its destination.
+// A published scan or verified erase remains complete if Stop arrives late.
 // A later stop still cancels queued batch steps.
 constexpr bool Published(int operation, int status) {
-    return IsLiteOnMeasurement(operation) && status==0;
+    return ((IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
+        status == EraseOnlyVerified;
 }
 
 constexpr int StepOutcome(int operation, int status, bool interrupted) {
@@ -35,7 +36,7 @@ inline int Finish(int status, bool settingsRestored, bool interrupted, int opera
 }
 
 constexpr bool Completed(int status) {
-    return status == 0 || status == CompletedWithWarnings;
+    return status == 0 || status == CompletedWithWarnings || status == EraseOnlyVerified;
 }
 
 constexpr const wchar_t* BatchLabel(int status) {
@@ -43,6 +44,9 @@ constexpr const wchar_t* BatchLabel(int status) {
     case 0: return L"COMPLETED";
     case CompletedWithWarnings: return L"COMPLETED WITH WARNINGS";
     case 2: return L"CANCELLED";
+    case EraseUnconfirmed: return L"ERASE UNCONFIRMED - DRIVE MAY STILL BE BUSY";
+    case EraseCleanupFailed: return L"ERASE VERIFIED - DRIVE CLEANUP FAILED";
+    case EraseOnlyVerified: return L"ERASE VERIFIED";
     case 3: return L"RECORDED WITH DIFFERENCES";
     case 4: return L"RECORDED, VERIFICATION INCONCLUSIVE";
     case 5: return L"SAO LAYOUT AND COMPARED AUDIO MATCH, ARCHIVE UNVERIFIED";
@@ -53,7 +57,7 @@ constexpr const wchar_t* BatchLabel(int status) {
 // Preserve an earlier warning across successful steps. A later failure,
 // cancellation or recording outcome takes precedence and stops the batch.
 constexpr int AfterStep(int previous, int step) {
-    return step == 0 ? previous : step;
+    return step == 0 || step == EraseOnlyVerified ? previous : step;
 }
 }
 

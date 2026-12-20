@@ -967,7 +967,6 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         return;
     }
 
-    int eraseSpeed = -1;
     bool wasBlanked = false;
 
     if (isRewritable && isFull) {
@@ -980,8 +979,8 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             "3. Cancel",
             1, 3, 1, &ok);
         if (!ok || c == 3) { Console::Info("Cancelled.\n"); removeTemps(); return; }
-		eraseSpeed = copier.SelectWriteSpeed();
-		if (!copier.BlankRewritableDisk(eraseSpeed, c == 1)) { removeTemps(); return; }
+		if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 1), outStatus) ||
+			g_interrupt.IsInterrupted()) { removeTemps(); return; }
         wasBlanked = true;
     }
     else if (isRewritable && !isFull) {
@@ -995,21 +994,13 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             1, 3, 1, &ok);
         if (!ok) { Console::Info("Cancelled.\n"); removeTemps(); return; }
         if (c == 2 || c == 3) {
-			eraseSpeed = copier.SelectWriteSpeed();
-			if (!copier.BlankRewritableDisk(eraseSpeed, c == 2)) { removeTemps(); return; }
+			if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 2), outStatus) ||
+				g_interrupt.IsInterrupted()) { removeTemps(); return; }
             wasBlanked = true;
         }
     }
 
-    int speed;
-    if (wasBlanked) {
-        Console::Info("Reusing previously selected write speed (");
-        std::cout << eraseSpeed << "x)\n";
-        speed = eraseSpeed;
-    }
-    else {
-        speed = copier.SelectWriteSpeed();
-    }
+    int speed = copier.SelectWriteSpeed();
 
     Console::Info("\nUse power calibration?\n1. Yes (recommended)\n2. No\nChoice: ");
     bool calibrationOk = false;

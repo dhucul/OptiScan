@@ -208,7 +208,8 @@ void RunMenuBatch(HWND owner, const std::string& raw)
         ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), batchOpId);
         ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), batchOpId);
         bool freshlyScanned = false;
-        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
+        const bool ownsPicker = batchOpId == 25 || batchOpId == 31;
+        if (!ownsPicker && ButtonNeedsDrive(choice - 1)) {
             const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
             if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio, InspectionForOperation(batchOpId))) {
                 batchStatus = 1;
@@ -240,7 +241,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
                 break;
             }
         }
-        if (batchOpId != 25 && ButtonNeedsDrive(choice - 1) && !freshlyScanned)
+        if (!ownsPicker && ButtonNeedsDrive(choice - 1) && !freshlyScanned)
             PrintDriveIdentity(g_audioDrive);
         const int dispatched = DispatchMenuChoice(g_copier, g_disc, g_workDir,
             g_audioDrive, g_hasTOC, batchOpId);
@@ -250,7 +251,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
         batchStatus = MenuOutcome::AfterStep(batchStatus, stepStatus);
         batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
             MenuOutcome::Completed(stepStatus));
-        if (batchOpId == 25) {
+        if (ownsPicker) {
             g_driveOpen = g_copier.GetDriveRef().IsOpen();
             if (g_driveOpen && g_workDir.empty()) g_workDir = GetWorkingDirectory();
         }
@@ -260,7 +261,8 @@ void RunMenuBatch(HWND owner, const std::string& raw)
             break;
         }
     }
-    if (g_interrupt.IsInterrupted() && !finalStepPublished && !HasRecordedDisc(batchStatus))
+    if (g_interrupt.IsInterrupted() && !finalStepPublished && !HasRecordedDisc(batchStatus) &&
+        !EraseStoppedWork(batchStatus))
         batchEnd = BatchEnd::Cancelled;
     GuiWorker::SetOutcome(batchEnd == BatchEnd::Cancelled ? 2 : batchStatus, finalStepPublished);
     Console::Info("\n");
@@ -275,6 +277,10 @@ void RunMenuBatch(HWND owner, const std::string& raw)
             " steps ran; the rest were skipped.\n";
         if (batchEnd == BatchEnd::Cancelled)
             Console::Warning(("Batch cancelled — " + msg).c_str());
+        else if (batchStatus == EraseUnconfirmed)
+            Console::Warning(("Batch stopped. Erase unconfirmed, drive may still be busy. " + msg).c_str());
+        else if (batchStatus == EraseCleanupFailed)
+            Console::Warning(("Batch stopped. Erase verified, drive cleanup failed. " + msg).c_str());
         else if (HasRecordedDisc(batchStatus))
             Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
         else if (batchEnd == BatchEnd::StepFailed)

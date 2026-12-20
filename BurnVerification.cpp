@@ -445,6 +445,9 @@ const char* Describe(Recording result) {
         return "Disc recorded. CUE layout and compared audio match. SAO regenerated subchannels, so archival P-W preservation is unverified.";
     case Recording::Inconclusive: return "Disc recorded. Verification inconclusive.";
     case Recording::Simulated: return "Simulation completed. No data burned.";
+    case Recording::EraseCancelled: return "Erase cancelled before submission. Writing stopped.";
+    case Recording::ErasePending: return "Erase unconfirmed. The drive may still be busy. Writing stopped.";
+    case Recording::EraseCleanupFailed: return "Erase verified. Drive cleanup failed. Writing stopped.";
     default: return "Disc recording failed.";
     }
 }

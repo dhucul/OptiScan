@@ -3,6 +3,7 @@
 // ============================================================================
 #include "ScsiDrive.h"
 #include "ScsiFieldPointer.h"
+#include "EraseIdentity.h"
 #include "DriveCapabilityParsing.h"
 #include "WorkflowChecks.h"
 #include <chrono>
@@ -119,6 +120,7 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 			CloseHandle(m_handle);
 		}
 		m_handle = newHandle;
+		m_eraseVolumeLocked = false;
 		static std::atomic<uint64_t> nextOpenSession{0};
 		m_openSession = nextOpenSession.fetch_add(1) + 1;
 		m_driveLetter = driveLetter;   // remember so Reopen() can re-target
@@ -163,6 +165,7 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 }
 
 void ScsiDrive::Close() {
+    m_eraseVolumeLocked = false;
 	m_jitter = {};
     m_feTe = {};
 	if (m_handle != INVALID_HANDLE_VALUE && m_liteonScanActive)
@@ -520,14 +523,32 @@ ReadErrorRecoveryGuard::~ReadErrorRecoveryGuard() {
 
 // The storage driver supplies a media-change count even when the replacement
 // disc is already ready. Zero is a valid count; a missing/short response is not.
-std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
-	if (!IsOpen()) return std::nullopt;
+static std::optional<MediaIdentity> QueryMediaIdentity(HANDLE handle, uint64_t session) {
+	if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
 	ULONG count = 0;
 	DWORD returned = 0;
-	if (!DeviceIoControl(m_handle, IOCTL_STORAGE_CHECK_VERIFY,
+	if (!DeviceIoControl(handle, IOCTL_STORAGE_CHECK_VERIFY,
 		nullptr, 0, &count, sizeof(count), &returned, nullptr)
 		|| returned != sizeof(count)) return std::nullopt;
-	return MediaIdentity{m_openSession, static_cast<uint32_t>(count)};
+	return MediaIdentity{session, static_cast<uint32_t>(count)};
+}
+
+std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
+    return QueryMediaIdentity(m_handle, m_openSession);
+}
+
+std::optional<MediaIdentity> ScsiDrive::ReadEraseIdentity(DWORD budgetMs) {
+    try {
+        const auto result = EraseIdentity::Read(m_handle, budgetMs,
+            [session = m_openSession](HANDLE handle) { return QueryMediaIdentity(handle, session); });
+        if (!IsOpen()) Close(); // worker retained the original handle, clear only cached state
+        return result;
+    } catch (const std::system_error&) {
+        // No worker could be started. Never fall back to unbounded synchronous I/O.
+        return std::nullopt;
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
 }
 
 bool ScsiDrive::TestUnitReady() {
@@ -659,33 +680,58 @@ std::string ScsiDrive::GetSenseDescription(BYTE senseKey, BYTE asc, BYTE ascq) {
 	}
 }
 
-bool ScsiDrive::RequestSenseProgress(BYTE& senseKey, BYTE& asc, BYTE& ascq, int& progressPercent) {
-	progressPercent = -1;
-	if (m_handle == INVALID_HANDLE_VALUE) return false;
+// Use the same handle for removal prevention, exclusive access and SCSI.
+bool ScsiDrive::LockEraseTarget(const MediaIdentity& expected) {
+    DWORD returned = 0;
+    PREVENT_MEDIA_REMOVAL removal{TRUE};
+    if (!IsOpen() || !DeviceIoControl(m_handle, IOCTL_STORAGE_EJECTION_CONTROL,
+        &removal, sizeof(removal), nullptr, 0, &returned, nullptr)) return false;
 
-	// REQUEST SENSE (0x03) — 18 bytes for fixed-format sense with SKS fields
-	BYTE cdb[6] = { 0x03, 0x00, 0x00, 0x00, 18, 0x00 };
-	BYTE sense[18] = {};
+    // A swap during lock acquisition must not even dismount the replacement.
+    if (g_interrupt.IsInterrupted() || ReadMediaIdentity() != expected) {
+        Close();
+        return false;
+    }
 
-	if (!SendSCSI(cdb, sizeof(cdb), sense, sizeof(sense), true))
-		return false;
+    CDROM_EXCLUSIVE_LOCK request{};
+    request.Access.RequestType = ExclusiveAccessLockDevice;
+    memcpy(request.CallerName, "OptiScan", sizeof("OptiScan"));
+    auto acquire = [&] {
+        return DeviceIoControl(m_handle, IOCTL_CDROM_EXCLUSIVE_ACCESS,
+            &request, sizeof(request), nullptr, 0, &returned, nullptr) != FALSE;
+    };
+    if (acquire()) return true;
 
-	// Fixed-format sense: response code 0x70 or 0x71
-	if ((sense[0] & 0x7F) != 0x70 && (sense[0] & 0x7F) != 0x71)
-		return false;
+    // ERROR_BAD_COMMAND indicates a mounted file system. Never bypass it with
+    // CDROM_LOCK_IGNORE_VOLUME. Dismount only after an exclusive volume lock
+    // succeeds (no open files), and only after explicit erase confirmation.
+    if (GetLastError() == ERROR_BAD_COMMAND &&
+        DeviceIoControl(m_handle, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &returned, nullptr)) {
+        m_eraseVolumeLocked = true;
+        if (!g_interrupt.IsInterrupted() && ReadMediaIdentity() == expected &&
+            DeviceIoControl(m_handle, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &returned, nullptr)
+            && acquire()) return true;
+    }
+    // The locks are per handle. Close also releases them on partial acquisition.
+    Close();
+    return false;
+}
 
-	senseKey = sense[2] & 0x0F;
-	asc = sense[12];
-	ascq = sense[13];
-
-	// Sense Key Specific Valid (SKSV) = bit 7 of byte 15
-	// Progress indication in bytes 16-17 (big-endian, 0x0000–0xFFFF)
-	if (sense[15] & 0x80) {
-		WORD progress = (static_cast<WORD>(sense[16]) << 8) | sense[17];
-		progressPercent = static_cast<int>(progress * 100UL / 0xFFFF);
-	}
-
-	return true;
+bool ScsiDrive::ReleaseEraseTarget() {
+    DWORD returned = 0;
+    CDROM_EXCLUSIVE_ACCESS release{};
+    release.RequestType = ExclusiveAccessUnlockDevice;
+    const bool unlocked = DeviceIoControl(m_handle, IOCTL_CDROM_EXCLUSIVE_ACCESS,
+        &release, sizeof(release), nullptr, 0, &returned, nullptr) != FALSE;
+    const bool volume = !m_eraseVolumeLocked || DeviceIoControl(m_handle, FSCTL_UNLOCK_VOLUME,
+        nullptr, 0, nullptr, 0, &returned, nullptr);
+    m_eraseVolumeLocked = false;
+    PREVENT_MEDIA_REMOVAL removal{FALSE};
+    const bool ejectable = DeviceIoControl(m_handle, IOCTL_STORAGE_EJECTION_CONTROL,
+        &removal, sizeof(removal), nullptr, 0, &returned, nullptr) != FALSE;
+    if (unlocked && volume && ejectable) return true;
+    Close();
+    return false;
 }
 
 bool ScsiDrive::SpinDown() {

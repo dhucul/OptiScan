@@ -1088,21 +1088,20 @@ If the CUE file contains `TITLE` and/or `PERFORMER` commands (at disc and/or tra
 
 ### CD-RW Detection and Blanking
 
-Before writing, OptiScan queries the disc via READ DISC INFORMATION (0x51) to detect:
+Menu **32. Erase CD-RW** lets you choose the target without an audio scan. Check the drive letter, model and recording status in the final confirmation. Cancel is the default. Close any open files on the disc before confirming.
 
-- **Media type** — CD-R (write-once) or CD-RW (rewritable)
-- **Disc status** — empty, appendable, or complete (full)
+| Mode | Effect |
+|---|---|
+| Quick erase | Makes the disc available for reuse. Old user data may remain. |
+| Full erase | Erases the recorded area and takes longer. You can request it even when the disc appears blank. |
 
-If the primary command fails (e.g., corrupted TOC), a fallback via GET CONFIGURATION (0x46) determines the media profile.
+Neither mode certifies secure disposal. A CD-RW with an unreadable recording status may qualify for a separately confirmed Full erase if OptiScan can still identify the disc and drive. Recovery can fail.
 
-For CD-RW media that needs erasing, two blanking modes are available:
+OptiScan checks the current CD-RW profile, disc status and media change counter, obtains exclusive access and prevents media removal before sending one BLANK command. It leaves speed selection to the drive. If the target changes or the command fails, it stops without automatically issuing another erase. The same final confirmation protects erasure during writing. Setting `OPTISCAN_SIMULATE_WRITE` to `1` blocks erasure. Only an absent setting or exactly `0` permits it.
 
-| Mode | SCSI blank type | Behavior |
-|---|---|---|
-| **Quick blank** | 0x01 (minimal) | Erases PMA, lead-in, and pregap only (~1–2 minutes) |
-| **Full blank** | 0x00 (entire disc) | Erases the entire disc surface (~10+ minutes) |
+**After the drive accepts the command, Cancel stops monitoring only.** OptiScan waits for active progress indications to clear, then checks that the drive is ready and the same CD-RW reports a consistent blank state. A previously empty or unreadable disc also requires evidence that the erase started. The final identity check waits up to five seconds, or less if the operation deadline is closer.
 
-If the standard blank fails (e.g., corrupted TOC prevents the drive from processing a normal blank), OptiScan automatically attempts a recovery blank via erase session (type 0x06), then retries the original blank. Progress is tracked via REQUEST SENSE polling with a real-time progress bar.
+If OptiScan reports **Erase unconfirmed**, leave the disc in place until the drive finishes and check its state before reuse. **Erase verified, drive cleanup failed** means the disc passed verification but OptiScan could not release all drive locks normally. Reopen the drive before writing. Either result stops queued work, including a burn that was waiting for the erase.
 
 ### Write Workflow
 

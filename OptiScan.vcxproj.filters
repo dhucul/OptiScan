@@ -112,6 +112,8 @@
     <ClInclude Include="PregapBudget.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiDrive.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiFieldPointer.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="CdRwErase.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="EraseIdentity.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SecureRipTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="targetver.h"><Filter>Header Files</Filter></ClInclude>
@@ -172,6 +174,7 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Helpers.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc_IMAPI.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="CdRwErase.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnSource.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnFidelity.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnVerification.cpp"><Filter>Source Files</Filter></ClCompile>

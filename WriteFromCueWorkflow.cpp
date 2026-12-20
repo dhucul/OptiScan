@@ -503,7 +503,6 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		return;
 	}
 
-	int eraseSpeed = -1;
 	bool wasBlanked = false;
 	if (isRewritable && isFull) {
 		Console::Warning("CD-RW disc is full. Erase it first?\n");
@@ -514,8 +513,8 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 			"3. Cancel",
 			1, 3, 1, &ok);
 		if (!ok || choice == 3) { Console::Info("Write cancelled\n"); return; }
-		eraseSpeed = copier.SelectWriteSpeed();
-		if (!copier.BlankRewritableDisk(eraseSpeed, choice == 1)) return;
+		if (!ContinueAfterErase(copier.BlankRewritableDisk(choice == 1), outStatus) ||
+			g_interrupt.IsInterrupted()) return;
 		wasBlanked = true;
 	}
 	else if (isRewritable && !isFull && !plxTestWrite && !WorkflowChecks::SimulationRequested()) {
@@ -528,22 +527,14 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 			1, 3, 1, &ok);
 		if (!ok) { Console::Info("Write cancelled\n"); return; }
 		if (choice == 2 || choice == 3) {
-			eraseSpeed = copier.SelectWriteSpeed();
-			if (!copier.BlankRewritableDisk(eraseSpeed, choice == 2)) return;
+			if (!ContinueAfterErase(copier.BlankRewritableDisk(choice == 2), outStatus) ||
+				g_interrupt.IsInterrupted()) return;
 			wasBlanked = true;
 		}
 	}
 
 	// ── 8. Speed, calibration, Plextor options ──────────────────────────
-	int speed;
-	if (wasBlanked) {
-		Console::Info("Using previously selected write speed (");
-		std::cout << eraseSpeed << "x)\n";
-		speed = eraseSpeed;
-	}
-	else {
-		speed = copier.SelectWriteSpeed();
-	}
+	int speed = copier.SelectWriteSpeed();
 
 	bool calibrationOk = false;
 	const int calibChoice = GetMenuChoice("Use power calibration?",
