@@ -14,7 +14,6 @@
 struct FakeDrive {
     std::vector<int> speedCommands;
     DWORD bytes10=0,bytes6=0,formLBA=MAXDWORD;
-    int c1Checks=0;
     std::string vendor="PIONEER";
     std::deque<std::vector<BYTE>> plexPackets;
     DWORD plexStart=0, plexEnd=0;
@@ -49,7 +48,6 @@ bool ScsiDrive::TrySetSpeedAndVerify(int speed,int,WORD*,WORD*) {
     return true;
 }
 void ScsiDrive::EnsureCddaReadForm(DWORD lba) {fake[this].formLBA=lba;}
-bool ScsiDrive::ProbeC1BlockErrors() {++fake[this].c1Checks;return true;}
 void ScsiDrive::Close() {
     m_handle=INVALID_HANDLE_VALUE;
     LiteOnScanStop();
@@ -271,18 +269,18 @@ int main() {
     ScsiDrive compact;
     auto& probe=fake[&compact];
     check(compact.CheckBalanceC2Support(0x012345) && compact.ActiveC2Mode()==C2Mode::ErrorBlock &&
-        probe.formLBA==0x012345 && probe.probeAddresses==std::vector<DWORD>{0x012345} && !probe.c1Checks,
+        probe.formLBA==0x012345 && probe.probeAddresses==std::vector<DWORD>{0x012345},
         "26: Pioneer MMC C2 uses the audio LBA and omits the three-zone C1 probe");
     probe.vendor="PLEXTOR";probe.probeAddresses.clear();
     check(compact.CheckBalanceC2Support(4567) && compact.ActiveC2Mode()==C2Mode::PlextorD8 &&
-        probe.probeAddresses==std::vector<DWORD>{4567} && !probe.c1Checks,
+        probe.probeAddresses==std::vector<DWORD>{4567},
         "26: Plextor D8 uses the supplied audio LBA");
     probe.vendor="PIONEER";
-    check(compact.CheckBalanceC2Support(4567) && !compact.SupportsC1BlockErrors() && !probe.c1Checks,
+    check(compact.CheckBalanceC2Support(4567) && !compact.SupportsC1BlockErrors(),
         "26: a previous D8 mode cannot establish MMC counter reliability");
     probe.probeAddresses.clear();probe.errorBlockOnly=true;
     check(compact.CheckBalanceC2Support(4567) && compact.ActiveC2Mode()==C2Mode::ErrorBlock &&
-        probe.probeAddresses==std::vector<DWORD>{4567} && !probe.c1Checks,
+        probe.probeAddresses==std::vector<DWORD>{4567},
         "26: MMC requests just the 294-byte bitmap at the audio address");
     probe.errorBlockOnly=false;probe.shortC2=true;
     check(!compact.CheckBalanceC2Support(123) && compact.ActiveC2Mode()==C2Mode::NotSupported,
@@ -291,8 +289,8 @@ int main() {
     check(!compact.CheckBalanceC2Support(987) && probe.probeAddresses==std::vector<DWORD>{987},
         "26: cancellation during C2 discovery prevents further probing");
     g_interrupt.SetInterrupted(false);probe.cancelProbe=false;probe.probeAddresses.clear();
-    check(compact.CheckC2Support() && probe.c1Checks==1 && probe.probeAddresses==std::vector<DWORD>{0},
-        "Standard capability discovery retains its original C1 characterization");
+    check(compact.CheckC2Support() && !compact.SupportsC1BlockErrors() && probe.probeAddresses==std::vector<DWORD>{0},
+        "Standard discovery never treats MMC bitmap bytes as C1 counters");
     {
         ScsiDrive cancelled;
         auto& transport=fake[&cancelled];

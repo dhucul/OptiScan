@@ -3,41 +3,47 @@
 // ============================================================================
 #include "ScsiDrive.h"
 #include "DriveCapabilityParsing.h"
+#include "DriveSettingsGuard.h"
 #include <vector>
 #include <algorithm>
 #include <cctype>
 
-bool ScsiDrive::GetDriveInfo(std::string& vendor, std::string& model) {
-	BYTE cdb[6] = { 0x12, 0, 0, 0, 96, 0 };
-	std::vector<BYTE> buffer(96, 0);
-	if (!SendSCSI(cdb, 6, buffer.data(), 96)) return false;
+namespace {
+std::string DriveField(const BYTE* source, size_t length) {
+    std::string value(reinterpret_cast<const char*>(source), length);
+    while (!value.empty() && (value.back() == ' ' || !value.back())) value.pop_back();
+    if (std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c > 126; }))
+        return {};
+    return value;
+}
+}
 
-	vendor = std::string(reinterpret_cast<char*>(&buffer[8]), 8);
-	model = std::string(reinterpret_cast<char*>(&buffer[16]), 16);
-	while (!vendor.empty() && vendor.back() == ' ') vendor.pop_back();
-	while (!model.empty() && model.back() == ' ') model.pop_back();
-	return true;
+bool ScsiDrive::GetDriveInfo(std::string& vendor, std::string& model) {
+    DriveCapabilities caps;
+    if (!ReadDriveIdentity(caps)) return false;
+    vendor = caps.vendor;
+    model = caps.model;
+    return true;
+}
+
+bool ScsiDrive::ReadDriveIdentity(DriveCapabilities& caps) {
+    BYTE cdb[6] = {0x12,0,0,0,96,0}, data[96]{};
+    DWORD transferred = 0;
+    if (!SendSCSIWithSense(cdb,6,data,sizeof(data),nullptr,nullptr,nullptr,true,60,&transferred)
+        || transferred < 36 || transferred > sizeof(data) || data[4] < 31) return false;
+    caps.vendor = DriveField(data+8,8);
+    caps.model = DriveField(data+16,16);
+    caps.firmware = DriveField(data+32,4);
+    // Devices that omit a field may still be inspected, but cannot share a profile.
+    return !caps.model.empty();
 }
 
 bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
-	caps = DriveCapabilities{};
-
-	// Single INQUIRY call for vendor, model, and firmware revision
-	BYTE inqCdb[6] = { 0x12, 0, 0, 0, 96, 0 };
-	std::vector<BYTE> inqBuffer(96, 0);
-	if (!SendSCSI(inqCdb, 6, inqBuffer.data(), 96))
-		return false;
-
-	caps.vendor = std::string(reinterpret_cast<char*>(&inqBuffer[8]), 8);
-	caps.model = std::string(reinterpret_cast<char*>(&inqBuffer[16]), 16);
-	caps.firmware = std::string(reinterpret_cast<char*>(&inqBuffer[32]), 4);
-	auto trimBack = [](std::string& s) {
-		while (!s.empty() && (s.back() == ' ' || s.back() == '\0'))
-			s.pop_back();
-		};
-	trimBack(caps.vendor);
-	trimBack(caps.model);
-	trimBack(caps.firmware);
+    caps = {};
+    if (MonitoredReadStopped() || !ReadDriveIdentity(caps)) return false;
+    auto trimBack = [](std::string& s) {
+        while (!s.empty() && (s.back() == ' ' || !s.back())) s.pop_back();
+    };
 
 	// GET CONFIGURATION RT=2 returns the requested feature descriptor at byte
 	// 8 and always carries the current profile in header bytes 6-7.
@@ -49,12 +55,14 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 			static_cast<BYTE>(ALLOCATION_LENGTH >> 8),
 			static_cast<BYTE>(ALLOCATION_LENGTH), 0 };
 		response.assign(ALLOCATION_LENGTH, 0);
-		if (!SendSCSI(cdb, 10, response.data(), ALLOCATION_LENGTH))
+		DWORD transferred = 0;
+		if (MonitoredReadStopped() || !SendSCSIWithSense(cdb, 10, response.data(), ALLOCATION_LENGTH,
+			nullptr,nullptr,nullptr,true,60,&transferred) || transferred < 8 || transferred > ALLOCATION_LENGTH)
 			return false;
 		const uint64_t declared = static_cast<uint64_t>(
 			DriveCapabilityParsing::ReadBE32(response.data())) + 4;
 		response.resize(static_cast<size_t>((std::min<uint64_t>)(
-			declared, response.size())));
+			declared, transferred)));
 		return response.size() >= 8;
 	};
 
@@ -84,11 +92,14 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	// VPD page 0x80: Unit Serial Number
 	BYTE vpd80Cdb[6] = { 0x12, 0x01, 0x80, 0, 64, 0 };
 	std::vector<BYTE> vpd80Buffer(64, 0);
-	if (SendSCSI(vpd80Cdb, 6, vpd80Buffer.data(), 64)) {
+	DWORD vpdBytes = 0;
+	if (MonitoredReadStopped()) return false;
+	if (SendSCSIWithSense(vpd80Cdb, 6, vpd80Buffer.data(), 64, nullptr,nullptr,nullptr,true,60,&vpdBytes)
+		&& vpdBytes >= 4 && vpdBytes <= vpd80Buffer.size()) {
 		// Validate VPD page code to confirm drive actually supports this page
 		if (vpd80Buffer[1] == 0x80) {
 			const size_t len = DriveCapabilityParsing::ReadBE16(vpd80Buffer.data() + 2);
-			if (len > 0 && len <= vpd80Buffer.size() - 4) {
+			if (len > 0 && len <= vpdBytes - 4) {
 				caps.serialNumber = std::string(reinterpret_cast<char*>(&vpd80Buffer[4]), len);
 				trimBack(caps.serialNumber);
 			}
@@ -110,6 +121,7 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	// Fallback 1: query serial number via Windows storage descriptor
 	// Many optical drives don't support VPD 0x80 but Windows can still
 	// retrieve the serial through the storage stack (IDENTIFY/INQUIRY).
+	if (MonitoredReadStopped()) return false;
 	if (caps.serialNumber.empty() && m_handle != INVALID_HANDLE_VALUE) {
 		STORAGE_PROPERTY_QUERY query = {};
 		query.PropertyId = StorageDeviceProperty;
@@ -137,6 +149,7 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	// Fallback 2: ATA IDENTIFY PACKET DEVICE (0xA1)
 	// SATA/ATAPI optical drives store the serial number at words 10-19
 	// (bytes 20-39) of the identify response, byte-swapped per ATA spec.
+	if (MonitoredReadStopped()) return false;
 	if (caps.serialNumber.empty() && m_handle != INVALID_HANDLE_VALUE) {
 		struct {
 			ATA_PASS_THROUGH_EX header;
@@ -168,8 +181,9 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 
 	// Parse Mode Page 2A (CD/DVD Capabilities and Mechanical Status)
 	std::vector<BYTE> pageData;
+	if (MonitoredReadStopped()) return false;
 	if (GetModePage2A(pageData))
-		DriveCapabilityParsing::ParseModePage2A(
+		caps.modePageAvailable = pageData.size() >= 8 && DriveCapabilityParsing::ParseModePage2A(
 			pageData.data(), pageData.size(), caps);
 
 	// GET CONFIGURATION feature descriptors refine the legacy mode page and
@@ -192,6 +206,7 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
 	// buffer length in bytes at offset 4-7. Convert to KB and sanity-clamp to
 	// a plausible optical-drive cache range so a garbage response can't skew
 	// the accuracy grade. This is the Pioneer opcode chart's section-6 command.
+	if (MonitoredReadStopped()) return false;
 	if (caps.bufferSizeKB == 0) {
 		BYTE rbcCdb[10] = { 0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0 };
 		BYTE rbc[12] = {};
@@ -201,12 +216,48 @@ bool ScsiDrive::ReadDriveMetadata(DriveCapabilities& caps) {
             caps.bufferSizeKB = DriveCapabilityParsing::ReadBufferKiB(rbc, transferred);
 	}
 
-	return true;
+	caps.supportsCDDAAdvertised = caps.supportsCDDA;
+	caps.c2Advertised = caps.supportsC2ErrorReporting;
+	return !MonitoredReadStopped();
 }
 
-bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
-	if (!ReadDriveMetadata(caps)) return false;
+namespace {
+WORD UsableSpeed(WORD value) {
+	return value == CD_SPEED_MAX ? 0 : value;
+}
 
+bool RequestInspectionSpeed(ScsiDrive& drive, const ScsiDrive::SpeedSnapshot& saved, WORD read) {
+	if (!saved.CanRestore() || !drive.IsOpen() || drive.OpenSession()!=saved.session) return false;
+	const WORD write = saved.write ? saved.write : CD_SPEED_MAX; // read-only device
+	BYTE cdb[12] = { SCSI_SET_CD_SPEED, 0, BYTE(read >> 8), BYTE(read),
+		BYTE(write >> 8), BYTE(write) };
+	return drive.SendSCSI(cdb,12,nullptr,0,false);
+}
+}
+
+bool ScsiDrive::VerifyInspectionSpeeds(const SpeedSnapshot& saved, DriveCapabilities& caps) {
+	if (!saved.read && !saved.write) return true;
+	if (!IsOpen() || OpenSession()!=saved.session) return false;
+	auto measure = [&] {
+		WORD read=0, write=0;
+		if (!ReadCurrentSpeed(read,write,true) || OpenSession()!=saved.session) return false;
+		caps.currentReadSpeedKB=UsableSpeed(read);
+		caps.currentWriteSpeedKB=UsableSpeed(write);
+		m_currentSpeed=caps.currentReadSpeedKB ? read : CD_SPEED_MAX;
+		return true;
+	};
+	auto matches = [&] {
+		return (!saved.read || caps.currentReadSpeedKB==saved.read) &&
+			(!saved.write || caps.currentWriteSpeedKB==saved.write);
+	};
+	if (!measure()) return false;
+	if (matches()) return true;
+	// Restoring the write parameters page need not restore a speed changed
+	// as a side effect. Only repair a mismatch on the original handle.
+	return RequestInspectionSpeed(*this,saved,saved.read) && measure() && matches();
+}
+
+ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps, bool probeCD) {
 	// ────────────────────────────────────────────────────────────────
 	// GET PERFORMANCE - query supported speeds (Type 0x03)
 	// ────────────────────────────────────────────────────────────────
@@ -218,70 +269,67 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 		DriveCapabilityParsing::GET_PERFORMANCE_HEADER_SIZE
 		+ MAX_PERF_DESCRIPTORS * DriveCapabilityParsing::WRITE_SPEED_DESCRIPTOR_SIZE);
 
-	// ── Read speeds: probe by setting speed and reading back actual ─
-	// Type 0x03 only returns write speed descriptors, so we probe the
-	// drive at standard CD multipliers and record what it actually sets.
-	if (caps.supportsCDDA) {
-		static const int probeMultipliers[] = { 1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 40, 48, 52 };
-		WORD savedRead = m_currentSpeed;
-		WORD savedWrite = CD_SPEED_MAX;
-		WORD reportedRead = 0, reportedWrite = 0;
-		if (GetActualSpeed(reportedRead, reportedWrite)) {
-			if (reportedRead > 0 && reportedRead != CD_SPEED_MAX) {
-				savedRead = reportedRead;
-				caps.currentReadSpeedKB = reportedRead;
-			}
-			if (reportedWrite > 0 && reportedWrite != CD_SPEED_MAX) {
-				savedWrite = reportedWrite;
-				caps.currentWriteSpeedKB = reportedWrite;
-			}
-		}
-
-		for (int mult : probeMultipliers) {
-			WORD target = static_cast<WORD>(mult * CD_SPEED_1X);
-			BYTE setCdb[12] = {};
-			setCdb[0] = SCSI_SET_CD_SPEED;
-			setCdb[2] = (target >> 8) & 0xFF;
-			setCdb[3] = target & 0xFF;
-			setCdb[4] = 0xFF;
-			setCdb[5] = 0xFF;
-			if (!SendSCSI(setCdb, 12, nullptr, 0, false))
-				continue;
-
-			WORD actualRead = 0, actualWrite = 0;
-			if (GetActualSpeed(actualRead, actualWrite)
-				&& actualRead > 0 && actualRead != CD_SPEED_MAX) {
-				char dbgStr[128];
-				snprintf(dbgStr, sizeof(dbgStr), "  Probe %dx: requested=%d, actual=%d kB/s\n",
-					mult, target, actualRead);
-				OutputDebugStringA(dbgStr);
-				caps.supportedReadSpeeds.push_back(actualRead);
-			}
-		}
-
-		// Restore the original speed setting
-		BYTE restoreCdb[12] = {};
-		restoreCdb[0] = SCSI_SET_CD_SPEED;
-		restoreCdb[2] = (savedRead >> 8) & 0xFF;
-		restoreCdb[3] = savedRead & 0xFF;
-		restoreCdb[4] = (savedWrite >> 8) & 0xFF;
-		restoreCdb[5] = savedWrite & 0xFF;
-		SendSCSI(restoreCdb, 12, nullptr, 0, false);
+	SpeedSnapshot saved;
+	saved.session = OpenSession();
+	std::vector<BYTE> page;
+	// A first, optional metadata request may have failed. Reconcile writer
+	// evidence with the exact page supplying our snapshot before any SET.
+	const bool snapshot = probeCD || (caps.cdMedia && caps.mediaPresent && caps.writesCDR);
+	if (snapshot && !MonitoredReadStopped() && GetModePage2A(page) && page.size()>=16) {
+		DriveCapabilities fresh;
+		DriveCapabilityParsing::ParseModePage2A(page.data(),page.size(),fresh);
+		caps.writesCDR |= fresh.writesCDR;
+		caps.writesCDRW |= fresh.writesCDRW;
+		caps.writesDVD |= fresh.writesDVD;
+		caps.writesDVDRAM |= fresh.writesDVDRAM;
+		saved.read = static_cast<WORD>(fresh.currentReadSpeedKB);
+		saved.write = static_cast<WORD>(fresh.currentWriteSpeedKB);
+		saved.writer = caps.writesCDR || caps.writesCDRW || caps.writesDVD ||
+			caps.writesDVDRAM || caps.writesBD || caps.supportsWriteTAO || caps.supportsWriteSAO ||
+			caps.supportsWriteRAW || caps.supportsTestWrite || fresh.supportsTestWrite ||
+			caps.maxWriteSpeedKB || fresh.maxWriteSpeedKB || caps.currentWriteSpeedKB ||
+			!caps.supportedWriteSpeeds.empty() || !fresh.supportedWriteSpeeds.empty() ||
+			!caps.modePageAvailable;
+		caps.currentReadSpeedKB=saved.read;
+		caps.currentWriteSpeedKB=saved.write;
+		caps.missingSelectedWriteSpeed = saved.writer && !saved.write;
 	}
+	if (probeCD && saved.CanRestore() && !MonitoredReadStopped() && OpenSession()==saved.session) {
+		bool changed = false;
+		DriveSettingsGuard restore([&] {
+			const bool accepted = RequestInspectionSpeed(*this,saved,saved.read);
+			if (!IsOpen() || OpenSession()!=saved.session) return false;
+			WORD actual = 0, actualWrite = 0;
+			const bool measured = ReadCurrentSpeed(actual, actualWrite, true);
+			caps.currentReadSpeedKB = UsableSpeed(actual);
+			caps.currentWriteSpeedKB = UsableSpeed(actualWrite);
+			m_currentSpeed = caps.currentReadSpeedKB ? actual : CD_SPEED_MAX;
+			return (accepted || !changed) && measured && actual == saved.read &&
+				(!saved.write || actualWrite == saved.write);
+		});
+		caps.speedSweepAttempted = true;
+		for (int mult : {1,2,4,8,10,12,16,20,24,32,40,48,52}) {
+			if (MonitoredReadStopped() || OpenSession() != saved.session) break;
+			if (!RequestInspectionSpeed(*this,saved,static_cast<WORD>(mult * CD_SPEED_1X))) continue;
+			changed = true;
+			WORD read = 0, writing = 0;
+			if (!MonitoredReadStopped() && GetActualSpeed(read, writing) && UsableSpeed(read))
+				caps.supportedReadSpeeds.push_back(read);
+		}
+		caps.speedRestoreFailed = !restore.Finish();
+	}
+	if (caps.speedRestoreFailed || MonitoredReadStopped()) return saved;
 
-	// ── Write speeds: GET PERFORMANCE Type 03h ────────────────────
-	// Data Type (byte 1) is reserved for Type 03h, and bytes 8-9 contain a
-	// maximum descriptor count rather than an allocation length.
-	const bool canWrite = caps.writesCDR || caps.writesCDRW || caps.writesDVD
-		|| caps.writesDVDRAM || caps.writesBD;
-	if (canWrite) {
+	if (caps.writesCDR || caps.writesCDRW || caps.writesDVD || caps.writesDVDRAM || caps.writesBD) {
 		BYTE wperfCdb[12] = { 0xAC, 0x00, 0, 0, 0, 0, 0, 0,
 			static_cast<BYTE>(MAX_PERF_DESCRIPTORS >> 8),
 			static_cast<BYTE>(MAX_PERF_DESCRIPTORS), 0x03, 0 };
 		std::vector<BYTE> wperfBuffer(SPEED_BUFFER_SIZE, 0);
-		if (SendSCSI(wperfCdb, 12, wperfBuffer.data(), SPEED_BUFFER_SIZE)) {
+		DWORD transferred = 0;
+		if (SendSCSIWithSense(wperfCdb, 12, wperfBuffer.data(), SPEED_BUFFER_SIZE,
+			nullptr,nullptr,nullptr,true,60,&transferred) && transferred <= wperfBuffer.size()) {
 			DriveCapabilityParsing::ParseWriteSpeedDescriptors(
-				wperfBuffer.data(), wperfBuffer.size(), caps.supportedWriteSpeeds);
+				wperfBuffer.data(), transferred, caps.supportedWriteSpeeds);
 		}
 	}
 
@@ -299,7 +347,11 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 	if (!caps.supportedWriteSpeeds.empty())
 		caps.maxWriteSpeedKB = (std::max)(caps.maxWriteSpeedKB,
 			caps.supportedWriteSpeeds.back());
+	return saved;
+}
 
+bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
+	if (!ReadDriveMetadata(caps)) return false;
 	DWORD ret = 0;
 	const bool storageReady = m_handle != INVALID_HANDLE_VALUE
 		&& DeviceIoControl(m_handle, IOCTL_STORAGE_CHECK_VERIFY,
@@ -315,6 +367,9 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 	// flags instead of turning an empty tray into a false "NO" result.
 	const bool mayContainCD = caps.currentMediaProfile == 0
 		|| DriveCapabilityParsing::IsCDProfile(caps.currentMediaProfile);
+	ReadDrivePerformance(caps, caps.supportsCDDA && caps.mediaPresent &&
+		DriveCapabilityParsing::IsCDProfile(caps.currentMediaProfile));
+	if (caps.speedRestoreFailed || MonitoredReadStopped()) return false;
 	if (caps.mediaPresent && mayContainCD) {
 		BYTE rawBuffer[AUDIO_SECTOR_SIZE] = {};
 		if (ReadCdAudio(0, 1, 0x00, rawBuffer, AUDIO_SECTOR_SIZE)) {
@@ -335,8 +390,9 @@ bool ScsiDrive::DetectCapabilities(DriveCapabilities& caps) {
 			BYTE tocCdb[10] = { 0x43, 0, 0x05, 0, 0, 0, 0, 0, 4, 0 };
 			BYTE tocBuf[4] = {};
 			BYTE sk = 0, asc = 0, ascq = 0;
+			DWORD actual = 0;
 			if (SendSCSIWithSense(tocCdb, 10, tocBuf, sizeof(tocBuf),
-				&sk, &asc, &ascq))
+				&sk, &asc, &ascq,true,60,&actual) && actual == sizeof(tocBuf))
 				caps.supportsCDText = true;
 		}
 	}
@@ -362,57 +418,6 @@ bool ScsiDrive::IsPioneer() {
 	std::string vendor, model;
 	if (!GetDriveInfo(vendor, model)) return false;
 	return vendor.find("PIONEER") != std::string::npos;
-}
-
-bool ScsiDrive::ProbeC1BlockErrors() {
-	static constexpr int SAMPLES_PER_ZONE = 25;
-
-	BYTE audio[AUDIO_SECTOR_SIZE];
-	C2ReadOptions opts;
-	opts.countBytes = false;
-	opts.defeatCache = false;
-	opts.multiPass = false;
-
-	if (!IsOpen()) return false;
-
-	// Get actual disc length from TOC to avoid reading past end
-	DWORD discLength = 0;
-	BYTE tocCdb[10] = { 0x43, 0x00, 0, 0, 0, 0, 0xAA, 0, 12, 0 };
-	BYTE tocBuf[12] = {};
-	if (SendSCSI(tocCdb, 10, tocBuf, 12)) {
-		discLength = (static_cast<DWORD>(tocBuf[8]) << 24) |
-			(static_cast<DWORD>(tocBuf[9]) << 16) |
-			(static_cast<DWORD>(tocBuf[10]) << 8) | tocBuf[11];
-	}
-	if (discLength == 0) discLength = 200000;  // fallback
-
-	// Probe at start, middle, and 75% — all within disc bounds
-	DWORD probeLBAs[] = { 0, discLength / 2, discLength * 3 / 4 };
-
-	for (DWORD baseLBA : probeLBAs) {
-		for (int i = 0; i < SAMPLES_PER_ZONE; i++) {
-			DWORD lba = baseLBA + i;
-			if (lba >= discLength) break;
-			int c2Errors = 0;
-			int c1Block = 0;
-			int c2Block = 0;
-
-			bool ok = ReadSectorWithC2Ex(lba, audio, nullptr, c2Errors, nullptr, opts, 
-				nullptr, nullptr, nullptr, &c1Block, &c2Block);
-
-			if (ok) {
-				if (c1Block > 0) {
-					char msg[64];
-					snprintf(msg, 64, "ProbeC1: LBA %lu returned C1=%d\n", lba, c1Block);
-					OutputDebugStringA(msg);
-					return true;
-				}
-			}
-		}
-	}
-
-	OutputDebugStringA("ProbeC1: All samples returned 0 C1 errors. C1 reporting not supported.\n");
-	return false;
 }
 
 bool ScsiDrive::ProbeC2Liveness() {

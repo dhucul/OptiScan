@@ -59,7 +59,6 @@ bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
 }
 bool ScsiDrive::ReadDriveMetadata(DriveCapabilities&) {return false;}
 std::wstring GetDriveCharacterizationProfilePath() {UnexpectedDriveCall();}
-bool ScsiDrive::ProbeC1BlockErrors() {UnexpectedDriveCall();} // Never guess C1 from MMC bitmap data.
 bool ScsiDrive::IsPioneer() {return dev.reply==Reply::Vendor;}
 bool ScsiDrive::SupportsPioneerScan(const DiscRot::AudioRanges&) {return IsPioneer();}
 bool PioneerVendor::IsPioneerDrive() {return dev.reply==Reply::Vendor;}

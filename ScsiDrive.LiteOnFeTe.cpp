@@ -29,13 +29,14 @@
 static DWORD s_feteLBA = 0;
 static bool  s_feteSawData = false;
 
-bool ScsiDrive::SupportsLiteOnFeTe() {
+bool ScsiDrive::SupportsLiteOnFeTe(DWORD first, DWORD last) {
+	if (MonitoredReadStopped()) return false;
 	if (m_liteonFeTeProbed >= 0)
 		return m_liteonFeTeProbed == 1;
 
 	// FE/TE is a MediaTek/LiteOn servo feature — gate on the 0xDF C1/C2 scan so
 	// we don't probe unrelated drives with vendor CDBs.
-	if (!SupportsLiteOnScan()) { m_liteonFeTeProbed = 0; return false; }
+	if (!SupportsLiteOnScan(first, last) || MonitoredReadStopped()) return false;
 
 	std::string vendor, model;
 	GetDriveInfo(vendor, model);
@@ -47,11 +48,14 @@ bool ScsiDrive::SupportsLiteOnFeTe() {
 	// Drive the head to a real position first — DF/08 rejects a zero LBA with
 	// asc=24, so probing at a spun-up sector is necessary to distinguish "opcode
 	// unsupported" (asc=20) from "needs a valid position" (asc=24).
-	SeekToLBA(0);
-	LiteOnScanDriveHead(0, 16);
+	if (last < first || last == 0) return false;
+	if (first == 0) first = (std::min)(75UL,last);
+	if (MonitoredReadStopped() || !SeekToLBA(first) || MonitoredReadStopped()) return false;
+	if (!LiteOnScanDriveHead(first,(std::min)(16UL,last-first+1)) || MonitoredReadStopped()) return false;
 
 	BYTE cdb[12] = {};
 	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x01; cdb[4] = 0x02;   // init, CD servo mode
+	for (int i=0;i<3;++i) cdb[7-i] = BYTE(first >> (i*8));
 	std::vector<BYTE> buf(0x10, 0);
 	BYTE sk = 0, asc = 0, ascq = 0;
 	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x10, &sk, &asc, &ascq);
@@ -65,31 +69,29 @@ bool ScsiDrive::SupportsLiteOnFeTe() {
 		else if (asc == 0x24)
 			std::cout << "  [LiteOnFeTe] asc=0x24: DF/08 recognised but field rejected\n";
 		std::cout << std::flush;
-		m_liteonFeTeProbed = 0;
+		if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonFeTeProbed = 0;
 		return false;
 	}
 
-	// Trial read to confirm the drive implements DF/08. Acceptance of the getdata
-	// command is the support signal; non-zero servo values only confirm it. A disc
-	// that isn't fully up to speed can momentarily read back zero, and requiring
-	// non-zero here wrongly reported a capable drive as unsupported until a rescan
-	// (same class of bug as the 0xDF C1/C2 probe).
+	// Only a complete trial packet establishes transport support.
+	if (MonitoredReadStopped()) return false;
 	std::this_thread::sleep_for(std::chrono::milliseconds(150));
 	memset(cdb, 0, 12);
-	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x02; cdb[3] = 0x01;   // get data (LBA=0)
+	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x02; cdb[3] = 0x01;
 	std::fill(buf.begin(), buf.end(), BYTE(0));
-	bool gdOk = SendSCSIWithSense(cdb, 12, buf.data(), 0x10, &sk, &asc, &ascq);
-
-	bool hasData = false;
-	for (int i = 1; i < 8; i++) if (buf[i]) { hasData = true; break; }
-	if (hasData || gdOk) {
+	if (MonitoredReadStopped()) return false;
+	for (int i=0;i<4;++i) cdb[7-i] = BYTE(first >> (i*8));
+	DWORD bytes=0;
+	const bool gdOk = SendSCSIWithSense(cdb,12,buf.data(),static_cast<DWORD>(buf.size()),
+		&sk,&asc,&ascq,true,60,&bytes);
+	if (gdOk && bytes == buf.size() && !MonitoredReadStopped()) {
 		std::cout << "  [LiteOnFeTe] Drive supports DF/08 focus/tracking-error scan\n" << std::flush;
 		m_liteonFeTeProbed = 1;
 		return true;
 	}
 
-	std::cout << "  [LiteOnFeTe] DF/08/02 getdata rejected\n" << std::flush;
-	m_liteonFeTeProbed = 0;
+	std::cout << "  [LiteOnFeTe] DF/08/02 getdata unavailable or incomplete\n" << std::flush;
+	if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonFeTeProbed = 0;
 	return false;
 }
 

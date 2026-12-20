@@ -11,4 +11,5 @@
   <Project Path="tests/OptiScan.Balance.Tests.vcxproj" Id="9ca49057-bd2a-40ee-8622-d2272d835b16" />
   <Project Path="tests/OptiScan.Bler.Tests.vcxproj" Id="c972c05a-9f75-45fc-bba0-8b6f95d07f92" />
   <Project Path="tests/OptiScan.Protection.Tests.vcxproj" Id="0b2e8d96-145d-40d6-9504-b870a9016ccd" />
+  <Project Path="tests/OptiScan.Capabilities.Tests.vcxproj" Id="b3cfe914-9a3e-4633-ba12-7631ef779c21" />
 </Solution>

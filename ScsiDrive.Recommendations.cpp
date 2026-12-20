@@ -12,9 +12,6 @@
 
 // ── ASCII-safe symbols for console output ───────────────────────────────────
 static constexpr const char* SYM_STAR = "*";   // was \u2605 (★)
-static constexpr const char* SYM_CHECK = "+";   // was \u2713 (✓)
-static constexpr const char* SYM_WARN = "!";   // was \u26A0 (⚠)
-static constexpr const char* SYM_INFO = "i";   // was \u2139 (ℹ)
 static constexpr const char* SYM_BULL = "-";   // was \u2022 (•)
 
 // ── Helper: Normalize vendor/model strings ──────────────────────────────────
@@ -30,7 +27,7 @@ static void NormalizeString(std::string& s) {
 
 	// Convert to uppercase
 	std::transform(s.begin(), s.end(), s.begin(),
-		[](unsigned char c) { return std::toupper(c); });
+		[](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 }
 
 DriveTier ScsiDrive::GetDriveTier(std::string* outFamilyName) const {
@@ -58,11 +55,7 @@ DriveTier ScsiDrive::GetDriveTier(std::string* outFamilyName) const {
 	return DriveTier::Unknown;
 }
 
-bool ScsiDrive::GetDriveSpecificConfig(DriveSpecificConfig& config) const {
-	std::string vendor, model;
-	const_cast<ScsiDrive*>(this)->GetDriveInfo(const_cast<std::string&>(vendor),
-		const_cast<std::string&>(model));
-
+static bool FindConfig(std::string vendor, std::string model, DriveSpecificConfig& config) {
 	// Normalize strings (trim, uppercase)
 	NormalizeString(vendor);
 	NormalizeString(model);
@@ -84,147 +77,35 @@ bool ScsiDrive::GetDriveSpecificConfig(DriveSpecificConfig& config) const {
 	return false;
 }
 
-void ScsiDrive::DisplayDriveRecommendations() const {
-	DriveSpecificConfig config;
-	if (!GetDriveSpecificConfig(config)) {
-		return; // No specific recommendations for this drive
-	}
+bool ScsiDrive::GetDriveSpecificConfig(DriveSpecificConfig& config) const {
+    std::string vendor, model;
+    return const_cast<ScsiDrive*>(this)->GetDriveInfo(vendor,model) && FindConfig(vendor,model,config);
+}
 
-	std::string vendor, model;
-	const_cast<ScsiDrive*>(this)->GetDriveInfo(const_cast<std::string&>(vendor),
-		const_cast<std::string&>(model));
-
-	std::cout << "\n" << std::string(70, '=') << "\n";
-	Console::SetColor(Console::Color::Green);
-	std::cout << "  OPTIMAL SETTINGS FOR YOUR DRIVE\n";
-	Console::Reset();
-	std::cout << std::string(70, '=') << "\n";
-
-	std::cout << "\n  Drive: " << vendor << " " << model << "\n\n";
-
-	// ── Burst Mode Recommendation ──
-	if (config.optimizedForBurst && config.forceAccurateStream) {
-		Console::SetColor(Console::Color::Yellow);
-		std::cout << "  " << SYM_STAR << " BURST MODE HIGHLY RECOMMENDED " << SYM_STAR << "\n\n";
-		Console::Reset();
-
-		std::cout << "  Why Burst Mode is optimal for this drive:\n\n";
-
-		std::cout << "  " << SYM_CHECK << " Accurate Stream Support\n";
-		std::cout << "    Your drive guarantees bit-perfect audio extraction with zero\n";
-		std::cout << "    jitter. This means burst mode is completely safe and accurate.\n\n";
-
-		if (config.cacheBehaviorPredictable) {
-			std::cout << "  " << SYM_CHECK << " Intelligent Cache Management\n";
-			std::cout << "    The drive's internal buffer is designed for sequential reads.\n";
-			std::cout << "    Multi-sector reads are MORE reliable than single-sector reads.\n\n";
-		}
-
-		if (config.burstReadSize > 0) {
-			std::cout << "  " << SYM_CHECK << " Optimized Batch Size: " << config.burstReadSize << " sectors\n";
-			std::cout << "    Reading " << config.burstReadSize << " sectors at once minimizes command overhead\n";
-			std::cout << "    and allows the drive to work at peak efficiency.\n\n";
-		}
-
-		std::cout << "  Performance Comparison:\n";
-		std::cout << "    Single-sector mode: ~8-12 MB/s   (lots of USB/SCSI overhead)\n";
-		std::cout << "    Burst mode:         ~18-24 MB/s  (near maximum 24x speed)\n\n";
-
-		Console::SetColor(Console::Color::Cyan);
-		std::cout << "  RECOMMENDED: Use option '1. Copy disc' with Burst mode\n";
-		Console::Reset();
-	}
-	else if (config.forceAccurateStream && !config.optimizedForBurst) {
-		std::cout << "  " << SYM_CHECK << " Accurate Stream Support\n";
-		std::cout << "    Your drive supports accurate streaming, meaning standard mode\n";
-		std::cout << "    provides reliable extraction without excessive re-reads.\n\n";
-
-		if (config.hasJitterIssues) {
-			Console::SetColor(Console::Color::Yellow);
-			std::cout << "  " << SYM_WARN << " Known Jitter Issues\n";
-			Console::Reset();
-			std::cout << "    This drive may produce slight jitter at high speeds.\n";
-			std::cout << "    Consider using Secure mode for archival-quality rips.\n\n";
-		}
-	}
-
-	// ── Read Speed Recommendation ──
-	if (config.recommendedReadSpeed > 0) {
-		int speedMultiplier = config.recommendedReadSpeed / 176;
-		std::cout << "  Recommended Read Speed: " << speedMultiplier << "x ("
-			<< config.recommendedReadSpeed << " KB/s)\n";
-
-		if (config.limitSpeedForAudio) {
-			std::cout << "    This drive produces better quality at reduced speeds.\n";
-			std::cout << "    Maximum speed may introduce errors on some discs.\n\n";
-		}
-		else {
-			std::cout << "    This drive maintains excellent quality at full speed.\n\n";
-		}
-	}
-
-	// ── C2 Error Reporting ──
-	if (config.forceC2ErrorReporting) {
-		std::cout << "  " << SYM_CHECK << " C2 Error Reporting: Recommended\n";
-		std::cout << "    Your drive has reliable C2 error detection. Use Comprehensive\n";
-		std::cout << "    or Paranoid mode for damaged/scratched discs.\n\n";
-	}
-	else if (config.disableC2ErrorReporting) {
-		Console::SetColor(Console::Color::Yellow);
-		std::cout << "  " << SYM_WARN << " C2 Error Reporting: NOT Recommended\n";
-		Console::Reset();
-		std::cout << "    This drive's C2 implementation is unreliable. Standard or\n";
-		std::cout << "    Secure mode will produce better results.\n\n";
-	}
-
-	// ── Offset Correction ──
-	if (config.readOffset != 0) {
-		std::cout << "  Read Offset: " << (config.readOffset > 0 ? "+" : "")
-			<< config.readOffset << " samples\n";
-		std::cout << "    This offset is verified and will be automatically applied\n";
-		std::cout << "    for AccurateRip matching.\n\n";
-	}
-
-	// ── Special Features ──
-	if (config.supportsOverreadLeadIn && config.supportsOverreadLeadOut) {
-		std::cout << "  " << SYM_CHECK << " Lead-In/Out Overread\n";
-		std::cout << "    Your drive can extract hidden tracks in pregap areas.\n\n";
-	}
-
-	// ── Quirks & Warnings ──
-	if (config.requiresExtraSpinup) {
-		Console::SetColor(Console::Color::Yellow);
-		std::cout << "  " << SYM_WARN << " Slow Spin-Up\n";
-		Console::Reset();
-		std::cout << "    This drive needs extra time to reach operating speed.\n";
-		std::cout << "    Allow 10-15 seconds after disc insertion before ripping.\n\n";
-	}
-
-	if (config.requiresCacheFlush) {
-		std::cout << "  " << SYM_INFO << " Cache Defeat Enabled\n";
-		std::cout << "    This drive benefits from periodic cache-flush seeks to\n";
-		std::cout << "    ensure fresh data is read from the disc.\n\n";
-	}
-
-	// ── Bottom Line ──
-	std::cout << std::string(70, '-') << "\n";
-	Console::SetColor(Console::Color::Green);
-
-	if (config.optimizedForBurst && config.forceAccurateStream) {
-		std::cout << "  VERDICT: Excellent drive for audio extraction!\n";
-		std::cout << "           Use Burst mode for maximum speed and accuracy.\n";
-	}
-	else if (config.forceAccurateStream) {
-		std::cout << "  VERDICT: Good drive for audio extraction.\n";
-		std::cout << "           Standard or Secure mode recommended.\n";
-	}
-	else {
-		std::cout << "  VERDICT: Capable drive for audio extraction.\n";
-		std::cout << "           Secure or Paranoid mode recommended for best quality.\n";
-	}
-
-	Console::Reset();
-	std::cout << std::string(70, '=') << "\n";
+void ScsiDrive::DisplayDriveRecommendations(const DriveCapabilities& caps,
+    const DriveCharacterization& observed) {
+    if (!observed.readCdAudio) return;
+    std::cout << "\n--- Ripping advice ---\n";
+    if (!observed.stableRepeatedReads || (observed.seekAttempted && !observed.matchingSeekReread)) {
+        std::cout << "  Use secure rereads and verify the rip. The sample was inconsistent or incomplete.\n"
+                     "  This test cannot isolate the cause to the disc or the drive.\n";
+        return;
+    }
+    std::cout << "  Verify the rip independently. A matching sample cannot guarantee the whole disc.\n";
+    DriveSpecificConfig config;
+    if (!FindConfig(caps.vendor,caps.model,config)) return;
+    if (config.recommendedReadSpeed > 0) {
+        int selected = 0;
+        for (int speed : caps.supportedReadSpeeds)
+            if (speed <= config.recommendedReadSpeed && speed > selected) selected = speed;
+        if (selected)
+            std::cout << "  Suggested measured speed " << selected << " kB/s (about "
+                << (selected+CD_SPEED_1X/2)/CD_SPEED_1X << "x CD)\n";
+    }
+    if (config.readOffset)
+        std::cout << "  Model read offset " << config.readOffset << " samples\n";
+    if (config.hasJitterIssues || config.disableC2ErrorReporting)
+        std::cout << "  Model guidance favors secure reads with independent verification.\n";
 }
 
 std::string ScsiDrive::GetDriveRecommendationText() const {

@@ -5,9 +5,10 @@
 #include <iostream>
 #include <windows.h>
 
-wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives) {
+wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, bool selectHardware) {
 	if (audioDrives.empty()) return 0;
-	Console::Warning("\nMultiple audio CDs detected. Select drive:\n");
+	if (selectHardware) Console::Heading("\nSelect an optical drive to inspect\n");
+	else Console::Warning("\nMultiple audio CDs detected. Select drive:\n");
 	std::string msg;  // plain-text mirror of the list for the modal box
 	for (size_t i = 0; i < audioDrives.size(); i++) {
 		HANDLE h = OpenDriveHandle(audioDrives[i]);
@@ -31,7 +32,7 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives) {
 	if (!msg.empty() && msg.back() == '\n') msg.pop_back();
 	std::cout << "Choice: ";
 	bool ok = false;
-	int pick = GetMenuChoice("Select Audio Drive", msg.c_str(),
+	int pick = GetMenuChoice(selectHardware ? "Select Optical Drive" : "Select Audio Drive", msg.c_str(),
 		1, static_cast<int>(audioDrives.size()), 1, &ok);
 	if (!ok) return 0;   // 0 = caller treats as "no drive selected"
 	return audioDrives[pick - 1];

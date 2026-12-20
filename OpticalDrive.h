@@ -206,18 +206,12 @@ public:
 
 	// Drive capabilities
 	bool DetectDriveCapabilities(DriveCapabilities& caps);
-	void PrintDriveCapabilities(const DriveCapabilities& caps);
-	bool CharacterizeDrive(const DiscInfo& disc, const DriveCapabilities& caps,
-		DriveCharacterization& result);
+	int RunDriveCapabilities();
+	void PrintDriveCapabilities(const DriveCapabilities& caps, const DriveCharacterization& result,
+		QuickC2::Reporting reporting);
 	void PrintDriveCharacterization(const DriveCharacterization& result);
-
-	// CD-Text write-path probe (see OpticalDrive_DriveCapabilities.cpp). Runs
-	// MODE SELECT + MODE SENSE readback for each SAO/RAW + subchannel write mode
-	// to report which the drive actually ACCEPTS, silently DOWNGRADES, or
-	// REJECTS -- so we know whether host-side CD-Text (lead-in R-W) is even
-	// possible on this drive (WRITE BUFFER 0x3B is rejected by many non-Plextor
-	// drives). Non-destructive: no disc I/O; restores default SAO write params.
-	void ProbeCDTextWritePaths();
+	// No sectors are written. Failure to restore the exact page is fatal.
+	bool ProbeCDTextWritePaths(const std::function<bool()>& current);
 
 	// Disc fingerprinting
 	bool GenerateDiscFingerprint(const DiscInfo& disc, DiscFingerprint& fingerprint);
@@ -240,7 +234,6 @@ public:
 	C2Validation ValidateC2Accuracy(DiscInfo& disc, bool forRip = false);
 
 	// Display drive-specific recommendations
-	void ShowDriveRecommendations();
 	std::string GetDriveRecommendation() {
 		return m_drive.GetDriveRecommendationText();
 	}

@@ -14,7 +14,7 @@ extern bool g_hasTOC;
 extern bool g_driveOpen;
 
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned = nullptr,
-                     bool needAudioDisc = true, bool readToc = true);
+                     bool needAudioDisc = true, bool readToc = true, bool selectHardware = false);
 bool ButtonNeedsAudioDisc(int btnIndex);
 bool ButtonNeedsDrive(int btnIndex);
 bool ButtonDisablesMenu(int btnIndex);

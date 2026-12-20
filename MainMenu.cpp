@@ -46,7 +46,7 @@ PioneerMenuReadPolicy GetPioneerMenuReadPolicy(int operation) {
     case 5:  case 6:  case 7:  case 8:  case 9:  case 10:
     // Menu 19 (operation 17) owns its guard so it can check the disc
     // before configuration and after restoration, before saving its report.
-    case 14: case 15: case 16: case 18:
+    case 14: case 15: case 16:
     case 20: case 21: case 22: case 24:
     case 28: case 29: case 30: case 32: case 34:
         return PioneerMenuReadPolicy::RawMeasurement;
@@ -803,40 +803,12 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			   //  Drive Diagnostics
 			   // ════════════════════════════════════════════════════════════
 
-			   // ── 18. Drive capabilities & characterization ────────────
-		case 18: {
-			DriveCapabilities caps;
-			if (copier.DetectDriveCapabilities(caps)) {
-				copier.PrintDriveCapabilities(caps);
-				if (hasTOC) {
-					Console::Info("\nRunning read-only characterization probes...\n");
-					DriveCharacterization characterization;
-					if (copier.CharacterizeDrive(disc, caps, characterization)) {
-						copier.PrintDriveCharacterization(characterization);
-						if (characterization.profileSaved)
-							Console::Success("Drive profile characterized and cached.\n");
-						else
-							Console::Warning("Drive characterization completed, but the profile "
-								"could not be cached.\n");
-					}
-					else {
-						Console::Warning("Active characterization did not complete; "
-							"capability report is still available.\n");
-					}
-				}
-				else {
-					Console::Info("\nLoad an audio disc to run active characterization "
-						"(read method, layout, cache, and overread probes).\n");
-				}
-				std::cout << "\n";
-				copier.ShowDriveRecommendations();
-			}
-			else {
-				Console::Error("Failed to query drive capabilities.\n");
-				dispatchStatus = 1;
-			}
+		// Button 20 uses a private TOC and restores PureRead before saving.
+		case 18:
+			disc = {};
+			hasTOC = false;
+			dispatchStatus = copier.RunDriveCapabilities();
 			break;
-		}
 
 			   // ── 19. Drive offset detection ────────────────────────────
 		case 19: {

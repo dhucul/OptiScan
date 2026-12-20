@@ -286,11 +286,12 @@ void PrintHelpMenu() {
 		"   Also displays: read/write speeds, buffer size, overread capability.\n"
 		"   Provides a ripping quality score to assess drive suitability.\n"
 		"\n"
-		"   With an audio disc loaded, read-only characterization probes the\n"
-		"   accepted BE/D8 read methods, validates raw subchannel and C2 layout,\n"
-		"   checks repeated reads/cache-defeat behavior, and measures readable\n"
-		"   lead-in/lead-out depth. The profile is cached per vendor/model/firmware\n"
-		"   and reused by all applicable rip and scan menu items.",
+		"   You can inspect a drive without a disc. With an audio CD, the test\n"
+		"   checks BE/D8 reads, raw Q, C2 layout and readable lead-area depth.\n"
+		"   A matching reread after a seek does not prove cache eviction. Only\n"
+		"   verified sector layouts are reused for matching drive firmware.\n"
+		"   Speed and write-mode probes temporarily change drive settings and\n"
+		"   verify restoration. No sectors are written.",
 		"Checking if your drive is suitable for accurate ripping." });
 
 	PrintEntry({ "21. Drive Offset Detection",

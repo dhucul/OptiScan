@@ -183,7 +183,10 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Copy-protection detection** — heuristic scan for common audio CD protection schemes
 
 ### Drive Diagnostics
-- **Drive capabilities & characterization** — active BE/D8, C2/subchannel layout, cache, and lead-area probes with per-firmware cached profiles
+- **Drive capabilities & characterization** — inspect any drive without media. An audio CD enables BE/D8, C2, subchannel, seek-away reread and lead-area tests. Only verified sector layouts are reused per firmware and C2 format. Rerun option 20 to replace unverified legacy layouts. A matching reread cannot establish cache eviction.
+  - A writer may report its maximum speed without reporting its selected write speed. OptiScan then skips the speed sweep to preserve the current settings.
+  - C2 activity includes complete samples with a known layout. Observed pointers alone cannot establish accuracy.
+  - If the disc’s identity cannot be verified, the report remains available and OptiScan leaves the saved profile unchanged.
 - **Drive offset detection** — auto-detects read offset via AccurateRip database or pregap analysis
 - **C2 validation test** — refreshes the evidence used by option 8 by comparing audio and C2 flags across the selected program at drive-reported speeds. Consistent clean reads leave error detection unverified. C2 activity can indicate a real disc error. An unflagged audio change calls for independent rereads.
 - **Speed comparison test** — compares C2 pointers at matched audio positions using two verified read settings

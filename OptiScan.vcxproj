@@ -125,6 +125,7 @@
     <ClInclude Include="DriveOffsets.h" />
     <ClInclude Include="DriveSelection.h" />
 	<ClInclude Include="DriveCapabilityParsing.h" />
+    <ClInclude Include="DriveSettingsGuard.h" />
     <ClInclude Include="DriveTypes.h" />
     <ClInclude Include="Preservation.h" />
     <ClInclude Include="RecoveryCheckpoint.h" />
@@ -259,6 +260,7 @@
     <ClCompile Include="CueSheetImport.cpp" />
     <ClCompile Include="Drive.cpp" />
     <ClCompile Include="DriveCharacterization.cpp" />
+    <ClCompile Include="DriveCapabilityWorkflow.cpp" />
     <ClCompile Include="DriveOffsetDatabase.cpp" />
     <ClCompile Include="DriveSelection.cpp" />
     <ClCompile Include="FileUtils.cpp" />

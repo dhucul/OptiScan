@@ -139,6 +139,7 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_cddaReadFormProbed = false;
 		m_cddaFormDiscovered = false;
 		m_rawSectorLayout = RawSectorLayout::DataC2Sub;
+		m_compactLayout = RawSectorLayout::DataC2Sub;
 		m_lastReadSenseKey = 0;
 		m_lastReadASC = 0;
 		m_lastReadASCQ = 0;

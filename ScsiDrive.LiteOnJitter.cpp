@@ -29,13 +29,14 @@
 static DWORD s_jitterLBA = 0;
 static bool  s_jitterSawData = false;   // first non-zero MSF latches this
 
-bool ScsiDrive::SupportsLiteOnJitter() {
+bool ScsiDrive::SupportsLiteOnJitter(DWORD first) {
+	if (MonitoredReadStopped()) return false;
 	if (m_liteonJitterProbed >= 0)
 		return m_liteonJitterProbed == 1;
 
 	// Gate on the BLER probe — jitter is a LiteOn/MediaTek feature and we
 	// don't want to bother non-LiteOn drives with vendor-specific CDBs.
-	if (!SupportsLiteOnScan()) { m_liteonJitterProbed = 0; return false; }
+	if (!SupportsLiteOnScan(first, first + 224) || MonitoredReadStopped()) return false;
 
 	std::string vendor, model;
 	GetDriveInfo(vendor, model);
@@ -44,7 +45,7 @@ bool ScsiDrive::SupportsLiteOnJitter() {
 		vendor.c_str(), model.c_str());
 	OutputDebugStringA(dbg);
 
-	SeekToLBA(0);
+	if (MonitoredReadStopped() || !SeekToLBA(first) || MonitoredReadStopped()) return false;
 
 	BYTE cdb[12] = {};
 	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA1;
@@ -58,7 +59,7 @@ bool ScsiDrive::SupportsLiteOnJitter() {
 
 	BYTE firstSk = sk, firstAsc = asc, firstAscq = ascq;   // remember for diagnostic
 
-	if (!ok) {
+	if (!ok && !MonitoredReadStopped()) {
 		// Try the 0x80 variant some MediaTek firmwares use
 		memset(cdb, 0, 12); cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0x80;
 		ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
@@ -68,7 +69,7 @@ bool ScsiDrive::SupportsLiteOnJitter() {
 	}
 	if (!ok) {
 		// Surface the rejection so the user can diagnose without a debugger.
-		std::cout << "  [LiteOnJitter] Drive rejected 0xDF/0x1B init"
+		std::cout << "  [LiteOnJitter] Could not confirm 0xDF/0x1B init"
 			<< "  (0xA1: sk=0x" << std::hex << (int)firstSk
 			<< " asc=0x" << (int)firstAsc << " ascq=0x" << (int)firstAscq
 			<< "; 0x80: sk=0x" << (int)sk
@@ -77,38 +78,32 @@ bool ScsiDrive::SupportsLiteOnJitter() {
 			std::cout << "  [LiteOnJitter] asc=0x20: firmware does not implement this opcode\n";
 		else if (firstAsc == 0x24 || asc == 0x24)
 			std::cout << "  [LiteOnJitter] asc=0x24: opcode recognised but field rejected\n";
-		std::cout << "  [LiteOnJitter] This drive likely uses the new (0xF3) command\n"
-			<< "                 family, which has no known jitter equivalent.\n"
-			<< std::flush;
-		m_liteonJitterProbed = 0;
+		if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonJitterProbed = 0;
 		return false;
 	}
 
-	// Trial block read — the getdata command being ACCEPTED proves the drive
-	// implements the jitter scan. Non-zero jitter is only a confirmation: a disc
-	// that isn't fully up to speed (or a very short trial window) can momentarily
-	// read back zero, and requiring non-zero here wrongly reported a capable drive
-	// as unsupported and cached that until the next rescan (same class of bug as
-	// the 0xDF C1/C2 probe).
+	// Only a complete trial packet establishes transport support.
+	if (MonitoredReadStopped()) return false;
 	std::this_thread::sleep_for(std::chrono::milliseconds(200));
 	memset(cdb, 0, 12);
 	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA2;
-	// LBA = 0 in CDB[4..7] (already zeroed)
-	std::fill(buf.begin(), buf.end(), BYTE(0));
-	bool gdOk = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
 
-	bool hasData = false;
-	for (int i = 1; i < 8; i++) if (buf[i]) { hasData = true; break; }
-	if (hasData || gdOk) {
+	std::fill(buf.begin(), buf.end(), BYTE(0));
+	if (MonitoredReadStopped()) return false;
+	for (int i=0;i<4;++i) cdb[7-i] = BYTE(first >> (i*8));
+	DWORD bytes=0;
+	const bool gdOk = SendSCSIWithSense(cdb,12,buf.data(),static_cast<DWORD>(buf.size()),
+		&sk,&asc,&ascq,true,60,&bytes);
+	if (gdOk && bytes == buf.size() && !MonitoredReadStopped()) {
 		std::cout << "  [LiteOnJitter] Drive supports 0xDF/0x1B jitter scan\n";
 		m_liteonJitterProbed = 1;
 		return true;
 	}
 
-	OutputDebugStringA("LiteOnJitter: 0xDF/0x1B/0xA2 getdata rejected\n");
-	std::cout << "  [LiteOnJitter] Drive rejected 0xDF/0x1B/0xA2 getdata\n"
+	OutputDebugStringA("LiteOnJitter: 0xDF/0x1B/0xA2 getdata unavailable or incomplete\n");
+	std::cout << "  [LiteOnJitter] 0xDF/0x1B/0xA2 getdata unavailable or incomplete\n"
 		<< std::flush;
-	m_liteonJitterProbed = 0;
+	if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonJitterProbed = 0;
 	return false;
 }
 

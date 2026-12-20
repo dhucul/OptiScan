@@ -31,11 +31,15 @@ int ScsiDrive::GetLowestHonoredSpeed(bool apply) {
 }
 
 bool ScsiDrive::GetModePage2A(std::vector<BYTE>& pageData) {
+	return ReadCapabilitiesPage(pageData, false);
+}
+
+bool ScsiDrive::ReadCapabilitiesPage(std::vector<BYTE>& pageData, bool restoring) {
 	pageData.clear();
 	// Validate both the transport and the response header. Padding in the
 	// receive buffer must never supply a missing byte of a speed field.
 	for (bool ten : {true, false}) {
-		if (BalanceReadStopped()) return false;
+		if (!restoring && BalanceReadStopped()) return false;
 		const DWORD size = ten ? 512 : 255;
 		const size_t header = ten ? 8 : 4;
 		std::vector<BYTE> response(size, 0);
@@ -59,23 +63,17 @@ bool ScsiDrive::GetModePage2A(std::vector<BYTE>& pageData) {
 }
 
 bool ScsiDrive::GetActualSpeed(WORD& readSpeed, WORD& writeSpeed) {
+	return ReadCurrentSpeed(readSpeed, writeSpeed, false);
+}
+
+bool ScsiDrive::ReadCurrentSpeed(WORD& readSpeed, WORD& writeSpeed, bool restoring) {
 	std::vector<BYTE> page;
-	if (!GetModePage2A(page) || page.size() < 16)
+	if (!ReadCapabilitiesPage(page, restoring) || page.size() < 16)
 		return false;
 
 	readSpeed = (page[14] << 8) | page[15];   // Legacy current read speed (kB/s)
 
-	// Page 2Ah has two layouts in the field:
-	//   legacy (20h-byte page): Current Write Speed at bytes 20-21
-	//   MMC-3+ extended page:   Current Write Speed at bytes 28-29
-	// Bytes 18-19 are Maximum Write Speed in the legacy layout and must never
-	// be presented as the speed the drive selected.
-	if (page.size() >= 30)
-		writeSpeed = (page[28] << 8) | page[29];
-	else if (page.size() >= 22)
-		writeSpeed = (page[20] << 8) | page[21];
-	else
-		writeSpeed = 0;
+	writeSpeed = DriveCapabilityParsing::SelectedWriteSpeed(page.data(),page.size());
 
 	return true;
 }
@@ -103,7 +101,6 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
 	auto stopped = [&] { return balance && BalanceReadStopped(); };
 	if (stopped()) return false;
 	// Disc Balance needs only the read transport at a known audio address.
-	// Keep the general capability check's C1 characterization separate.
 	auto probe = [&](BYTE* cdb, BYTE* data, DWORD size, BYTE* sk, BYTE* asc, BYTE* ascq) {
 		if (stopped()) return false;
 		cdb[2] = static_cast<BYTE>(audioLBA >> 24);
@@ -126,8 +123,7 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
                 evidence->pointers = CountC2Pointers(counters);
             }
         }
-		if (balance) return ok && transferred == size && !stopped();
-		return ok || *sk == 0x01;
+		return ok && transferred == size && !stopped();
 	};
 	std::string vendor, model;
 	GetDriveInfo(vendor, model);
@@ -191,11 +187,11 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
 	if (stopped()) return false;
 
     // Balance needs only C2 pointers. Prefer 01b (294 bytes) to avoid
-    // vendor differences in the extended form. Keep the existing discovery
-    // order and allocation for legacy callers that characterize C1.
+    // vendor differences in the extended form. Both callers require the
+    // exact negotiated transfer, including on recovered status.
     std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
     auto tryMmc = [&](BYTE bits) {
-        const DWORD size = balance && bits == 0x02 ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE;
+        const DWORD size = bits == 0x02 ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE;
         BYTE cdb[12] = { SCSI_READ_CD, m_cddaSectorType, 0, 0, 0, 0, 0, 0, 1,
             static_cast<BYTE>(m_cddaMainChannelFlags | bits), 0, 0 };
         BYTE sk = 0, a = 0, aq = 0;
@@ -209,9 +205,9 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
             }
         }
         if (!ok) return false;
-        const bool knownMmcCounters = m_c2Mode == C2Mode::ErrorPointers && m_c1BlockErrorsAvailable;
         m_c2Mode = bits == 0x02 ? C2Mode::ErrorBlock : C2Mode::ErrorPointers;
-        m_c1BlockErrorsAvailable = bits == 0x04 && (balance ? knownMmcCounters : ProbeC1BlockErrors());
+        // The last two MMC bytes are bitmap data, even when only one is set.
+        m_c1BlockErrorsAvailable = false;
         return true;
     };
     if (balance ? (tryMmc(0x02) || tryMmc(0x04)) : (tryMmc(0x04) || tryMmc(0x02))) return true;

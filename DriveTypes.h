@@ -4,6 +4,8 @@
 #pragma once
 
 #include <windows.h>
+#include <functional>
+#include "ScsiTypes.h"
 #include <vector>
 #include <string>
 
@@ -11,12 +13,6 @@ enum class RawSectorLayout {
 	Unknown = 0,
 	DataC2Sub,
 	DataSubC2
-};
-
-enum class DriveReadMethod {
-	Unknown = 0,
-	ReadCD,
-	ReadCDDA
 };
 
 struct DriveCharacterization {
@@ -27,23 +23,32 @@ struct DriveCharacterization {
 	std::string model;
 	std::string firmware;
 	std::string serialNumber;
-	DriveReadMethod preferredReadMethod = DriveReadMethod::Unknown;
+	// READ CD 01b and 10b can have different orderings.
 	RawSectorLayout rawSectorLayout = RawSectorLayout::Unknown;
+	RawSectorLayout compactLayout = RawSectorLayout::Unknown;
+	C2Mode c2Mode = C2Mode::NotSupported;
+	bool c2Activity = false;
+	bool c2Tested = false;
+	bool c2Inconclusive = false;
+	bool formattedQ = false;
+	bool beRaw = false;
 	bool readCdAudio = false;
 	bool readCdda = false;
 	bool rawSubchannelFunctional = false;
 	bool c2Functional = false;
 	bool stableRepeatedReads = false;
-	bool cacheDefeatVerified = false;
-	int leadInReadableSectors = 0;
-	int leadOutReadableSectors = 0;
-	std::string notes;
+	bool seekAttempted = false;
+	bool matchingSeekReread = false;
+	bool repeatFailed = false;
+	int leadInReadableSectors = -1;
+	int leadOutReadableSectors = -1;
 };
 
 bool LoadDriveCharacterizationProfile(const std::string& vendor,
 	const std::string& model, const std::string& firmware,
 	DriveCharacterization& profile);
-bool SaveDriveCharacterizationProfile(const DriveCharacterization& profile);
+bool SaveDriveCharacterizationProfile(const DriveCharacterization& profile,
+	const std::function<bool()>& current);
 std::wstring GetDriveCharacterizationProfilePath();
 
 // ── Drive health indicators ─────────────────────────────────────────────────
@@ -99,6 +104,16 @@ struct ChipsetInfo {
 // Populated by querying the drive's SCSI MODE SENSE / GET CONFIGURATION pages.
 // Used to determine rip-quality suitability and available features.
 struct DriveCapabilities {
+	bool modePageAvailable = false;
+	bool speedRestoreFailed = false;
+	bool speedSweepAttempted = false;
+	bool missingSelectedWriteSpeed = false;
+	bool supportsCDDAAdvertised = false;
+	bool c2Advertised = false;
+	bool hardwareTested = false, qcheck = false, pioneerScan = false, liteOn = false;
+	bool pioneerBDR = false;
+	bool liteOnIntervals = false, jitter = false, servo = false;
+	bool audioPresent = false, tocAvailable = false, cdMedia = false;
 	// ── Identification ──
 	std::string vendor;                           // e.g. "PLEXTOR"
 	std::string model;                            // e.g. "PX-716A"

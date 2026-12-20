@@ -370,7 +370,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
             cmd.shortTransfer=shortTransfer;
             if (ok) {
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
-                if (subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2)
+                if (subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2)
                     counters += SUBCHANNEL_SIZE;
                 const BYTE* bitmap = BalanceMmcBitmap(counters, !cmd.ErrorBlock(), cmd.mmc);
                 cmd.pointers = CountC2Pointers(bitmap, options.countBytes);
@@ -385,7 +385,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	auto useAlternate = [&](std::vector<BYTE>& alt, BYTE bits) {
 		if (options.trace) {
 			const auto offset = AUDIO_SECTOR_SIZE +
-				(subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2 ? SUBCHANNEL_SIZE : 0) +
+				(subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2 ? SUBCHANNEL_SIZE : 0) +
 				(bits == 0x04 ? 2 : 0);
 			if (memcmp(buffer.data() + offset, alt.data() + offset, C2_POINTER_BYTES))
 				options.trace->conflictingCounters = true;
@@ -508,43 +508,21 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 
 	const BYTE* c2Data = buffer.data() + AUDIO_SECTOR_SIZE;
 	const BYTE* subData = buffer.data() + AUDIO_SECTOR_SIZE + c2Bytes;
-	if (subchannel && m_rawSectorLayout == RawSectorLayout::DataSubC2) {
+	if (subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2) {
 		subData = buffer.data() + AUDIO_SECTOR_SIZE;
 		c2Data = subData + SUBCHANNEL_SIZE;
 	}
 
-    // Traced diagnostic reads use the negotiated MMC layout. Other
-    // readers retain their existing drive-specific interpretation.
-    if (options.trace && !useErrorBlock) c2Data += 2;
-    c2Errors = options.trace ? options.trace->commands[options.trace->lastSuccess].pointers
-                             : CountC2Pointers(c2Data, options.countBytes);
+    // Trace collection must never change which audio bytes appear damaged.
+    // Both MMC forms end in a 294-byte bitmap. Vendor D8 returned above.
+    MmcC2Summary summary;
+    const BYTE* bitmap = BalanceMmcBitmap(c2Data, !useErrorBlock, summary);
+    c2Errors = CountC2Pointers(bitmap, options.countBytes);
+    if (c2Raw) memcpy(c2Raw, bitmap, C2_POINTER_BYTES);
 
 	if (outSenseKey) *outSenseKey = senseKey;
 	if (outASC) *outASC = asc;
 	if (outASCQ) *outASCQ = ascq;
-
-	if (c2Raw) {
-		memset(c2Raw, 0, C2_ERROR_SIZE);
-		memcpy(c2Raw, c2Data, C2_POINTER_BYTES);
-	}
-
-    // Legacy C1/C2 heuristic for untraced callers only. The standard
-    // MMC summary and pad are not independent C1 and C2 counters.
-    if (!options.trace && !useErrorBlock) {
-		if (outC1BlockErrors) *outC1BlockErrors = static_cast<int>(c2Data[294]);
-		if (outC2BlockErrors) *outC2BlockErrors = static_cast<int>(c2Data[295]);
-
-        if (m_c1BlockErrorsAvailable && c2Errors > 0 && c2Data[295] == 0 && senseKey == 0x00) {
-			c2Errors = 0;
-			if (c2Raw) {
-				memset(c2Raw, 0, C2_POINTER_BYTES);
-			}
-		}
-	}
-	else {
-		if (outC1BlockErrors) *outC1BlockErrors = 0;
-		if (outC2BlockErrors) *outC2BlockErrors = 0;
-	}
 
 	if (subchannel) {
 		memcpy(subchannel, subData, SUBCHANNEL_SIZE);
@@ -732,9 +710,11 @@ bool ScsiDrive::TestOverread(bool leadIn) {
 		// 8..11 are 00/MM/SS/FF and cannot be parsed as a 32-bit LBA.
 		BYTE tocCdb[10] = { 0x43, 0x00, 0, 0, 0, 0, 0xAA, 0, 12, 0 };
 		BYTE tocBuf[12] = {};
-		if (!SendSCSI(tocCdb, 10, tocBuf, 12))
+		if (!ReadExact(*this, tocCdb, 10, tocBuf, sizeof(tocBuf)) ||
+			DriveCapabilityParsing::ReadBE16(tocBuf) != 10 || tocBuf[6] != 0xAA)
 			return false;
 		DWORD leadOutLBA = DriveCapabilityParsing::ReadBE32(tocBuf + 8);
+		if (!leadOutLBA || leadOutLBA > 450000) return false;
 		// The TOC lead-out address is already the first sector beyond program
 		// area; do not skip another sector before testing the boundary.
 		cdb[2] = (leadOutLBA >> 24) & 0xFF;
@@ -748,7 +728,7 @@ bool ScsiDrive::TestOverread(bool leadIn) {
 		BYTE key = 0, asc = 0, ascq = 0;
 		return ReadExact(*this, cdb, 12, audio, AUDIO_SECTOR_SIZE, &key, &asc, &ascq);
 	}
-	return SendSCSI(cdb, 12, audio, AUDIO_SECTOR_SIZE);
+	return ReadExact(*this, cdb, 12, audio, AUDIO_SECTOR_SIZE);
 }
 
 bool ScsiDrive::ReadSectorAudioOnly(DWORD lba, BYTE* audio, C2ReadTrace* trace) {

@@ -143,7 +143,6 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model) {
     vendor=dev.format==Format::D8 ? "PLEXTOR" : "TEST"; model="SIMULATED";return true;
 }
-bool ScsiDrive::ProbeC1BlockErrors(){return false;}
 bool ScsiDrive::TrySetSpeedAndVerify(int speed,int,WORD*,WORD*) {
     if (!speed) {
         ++dev.restored;

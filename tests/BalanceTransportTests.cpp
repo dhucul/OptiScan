@@ -45,7 +45,6 @@ bool ScsiDrive::SendSCSIWithDetails(void* command,BYTE length,void* data,DWORD s
 bool ScsiDrive::GetDriveInfo(std::string& vendor,std::string& model){
     vendor=plextor ? "PLEXTOR" : "TEST";model="MMC";return true;
 }
-bool ScsiDrive::ProbeC1BlockErrors(){return true;}
 bool ScsiDrive::SendSCSI(void*,BYTE,void*,DWORD,bool,DWORD){throw std::runtime_error("Unexpected command");}
 bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
     BYTE* sk,BYTE* asc,BYTE* ascq,bool,DWORD,DWORD* transferred) {
@@ -321,8 +320,8 @@ int main() {
     auto fresh=sample(Reply::Conflict);
     reply=Reply::Clean;
     extendedOnly=true;
-    check(drive.CheckC2Support() && drive.SupportsC1BlockErrors() && drive.CheckBalanceC2Support(0),
-        "batch handle retains prior MMC C1 capability");
+    check(drive.CheckC2Support() && !drive.SupportsC1BlockErrors() && drive.CheckBalanceC2Support(0),
+        "neither general nor batch discovery infers C1 counters from extended MMC");
     {
         BalanceProbeEvidence probe;
         ScopedBalanceReads balance(drive,&probe,true);
@@ -330,14 +329,14 @@ int main() {
         check(drive.CheckBalanceC2Support(0,&probe) && drive.ActiveC2Mode()==C2Mode::ErrorBlock,
             "Disc Balance can select the compact bitmap on an existing batch handle");
     }
-    check(drive.ActiveC2Mode()==C2Mode::ErrorPointers && drive.SupportsC1BlockErrors(),
-        "ending Disc Balance restores the previous read mode and C1 capability");
+    check(drive.ActiveC2Mode()==C2Mode::ErrorPointers && !drive.SupportsC1BlockErrors(),
+        "ending Disc Balance restores the previous read mode without inventing C1 counters");
     auto reused=sample(Reply::Conflict);
     check(fresh.raw.c2Total==3 && reused.raw.c2Total==3 &&
         drive.ReadSectorWithC2Ex(300,audio.data(),nullptr,c2,nullptr,opts) && trace.conflictingCounters && c2==1,
-        "C1 capability cannot erase conflicting C2 pointers");
-    check(drive.ReadSectorWithC2(300,audio.data(),nullptr,c2) && c2==0,
-        "unrelated read callers preserve their existing counter policy");
+        "changing discovery paths preserves conflicting C2 pointers");
+    check(drive.ReadSectorWithC2(300,audio.data(),nullptr,c2) && c2==1,
+        "ordinary reads preserve the same pointer without a diagnostic trace");
     for (auto response:{Reply::Unsupported,Reply::MediumError,Reply::Positive,Reply::BlockOnly,Reply::Short}) {
         reply=response;
         BalanceProbeEvidence probe;
@@ -478,7 +477,7 @@ int main() {
         test.Open(L'X');
         plextor=probeCompact=extendedOnly=false;
         reply=Reply::Clean;
-        check(test.CheckC2Support() && test.SupportsC1BlockErrors(),"validation fixture starts in extended mode with C1 detection");
+        check(test.CheckC2Support() && !test.SupportsC1BlockErrors(),"extended MMC mode has no separate C1 counters");
         BYTE raw[C2_ERROR_SIZE]{};
         auto read=[&](Reply r) {
             reply=r;
@@ -487,7 +486,7 @@ int main() {
         check(read(Reply::PadOnly) && !c2 && !raw[0],"validation ignores extended padding");
         check(read(Reply::RawTail) && c2==1 && raw[C2_POINTER_BYTES-1]==0x20,
             "validation captures the last bitmap byte");
-        check(read(Reply::Positive) && c2==1 && raw[0]==1,"a detected C1 counter cannot erase a valid pointer");
+        check(read(Reply::Positive) && c2==1 && raw[0]==1,"the summary cannot erase a valid pointer");
         check(!read(Reply::BadSummary),"mismatched summary is unusable for validation");
         check(!read(Reply::MediumError),"a successful compact retry cannot hide a medium error");
         check(!read(Reply::ShortExtended),"a successful compact retry cannot hide a short extended transfer");

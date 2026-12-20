@@ -39,8 +39,17 @@ static HWND ModalOwnerForCurrentThread(HWND hOwner) {
 // CD-RW that don't need disc contents (and where scanning pre-gaps on a disc
 // that's about to be wiped is pointless and slow).
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
-                     bool needAudioDisc, bool readToc) {
+                     bool needAudioDisc, bool readToc, bool selectHardware) {
     if (outFreshlyScanned) *outFreshlyScanned = false;
+    if (selectHardware) {
+        // Option 20 can target an empty drive even when another holds audio.
+        // Never hand the next operation a stale TOC or a structural-only scan.
+        g_copier.Close();
+        g_driveOpen = g_hasTOC = false;
+        g_disc = {};
+        g_audioDrive = 0;
+        readToc = false;
+    }
     if (g_driveOpen && g_copier.GetDriveRef().IsOpen()) return true;
     if (g_driveOpen) {
         // A lower-level fallback (notably IMAPI) may have released the handle
@@ -62,7 +71,10 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     }
 
     wchar_t drive = 0;
-    if (audioDrives.size() == 1) {
+    if (selectHardware) {
+        drive = cdDrives.size() == 1 ? cdDrives.front() : SelectAudioDrive(cdDrives, true);
+        if (!drive) { g_interrupt.SetInterrupted(true); return false; }
+    } else if (audioDrives.size() == 1) {
         drive = audioDrives[0];
     } else if (audioDrives.size() > 1) {
         drive = SelectAudioDrive(audioDrives);

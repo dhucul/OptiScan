@@ -33,7 +33,7 @@ extern const LPCWSTR CommandLabels[COMMAND_BUTTON_COUNT] =
     L"17. Subchannel integrity check *",
     L"18. Verify subchannel burn status *",
     L"19. Copy-protection check *",
-    L"20. Drive capabilities & characterization *",
+    L"20. Drive capabilities & characterization",
     L"21. Drive offset detection *",
     L"22. C2 validation test *",
     L"23. Speed comparison test *",
@@ -57,6 +57,7 @@ extern const LPCWSTR CommandLabels[COMMAND_BUTTON_COUNT] =
 // need an audio CD in the drive, so it should skip EnsureDriveOpen's 30-second
 // "wait for audio disc" path when no audio CD is present.
 bool ButtonNeedsAudioDisc(int btnIndex) {
+    if (ButtonToMenuChoice(btnIndex) == 18) return false;
     // Button index 2 == menu choice 3 == Write Disc.
     // Buttons that don't touch the drive at all (handled by ButtonNeedsDrive)
     // also don't need an audio disc.
@@ -207,7 +208,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
         bool freshlyScanned = false;
         if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
             const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
-            if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio)) {
+            if (!EnsureDriveOpen(owner, &freshlyScanned, needsAudio, needsAudio, batchOpId == 18)) {
                 batchStatus = 1;
                 batchEnd = g_interrupt.IsInterrupted()
                     ? BatchEnd::Cancelled : BatchEnd::StepFailed;

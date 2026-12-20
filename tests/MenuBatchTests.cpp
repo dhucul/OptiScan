@@ -17,16 +17,18 @@ bool g_driveOpen = true;
 HWND hInfoEdit = nullptr;
 
 namespace {
-enum class Scenario { Normal, FailNext, CancelNext, RestoreFailure, OpenFailure };
+enum class Scenario { Normal, FailNext, CancelNext, RestoreFailure, OpenFailure, CapabilityWarning, CapabilityFailure };
 Scenario scenario;
 std::vector<int> dispatched;
 std::wstring boundaries;
 int scans;
+bool selectedHardware;
 }
 
 void AppendInfoText(HWND, LPCWSTR text) { boundaries += text; }
 void PrintDriveIdentity(wchar_t, const char*) {}
-bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool, bool) {
+bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, bool hardware) {
+    if (hardware) { selectedHardware = !audio && !toc; g_hasTOC = false; g_disc = {}; }
     *freshlyScanned = false;
     return scenario != Scenario::OpenFailure || dispatched.size() != 2;
 }
@@ -41,6 +43,7 @@ bool RefreshDisc() {
 // Replace unrelated menu operations and supply the outcome of drive cleanup.
 int DispatchMenuChoice(OpticalDrive& drive, DiscInfo& disc, const std::wstring&, wchar_t&, bool&, int op) {
     dispatched.push_back(op);
+    if (op == 18) return scenario == Scenario::CapabilityFailure ? 1 : MenuOutcome::CompletedWithWarnings;
     if (op == 14) {
         const auto result = drive.CheckLeadAreas(disc, 4);
         return MenuOutcome::Finish(MenuOutcome::LeadArea(result),
@@ -64,12 +67,14 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
         dispatched.clear();
         boundaries.clear();
         scans = 0;
+        selectedHardware = false;
         g_disc = disc;
         int outcome = -1;
         std::ostringstream output;
         auto* previous = std::cout.rdbuf(output.rdbuf());
         const bool started = GuiWorker::RunAsync(
-            [] { RunMenuBatch(nullptr, "15, 16 17, 18 19"); },
+            [] { RunMenuBatch(nullptr, scenario == Scenario::CapabilityWarning ||
+                scenario == Scenario::CapabilityFailure ? "20,17" : "15, 16 17, 18 19"); },
             [&](uint64_t, int status) { outcome = status; });
         if (started && !GuiWorker::WaitAndJoin(5000)) {
             GuiWorker::RequestCancel();
@@ -110,5 +115,15 @@ int RunMenuBatchTests(const DiscInfo& disc, bool c2Only) {
     check(openStatus == 1 && dispatched.size() == 2 && boundaries.find(L"Status: NOT RUN") != std::wstring::npos &&
           openText.find("2 of 5 steps ran") != std::string::npos,
           "A drive-open failure after a warning does not run the next step");
+    const auto [partial, partialText] = run(Scenario::CapabilityWarning);
+    check(partial==6 && selectedHardware && scans==1 && !ButtonNeedsAudioDisc(19) &&
+        !ButtonNeedsPrescan(19) && dispatched==std::vector<int>{18,15} &&
+        boundaries.find(L"20. Drive capabilities & characterization\r\nStatus: COMPLETED WITH WARNINGS")!=std::wstring::npos &&
+        partialText.find("Batch completed with warnings.")!=std::string::npos,
+        "20 opens without audio, preserves its warning and requires a fresh TOC for 17");
+    const auto [unsafe, unsafeText] = run(Scenario::CapabilityFailure);
+    check(unsafe==1 && selectedHardware && scans==0 && dispatched==std::vector<int>{18} &&
+        unsafeText.find("Batch stopped after a failed step")!=std::string::npos,
+        "20 failed settings restoration stops the batch before the next operation");
     return failures;
 }

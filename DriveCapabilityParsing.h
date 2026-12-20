@@ -196,6 +196,13 @@ inline bool ParseProfileListResponse(const BYTE* data, size_t size,
 	return true;
 }
 
+// The extended selected speed supersedes the legacy value even when the
+// drive reports it as unavailable. Never substitute the maximum for it.
+inline WORD SelectedWriteSpeed(const BYTE* page, size_t bytes) {
+	if (bytes >= 30) return ReadBE16(page + 28);
+	return bytes >= 22 ? ReadBE16(page + 20) : 0;
+}
+
 // Parse a normalized Mode Page 2Ah (page byte 0 at data[0]).
 inline bool ParseModePage2A(const BYTE* data, size_t size, DriveCapabilities& caps) {
 	if (!data || size < 2 || (data[0] & 0x3F) != 0x2A)
@@ -251,13 +258,8 @@ inline bool ParseModePage2A(const BYTE* data, size_t size, DriveCapabilities& ca
 
 	if (pageBytes >= 22) {
 		caps.maxWriteSpeedKB = (std::max)(caps.maxWriteSpeedKB, legacySpeed(data + 18));
-		caps.currentWriteSpeedKB = legacySpeed(data + 20);
-	}
-	if (pageBytes >= 30) {
-		// MMC-3+ adds a newer selected-write-speed field but retains the legacy
-		// maximum at bytes 18-19.
-		const int selected = legacySpeed(data + 28);
-		if (selected > 0) caps.currentWriteSpeedKB = selected;
+		const WORD selected = SelectedWriteSpeed(data, pageBytes);
+		caps.currentWriteSpeedKB = selected == 0xFFFF ? 0 : selected;
 	}
 
 	if (pageBytes >= 32) {

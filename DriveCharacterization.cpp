@@ -14,38 +14,60 @@
 
 namespace {
 
-std::string ProfileKey(const std::string& vendor, const std::string& model,
-	const std::string& firmware) {
-	return vendor + "\x1f" + model + "\x1f" + firmware;
+bool CacheIdentity(const DriveCharacterization& p) {
+    auto valid = [](const std::string& s, size_t n) {
+        return !s.empty() && s.size() <= n &&
+            std::all_of(s.begin(),s.end(),[](unsigned char c){ return c >= 32 && c <= 126; });
+    };
+    return valid(p.vendor,8) && valid(p.model,16) && valid(p.firmware,4);
 }
 
-bool RawQValid(const BYTE* raw) {
-	BYTE q[12] = {};
-	for (int i = 0; i < 96; ++i) {
-		int byteIndex = i / 8;
-		int bitIndex = 7 - (i % 8);
-		if (raw[i] & 0x40) q[byteIndex] |= static_cast<BYTE>(1 << bitIndex);
-	}
-	if ((q[0] & 0x0F) == 0) return false;
-	uint16_t calculated = SubchannelCRC16(q, 10);
-	uint16_t stored = (static_cast<uint16_t>(q[10]) << 8) | q[11];
-	return calculated == stored || static_cast<uint16_t>(calculated ^ 0xFFFF) == stored;
+bool SameDrive(const DriveCharacterization& a, const DriveCharacterization& b) {
+    return a.vendor == b.vendor && a.model == b.model && a.firmware == b.firmware;
 }
 
-const char* ReadMethodName(DriveReadMethod method) {
-	switch (method) {
-	case DriveReadMethod::ReadCD: return "READ CD (BE)";
-	case DriveReadMethod::ReadCDDA: return "READ CD-DA (D8)";
-	default: return "Unknown";
-	}
+// v1 did not check transfer lengths and had a single ordering for both
+// formats. Preserve those records on disk but never use them for decoding.
+bool ParseProfile(const std::string& line, DriveCharacterization& p) {
+    std::istringstream row(line);
+    std::string version;
+    int compact = 0, extended = 0;
+    if (!(row >> version >> std::quoted(p.vendor) >> std::quoted(p.model)
+        >> std::quoted(p.firmware) >> compact >> extended >> p.readCdAudio >> p.readCdda
+        >> p.stableRepeatedReads >> p.seekAttempted >> p.matchingSeekReread
+        >> p.leadInReadableSectors >> p.leadOutReadableSectors) || version != "v2" ||
+        !CacheIdentity(p) || compact < 0 || compact > 2 || extended < 0 || extended > 2 ||
+        (!p.readCdAudio && !p.readCdda) || (p.matchingSeekReread && !p.seekAttempted) ||
+        p.leadInReadableSectors < -1 || p.leadInReadableSectors > 150 ||
+        p.leadOutReadableSectors < -1 || p.leadOutReadableSectors > 75) return false;
+    row >> std::ws;
+    if (!row.eof()) return false;
+    p.compactLayout = static_cast<RawSectorLayout>(compact);
+    p.rawSectorLayout = static_cast<RawSectorLayout>(extended);
+    p.performed = p.loadedFromCache = p.profileSaved = true;
+    return true;
 }
 
-const char* LayoutName(RawSectorLayout layout) {
-	switch (layout) {
-	case RawSectorLayout::DataC2Sub: return "data + C2 + subchannel";
-	case RawSectorLayout::DataSubC2: return "data + subchannel + C2";
-	default: return "unknown";
-	}
+bool PositionQ(const BYTE* q, DWORD at) {
+    if ((q[0] & 0x4f) != 1 || !q[1] || q[6]) return false;
+    for (int i : {1,2,3,4,5,7,8,9})
+        if ((q[i] >> 4) > 9 || (q[i] & 15) > 9) return false;
+    if (q[4] >= 0x60 || q[5] >= 0x75 || q[8] >= 0x60 || q[9] >= 0x75) return false;
+    const DWORD absolute = (BcdToBin(q[7]) * 60 + BcdToBin(q[8])) * 75 + BcdToBin(q[9]);
+    const uint16_t crc = SubchannelCRC16(q,10);
+    const uint16_t stored = static_cast<uint16_t>((q[10] << 8) | q[11]);
+    return absolute == at + 150 && (crc == stored || (crc ^ 0xffff) == stored);
+}
+
+bool RawQValid(const BYTE* raw, DWORD at) {
+    BYTE q[12]{};
+    for (int bit = 0; bit < 96; ++bit)
+        if (raw[bit] & 0x40) q[bit/8] |= BYTE(0x80 >> (bit%8));
+    return PositionQ(q,at);
+}
+
+void SetAddress(BYTE* cdb, DWORD at) {
+    for (int i=0; i<4; ++i) cdb[5-i] = BYTE(at >> (i*8));
 }
 
 } // namespace
@@ -64,245 +86,244 @@ std::wstring GetDriveCharacterizationProfilePath() {
 }
 
 bool LoadDriveCharacterizationProfile(const std::string& vendor,
-	const std::string& model, const std::string& firmware,
-	DriveCharacterization& profile) {
-	std::ifstream input{ std::filesystem::path(GetDriveCharacterizationProfilePath()) };
-	if (!input) return false;
-	const std::string wanted = ProfileKey(vendor, model, firmware);
-	std::string line;
-	while (std::getline(input, line)) {
-		if (line.empty() || line[0] == '#') continue;
-		std::istringstream row(line);
-		DriveCharacterization item;
-		int method = 0, layout = 0;
-		if (!(row >> std::quoted(item.vendor) >> std::quoted(item.model)
-			>> std::quoted(item.firmware) >> std::quoted(item.serialNumber)
-			>> method >> layout
-			>> item.readCdAudio >> item.readCdda
-			>> item.rawSubchannelFunctional >> item.c2Functional
-			>> item.stableRepeatedReads >> item.cacheDefeatVerified
-			>> item.leadInReadableSectors >> item.leadOutReadableSectors
-			>> std::quoted(item.notes))) continue;
-		if (ProfileKey(item.vendor, item.model, item.firmware) != wanted) continue;
-		item.preferredReadMethod = static_cast<DriveReadMethod>(method);
-		item.rawSectorLayout = static_cast<RawSectorLayout>(layout);
-		item.performed = true;
-		item.loadedFromCache = true;
-		item.profileSaved = true;
-		profile = std::move(item);
-		return true;
-	}
-	return false;
+    const std::string& model, const std::string& firmware, DriveCharacterization& profile) {
+    std::ifstream input{std::filesystem::path(GetDriveCharacterizationProfilePath())};
+    std::string line;
+    while (std::getline(input,line)) {
+        DriveCharacterization p;
+        if (ParseProfile(line,p) && p.vendor == vendor && p.model == model && p.firmware == firmware) {
+            profile = std::move(p);
+            return true;
+        }
+    }
+    return false;
 }
 
-bool SaveDriveCharacterizationProfile(const DriveCharacterization& profile) {
-	DriveProfileLock writeLock;
-	if (!writeLock.Acquired()) return false;
+bool SaveDriveCharacterizationProfile(const DriveCharacterization& profile,
+    const std::function<bool()>& current) {
+    if (!profile.performed || !CacheIdentity(profile) || !current()) return false;
+    DriveProfileLock lock;
+    if (!lock.Acquired() || !current()) return false;
 
-	const std::filesystem::path target(GetDriveCharacterizationProfilePath());
-	std::vector<DriveCharacterization> profiles;
-	DriveCharacterization merged = profile;
-	std::ifstream input{ target };
-	std::string line;
-	while (std::getline(input, line)) {
-		if (line.empty() || line[0] == '#') continue;
-		std::istringstream row(line);
-		DriveCharacterization item;
-		int method = 0, layout = 0;
-		if (!(row >> std::quoted(item.vendor) >> std::quoted(item.model)
-			>> std::quoted(item.firmware) >> std::quoted(item.serialNumber)
-			>> method >> layout
-			>> item.readCdAudio >> item.readCdda
-			>> item.rawSubchannelFunctional >> item.c2Functional
-			>> item.stableRepeatedReads >> item.cacheDefeatVerified
-			>> item.leadInReadableSectors >> item.leadOutReadableSectors
-			>> std::quoted(item.notes))) continue;
-		item.preferredReadMethod = static_cast<DriveReadMethod>(method);
-		item.rawSectorLayout = static_cast<RawSectorLayout>(layout);
-		if (ProfileKey(item.vendor, item.model, item.firmware) !=
-			ProfileKey(profile.vendor, profile.model, profile.firmware)) {
-			profiles.push_back(std::move(item));
-		}
-		else if (merged.rawSectorLayout == RawSectorLayout::Unknown) {
-			// A transient bad Q frame must not erase a layout that a prior
-			// characterization validated for this exact firmware.
-			merged.rawSectorLayout = item.rawSectorLayout;
-		}
-	}
-	profiles.push_back(std::move(merged));
-	input.close();
+    const std::filesystem::path target(GetDriveCharacterizationProfilePath());
+    std::error_code error;
+    const bool existing = std::filesystem::exists(target,error);
+    if (error || (existing && !std::filesystem::is_regular_file(target,error))) return false;
+    std::ifstream input(target);
+    if (!input && existing) return false;
+    DriveCharacterization merged = profile;
+    std::vector<std::string> rows;
+    std::string line;
+    while (std::getline(input,line)) {
+        DriveCharacterization p;
+        if (ParseProfile(line,p) && SameDrive(p,profile)) {
+            if (merged.rawSectorLayout == RawSectorLayout::Unknown) merged.rawSectorLayout = p.rawSectorLayout;
+            if (merged.compactLayout == RawSectorLayout::Unknown) merged.compactLayout = p.compactLayout;
+        } else if (!line.empty()) rows.push_back(line);
+    }
+    if (existing && (input.bad() || !input.eof())) return false;
+    input.close();
 
-	std::filesystem::path temporary = target;
-	temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-		std::to_wstring(GetTickCount64()) + L".tmp";
-	std::ofstream output(temporary, std::ios::trunc);
-	if (!output) return false;
-	output << "# OptiScan drive characterization profiles v1\n";
-	for (const auto& item : profiles) {
-		output << std::quoted(item.vendor) << '\t' << std::quoted(item.model) << '\t'
-			<< std::quoted(item.firmware) << '\t' << std::quoted(item.serialNumber) << '\t'
-			<< static_cast<int>(item.preferredReadMethod) << '\t'
-			<< static_cast<int>(item.rawSectorLayout) << '\t'
-			<< item.readCdAudio << '\t' << item.readCdda << '\t'
-			<< item.rawSubchannelFunctional << '\t' << item.c2Functional << '\t'
-			<< item.stableRepeatedReads << '\t' << item.cacheDefeatVerified << '\t'
-			<< item.leadInReadableSectors << '\t' << item.leadOutReadableSectors << '\t'
-			<< std::quoted(item.notes) << '\n';
-	}
-	output.close();
-	if (!output.good()) {
-		std::error_code error;
-		std::filesystem::remove(temporary, error);
-		return false;
-	}
-	if (MoveFileExW(temporary.c_str(), target.c_str(),
-		MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
-		return true;
-	}
-	std::error_code error;
-	std::filesystem::remove(temporary, error);
-	return false;
+    auto temporary = target;
+    temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64()) + L".tmp";
+    std::ofstream out(temporary,std::ios::trunc);
+    if (!out) return false;
+    for (const auto& row : rows) out << row << '\n';
+    out << "v2\t" << std::quoted(merged.vendor) << '\t' << std::quoted(merged.model) << '\t'
+        << std::quoted(merged.firmware) << '\t' << int(merged.compactLayout) << '\t'
+        << int(merged.rawSectorLayout) << '\t' << merged.readCdAudio << '\t' << merged.readCdda << '\t'
+        << merged.stableRepeatedReads << '\t' << merged.seekAttempted << '\t' << merged.matchingSeekReread
+        << '\t' << merged.leadInReadableSectors << '\t' << merged.leadOutReadableSectors << '\n';
+    out.close();
+    if (out.good() && current() && MoveFileExW(temporary.c_str(),target.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    std::filesystem::remove(temporary,error);
+    return false;
 }
 
 void ScsiDrive::ApplyCharacterization(const DriveCharacterization& profile) {
-	if (profile.rawSectorLayout != RawSectorLayout::Unknown)
-		m_rawSectorLayout = profile.rawSectorLayout;
+    if (profile.rawSectorLayout != RawSectorLayout::Unknown) m_rawSectorLayout = profile.rawSectorLayout;
+    if (profile.compactLayout != RawSectorLayout::Unknown) m_compactLayout = profile.compactLayout;
 }
 
 void ScsiDrive::LoadCachedCharacterization() {
-	BYTE cdb[6] = { 0x12, 0, 0, 0, 96, 0 };
-	std::array<BYTE, 96> inquiry{};
-	if (!SendSCSI(cdb, 6, inquiry.data(), static_cast<DWORD>(inquiry.size())))
-		return;
-
-	std::string vendor(reinterpret_cast<char*>(inquiry.data() + 8), 8);
-	std::string model(reinterpret_cast<char*>(inquiry.data() + 16), 16);
-	std::string firmware(reinterpret_cast<char*>(inquiry.data() + 32), 4);
-	auto trimBack = [](std::string& value) {
-		while (!value.empty() &&
-			(value.back() == ' ' || value.back() == '\0'))
-			value.pop_back();
-	};
-	trimBack(vendor);
-	trimBack(model);
-	trimBack(firmware);
-
-	DriveCharacterization profile;
-	if (LoadDriveCharacterizationProfile(vendor, model, firmware, profile))
-		ApplyCharacterization(profile);
+    DriveCapabilities caps;
+    DriveCharacterization p;
+    if (ReadDriveIdentity(caps) && LoadDriveCharacterizationProfile(caps.vendor,caps.model,caps.firmware,p))
+        ApplyCharacterization(p);
 }
 
-bool ScsiDrive::Characterize(DWORD audioLBA, DWORD leadOutLBA,
-	const DriveCapabilities& caps, DriveCharacterization& result) {
-	result = {};
-	result.vendor = caps.vendor;
-	result.model = caps.model;
-	result.firmware = caps.firmware;
-	result.serialNumber = caps.serialNumber;
+bool ScsiDrive::Characterize(const std::vector<std::pair<DWORD,DWORD>>& audio, DWORD leadOut,
+    const DriveCapabilities& caps, DriveCharacterization& result,
+    const std::function<bool()>& current) {
+    result = {};
+    result.vendor = caps.vendor;
+    result.model = caps.model;
+    result.firmware = caps.firmware;
+    if (audio.empty() || !current()) return false;
 
-	std::vector<BYTE> first(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> second(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> afterSeek(AUDIO_SECTOR_SIZE);
-	result.readCdAudio = ReadSectorAudioOnly(audioLBA, first.data());
-	if (result.readCdAudio) {
-		result.preferredReadMethod = DriveReadMethod::ReadCD;
-		result.stableRepeatedReads =
-			ReadSectorAudioOnly(audioLBA, second.data()) && first == second;
-		DWORD farLBA = audioLBA;
-		if (leadOutLBA > 0) {
-			if (static_cast<uint64_t>(audioLBA) + 1 < leadOutLBA) {
-				const uint64_t candidate = static_cast<uint64_t>(audioLBA) + 10000;
-				farLBA = static_cast<DWORD>(
-					std::min<uint64_t>(candidate, static_cast<uint64_t>(leadOutLBA) - 1));
-			}
-			else if (audioLBA > 0) {
-				farLBA = audioLBA - 1;
-			}
-		}
-		else if (audioLBA <= MAXDWORD - 10000) {
-			farLBA = audioLBA + 10000;
-		}
-		else if (audioLBA > 10000) {
-			farLBA = audioLBA - 10000;
-		}
-		const bool soughtAway = farLBA != audioLBA && SeekToLBA(farLBA);
-		result.cacheDefeatVerified = soughtAway &&
-			ReadSectorAudioOnly(audioLBA, afterSeek.data()) && first == afterSeek;
-	}
+    // Use different positions so a bad opening sector or an MCN/ISRC frame
+    // cannot determine a drive's capabilities. Never sample data or pregaps.
+    std::vector<DWORD> sites;
+    for (auto [first,last] : audio) {
+        if (last < first || last >= 449850) return false;
+        for (DWORD at : {first, (std::min)(first+1,last), first+(last-first)/2, last})
+            if (std::find(sites.begin(),sites.end(),at) == sites.end()) sites.push_back(at);
+        if (sites.size() >= 8) break;
+    }
+    auto exact = [&](BYTE* cdb, BYTE* data, DWORD bytes) {
+        DWORD transferred = 0;
+        BYTE key=0, asc=0, ascq=0;
+        if (!current()) return false;
+        const bool ok = SendSCSIWithSense(cdb,12,data,bytes,&key,&asc,&ascq,true,5,&transferred);
+        if (!ok && m_balanceReads && BalanceProbeEvidence::MediaInvalidated(key,asc))
+            m_balanceReads->mediumChanged = true;
+        return ok && transferred == bytes && current();
+    };
 
-	// Probe the vendor READ CD-DA command with DATA+SUB. This is read-only and
-	// is especially useful on classic Plextor-family drives.
-	std::vector<BYTE> d8(RAW_SECTOR_SIZE);
-	BYTE d8Cdb[12] = {};
-	d8Cdb[0] = 0xD8;
-	d8Cdb[2] = (audioLBA >> 24) & 0xFF;
-	d8Cdb[3] = (audioLBA >> 16) & 0xFF;
-	d8Cdb[4] = (audioLBA >> 8) & 0xFF;
-	d8Cdb[5] = audioLBA & 0xFF;
-	d8Cdb[9] = 1;    // four-byte transfer count, big-endian
-	d8Cdb[10] = 2;   // DATA + raw subchannel
-	result.readCdda = SendSCSI(d8Cdb, 12, d8.data(),
-		static_cast<DWORD>(d8.size()), true, 5) &&
-		RawQValid(d8.data() + AUDIO_SECTOR_SIZE);
-	if (!result.readCdAudio && result.readCdda)
-		result.preferredReadMethod = DriveReadMethod::ReadCDDA;
+    DWORD origin = sites.front();
+    std::array<BYTE,AUDIO_SECTOR_SIZE> first{}, second{};
+    for (DWORD at : sites) {
+        if (!current()) return false;
+        if (ReadSectorAudioOnly(at,first.data())) {
+            origin = at;
+            result.readCdAudio = true;
+            break;
+        }
+    }
+    if (result.readCdAudio) {
+        if (!current()) return false;
+        result.repeatFailed = !ReadSectorAudioOnly(origin,second.data());
+        result.stableRepeatedReads = !result.repeatFailed && first == second;
+        const DWORD seekTarget = audio.back().second == origin ? audio.front().first : audio.back().second;
+        if (seekTarget != origin && current() && SeekToLBA(seekTarget) && current()) {
+            result.seekAttempted = true;
+            result.matchingSeekReread = ReadSectorAudioOnly(origin,second.data()) && first == second;
+        }
+    }
+    for (DWORD at : sites) {
+        if (!current()) return false;
+        if (!result.readCdda) {
+            BYTE cdb[12]{0xd8};
+            SetAddress(cdb,at);
+            cdb[9] = 1;
+            cdb[10] = 2;
+            BYTE data[RAW_SECTOR_SIZE]{};
+            result.readCdda = exact(cdb,data,sizeof(data)) && RawQValid(data+AUDIO_SECTOR_SIZE,at);
+        }
+        if (!result.readCdAudio) {
+            if (result.readCdda) break;
+            continue;
+        }
+        if (!result.beRaw && current()) {
+            BYTE raw[SUBCHANNEL_SIZE]{};
+            result.beRaw = ReadSector(at,second.data(),raw) && RawQValid(raw,at);
+        }
+        if (!result.formattedQ) {
+            BYTE cdb[12]{SCSI_READ_CD}, q[16]{};
+            SetAddress(cdb,at);
+            cdb[8] = 1;
+            cdb[10] = 2;
+            result.formattedQ = exact(cdb,q,sizeof(q)) && PositionQ(q,at);
+        }
+        if (result.formattedQ && result.beRaw && result.readCdda) break;
+    }
+    if (!current() || (!result.readCdAudio && !result.readCdda)) return false;
+    result.rawSubchannelFunctional = result.beRaw || result.readCdda;
 
-	std::vector<BYTE> subAudio(AUDIO_SECTOR_SIZE);
-	std::vector<BYTE> rawSub(SUBCHANNEL_SIZE);
-	result.rawSubchannelFunctional =
-		ReadSector(audioLBA, subAudio.data(), rawSub.data()) &&
-		RawQValid(rawSub.data());
+    // Match the scanner's negotiation and distinguish a working C2 command
+    // from the optional combination of C2 and raw subchannel in one packet.
+    for (DWORD at : sites) {
+        if (!current()) return false;
+        BalanceProbeEvidence evidence;
+        result.c2Tested = true;
+        const bool accepted = CheckBalanceC2Support(at,&evidence);
+        if (!current() || evidence.mediumChanged) return false;
+        result.c2Inconclusive |= !evidence.faults.empty() || evidence.mediumErrors != 0;
+        if (accepted && ActiveC2Mode()!=C2Mode::NotSupported) {
+            result.c2Mode = ActiveC2Mode();
+            result.c2Functional = true;
+            result.c2Activity = evidence.pointers > 0;
+            result.c2Inconclusive = evidence.mmc.Mismatch();
+            break;
+        }
+    }
+    // The ripper prefers 296 bytes, while the scanner tries 294 first.
+    // Confirm the other form independently without changing the active mode.
+    auto probeLayout = [&](bool compact) -> bool {
+        const DWORD bytes = compact ? C2_POINTER_BYTES : C2_ERROR_SIZE;
+        auto observe = [&](const BYTE* field, bool& active, bool& inconsistent) {
+            MmcC2Summary summary;
+            const BYTE* bitmap = BalanceMmcBitmap(field,!compact,summary);
+            active |= CountC2Pointers(bitmap) != 0;
+            inconsistent |= summary.Mismatch();
+        };
+        if (compact != (result.c2Mode == C2Mode::ErrorBlock)) {
+            BYTE cdb[12]{SCSI_READ_CD,m_cddaSectorType};
+            SetAddress(cdb,origin);
+            cdb[8] = 1;
+            cdb[9] = BYTE(m_cddaMainChannelFlags | (compact ? 2 : 4));
+            BYTE packet[SECTOR_WITH_C2_SIZE]{};
+            if (!exact(cdb,packet,AUDIO_SECTOR_SIZE+bytes)) return current();
+            observe(packet+AUDIO_SECTOR_SIZE,result.c2Activity,result.c2Inconclusive);
+        }
+        RawSectorLayout candidate = RawSectorLayout::Unknown;
+        // Only commit combined evidence after the order has been corroborated.
+        bool active = false, inconsistent = false;
+        int matches = 0;
+        for (DWORD at : sites) {
+            if (!current()) return false;
+            BYTE cdb[12]{SCSI_READ_CD,m_cddaSectorType};
+            SetAddress(cdb,at);
+            cdb[8] = 1;
+            cdb[9] = BYTE(m_cddaMainChannelFlags | (compact ? 2 : 4));
+            cdb[10] = 1;
+            BYTE packet[FULL_SECTOR_WITH_C2]{};
+            if (!exact(cdb,packet,AUDIO_SECTOR_SIZE+bytes+SUBCHANNEL_SIZE)) continue;
+            const BYTE* tail = packet+AUDIO_SECTOR_SIZE;
+            const bool before = RawQValid(tail,at);
+            const bool after = RawQValid(tail+bytes,at);
+            if (!before && !after) continue;
+            const auto order = before ? RawSectorLayout::DataSubC2 : RawSectorLayout::DataC2Sub;
+            if ((before && after) || (matches && order != candidate)) { matches = 0; break; }
+            observe(tail+(before ? SUBCHANNEL_SIZE : 0),active,inconsistent);
+            candidate = order;
+            ++matches;
+        }
+        if (matches >= 2) {
+            (compact ? result.compactLayout : result.rawSectorLayout) = candidate;
+            result.c2Activity |= active;
+            result.c2Inconclusive |= inconsistent;
+            result.rawSubchannelFunctional = true;
+        }
+        return current();
+    };
+    if (result.c2Mode == C2Mode::ErrorPointers || result.c2Mode == C2Mode::ErrorBlock) {
+        const bool compact = result.c2Mode == C2Mode::ErrorBlock;
+        if (!probeLayout(compact) || !probeLayout(!compact)) return false;
+    }
 
-	if (caps.supportsC2ErrorReporting) {
-		for (DWORD attempt = 0; attempt < 3; ++attempt) {
-			if (audioLBA > MAXDWORD - attempt) break;
-			DWORD probeLBA = audioLBA + attempt;
-			if (leadOutLBA > 0 && probeLBA >= leadOutLBA) break;
-			std::vector<BYTE> full(FULL_SECTOR_WITH_C2);
-			BYTE cdb[12] = {};
-			cdb[0] = SCSI_READ_CD;
-			cdb[1] = m_cddaSectorType;
-			cdb[2] = (probeLBA >> 24) & 0xFF;
-			cdb[3] = (probeLBA >> 16) & 0xFF;
-			cdb[4] = (probeLBA >> 8) & 0xFF;
-			cdb[5] = probeLBA & 0xFF;
-			cdb[8] = 1;
-			cdb[9] = static_cast<BYTE>(m_cddaMainChannelFlags | 0x04);
-			cdb[10] = 0x01;
-			if (!SendSCSI(cdb, 12, full.data(),
-				static_cast<DWORD>(full.size()), true, 5))
-				continue;
-			const bool c2ThenSub = RawQValid(
-				full.data() + AUDIO_SECTOR_SIZE + C2_ERROR_SIZE);
-			const bool subThenC2 = RawQValid(full.data() + AUDIO_SECTOR_SIZE);
-			if (subThenC2 && !c2ThenSub)
-				result.rawSectorLayout = RawSectorLayout::DataSubC2;
-			else if (c2ThenSub)
-				result.rawSectorLayout = RawSectorLayout::DataC2Sub;
-			if (result.rawSectorLayout != RawSectorLayout::Unknown) {
-				result.c2Functional = true;
-				break;
-			}
-		}
-	}
-
-	for (int sector = 1; sector <= 150; ++sector) {
-		std::array<BYTE, AUDIO_SECTOR_SIZE> probe{};
-		DWORD negativeLba = static_cast<DWORD>(-sector);
-		if (!ReadSectorAudioOnly(negativeLba, probe.data())) break;
-		result.leadInReadableSectors = sector;
-	}
-	for (int sector = 0; sector < 75; ++sector) {
-		std::array<BYTE, AUDIO_SECTOR_SIZE> probe{};
-		if (leadOutLBA > MAXDWORD - static_cast<DWORD>(sector)) break;
-		if (!ReadSectorAudioOnly(leadOutLBA + sector, probe.data())) break;
-		result.leadOutReadableSectors = sector + 1;
-	}
-
-	result.performed = result.readCdAudio || result.readCdda;
-	result.notes = std::string("Preferred ") + ReadMethodName(result.preferredReadMethod) +
-		"; layout " + LayoutName(result.rawSectorLayout);
-	ApplyCharacterization(result);
-	result.profileSaved = result.performed && SaveDriveCharacterizationProfile(result);
-	return result.performed;
+    // Count contiguous full transfers with the same read form as program
+    // audio. A transient or short first read leaves the depth unknown.
+    auto depth = [&](bool leadIn) {
+        int count = 0;
+        while (count < (leadIn ? 150 : 75)) {
+            if (!current()) return -1;
+            const DWORD at = leadIn ? DWORD(-1-count) : leadOut+count;
+            C2ReadTrace trace;
+            if (!ReadSectorAudioOnly(at,second.data(),&trace)) {
+                if (!count && (!trace.attempts || trace.commands[0].key != 5)) return -1;
+                break;
+            }
+            ++count;
+        }
+        return count;
+    };
+    if (result.readCdAudio) {
+        if (audio.front().first == 0) result.leadInReadableSectors = depth(true);
+        if (leadOut && leadOut <= 450000 && current())
+            result.leadOutReadableSectors = depth(false);
+    }
+    result.performed = current();
+    return result.performed;
 }

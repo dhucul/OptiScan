@@ -27,6 +27,8 @@ private:
 	uint64_t m_openSession = 0;
 	wchar_t m_driveLetter = 0;   // remembered on Open() so Reopen() can re-target
 	WORD m_currentSpeed = CD_SPEED_MAX;
+	bool ReadCapabilitiesPage(std::vector<BYTE>& page, bool restoring);
+	bool ReadCurrentSpeed(WORD& read, WORD& write, bool restoring);
 	friend class ScopedBalanceRefresh;
     friend class ScopedBalanceReads;
     friend class ScopedLeadAreaReadForm;
@@ -56,7 +58,7 @@ private:
         return count;
     }
 	C2Mode m_c2Mode = C2Mode::NotSupported;
-	bool m_c1BlockErrorsAvailable = false;     // True if bytes 294-295 contain valid C1 data
+	bool m_c1BlockErrorsAvailable = false;     // Only the vendor D8 packet has separate block counters.
 	int m_maxRetries = 5;
 	int m_retryDelayMs = 100;
 	bool m_c2Functional = true;        // C2 pointer data is actually populated
@@ -104,6 +106,10 @@ private:
 	// instead of the MMC data/C2/sub order. Characterization validates the
 	// Q-channel CRC and caches the observed layout for extraction.
 	RawSectorLayout m_rawSectorLayout = RawSectorLayout::DataC2Sub;
+	RawSectorLayout m_compactLayout = RawSectorLayout::DataC2Sub;
+	RawSectorLayout LayoutFor(int c2Bytes) const {
+		return c2Bytes == C2_POINTER_BYTES ? m_compactLayout : m_rawSectorLayout;
+	}
 
 	// Sense (key/ASC/ASCQ) of the most recent failed CD-DA read. Lets the
 	// copy workflow report *why* a drive rejected extraction instead of
@@ -295,7 +301,7 @@ public:
 	// ── LiteOn/MediaTek jitter & beta scan (0xDF/0x1B vendor command) ─
 	// Physical-layer measurement: jitter (EFM timing variation) and beta
 	// (pit/land asymmetry).  Complements the C1/C2/CU LiteOn scan above.
-	bool SupportsLiteOnJitter();
+	bool SupportsLiteOnJitter(DWORD first = 0);
 	bool LiteOnJitterStart(DWORD startLBA, DWORD endLBA);
 	bool LiteOnJitterPoll(int& jitter, int& beta, DWORD& currentLBA, bool& scanDone);
 	bool LiteOnJitterStop();
@@ -305,7 +311,7 @@ public:
 	// amplitude. Uses DF 08 02 <type> <lba> to init and DF 08 01 to read a
 	// slice, with DF 02 09 for position. CDB[4..7] must carry the LBA — the
 	// drive returns sk=5 asc=24 (INVALID FIELD IN CDB) when it is left zero.
-	bool SupportsLiteOnFeTe();
+	bool SupportsLiteOnFeTe(DWORD first = 0, DWORD last = 224);
 	bool LiteOnFeTeStart(DWORD startLBA, DWORD endLBA);
 	bool LiteOnFeTePoll(int& fe, int& te, DWORD& currentLBA, bool& scanDone);
 	bool LiteOnFeTeStop();
@@ -337,13 +343,25 @@ public:
 	// Device identity, advertised features and buffer size only. No speed
 	// commands or active media probes.
 	bool ReadDriveMetadata(DriveCapabilities& caps);
+	bool ReadDriveIdentity(DriveCapabilities& caps);
+	struct SpeedSnapshot {
+		uint64_t session = 0;
+		WORD read = 0, write = 0;
+		bool writer = false;
+		bool CanRestore() const { return read && (!writer || write); }
+	};
+	SpeedSnapshot ReadDrivePerformance(DriveCapabilities& caps, bool probeCD);
+	bool VerifyInspectionSpeeds(const SpeedSnapshot& saved, DriveCapabilities& caps);
 	bool DetectCapabilities(DriveCapabilities& caps);
 	bool GetModePage2A(std::vector<BYTE>& pageData);
 	bool TestOverread(bool leadIn);
-	bool Characterize(DWORD audioLBA, DWORD leadOutLBA,
-		const DriveCapabilities& caps, DriveCharacterization& result);
+	bool Characterize(const std::vector<std::pair<DWORD,DWORD>>& audio, DWORD leadOutLBA,
+		const DriveCapabilities& caps, DriveCharacterization& result,
+		const std::function<bool()>& current);
 	void ApplyCharacterization(const DriveCharacterization& profile);
-	RawSectorLayout GetRawSectorLayout() const { return m_rawSectorLayout; }
+	RawSectorLayout GetRawSectorLayout() const {
+		return m_c2Mode == C2Mode::ErrorBlock ? m_compactLayout : m_rawSectorLayout;
+	}
 
 	// ── Chipset / controller identification ──────────────────────
 	bool DetectChipset(ChipsetInfo& info);
@@ -474,7 +492,8 @@ public:
 	// Apply drive-specific settings for optimal audio extraction
 
 	// Display user-friendly recommendations for this drive
-	void DisplayDriveRecommendations() const;
+	static void DisplayDriveRecommendations(const DriveCapabilities& caps,
+		const DriveCharacterization& observed);
 
 	// Get recommendation text for current drive
 	std::string GetDriveRecommendationText() const;
@@ -518,7 +537,6 @@ private:
 
 	bool ReadSectorQRaw(DWORD lba, int& qTrack, int& qIndex);
 	bool ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex);
-	bool ProbeC1BlockErrors();
 	bool ProbeC2Liveness();
 };
 
