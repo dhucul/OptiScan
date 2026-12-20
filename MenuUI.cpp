@@ -373,19 +373,17 @@ void PrintHelpMenu() {
 		"   uncorrectable bytes and the Pioneer A-D grade remain unavailable.",
 		"Authoritative quality assessment of an audio CD on Pioneer drives." });
 
-	PrintEntry({ "31. Jitter / Beta Scan (LiteOn)",
-		"Hardware-driven physical-layer scan using the LiteOn/MediaTek vendor\n"
-		"   command 0xDF/0x1B.  Reports per-time-slice jitter (EFM pit-timing\n"
-		"   variation) and beta (pit/land asymmetry, ~0 = ideal).\n"
+	PrintEntry({ "31. Jitter / Beta Scan (LiteOn, experimental)",
+		"Checks whether the drive returns usable DF 1B readbacks, then scans\n"
+		"   the selected audio in intervals of up to 75 sectors.\n"
 		"\n"
-		"   Jitter complements C1/C2/CU measurements: it can flag a marginal\n"
-		"   disc or pickup before BLER does, and tracks pressing quality on\n"
-		"   pristine discs that show zero C1.\n"
+		"   Jitter and beta are experimental raw values. Their units and field\n"
+		"   layout are unverified. They cannot establish disc quality. If the\n"
+		"   drive rejects a command, support remains unconfirmed.\n"
 		"\n"
-		"   Requires legacy LiteOn 0xDF/0x1B jitter support. Some MediaTek drives\n"
-		"   expose only 0xF3 quality scanning, which cannot report jitter/beta.\n"
-		"   Output is a CSV log of (lba, jitter, beta) plus a summary report.",
-		"Pressing-quality diagnostics and early-warning disc/drive health checks." });
+		"   Use Cancel to stop. Completed scans go to jitter_scan.csv. Usable\n"
+		"   partial results go to jitter_scan_partial.csv.",
+		"Inspect raw drive responses, positions and audio coverage." });
 
 	PrintEntry({ "32. Erase CD-RW (Rewritable)",
 		"Blanks a rewritable (CD-RW) disc so it can be written again. No TOC\n"
@@ -402,11 +400,13 @@ void PrintHelpMenu() {
 		"   A final confirmation is required before anything is erased.",
 		"Reusing a CD-RW, or fully wiping one before disposal." });
 
-	PrintEntry({ "33. FE/TE Servo Scan",
-		"Measures focus-error and tracking-error servo signals across the disc.\n"
-		"   Requires a compatible LiteOn drive and writes a diagnostic scan log.\n"
-		"   Cancel remains available if the drive stalls or the media is unreadable.",
-		"Diagnosing tracking, focus, or mechanical readability problems." });
+	PrintEntry({ "33. FE/TE Servo Scan (LiteOn, experimental)",
+		"Probes the drive for focus and tracking error readings. If the probe\n"
+		"   fails, support remains unconfirmed. The raw values and units are\n"
+		"   unverified and cannot diagnose disc or drive faults.\n"
+		"   Use Cancel to stop. Completed scans go to fete_scan.csv. Usable\n"
+		"   partial results go to fete_scan_partial.csv.",
+		"Collecting experimental servo readings from audio tracks." });
 
 	PrintEntry({ "34. Check CD against AccurateRip",
 		"Reads the current CD and checks its audio against AccurateRip reference\n"

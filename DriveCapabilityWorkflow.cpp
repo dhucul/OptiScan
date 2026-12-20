@@ -198,8 +198,8 @@ int OpticalDrive::RunDriveCapabilities() {
             caps.liteOn = !pioneer && drive.SupportsLiteOnScan(first,last,&evidence);
             if (caps.liteOn && current()) {
                 caps.liteOnIntervals = drive.LiteOnScanMeasuresCu();
-                caps.jitter = drive.SupportsLiteOnJitter(first);
-                if (current()) caps.servo = drive.SupportsLiteOnFeTe(first,last);
+                caps.jitter = drive.SupportsLiteOnJitter(first,last,current);
+                if (current()) caps.servo = drive.SupportsLiteOnFeTe(first,last,current);
             }
         }
         return current();

@@ -225,14 +225,14 @@ namespace {
 WORD UsableSpeed(WORD value) {
 	return value == CD_SPEED_MAX ? 0 : value;
 }
+}
 
-bool RequestInspectionSpeed(ScsiDrive& drive, const ScsiDrive::SpeedSnapshot& saved, WORD read) {
-	if (!saved.CanRestore() || !drive.IsOpen() || drive.OpenSession()!=saved.session) return false;
+bool ScsiDrive::RequestInspectionSpeed(const SpeedSnapshot& saved, WORD read) {
+	if (!saved.CanRestore() || !IsOpen() || OpenSession()!=saved.session) return false;
 	const WORD write = saved.write ? saved.write : CD_SPEED_MAX; // read-only device
 	BYTE cdb[12] = { SCSI_SET_CD_SPEED, 0, BYTE(read >> 8), BYTE(read),
 		BYTE(write >> 8), BYTE(write) };
-	return drive.SendSCSI(cdb,12,nullptr,0,false);
-}
+	return SendSCSI(cdb,12,nullptr,0,false);
 }
 
 bool ScsiDrive::VerifyInspectionSpeeds(const SpeedSnapshot& saved, DriveCapabilities& caps) {
@@ -254,28 +254,16 @@ bool ScsiDrive::VerifyInspectionSpeeds(const SpeedSnapshot& saved, DriveCapabili
 	if (matches()) return true;
 	// Restoring the write parameters page need not restore a speed changed
 	// as a side effect. Only repair a mismatch on the original handle.
-	return RequestInspectionSpeed(*this,saved,saved.read) && measure() && matches();
+	return RequestInspectionSpeed(saved,saved.read) && measure() && matches();
 }
 
-ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps, bool probeCD) {
-	// ────────────────────────────────────────────────────────────────
-	// GET PERFORMANCE - query supported speeds (Type 0x03)
-	// ────────────────────────────────────────────────────────────────
-	// Type 03h returns 16-byte Write Speed Descriptors; bytes 12..15 carry
-	// the 32-bit kB/s value. For read speeds, probe standard CD requests and
-	// record the actual values the drive reports back.
-	static constexpr WORD MAX_PERF_DESCRIPTORS = 128;
-	static constexpr int SPEED_BUFFER_SIZE = static_cast<int>(
-		DriveCapabilityParsing::GET_PERFORMANCE_HEADER_SIZE
-		+ MAX_PERF_DESCRIPTORS * DriveCapabilityParsing::WRITE_SPEED_DESCRIPTOR_SIZE);
-
+ScsiDrive::SpeedSnapshot ScsiDrive::CaptureInspectionSpeeds(DriveCapabilities& caps) {
 	SpeedSnapshot saved;
 	saved.session = OpenSession();
 	std::vector<BYTE> page;
 	// A first, optional metadata request may have failed. Reconcile writer
 	// evidence with the exact page supplying our snapshot before any SET.
-	const bool snapshot = probeCD || (caps.cdMedia && caps.mediaPresent && caps.writesCDR);
-	if (snapshot && !MonitoredReadStopped() && GetModePage2A(page) && page.size()>=16) {
+	if (!MonitoredReadStopped() && GetModePage2A(page) && page.size()>=16) {
 		DriveCapabilities fresh;
 		DriveCapabilityParsing::ParseModePage2A(page.data(),page.size(),fresh);
 		caps.writesCDR |= fresh.writesCDR;
@@ -294,10 +282,27 @@ ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps
 		caps.currentWriteSpeedKB=saved.write;
 		caps.missingSelectedWriteSpeed = saved.writer && !saved.write;
 	}
+	return saved;
+}
+
+ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps, bool probeCD) {
+	// ────────────────────────────────────────────────────────────────
+	// GET PERFORMANCE - query supported speeds (Type 0x03)
+	// ────────────────────────────────────────────────────────────────
+	// Type 03h returns 16-byte Write Speed Descriptors; bytes 12..15 carry
+	// the 32-bit kB/s value. For read speeds, probe standard CD requests and
+	// record the actual values the drive reports back.
+	static constexpr WORD MAX_PERF_DESCRIPTORS = 128;
+	static constexpr int SPEED_BUFFER_SIZE = static_cast<int>(
+		DriveCapabilityParsing::GET_PERFORMANCE_HEADER_SIZE
+		+ MAX_PERF_DESCRIPTORS * DriveCapabilityParsing::WRITE_SPEED_DESCRIPTOR_SIZE);
+
+	const bool snapshot = probeCD || (caps.cdMedia && caps.mediaPresent && caps.writesCDR);
+	const auto saved = snapshot ? CaptureInspectionSpeeds(caps) : SpeedSnapshot{};
 	if (probeCD && saved.CanRestore() && !MonitoredReadStopped() && OpenSession()==saved.session) {
 		bool changed = false;
 		DriveSettingsGuard restore([&] {
-			const bool accepted = RequestInspectionSpeed(*this,saved,saved.read);
+			const bool accepted = RequestInspectionSpeed(saved,saved.read);
 			if (!IsOpen() || OpenSession()!=saved.session) return false;
 			WORD actual = 0, actualWrite = 0;
 			const bool measured = ReadCurrentSpeed(actual, actualWrite, true);
@@ -310,7 +315,7 @@ ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps
 		caps.speedSweepAttempted = true;
 		for (int mult : {1,2,4,8,10,12,16,20,24,32,40,48,52}) {
 			if (MonitoredReadStopped() || OpenSession() != saved.session) break;
-			if (!RequestInspectionSpeed(*this,saved,static_cast<WORD>(mult * CD_SPEED_1X))) continue;
+			if (!RequestInspectionSpeed(saved,static_cast<WORD>(mult * CD_SPEED_1X))) continue;
 			changed = true;
 			WORD read = 0, writing = 0;
 			if (!MonitoredReadStopped() && GetActualSpeed(read, writing) && UsableSpeed(read))

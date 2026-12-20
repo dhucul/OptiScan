@@ -9,6 +9,7 @@
 #include "ScanTelemetry.h"
 #include "DiagnosticHistory.h"
 #include "QualityScanPreparation.h"
+#include "LiteOnJitter.h"
 #include "QuickC2.h"
 #include <windows.h>
 #include <vector>
@@ -646,20 +647,23 @@ inline const char* PioneerE22RatingDescription(const std::string& rating) {
 	return "not measurable at the speed this drive honours";
 }
 
-// ── Single jitter/beta time-slice from a LiteOn jitter scan ─────────────────
-struct JitterSample {
-	DWORD lba = 0;          // Approximate LBA at this time slice
-	int jitter = 0;         // Raw jitter value reported by drive
-	int beta = 0;           // Signed beta (pit/land asymmetry); ~0 ideal
+// Experimental raw observations are tied to one media insertion.
+struct LiteOnMeasurementResult {
+    std::optional<MediaIdentity> identity;
+    uint64_t session=0;
+    int timeOffset=-1;
+    DWORD covered=0;
+    WORD measuredSpeedKB=0;
+    bool mediumChanged=false, cleanupFailed=false;
+    std::string reason;
+    bool completed = false;
+    bool supported = false;
+    DWORD totalSectors = 0;
+    DWORD totalSeconds = 0;
 };
 
-// ── Jitter / beta scan result (LiteOn 0xDF/0x1B vendor command) ─────────────
-struct JitterResult {
-    bool completed = false;
-	bool supported = false;
-	DWORD totalSectors = 0;
-	DWORD totalSeconds = 0;
-
+struct JitterResult : LiteOnMeasurementResult {
+    JitterFormat format=JitterFormat::Unknown;
 	// Aggregate jitter statistics
 	long long totalJitter = 0;
 	double    avgJitter = 0.0;
@@ -674,22 +678,8 @@ struct JitterResult {
 	std::vector<JitterSample> samples;
 };
 
-// ── Single focus/tracking-error time-slice from a LiteOn FE/TE scan ─────────
-struct FeTeSample {
-	DWORD lba = 0;          // Approximate LBA at this time slice
-	int fe = 0;             // Focus-error amplitude (raw, tentative units)
-	int te = 0;             // Tracking-error amplitude (raw, tentative units)
-};
-
-// ── Focus/Tracking-error scan result (LiteOn 0xDF/0x08 vendor command) ──────
-// Servo-level physical measurement. Field interpretation is tentative — see
-// ScsiDrive.LiteOnFeTe.cpp. Magnitudes are relative, not absolute.
-struct FeTeResult {
-    bool completed = false;
-	bool supported = false;
-	DWORD totalSectors = 0;
-	DWORD totalSeconds = 0;
-
+// Provisional raw FE/TE values. See docs/scsi-quality-scan-commands.md.
+struct FeTeResult : LiteOnMeasurementResult {
 	long long totalFe = 0, totalTe = 0;
 	double avgFe = 0.0, avgTe = 0.0;
 	int maxFe = 0, maxTe = 0;

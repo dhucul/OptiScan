@@ -130,8 +130,8 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_liteonLBA = m_liteonEndLBA = 0;
 		m_liteonPosition = {};
 		m_liteonScanActive = false;
-		m_liteonJitterProbed = -1;   // these two were omitted, so a jitter/FE-TE
-		m_liteonFeTeProbed = -1;     // verdict leaked across a drive switch
+		m_jitter = {};
+        m_feTe = {};
 		m_pioneerScanProbed = -1;
 		m_pioneerSpeedMode = 0;
 		m_cddaMainChannelFlags = 0xF8;  // Re-probe the CD-DA read form per drive
@@ -163,6 +163,8 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 }
 
 void ScsiDrive::Close() {
+	m_jitter = {};
+    m_feTe = {};
 	if (m_handle != INVALID_HANDLE_VALUE && m_liteonScanActive)
 		LiteOnScanStop();
 	if (m_handle != INVALID_HANDLE_VALUE) {

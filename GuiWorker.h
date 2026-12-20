@@ -16,7 +16,7 @@ namespace GuiWorker {
     using Completion = std::function<void(uint64_t, int)>;
     // Menu outcomes include completion with warnings and recorded-disc results.
     // Early returns default to failure unless cancellation was requested.
-    void SetOutcome(int outcome);
+    void SetOutcome(int outcome, bool published = false);
     uint64_t CurrentJobId();
 
     // Start `job` on the worker thread. Returns false if a workflow is

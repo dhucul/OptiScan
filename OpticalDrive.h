@@ -111,12 +111,19 @@ public:
         bool includePregaps = false);
 	void PrintQCheckReport(const QCheckResult& result);
 	bool SaveQCheckLog(const QCheckResult& result, const std::wstring& filename);
-	bool RunJitterScan(const DiscInfo& disc, JitterResult& result, int scanSpeed = 8);
+	bool RunJitterScan(const DiscInfo& disc, JitterResult& result, int scanSpeed = 1);
+    using MeasurementReplace = decltype(&MoveFileExW);
+    int RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
+        MeasurementReplace replace = MoveFileExW);
 	void PrintJitterReport(const JitterResult& result);
-	bool SaveJitterLog(const JitterResult& result, const std::wstring& filename);
-	bool RunFeTeScan(const DiscInfo& disc, FeTeResult& result, int scanSpeed = 8);
+	bool SaveJitterLog(const JitterResult& result, const std::wstring& filename,
+        const std::function<bool()>& mayPublish = {}, MeasurementReplace replace = MoveFileExW);
+    bool RunFeTeScan(const DiscInfo& disc, FeTeResult& result, int scanSpeed = 1);
+    int RunFeTeWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
+        MeasurementReplace replace = MoveFileExW);
 	void PrintFeTeReport(const FeTeResult& result);
-	bool SaveFeTeLog(const FeTeResult& result, const std::wstring& filename);
+    bool SaveFeTeLog(const FeTeResult& result, const std::wstring& filename,
+        const std::function<bool()>& mayPublish = {}, MeasurementReplace replace = MoveFileExW);
 	bool RunC2Scan(const DiscInfo& disc, BlerResult& result, int scanSpeed);
 	void PrintC2ScanReport(const BlerResult& result, const DiscInfo& disc, int scanSpeed);
 	void PrintC2Chart(const BlerResult& result, int width = 60, int height = 10);

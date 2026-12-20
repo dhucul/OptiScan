@@ -71,11 +71,11 @@ bool ScsiDrive::TestUnitReady(){++dev.ready;return dev.t!=Test::Empty;}
 bool ScsiDrive::WaitForDriveReady(int){return true;}
 bool ScsiDrive::SupportsQCheck(DWORD at,DWORD last){dev.hardwareAt=at;dev.hardwareEnd=last;return dev.t==Test::QCheckAndLiteOn;}
 bool ScsiDrive::SupportsPioneerScan(const std::vector<std::pair<DWORD,DWORD>>&){return false;}
-bool ScsiDrive::SupportsLiteOnScan(DWORD,DWORD,BalanceProbeEvidence*){
+bool ScsiDrive::SupportsLiteOnScan(DWORD,DWORD,BalanceProbeEvidence*,const std::function<bool()>&){
     return dev.t==Test::LiteOnBad || dev.t==Test::QCheckAndLiteOn || dev.t==Test::ServoZero ||
         dev.t==Test::ServoShort || dev.t==Test::ServoUnsupported || dev.t==Test::ServoCancel;
 }
-bool ScsiDrive::LiteOnScanDriveHead(DWORD,DWORD){return true;}
+bool ScsiDrive::LiteOnScanDriveHead(DWORD,DWORD,const std::function<bool()>&){return true;}
 std::string ScsiDrive::GetSenseDescription(BYTE,BYTE,BYTE){return "probe failure";}
 bool PioneerVendor::IsPioneerDrive(){return dev.t==Test::Pioneer || dev.t==Test::Bdr;}
 bool PioneerVendor::ReadCapabilities(PioneerCapabilities&){return false;}
@@ -98,7 +98,10 @@ void trackGap(const BYTE* c){
     DWORD at=(DWORD(c[2])<<24)|(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
     if(at>=5000 && at<15000)++dev.gapAccess;
 }
-bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE,void*,DWORD,ScsiCommandSense& s,bool,DWORD,DWORD*){
+bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& s,bool in,DWORD timeout,DWORD* got){
+    if(*static_cast<BYTE*>(arg)==0xdf){
+        return SendSCSIWithSense(arg,size,data,len,&s.key,&s.asc,&s.ascq,in,timeout,got);
+    }
     if(*static_cast<BYTE*>(arg)!=0x2B) throw std::runtime_error("expected SEEK");
     trackGap(static_cast<BYTE*>(arg));
     s={};s.key=0;return dev.t!=Test::NoSeek;
@@ -155,7 +158,11 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         if(t!=Test::ShortPerf)return reject();
         b[3]=20;b[22]=0x1b;return respond(23);
     case 0xdf:
-        if(c[1]==0x1b && c[2]==0xa2)++dev.jitterTrials;
+        if(c[1]==0x1b && c[2]==0xa2) {
+            ++dev.jitterTrials;
+            const DWORD at=(DWORD(c[5])<<16)|(DWORD(c[6])<<8)|c[7];
+            b[1]=BYTE(at/4500);b[2]=BYTE(at/75%60);b[3]=BYTE(at%75);
+        }
         if(c[1]==8 && (t==Test::ServoZero || t==Test::ServoShort ||
                       t==Test::ServoUnsupported || t==Test::ServoCancel)){
             const DWORD at=(DWORD(c[5])<<16)|(DWORD(c[6])<<8)|c[7];
@@ -166,6 +173,10 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         }
         if(t==Test::LiteOnBad && c[2]==0xa2){b[4]=1;return reject(4,0x44);}
         if(t==Test::LiteOnBad && c[2]==2)return respond(0);
+        if(c[1]==8 && c[2]==2){
+            const DWORD at=(DWORD(c[5])<<16)|(DWORD(c[6])<<8)|c[7];
+            b[1]=BYTE(at/4500);b[2]=BYTE(at/75%60);b[3]=BYTE(at%75);
+        }
         return respond(len);
     case 0x55:
         ++dev.selects;

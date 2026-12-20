@@ -1,149 +1,189 @@
-// ============================================================================
-// ScsiDrive.LiteOnFeTe.cpp - LiteOn/MediaTek focus/tracking-error (FE/TE) scan
-//
-// Servo-level physical measurement, reverse-engineered from Vinpower's
-// libqscan_liteon.dll (cmd_cd_fete_init / cmd_fete_get_data / cmd_fete_get_position):
-//   Init:      DF 08 01, byte[4]=0x02 (CD servo mode), LBA in CDB[5..7]
-//   Get data:  DF 08 02, byte[3]=0x01, LBA in CDB[4..7]  -> 16-byte slice
-//   Position:  DF 02 09                                   -> current head position
-//   End:       none required
-//
-// HARDWARE NOTE (PLEXTOR PX-891SAF PLUS): the DF/08 opcode is accepted but
-// returns sk=5 asc=24 (INVALID FIELD IN CDB) when CDB[4..7] is left zero — the
-// LBA MUST be populated. DF/02/09 returns GOOD with data. Like the C1/C2 and
-// jitter scans, the drive only measures the position the host is READing, so
-// each poll drives the head first (LiteOnScanDriveHead).
-//
-// The reply field layout (FE at bytes[4..5], TE at bytes[6..7], big-endian) is
-// TENTATIVE — decoded by analogy to the jitter/beta slice and to be confirmed on
-// hardware. Values are surfaced as-is; treat magnitudes as relative, not absolute.
-// ============================================================================
+// Experimental LiteOn FE/TE transport. The command roles below match the
+// existing implementation. Neither the field mapping nor units are calibrated.
+#define NOMINMAX
 #include "ScsiDrive.h"
-#include <iostream>
-#include <vector>
-#include <cstring>
-#include <cstdint>
-#include <thread>
-#include <chrono>
+#include "CdScanInterval.h"
+#include "LiteOnPacketChecks.h"
 
-static DWORD s_feteLBA = 0;
-static bool  s_feteSawData = false;
-
-bool ScsiDrive::SupportsLiteOnFeTe(DWORD first, DWORD last) {
-	if (MonitoredReadStopped()) return false;
-	if (m_liteonFeTeProbed >= 0)
-		return m_liteonFeTeProbed == 1;
-
-	// FE/TE is a MediaTek/LiteOn servo feature — gate on the 0xDF C1/C2 scan so
-	// we don't probe unrelated drives with vendor CDBs.
-	if (!SupportsLiteOnScan(first, last) || MonitoredReadStopped()) return false;
-
-	std::string vendor, model;
-	GetDriveInfo(vendor, model);
-	char dbg[256];
-	snprintf(dbg, sizeof(dbg), "LiteOnFeTe: Probing on '%s' '%s'\n",
-		vendor.c_str(), model.c_str());
-	OutputDebugStringA(dbg);
-
-	// Drive the head to a real position first — DF/08 rejects a zero LBA with
-	// asc=24, so probing at a spun-up sector is necessary to distinguish "opcode
-	// unsupported" (asc=20) from "needs a valid position" (asc=24).
-	if (last < first || last == 0) return false;
-	if (first == 0) first = (std::min)(75UL,last);
-	if (MonitoredReadStopped() || !SeekToLBA(first) || MonitoredReadStopped()) return false;
-	if (!LiteOnScanDriveHead(first,(std::min)(16UL,last-first+1)) || MonitoredReadStopped()) return false;
-
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x01; cdb[4] = 0x02;   // init, CD servo mode
-	for (int i=0;i<3;++i) cdb[7-i] = BYTE(first >> (i*8));
-	std::vector<BYTE> buf(0x10, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x10, &sk, &asc, &ascq);
-	snprintf(dbg, sizeof(dbg), "LiteOnFeTe: DF/08/01 init ok=%d sk=0x%02X asc=0x%02X ascq=0x%02X\n",
-		ok, sk, asc, ascq);
-	OutputDebugStringA(dbg);
-
-	if (!ok) {
-		if (asc == 0x20)
-			std::cout << "  [LiteOnFeTe] asc=0x20: firmware does not implement DF/08\n";
-		else if (asc == 0x24)
-			std::cout << "  [LiteOnFeTe] asc=0x24: DF/08 recognised but field rejected\n";
-		std::cout << std::flush;
-		if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonFeTeProbed = 0;
-		return false;
-	}
-
-	// Only a complete trial packet establishes transport support.
-	if (MonitoredReadStopped()) return false;
-	std::this_thread::sleep_for(std::chrono::milliseconds(150));
-	memset(cdb, 0, 12);
-	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x02; cdb[3] = 0x01;
-	std::fill(buf.begin(), buf.end(), BYTE(0));
-	if (MonitoredReadStopped()) return false;
-	for (int i=0;i<4;++i) cdb[7-i] = BYTE(first >> (i*8));
-	DWORD bytes=0;
-	const bool gdOk = SendSCSIWithSense(cdb,12,buf.data(),static_cast<DWORD>(buf.size()),
-		&sk,&asc,&ascq,true,60,&bytes);
-	if (gdOk && bytes == buf.size() && !MonitoredReadStopped()) {
-		std::cout << "  [LiteOnFeTe] Drive supports DF/08 focus/tracking-error scan\n" << std::flush;
-		m_liteonFeTeProbed = 1;
-		return true;
-	}
-
-	std::cout << "  [LiteOnFeTe] DF/08/02 getdata unavailable or incomplete\n" << std::flush;
-	if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonFeTeProbed = 0;
-	return false;
+namespace {
+DWORD ServoAddress(DWORD first, DWORD last) {
+    // Sector zero is still read as audio. Only the vendor address must
+    // be nonzero, and it must stay inside this interval.
+    return first ? first : (last ? 1UL : 0UL);
 }
 
-bool ScsiDrive::LiteOnFeTeStart(DWORD startLBA, DWORD /*endLBA*/) {
-	s_feteLBA = startLBA;
-	s_feteSawData = false;
-	SeekToLBA(startLBA);
-
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x01; cdb[4] = 0x02;   // CD servo mode
-	cdb[5] = static_cast<BYTE>((startLBA >> 16) & 0xFF);
-	cdb[6] = static_cast<BYTE>((startLBA >> 8) & 0xFF);
-	cdb[7] = static_cast<BYTE>(startLBA & 0xFF);
-	std::vector<BYTE> buf(0x10, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x10, &sk, &asc, &ascq);
-	return ok;
+std::string ReadFailures(const BalanceProbeEvidence* evidence, size_t before) {
+    std::string text;
+    if (!evidence) return text;
+    for (size_t i=before; i<evidence->faults.size(); ++i) {
+        const auto& f=evidence->faults[i];
+        text+=" READ CD at LBA "+std::to_string(f.at);
+        if (f.shortTransfer) text+=" short transfer.";
+        else if (f.key==0xff) text+=" failed without usable SCSI sense data.";
+        else text+=LiteOnReadback::SenseText(f.key,f.asc,f.ascq)+".";
+    }
+    return text;
+}
 }
 
-bool ScsiDrive::LiteOnFeTePoll(int& fe, int& te, DWORD& currentLBA, bool& scanDone) {
-	// Drive the head over this interval so the servo measures FE/TE here.
-	LiteOnScanDriveHead(s_feteLBA, 75);
-
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x08; cdb[2] = 0x02; cdb[3] = 0x01;   // get data
-	cdb[4] = static_cast<BYTE>((s_feteLBA >> 24) & 0xFF);
-	cdb[5] = static_cast<BYTE>((s_feteLBA >> 16) & 0xFF);
-	cdb[6] = static_cast<BYTE>((s_feteLBA >> 8) & 0xFF);
-	cdb[7] = static_cast<BYTE>(s_feteLBA & 0xFF);
-
-	std::vector<BYTE> buf(0x10, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x10, &sk, &asc, &ascq);
-	if (!ok) { scanDone = true; return false; }
-
-	// Tentative slice layout (verify on hardware): bytes[1..3]=MSF position,
-	// bytes[4..5]=focus error, bytes[6..7]=tracking error (big-endian).
-	DWORD msfLBA = static_cast<DWORD>(buf[1]) * 60 * 75
-		+ static_cast<DWORD>(buf[2]) * 75
-		+ static_cast<DWORD>(buf[3]);
-
-	fe = (static_cast<int>(buf[4]) << 8) | buf[5];
-	te = (static_cast<int>(buf[6]) << 8) | buf[7];
-
-	if (msfLBA != 0) s_feteSawData = true;
-	currentLBA = msfLBA ? msfLBA : s_feteLBA;
-	scanDone = (msfLBA == 0 && s_feteSawData);
-	s_feteLBA = currentLBA + 75;
-	return true;
+bool ScsiDrive::FeTeReady(const std::function<bool()>& current) {
+    const auto stopped=[&] {
+        return !IsOpen() || OpenSession()!=m_feTe.session || MonitoredReadStopped();
+    };
+    if (stopped() || (current && (!current() || stopped()))) {
+        m_feTe.detail=g_interrupt.IsInterrupted() ? "Cancelled." : "Drive or disc changed.";
+        return false;
+    }
+    return true;
 }
 
-bool ScsiDrive::LiteOnFeTeStop() {
-	// No explicit stop command in the DF/08 servo flow.
-	return true;
+bool ScsiDrive::FeTeCommand(bool init, DWORD address, FeTeSample& reply) {
+    reply={};
+    BYTE cdb[12]{0xdf,0x08};
+    cdb[2]=init ? 0x01 : 0x02;
+    if (init) cdb[4]=0x02; // CD mode, followed by the three-byte LBA
+    else cdb[3]=0x01;     // readback, followed by the four-byte LBA
+    for (int i=0; i<(init ? 3 : 4); ++i) cdb[7-i]=BYTE(address>>(8*i));
+
+    ScsiCommandSense sense;
+    const DWORD length=static_cast<DWORD>(reply.packet.size());
+    const bool ok=SendSCSIWithDetails(cdb,12,reply.packet.data(),length,sense,true,10,&reply.bytes);
+    // GOOD has no sense response. With recovered-error status, require
+    // complete current sense before treating residual data as a reply.
+    const bool accepted=ok && (!sense.response || sense.Current());
+    if (accepted && reply.bytes==length) return true;
+
+    std::ostringstream message;
+    message << (m_feTe.confirmed ? "Scan " : "Trial ")
+            << (init ? "initialization DF 08 01" : "readback DF 08 02")
+            << " at LBA " << address;
+    if (accepted) message << " returned " << reply.bytes << " of " << length << " bytes.";
+    else message << LiteOnReadback::CommandFailure(sense);
+    m_feTe.detail=message.str();
+    return false;
+}
+
+bool ScsiDrive::FeTeInit(DWORD address, const std::function<bool()>& current) {
+    if (!address) {
+        m_feTe.detail="No nonzero FE/TE command address in the selected audio interval.";
+        return false;
+    }
+    if (!FeTeReady(current)) return false;
+    const std::string phase=m_feTe.confirmed ? "Scan" : "Trial";
+    if (!SeekToLBA(address)) {
+        m_feTe.detail=phase+" FE/TE seek failed at LBA "+std::to_string(address);
+        if (m_lastSeekSenseKey && m_lastSeekSenseKey!=0xff)
+            m_feTe.detail+=LiteOnReadback::SenseText(m_lastSeekSenseKey,m_lastSeekASC,m_lastSeekASCQ);
+        m_feTe.detail+=".";
+        return false;
+    }
+    if (!FeTeReady(current)) return false;
+    const auto before=m_balanceReads ? m_balanceReads->faults.size() : 0;
+    if (!LiteOnScanDriveHead(address,1,current)) {
+        m_feTe.detail=phase+" FE/TE positioning failed at LBA "+std::to_string(address)+
+            "."+ReadFailures(m_balanceReads,before);
+        return false;
+    }
+    FeTeSample init;
+    if (!FeTeReady(current) || !FeTeCommand(true,address,init) || !FeTeReady(current)) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    return FeTeReady(current);
+}
+
+bool ScsiDrive::FeTePacket(DWORD first, DWORD count, FeTeSample& sample,
+                           const std::function<bool()>& current) {
+    const DWORD address=ServoAddress(first,first+count-1);
+    if (!address) {
+        m_feTe.detail="No nonzero FE/TE address in the requested interval.";
+        return false;
+    }
+    if (!LiteOnReadback::PositionedPacket(m_feTe,sample,first,count,address,"DF 08 02",[&] {
+            return FeTeReady(current) && FeTeCommand(false,address,sample) && FeTeReady(current);
+        })) return false;
+    // Provisional unsigned BE16 fields. Preserve all raw bytes for validation.
+    const auto& p=sample.packet;
+    sample.fe=(int(p[4])<<8)|p[5];
+    sample.te=(int(p[6])<<8)|p[7];
+    return true;
+}
+
+bool ScsiDrive::SupportsLiteOnFeTe(DWORD first, DWORD last, const std::function<bool()>& current) {
+    if (m_feTe.active || m_jitter.active || m_liteonScanActive) {
+        m_feTe.detail="A drive scan is already active.";
+        return false;
+    }
+    m_feTe={};
+    m_feTe.session=OpenSession();
+    if (first>last || last>=449850 || !last) {
+        m_feTe.detail="No valid nonzero FE/TE address in the selected audio range.";
+        return false;
+    }
+    if (!FeTeReady(current)) return false;
+    if (!SupportsLiteOnScan(first,last,m_balanceReads,current)) {
+        m_feTe.detail="LiteOn quality probe unavailable. No FE/TE command was tested.";
+        return false;
+    }
+    // Use a separate warm-up position and restart at the first interval.
+    // No positive or negative capability verdict is cached across scans.
+    const DWORD trial=first+(std::min)(last-first,75UL);
+    FeTeSample sample;
+    if (!FeTeInit(trial,current) || !FeTePacket(trial,1,sample,current)) return false;
+    m_feTe.trial=sample;
+    m_feTe.confirmed=true;
+    return true;
+}
+
+bool ScsiDrive::LiteOnFeTeStart(DWORD first, DWORD last, const std::function<bool()>& current) {
+    if (m_feTe.active || m_jitter.active || m_liteonScanActive || first>last ||
+        last>=449850 || !m_feTe.confirmed) {
+        LiteOnFeTeStop();
+        m_feTe.detail="A new FE/TE trial and valid audio range are required.";
+        return false;
+    }
+    m_feTe.detail.clear();
+    if (!FeTeInit(ServoAddress(first,last),current)) {
+        LiteOnFeTeStop();
+        return false;
+    }
+    m_feTe.cursor=first;
+    m_feTe.last=last;
+    m_feTe.active=true;
+    return true;
+}
+
+bool ScsiDrive::LiteOnFeTePoll(FeTeSample& sample, bool& done, const std::function<bool()>& current) {
+    sample={};
+    done=false;
+    if (!m_feTe.active) return false;
+    const auto interval=CdScanInterval::At(m_feTe.cursor,m_feTe.last);
+    if (!interval.sectors || !FeTeReady(current)) {
+        LiteOnFeTeStop();
+        return false;
+    }
+    const auto before=m_balanceReads ? m_balanceReads->faults.size() : 0;
+    if (!LiteOnScanDriveHead(interval.startLba,interval.sectors,current)) {
+        m_feTe.detail="Audio read failed at interval LBA "+std::to_string(interval.startLba)+
+            ". Coverage is incomplete."+ReadFailures(m_balanceReads,before);
+        LiteOnFeTeStop();
+        return false;
+    }
+    if (!FeTePacket(interval.startLba,interval.sectors,sample,current)) {
+        LiteOnFeTeStop();
+        return false;
+    }
+    done=interval.final;
+    if (done) {
+        m_feTe.active=false;
+        m_feTe.cursor=m_feTe.last=0;
+    }
+    else m_feTe.cursor+=interval.sectors;
+    return true;
+}
+
+void ScsiDrive::LiteOnFeTeStop() {
+    // There is no documented stop command. Keep the failure detail for
+    // the workflow but require another trial before restarting.
+    auto detail=std::move(m_feTe.detail);
+    m_feTe={};
+    m_feTe.detail=std::move(detail);
 }

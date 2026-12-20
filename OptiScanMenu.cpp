@@ -44,7 +44,7 @@ extern const LPCWSTR CommandLabels[COMMAND_BUTTON_COUNT] =
     L"28. Check for updates",
     L"29. Help (test descriptions)",
     L"30. Pioneer CD Check (audio quality) *",
-    L"31. Jitter / beta scan (LiteOn) *",
+    L"31. Jitter / beta scan (experimental, LiteOn) *",
     L"32. Erase CD-RW (rewritable)",
     L"33. FE/TE servo scan (experimental, LiteOn) *",
     L"34. Check CD against AccurateRip *",
@@ -190,6 +190,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
     enum class BatchEnd { Completed, Cancelled, DiscGone, StepFailed };
     BatchEnd batchEnd = BatchEnd::Completed;
     int batchStatus = 0;
+    bool finalStepPublished = false;
     size_t stepsRun = 0;
     BatchPrescan batchPrescan;
 
@@ -205,6 +206,7 @@ void RunMenuBatch(HWND owner, const std::string& raw)
         // the stable op id the dispatcher expects.
         const int batchOpId = ButtonToMenuChoice(choice - 1);
         ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), batchOpId);
+        ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), batchOpId);
         bool freshlyScanned = false;
         if (batchOpId != 25 && ButtonNeedsDrive(choice - 1)) {
             const bool needsAudio = ButtonNeedsAudioDisc(choice - 1);
@@ -242,7 +244,8 @@ void RunMenuBatch(HWND owner, const std::string& raw)
             PrintDriveIdentity(g_audioDrive);
         const int dispatched = DispatchMenuChoice(g_copier, g_disc, g_workDir,
             g_audioDrive, g_hasTOC, batchOpId);
-        const int stepStatus = CompletionOutcome(dispatched, g_interrupt.IsInterrupted());
+        const int stepStatus = MenuOutcome::StepOutcome(batchOpId, dispatched, g_interrupt.IsInterrupted());
+        finalStepPublished = i+1==choices.size() && MenuOutcome::Published(batchOpId,stepStatus);
         AppendBatchBoundary(i + 1, choices.size(), choice, MenuOutcome::BatchLabel(stepStatus));
         batchStatus = MenuOutcome::AfterStep(batchStatus, stepStatus);
         batchPrescan.FinishStep(batchOpId, g_audioDrive, g_hasTOC,
@@ -257,8 +260,9 @@ void RunMenuBatch(HWND owner, const std::string& raw)
             break;
         }
     }
-    if (g_interrupt.IsInterrupted() && !HasRecordedDisc(batchStatus)) batchEnd = BatchEnd::Cancelled;
-    GuiWorker::SetOutcome(batchEnd == BatchEnd::Cancelled ? 2 : batchStatus);
+    if (g_interrupt.IsInterrupted() && !finalStepPublished && !HasRecordedDisc(batchStatus))
+        batchEnd = BatchEnd::Cancelled;
+    GuiWorker::SetOutcome(batchEnd == BatchEnd::Cancelled ? 2 : batchStatus, finalStepPublished);
     Console::Info("\n");
     if (batchEnd == BatchEnd::Completed) {
         if (batchStatus == MenuOutcome::CompletedWithWarnings)

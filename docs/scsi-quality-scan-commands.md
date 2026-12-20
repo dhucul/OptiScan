@@ -2,10 +2,11 @@
 
 Vendor SCSI commands OptiScan uses (or can use) to measure disc quality, recovered by
 reverse-engineering Vinpower's `vpscan.exe` / `libqscan_*.dll` (a port of the QPxTool scan
-engine) and **hardware-validated on a PLEXTOR PX-891SAF PLUS** (a MediaTek/PLDS drive).
+engine). The C1/C2 sequence was tested on a PLEXTOR PX-891SAF PLUS (MediaTek/PLDS).
+Jitter, beta and FE/TE interpretation remains experimental.
 
 All commands are 12-byte vendor CDBs unless noted, issued through
-`ScsiDrive::SendSCSIWithSense` (`ScsiDrive.Core.cpp`).
+`ScsiDrive::SendSCSIWithSense` or `ScsiDrive::SendSCSIWithDetails` (`ScsiDrive.Core.cpp`).
 
 ## Which engine each drive uses
 
@@ -31,11 +32,67 @@ result observed on the PX-891SAF PLUS.
 | `DF 82 09` | latch CD error counters | 256 B | ✓ GOOD + data |
 | `DF 82 05` | read CD counters → **C1 / C2 / CU** | 256 B | ✓ GOOD + data |
 | `DF 97` | interval counter reset | 256 B | ✓ used in scan |
-| `DF 1B 80` | jitter / beta readback (LBA in CDB[4..7]) | 16 B | opcode accepted (needs LBA) |
-| `DF 08 01` / `DF 08 02` | focus/tracking error init / read (LBA in CDB[4..7]) | 16 B | opcode accepted (needs LBA) |
+| `DF 1B 80` | experimental jitter / beta readback (LBA in CDB[4..7]) | 16 B | addressed command acceptance reported, payload unverified |
+| `DF 08 01` / `DF 08 02` | experimental FE/TE initialization / readback | 16 B each | command field rejection reported, support unconfirmed |
 | `DF 02 09` | FE/TE position | 64 KB* | ✓ GOOD + data |
 
 `*` `DF 02 09` requests `0x10000`; the drive clamps to the 16-bit ATAPI transfer ceiling.
+
+### Experimental FE/TE readback
+
+Menu 33 uses the following experimental command sequence. The drive must
+first pass the LiteOn quality probe. A successful C1/C2 probe alone cannot
+establish FE/TE support.
+
+| Step | Command | CDB fields, numbered from zero |
+|---|---|---|
+| Initialize | `DF 08 01` | Byte 4 is CD mode `02`. Bytes 5 through 7 hold the nonzero big-endian LBA. |
+| Read back | `DF 08 02` | Byte 3 is `01`. Bytes 4 through 7 hold the nonzero big-endian LBA. |
+
+Each step requests exactly 16 bytes. A current `05/24/00` identifies a
+rejected command field. It leaves drive support unconfirmed and says
+nothing about disc quality. Menu 33 does not issue `DF 02 09`.
+
+After a separate positioning trial the scan restarts at the first audio
+interval. If the interval starts at zero, the vendor command addresses
+sector 1 only when it falls inside that interval. Audio coverage still
+begins at sector 0. Each interval covers at most 75 sectors and stays
+within one audio range.
+
+The provisional decoder treats bytes 1 through 3 as binary minute, second
+and frame with a consistent offset of 0 or 150 frames. It reads bytes 4
+and 5 as unsigned big-endian FE and bytes 6 and 7 as unsigned big-endian TE.
+The CSV retains the full packet, the interval start and length, and the
+normalized position. No known-good PX-891SAF PLUS capture verifies the
+command sequence, field mapping or units.
+
+### Experimental jitter and beta readback
+
+Menu 31 tries the legacy `DF 1B A1` initialization and addressed `DF 1B A2`
+readback, each requesting 12 bytes. A current `05/24/00` (invalid command
+field) on initialization allows a trial of `DF 1B 80` as a **16-byte readback**
+with a nonzero big-endian LBA in CDB bytes 4 through 7. For an interval
+starting at zero this variant addresses sector 1 only if it belongs to the
+interval. A failed trial leaves support unconfirmed.
+
+The decoder provisionally reads binary minute, second and frame in bytes
+1 through 3, unsigned big-endian jitter in bytes 4 and 5 and signed big-endian
+beta in bytes 6 and 7. A separate trial checks the position against its
+requested sector, allowing a consistent 150-frame absolute time offset.
+The trial uses the sector after the first interval when available. On shorter
+ranges, the first poll must establish a position distinct from the trial.
+Where only one address is usable, the measurement fields must change.
+An ambiguous replay stops the scan after three attempts.
+Only complete replies with positions inside the requested audio interval
+can contribute a sample. The CSV retains the raw bytes for comparison with
+future hardware captures. No known-good PX-891SAF PLUS measurement capture
+establishes this field mapping or calibration.
+
+The automatic prescan leaves drive speeds unchanged for menu 31. The scan
+requests a lower read speed only when the original rates can be restored.
+Cancellation before the final replacement decision preserves the existing
+CSV. Once replacement succeeds, the scan stays complete and a late Cancel
+stops any remaining batch steps.
 
 ### Validated C1/C2 scan sequence (`ScsiDrive::LiteOnScanPoll`)
 

@@ -126,6 +126,10 @@
     <ClInclude Include="DriveSelection.h" />
 	<ClInclude Include="DriveCapabilityParsing.h" />
     <ClInclude Include="DriveSettingsGuard.h" />
+    <ClInclude Include="LiteOnJitter.h" />
+    <ClInclude Include="LiteOnMeasurement.h" />
+    <ClInclude Include="LiteOnPacketChecks.h" />
+    <ClInclude Include="LiteOnMeasurementWorkflow.h" />
     <ClInclude Include="DriveTypes.h" />
     <ClInclude Include="Preservation.h" />
     <ClInclude Include="RecoveryCheckpoint.h" />

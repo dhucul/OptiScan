@@ -830,6 +830,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // announced once here and once again below.
                                     const bool readTocOnOpen = needsAudioDisc;
                                     ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), choice);
+                                    ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), choice);
                                     if (EnsureDriveOpen(hWndCopy, &freshlyScanned, needsAudioDisc, readTocOnOpen, choice == 18)) {
                                         // Bail if cancellation was requested (Cancel button or
                                         // window close) during the drive-open + TOC/pregap scan,
@@ -856,8 +857,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         // pregap scan. Reused handles still need a per-item line.
                                         if (!freshlyScanned)
                                             PrintDriveIdentity(g_audioDrive);
-                                        GuiWorker::SetOutcome(DispatchMenuChoice(g_copier, g_disc, g_workDir,
-                                                           g_audioDrive, g_hasTOC, choice));
+                                        const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir,
+                                                           g_audioDrive, g_hasTOC, choice);
+                                        GuiWorker::SetOutcome(status, MenuOutcome::Published(choice,status));
                                     }
                                 }, [hWndCopy](uint64_t id, int outcome) {
                                     NotifyCompletion(hWndCopy, id, outcome);

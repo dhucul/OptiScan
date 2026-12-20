@@ -8,6 +8,8 @@
 #include "Constants.h"
 #include "MediaIdentity.h"
 #include "LiteOnScanState.h"
+#include "LiteOnJitter.h"
+#include <functional>
 #include "PlextorScanState.h"
 #include <windows.h>
 #include "InterruptHandler.h"
@@ -30,6 +32,8 @@ private:
 	bool ReadCapabilitiesPage(std::vector<BYTE>& page, bool restoring);
 	bool ReadCurrentSpeed(WORD& read, WORD& write, bool restoring);
 	friend class ScopedBalanceRefresh;
+    friend class ScopedMeasurementPrescan;
+    bool m_holdPrescanSpeed = false;
     friend class ScopedBalanceReads;
     friend class ScopedLeadAreaReadForm;
     BalanceProbeEvidence* m_balanceReads = nullptr;
@@ -135,8 +139,15 @@ private:
 	LiteOnPositionGuard m_liteonPosition;
     int m_liteonLastC2 = 0;
 	bool m_liteonScanActive = false;
-	int m_liteonJitterProbed = -1;     // -1 = not probed, 0 = unsupported, 1 = supported
-	int m_liteonFeTeProbed = -1;       // -1 = not probed, 0 = unsupported, 1 = supported
+    LiteOnJitterState m_jitter;
+    bool JitterReady(const std::function<bool()>& current);
+    bool JitterCommand(BYTE variant, DWORD at, JitterSample& sample, bool& rejected);
+    bool JitterPacket(DWORD at, DWORD count, JitterSample& sample, const std::function<bool()>& current);
+    LiteOnFeTeState m_feTe;
+    bool FeTeReady(const std::function<bool()>& current);
+    bool FeTeCommand(bool init, DWORD address, FeTeSample& packet);
+    bool FeTeInit(DWORD address, const std::function<bool()>& current);
+    bool FeTePacket(DWORD first, DWORD count, FeTeSample& sample, const std::function<bool()>& current);
 	int m_pioneerScanProbed = -1;      // -1 = not probed, 0 = unsupported, 1 = supported
 
 	// Lowest read-speed multiplier the drive will actually honor, discovered by
@@ -286,11 +297,13 @@ public:
 	// Used by QPXTool for MediaTek-based LiteOn, ASUS, and Plextor OEM
 	// drives.  Similar to Q-Check but uses a different command set.
 	bool SupportsLiteOnScan(DWORD firstAudio = 0, DWORD lastAudio = 224,
-        BalanceProbeEvidence* evidence = nullptr);
+        BalanceProbeEvidence* evidence = nullptr, const std::function<bool()>& current = {});
 	// A managed sweep owns the stop budget even if initialization fails.
-    bool LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop = false);
+    bool LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop = false,
+        const std::function<bool()>& current = {});
 	bool LiteOnScanPoll(int& c1, int& c2, int& cu, DWORD& currentLBA, bool& scanDone,
-		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr, DWORD* requestedSectors = nullptr);
+		DWORD* measuredSectors = nullptr, bool* sampleValid = nullptr, DWORD* requestedSectors = nullptr,
+        const std::function<bool()>& current = {});
 	bool LiteOnScanStop();
 	bool LiteOnScanMeasuresCu() const { return LiteOnMethodMeasuresCu(m_liteonScanMethod); }
 	const char* LiteOnScanMethodName() const {
@@ -299,22 +312,21 @@ public:
 	}
 
 	// ── LiteOn/MediaTek jitter & beta scan (0xDF/0x1B vendor command) ─
-	// Physical-layer measurement: jitter (EFM timing variation) and beta
-	// (pit/land asymmetry).  Complements the C1/C2/CU LiteOn scan above.
-	bool SupportsLiteOnJitter(DWORD first = 0);
-	bool LiteOnJitterStart(DWORD startLBA, DWORD endLBA);
-	bool LiteOnJitterPoll(int& jitter, int& beta, DWORD& currentLBA, bool& scanDone);
-	bool LiteOnJitterStop();
+    // Experimental raw observations. A probe never contributes to scan totals.
+    bool SupportsLiteOnJitter(DWORD first, DWORD last, const std::function<bool()>& current = {});
+    bool LiteOnJitterStart(DWORD first, DWORD last, const std::function<bool()>& current = {});
+    bool LiteOnJitterPoll(JitterSample& sample, bool& done, const std::function<bool()>& current = {});
+    void LiteOnJitterStop();
+    const LiteOnJitterState& JitterState() const { return m_jitter; }
 
 	// ── LiteOn/MediaTek focus/tracking-error scan (0xDF/0x08 vendor command) ─
-	// Servo-level measurement of focus error (FE) and tracking error (TE)
-	// amplitude. Uses DF 08 02 <type> <lba> to init and DF 08 01 to read a
-	// slice, with DF 02 09 for position. CDB[4..7] must carry the LBA — the
-	// drive returns sk=5 asc=24 (INVALID FIELD IN CDB) when it is left zero.
-	bool SupportsLiteOnFeTe(DWORD first = 0, DWORD last = 224);
-	bool LiteOnFeTeStart(DWORD startLBA, DWORD endLBA);
-	bool LiteOnFeTePoll(int& fe, int& te, DWORD& currentLBA, bool& scanDone);
-	bool LiteOnFeTeStop();
+    // Experimental DF 08 01 initialization, DF 08 02 readback. A fresh
+    // positioned trial is required for each scan, even on the same handle.
+    bool SupportsLiteOnFeTe(DWORD first, DWORD last, const std::function<bool()>& current = {});
+    bool LiteOnFeTeStart(DWORD first, DWORD last, const std::function<bool()>& current = {});
+    bool LiteOnFeTePoll(FeTeSample& sample, bool& done, const std::function<bool()>& current = {});
+    void LiteOnFeTeStop();
+    const LiteOnFeTeState& FeTeState() const { return m_feTe; }
 
 	// ── Pioneer quality scan (0x3B/0x3C vendor commands) ─────
 	// Uses Pioneer's two-phase WRITE/READ BUFFER protocol to perform
@@ -350,6 +362,8 @@ public:
 		bool writer = false;
 		bool CanRestore() const { return read && (!writer || write); }
 	};
+	SpeedSnapshot CaptureInspectionSpeeds(DriveCapabilities& caps);
+	bool RequestInspectionSpeed(const SpeedSnapshot& saved, WORD read);
 	SpeedSnapshot ReadDrivePerformance(DriveCapabilities& caps, bool probeCD);
 	bool VerifyInspectionSpeeds(const SpeedSnapshot& saved, DriveCapabilities& caps);
 	bool DetectCapabilities(DriveCapabilities& caps);
@@ -517,7 +531,10 @@ private:
 	// LiteOn vendor scan accumulates real error/servo counts. Chunked <= 16
 	// sectors per read (0xFFFE ATAPI transfer ceiling). Read failures are ignored
 	// — a defective sector is itself a scan result the drive counts.
-	bool LiteOnScanDriveHead(DWORD lba, DWORD sectors);
+    bool LiteOnScanStopped(const std::function<bool()>& current) const {
+        return MonitoredReadStopped() || (current && !current());
+    }
+	bool LiteOnScanDriveHead(DWORD lba, DWORD sectors, const std::function<bool()>& current = {});
 
 	// Lazily probe and cache the READ CD form (expected sector type + main
 	// channel) the drive accepts for CD-DA, using a throwaway 1-sector read at
@@ -593,6 +610,22 @@ public:
     }
     ScopedBalanceRefresh(const ScopedBalanceRefresh&) = delete;
     ScopedBalanceRefresh& operator=(const ScopedBalanceRefresh&) = delete;
+};
+
+// TOC, pregap and hidden-track discovery use SetSpeed, which mirrors the
+// read request to the writer. Keep this policy across drive selection and
+// reopen. Both scans use a separate verified speed request.
+class ScopedMeasurementPrescan {
+    ScsiDrive& drive;
+    const bool previous;
+public:
+    ScopedMeasurementPrescan(ScsiDrive& d, int operation)
+        : drive(d), previous(d.m_holdPrescanSpeed) {
+        if (IsLiteOnMeasurement(operation)) drive.m_holdPrescanSpeed=true;
+    }
+    ~ScopedMeasurementPrescan() { drive.m_holdPrescanSpeed=previous; }
+    ScopedMeasurementPrescan(const ScopedMeasurementPrescan&)=delete;
+    ScopedMeasurementPrescan& operator=(const ScopedMeasurementPrescan&)=delete;
 };
 
 // Restores the exact read-speed setting that was active on entry. SetSpeed()

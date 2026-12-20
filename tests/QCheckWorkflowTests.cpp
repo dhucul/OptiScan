@@ -392,7 +392,7 @@ bool ScsiDrive::SupportsPioneerScan(const DiscRot::AudioRanges& ranges) {
     ++state.pioneerProbes;
     return state.pioneer && !state.rejectE1;
 }
-bool ScsiDrive::SupportsLiteOnScan(DWORD first,DWORD last,BalanceProbeEvidence* evidence) {
+bool ScsiDrive::SupportsLiteOnScan(DWORD first,DWORD last,BalanceProbeEvidence* evidence,const std::function<bool()>&) {
     if (state.probeCu && evidence) evidence->liteOnCu=2;
     if(state.mixed && (first!=0 || (last!=99 && last!=149)))Unexpected();
     ++state.liteOnProbes;
@@ -522,7 +522,7 @@ bool ScsiDrive::GetActualSpeed(WORD& read,WORD& write) {
     if (state.pass==state.cancelPass && state.readbacks==state.cancelReadback) g_interrupt.SetInterrupted(true);
     return true;
 }
-bool ScsiDrive::LiteOnScanStart(DWORD first,DWORD last,bool) {
+bool ScsiDrive::LiteOnScanStart(DWORD first,DWORD last,bool,const std::function<bool()>&) {
     if (!IsOpen() || state.active) Unexpected();
     state.sessions.emplace_back(first,last);
     if(state.mixed) {
@@ -537,7 +537,7 @@ bool ScsiDrive::LiteOnScanStart(DWORD first,DWORD last,bool) {
     if(state.failVendorStart)return false;
     ++state.pass;state.polls=state.readbacks=0;state.active=true;return true;
 }
-bool ScsiDrive::LiteOnScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,DWORD* covered,bool* valid,DWORD* requested) {
+bool ScsiDrive::LiteOnScanPoll(int& c1,int& c2,int& cu,DWORD& lba,bool& done,DWORD* covered,bool* valid,DWORD* requested,const std::function<bool()>&) {
     if (requested) *requested=0;
     if (!IsOpen() || !state.active) Unexpected();
     lba=state.invalidSample && state.polls>0 ? 50 : state.scanFirst+state.polls*75;

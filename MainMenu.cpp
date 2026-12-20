@@ -48,7 +48,7 @@ PioneerMenuReadPolicy GetPioneerMenuReadPolicy(int operation) {
     // before configuration and after restoration, before saving its report.
     case 14: case 15: case 16:
     case 20: case 21: case 22: case 24:
-    case 28: case 29: case 30: case 32: case 34:
+    case 28: case 30: case 34:
         return PioneerMenuReadPolicy::RawMeasurement;
 
     default:
@@ -1023,71 +1023,15 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			if (!RunPioneerCdCheck(copier, disc)) dispatchStatus = 1;
 			break;
 
-			// ── 29. Jitter / beta scan (LiteOn) ─────────────────────
-		case 29: {
-			int speed = copier.SelectScanSpeed();
-			JitterResult jr;
-			if (copier.RunJitterScan(disc, jr, speed)) {
-				std::wstring logPath = workDir + L"\\jitter_scan.csv";
-				if (copier.SaveJitterLog(jr, logPath)) {
-					Console::Success("Jitter log saved to: ");
-					std::wcout << logPath << L"\n";
-				}
-				else {
-					Console::Warning("Jitter scan completed, but its log could not be saved.\n");
-					Console::Info("Requested path: ");
-					std::wcout << logPath << L"\n";
-				}
-			}
-            else if (!jr.samples.empty()) {
-                const auto partialPath = workDir + L"\\jitter_scan_partial.csv";
-                if (copier.SaveJitterLog(jr, partialPath))
-                    Console::Warning("Incomplete scan samples saved separately; this step did not complete.\n");
-                dispatchStatus = 1;
-            }
-			else if (!jr.supported) {
-				Console::Warning("Jitter scan requires legacy LiteOn 0xDF/0x1B jitter support.\n");
-				dispatchStatus = 1;
-			}
-			else {
-				Console::Error("Jitter scan failed.\n");
-				dispatchStatus = 1;
-			}
+		// Button 31 validates audio and device identity before any speed request.
+		case JitterMenuOperation:
+			dispatchStatus = copier.RunJitterWorkflow(disc,hasTOC,workDir);
 			break;
-		}
 
-			// ── 32. FE/TE servo scan (LiteOn, experimental) ─────────
-		case 32: {
-			int speed = copier.SelectScanSpeed();
-			FeTeResult fr;
-			if (copier.RunFeTeScan(disc, fr, speed)) {
-				std::wstring logPath = workDir + L"\\fete_scan.csv";
-				if (copier.SaveFeTeLog(fr, logPath)) {
-					Console::Success("FE/TE log saved to: ");
-					std::wcout << logPath << L"\n";
-				}
-				else {
-					Console::Warning("FE/TE scan completed, but its log could not be saved.\n");
-					Console::Info("Requested path: ");
-					std::wcout << logPath << L"\n";
-				}
-			}
-            else if (!fr.samples.empty()) {
-                const auto partialPath = workDir + L"\\fete_scan_partial.csv";
-                if (copier.SaveFeTeLog(fr, partialPath))
-                    Console::Warning("Incomplete scan samples saved separately; this step did not complete.\n");
-                dispatchStatus = 1;
-            }
-			else if (!fr.supported) {
-				Console::Warning("FE/TE scan requires LiteOn/MediaTek 0xDF/0x08 servo support.\n");
-				dispatchStatus = 1;
-			}
-			else {
-				Console::Error("FE/TE scan failed.\n");
-				dispatchStatus = 1;
-			}
+		// Button 33 owns its speed, drive identity and CSV publication.
+		case FeTeMenuOperation:
+			dispatchStatus = copier.RunFeTeWorkflow(disc,hasTOC,workDir);
 			break;
-		}
 
 			// ── 30. Recovery rip (drive-independent) ────────────────
 			// Stable op id 30; surfaced as GUI button 5 (Ripping section) via
@@ -1231,5 +1175,5 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		settingsRestored = false;
 	}
 
-	return MenuOutcome::Finish(dispatchStatus, settingsRestored, g_interrupt.IsInterrupted());
+	return MenuOutcome::Finish(dispatchStatus, settingsRestored, g_interrupt.IsInterrupted(), choice);
 }

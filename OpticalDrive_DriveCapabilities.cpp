@@ -265,6 +265,7 @@ void OpticalDrive::PrintDriveCapabilities(const DriveCapabilities& caps,
             "LiteOn/MediaTek measured intervals" : "LiteOn/MediaTek counter samples (CU unavailable)");
         else std::cout << "NOT CONFIRMED";
         std::cout << "\n  Jitter / beta          " << (caps.liteOn ? seen(caps.jitter) : "NOT TESTED")
+            << " (experimental)"
             << "\n  FE/TE servo scan       " << (caps.liteOn ? seen(caps.servo) : "NOT TESTED")
             << " (experimental)\n";
         if (caps.pioneerScan) std::cout << "  C2 and BLER scans use the Pioneer quality backend.\n";

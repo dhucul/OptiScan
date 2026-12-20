@@ -1,169 +1,184 @@
-// ============================================================================
-// ScsiDrive.LiteOnJitter.cpp - LiteOn/MediaTek jitter & beta scan
-//
-// Protocol derived from QPXTool (cmd_cd_jb_init / cmd_cd_jb_block):
-//   Init:  seek to startLBA, then 0xDF/0x1B with CDB[2]=0xA1
-//          (some firmwares use 0xA1 only, others accept 0x80 — try fallback)
-//   Block: 0xDF/0x1B with CDB[2]=0xA2, CDB[4..7]=LBA (big-endian),
-//          returns 12 bytes per slice. Tentative layout (verify on hw):
-//            buf[1..3] = MSF (min/sec/frame) of current slice
-//            buf[4..5] = jitter (BE16)
-//            buf[6..7] = beta   (BE16, signed) — pit/land asymmetry
-//   End:   no explicit stop required (mirrors the new-method BLER path).
-//
-// Like the C1/C2 scan, each poll first READs the interval (LiteOnScanDriveHead)
-// so the servo measures jitter/beta at the head's actual position — the drive
-// does not sweep on its own.
-//
-// Mutually exclusive with LiteOnScan* on the same drive — don't run both
-// measurement sessions concurrently.
-// ============================================================================
+// Experimental LiteOn jitter readbacks. See docs/scsi-quality-scan-commands.md.
+// The 80h readback uses its own addressed 16-byte packet, never an init.
+// Position checks are mandatory even when a device accepts these commands.
+#define NOMINMAX
 #include "ScsiDrive.h"
-#include <iostream>
-#include <vector>
-#include <cstring>
-#include <cstdint>
-#include <thread>
-#include <chrono>
+#include "CdScanInterval.h"
+#include "LiteOnPacketChecks.h"
+using LiteOnReadback::SenseText;
 
-static DWORD s_jitterLBA = 0;
-static bool  s_jitterSawData = false;   // first non-zero MSF latches this
-
-bool ScsiDrive::SupportsLiteOnJitter(DWORD first) {
-	if (MonitoredReadStopped()) return false;
-	if (m_liteonJitterProbed >= 0)
-		return m_liteonJitterProbed == 1;
-
-	// Gate on the BLER probe — jitter is a LiteOn/MediaTek feature and we
-	// don't want to bother non-LiteOn drives with vendor-specific CDBs.
-	if (!SupportsLiteOnScan(first, first + 224) || MonitoredReadStopped()) return false;
-
-	std::string vendor, model;
-	GetDriveInfo(vendor, model);
-	char dbg[256];
-	snprintf(dbg, sizeof(dbg), "LiteOnJitter: Probing on '%s' '%s'\n",
-		vendor.c_str(), model.c_str());
-	OutputDebugStringA(dbg);
-
-	if (MonitoredReadStopped() || !SeekToLBA(first) || MonitoredReadStopped()) return false;
-
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA1;
-	std::vector<BYTE> buf(0x0C, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
-	snprintf(dbg, sizeof(dbg), "LiteOnJitter: 0xDF/0x1B/0xA1 probe ok=%d sk=0x%02X asc=0x%02X ascq=0x%02X\n",
-		ok, sk, asc, ascq);
-	OutputDebugStringA(dbg);
-
-	BYTE firstSk = sk, firstAsc = asc, firstAscq = ascq;   // remember for diagnostic
-
-	if (!ok && !MonitoredReadStopped()) {
-		// Try the 0x80 variant some MediaTek firmwares use
-		memset(cdb, 0, 12); cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0x80;
-		ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
-		snprintf(dbg, sizeof(dbg), "LiteOnJitter: 0xDF/0x1B/0x80 fallback ok=%d sk=0x%02X asc=0x%02X ascq=0x%02X\n",
-			ok, sk, asc, ascq);
-		OutputDebugStringA(dbg);
-	}
-	if (!ok) {
-		// Surface the rejection so the user can diagnose without a debugger.
-		std::cout << "  [LiteOnJitter] Could not confirm 0xDF/0x1B init"
-			<< "  (0xA1: sk=0x" << std::hex << (int)firstSk
-			<< " asc=0x" << (int)firstAsc << " ascq=0x" << (int)firstAscq
-			<< "; 0x80: sk=0x" << (int)sk
-			<< " asc=0x" << (int)asc << " ascq=0x" << (int)ascq << std::dec << ")\n";
-		if (firstAsc == 0x20 || asc == 0x20)
-			std::cout << "  [LiteOnJitter] asc=0x20: firmware does not implement this opcode\n";
-		else if (firstAsc == 0x24 || asc == 0x24)
-			std::cout << "  [LiteOnJitter] asc=0x24: opcode recognised but field rejected\n";
-		if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonJitterProbed = 0;
-		return false;
-	}
-
-	// Only a complete trial packet establishes transport support.
-	if (MonitoredReadStopped()) return false;
-	std::this_thread::sleep_for(std::chrono::milliseconds(200));
-	memset(cdb, 0, 12);
-	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA2;
-
-	std::fill(buf.begin(), buf.end(), BYTE(0));
-	if (MonitoredReadStopped()) return false;
-	for (int i=0;i<4;++i) cdb[7-i] = BYTE(first >> (i*8));
-	DWORD bytes=0;
-	const bool gdOk = SendSCSIWithSense(cdb,12,buf.data(),static_cast<DWORD>(buf.size()),
-		&sk,&asc,&ascq,true,60,&bytes);
-	if (gdOk && bytes == buf.size() && !MonitoredReadStopped()) {
-		std::cout << "  [LiteOnJitter] Drive supports 0xDF/0x1B jitter scan\n";
-		m_liteonJitterProbed = 1;
-		return true;
-	}
-
-	OutputDebugStringA("LiteOnJitter: 0xDF/0x1B/0xA2 getdata unavailable or incomplete\n");
-	std::cout << "  [LiteOnJitter] 0xDF/0x1B/0xA2 getdata unavailable or incomplete\n"
-		<< std::flush;
-	if (!MonitoredReadStopped() && sk == 5 && asc == 0x20) m_liteonJitterProbed = 0;
-	return false;
+bool ScsiDrive::JitterReady(const std::function<bool()>& current) {
+    const auto stopped=[&] { return !IsOpen() || OpenSession()!=m_jitter.session || MonitoredReadStopped(); };
+    if (stopped() || (current && (!current() || stopped()))) {
+        m_jitter.detail = g_interrupt.IsInterrupted() ? "Cancelled." : "Drive or disc changed.";
+        return false;
+    }
+    return true;
 }
 
-bool ScsiDrive::LiteOnJitterStart(DWORD startLBA, DWORD /*endLBA*/) {
-	s_jitterLBA = startLBA;
-	s_jitterSawData = false;
-	SeekToLBA(startLBA);
+bool ScsiDrive::JitterCommand(BYTE variant, DWORD at, JitterSample& sample, bool& rejected) {
+    sample = {};
+    rejected = false;
+    BYTE cdb[12]{0xdf,0x1b,variant};
+    if (variant != 0xa1) {
+        for (int i=0; i<4; ++i) cdb[7-i]=BYTE(at>>(8*i));
+    }
+    const DWORD length = variant==0x80 ? 16 : 12;
+    ScsiCommandSense sense;
+    const bool ok = SendSCSIWithDetails(cdb,12,sample.packet.data(),length,sense,true,10,&sample.bytes);
+    if (ok && sample.bytes==length) return true;
 
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA1;
-	std::vector<BYTE> buf(0x0C, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
-
-	if (!ok) {
-		memset(cdb, 0, 12); cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0x80;
-		ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
-	}
-	return ok;
+    std::ostringstream message;
+    message << (variant==0xa1 ? "Initialization" : "Readback") << " DF 1B "
+            << std::hex << std::uppercase << int(variant) << std::dec
+            << (variant==0xa1 ? " after seek to LBA " : " at LBA ") << at;
+    if (ok) message << " returned " << sample.bytes << " of " << length << " bytes.";
+    else {
+        rejected = sense.Rejected() && sense.asc==0x24;
+        message << LiteOnReadback::CommandFailure(sense);
+    }
+    m_jitter.detail=message.str();
+    return false;
 }
 
-bool ScsiDrive::LiteOnJitterPoll(int& jitter, int& beta,
-	DWORD& currentLBA, bool& scanDone) {
-	// Drive the head over this interval first so the servo actually measures
-	// jitter/beta at this position — same requirement as the C1/C2 scan.
-	LiteOnScanDriveHead(s_jitterLBA, 75);
-
-	BYTE cdb[12] = {};
-	cdb[0] = 0xDF; cdb[1] = 0x1B; cdb[2] = 0xA2;
-	cdb[4] = static_cast<BYTE>((s_jitterLBA >> 24) & 0xFF);
-	cdb[5] = static_cast<BYTE>((s_jitterLBA >> 16) & 0xFF);
-	cdb[6] = static_cast<BYTE>((s_jitterLBA >> 8) & 0xFF);
-	cdb[7] = static_cast<BYTE>((s_jitterLBA) & 0xFF);
-
-	std::vector<BYTE> buf(0x0C, 0);
-	BYTE sk = 0, asc = 0, ascq = 0;
-	bool ok = SendSCSIWithSense(cdb, 12, buf.data(), 0x0C, &sk, &asc, &ascq);
-	if (!ok) { scanDone = true; return false; }
-
-	DWORD msfLBA = static_cast<DWORD>(buf[1]) * 60 * 75
-		+ static_cast<DWORD>(buf[2]) * 75
-		+ static_cast<DWORD>(buf[3]);
-
-	jitter = (static_cast<int>(buf[4]) << 8) | buf[5];
-	int16_t betaSigned = static_cast<int16_t>((buf[6] << 8) | buf[7]);
-	beta = betaSigned;
-
-	if (msfLBA != 0) s_jitterSawData = true;
-
-	currentLBA = msfLBA ? msfLBA : s_jitterLBA;
-	// Only treat msfLBA==0 as end-of-disc after the drive has produced at
-	// least one valid sample.  Without this latch, a transient zero on the
-	// first poll (drive still seeking) would terminate the scan immediately
-	// whenever startLBA > 0.
-	scanDone = (msfLBA == 0 && s_jitterSawData);
-	s_jitterLBA = currentLBA + 75;   // advance one second
-	return true;
+// Only the host plan advances the cursor. Position is corroboration, never
+// a seek target. The trial locks the provisional binary MSF time origin.
+bool ScsiDrive::JitterPacket(DWORD at, DWORD count, JitterSample& sample,
+                            const std::function<bool()>& current) {
+    const bool addressed=m_jitter.format==JitterFormat::Addressed80;
+    const DWORD address=addressed && !at && count>1 ? 1 : at;
+    if (addressed && !address) {
+        m_jitter.detail="DF 1B 80 readback skipped. No nonzero address in the requested interval.";
+        return false;
+    }
+    if (!LiteOnReadback::PositionedPacket(m_jitter,sample,at,count,address,
+            JitterFormatName(m_jitter.format),[&] {
+                bool rejected=false;
+                return JitterReady(current) &&
+                    JitterCommand(addressed ? 0x80 : 0xa2,address,sample,rejected) && JitterReady(current);
+            })) return false;
+    const auto& p=sample.packet;
+    sample.jitter=(int(p[4])<<8)|p[5];
+    const int beta=(int(p[6])<<8)|p[7];
+    sample.beta=beta>=32768 ? beta-65536 : beta;
+    return true;
 }
 
-bool ScsiDrive::LiteOnJitterStop() {
-	// No explicit stop in QPXTool's flow for 0xDF/0x1B sessions.
-	return true;
+bool ScsiDrive::SupportsLiteOnJitter(DWORD first, DWORD last, const std::function<bool()>& current) {
+    if (m_jitter.active || m_feTe.active || m_liteonScanActive) {
+        m_jitter.detail="A drive scan is already active.";
+        return false;
+    }
+    m_jitter={};
+    m_jitter.session=OpenSession();
+    if (first>last || last>=449850 || !JitterReady(current)) return false;
+    if (!SupportsLiteOnScan(first,last,m_balanceReads,current)) {
+        m_jitter.detail="LiteOn quality probe unavailable. No jitter command was tested.";
+        return false;
+    }
+    // An independent warm-up is never counted as a measurement. Re-seek to
+    // the first sector before scanning so early defects remain in the report.
+    const DWORD trial = first+(std::min)(last-first,75UL);
+    if (!JitterReady(current)) return false;
+    if (!SeekToLBA(trial)) {
+        m_jitter.detail="Could not seek to the audio probe at LBA "+std::to_string(trial)+".";
+        if (m_lastSeekSenseKey && m_lastSeekSenseKey!=0xff)
+            m_jitter.detail+=SenseText(m_lastSeekSenseKey,m_lastSeekASC,m_lastSeekASCQ);
+        return false;
+    }
+    if (!JitterReady(current)) return false;
+    JitterSample packet;
+    bool rejected=false;
+    std::string firstFailure;
+    if (JitterCommand(0xa1,trial,packet,rejected)) {
+        m_jitter.format=JitterFormat::LegacyA2;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    } else {
+        if (!rejected || !JitterReady(current)) return false;
+        firstFailure=m_jitter.detail+"\n  ";
+        m_jitter.format=JitterFormat::Addressed80;
+    }
+    if (!JitterReady(current)) {
+        m_jitter.format=JitterFormat::Unknown;
+        return false;
+    }
+    if (!LiteOnScanDriveHead(trial,1,current)) {
+        m_jitter.format=JitterFormat::Unknown;
+        m_jitter.detail=firstFailure+"Could not read the audio probe sector at LBA "+std::to_string(trial)+".";
+        return false;
+    }
+    if (!JitterPacket(trial,1,packet,current)) {
+        m_jitter.format=JitterFormat::Unknown;
+        m_jitter.detail=firstFailure+m_jitter.detail;
+        return false;
+    }
+    m_jitter.trial=packet;
+    m_jitter.detail.clear();
+    return true;
+}
+
+bool ScsiDrive::LiteOnJitterStart(DWORD first, DWORD last, const std::function<bool()>& current) {
+    if (m_jitter.active) {
+        LiteOnJitterStop();
+        m_jitter.detail="Previous jitter interval was still active.";
+        return false;
+    }
+    if (m_feTe.active || m_liteonScanActive || first>last || last>=449850 ||
+        m_jitter.format==JitterFormat::Unknown || !JitterReady(current)) return false;
+    m_jitter.detail.clear();
+    if (!SeekToLBA(first)) {
+        m_jitter.detail="Could not seek to scan start LBA "+std::to_string(first)+".";
+        if (m_lastSeekSenseKey && m_lastSeekSenseKey!=0xff)
+            m_jitter.detail+=SenseText(m_lastSeekSenseKey,m_lastSeekASC,m_lastSeekASCQ);
+        return false;
+    }
+    if (!JitterReady(current)) return false;
+    if (m_jitter.format==JitterFormat::LegacyA2) {
+        bool rejected=false;
+        JitterSample init;
+        if (!JitterCommand(0xa1,first,init,rejected) || !JitterReady(current)) return false;
+    }
+    m_jitter.cursor=first;
+    m_jitter.last=last;
+    m_jitter.active=true;
+    return true;
+}
+
+bool ScsiDrive::LiteOnJitterPoll(JitterSample& sample, bool& done, const std::function<bool()>& current) {
+    sample={};
+    done=false;
+    if (!m_jitter.active) return false;
+    const auto interval=CdScanInterval::At(m_jitter.cursor,m_jitter.last);
+    if (!interval.sectors || !JitterReady(current)) {
+        LiteOnJitterStop();
+        return false;
+    }
+    const auto before=m_balanceReads ? m_balanceReads->faults.size() : 0;
+    if (!LiteOnScanDriveHead(interval.startLba,interval.sectors,current)) {
+        m_jitter.detail="Audio read failed at interval LBA "+std::to_string(interval.startLba)+
+            ". Coverage is incomplete.";
+        if (m_balanceReads) {
+            for (size_t i=before; i<m_balanceReads->faults.size(); ++i) {
+                const auto& f=m_balanceReads->faults[i];
+                m_jitter.detail+=" READ CD at LBA "+std::to_string(f.at)+
+                    (f.shortTransfer ? " short transfer" : SenseText(f.key,f.asc,f.ascq))+".";
+            }
+        }
+        LiteOnJitterStop();
+        return false;
+    }
+    if (!JitterPacket(interval.startLba,interval.sectors,sample,current)) {
+        LiteOnJitterStop();
+        return false;
+    }
+    done=interval.final;
+    if (done) LiteOnJitterStop();
+    else m_jitter.cursor+=interval.sectors;
+    return true;
+}
+
+void ScsiDrive::LiteOnJitterStop() {
+    // No explicit stop command is documented for these reads.
+    m_jitter.active=false;
+    m_jitter.cursor=m_jitter.last=0;
 }

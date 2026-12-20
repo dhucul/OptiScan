@@ -16,9 +16,19 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
     }
 }
 
+// These scans return 0 only once the completed CSV has replaced its destination.
+// A later stop still cancels queued batch steps.
+constexpr bool Published(int operation, int status) {
+    return IsLiteOnMeasurement(operation) && status==0;
+}
+
+constexpr int StepOutcome(int operation, int status, bool interrupted) {
+    return CompletionOutcome(status, interrupted && !Published(operation,status));
+}
+
 // Publish the final warning only after the drive's read settings are restored.
-inline int Finish(int status, bool settingsRestored, bool interrupted) {
-    const int result = CompletionOutcome(settingsRestored ? status : 1, interrupted);
+inline int Finish(int status, bool settingsRestored, bool interrupted, int operation=0) {
+    const int result = StepOutcome(operation, settingsRestored ? status : 1, interrupted);
     if (result == CompletedWithWarnings)
         std::cout << "  [WARN] COMPLETED WITH WARNINGS\n";
     return result;

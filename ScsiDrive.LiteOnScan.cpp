@@ -45,34 +45,37 @@
 // head; the returned data is discarded (only the drive's internal tally,
 // fetched via DF/82/05 etc., matters).
 
-bool ScsiDrive::LiteOnScanDriveHead(DWORD lba, DWORD sectors) {
+bool ScsiDrive::LiteOnScanDriveHead(DWORD lba, DWORD sectors, const std::function<bool()>& current) {
 	// Chunk <= 16 sectors per read (16 audio sectors = 0x9300 B) to stay under
 	// the 16-bit ATAPI transfer ceiling (0xFFFE). Keep scanning after a
 	// failed read, but do not claim that all requested sectors were measured.
 	std::vector<BYTE> buf(kCdScanReadChunkSectors * AUDIO_SECTOR_SIZE);
+	const auto session = OpenSession();
+	const auto handle = m_handle;
 	return ReadCdScanChunks(lba, sectors, [&](std::uint32_t start, std::uint32_t count) {
-        return !MonitoredReadStopped() &&
+        return OpenSession()==session && m_handle==handle && !LiteOnScanStopped(current) &&
             ReadCdAudio(start, count, 0x00, buf.data(), count * AUDIO_SECTOR_SIZE);
 	});
 }
 
-bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalanceProbeEvidence* evidence) {
+bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalanceProbeEvidence* evidence,
+    const std::function<bool()>& current) {
     ScopedBalanceReads scope(*this,evidence);
-	if (lastAudio < firstAudio || MonitoredReadStopped()) return false;
+	if (lastAudio < firstAudio || LiteOnScanStopped(current)) return false;
 	if (m_liteonScanProbed >= 0) return m_liteonScanProbed == 1;
 	// Prefer explicit host-driven intervals. A successful F3 response alone
 	// cannot establish interval coverage or CU support (notably on PX-891SAF).
 	if (m_liteonScanActive && !LiteOnScanStop()) { Close(); return false; }
 	const auto selected = ProbeLiteOnScanMethod([&]() {
 		m_liteonScanMethod = LiteOnScanMethod::MeasuredIntervals;
-		if (!LiteOnScanStart(firstAudio, firstAudio + (std::min)(224UL, lastAudio - firstAudio))) return false;
+		if (!LiteOnScanStart(firstAudio, firstAudio + (std::min)(224UL, lastAudio - firstAudio),false,current)) return false;
 		bool accepted = false;
 		for (int trial = 0; trial < 3; ++trial) {
-            if (MonitoredReadStopped()) break;
+            if (LiteOnScanStopped(current)) break;
 			int c1 = 0, c2 = 0, cu = 0;
 			DWORD lba = 0, sectors = 0;
 			bool done = false, valid = false;
-            const bool ok = LiteOnScanPoll(c1, c2, cu, lba, done, &sectors, &valid);
+            const bool ok = LiteOnScanPoll(c1, c2, cu, lba, done, &sectors, &valid,nullptr,current);
             // The counter packet may be valid even when its reset failed.
             if (valid && evidence) {
                 evidence->incompleteHead |= !sectors;
@@ -87,10 +90,10 @@ bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalancePro
 			if (done) break;
 		}
 		const bool stopped = LiteOnScanStop();
-		return accepted && stopped && !MonitoredReadStopped();
+		return accepted && stopped && !LiteOnScanStopped(current);
 	}, [&]() {
 		if (m_liteonScanActive && !LiteOnScanStop()) return false;
-        if (MonitoredReadStopped()) return false;
+        if (LiteOnScanStopped(current)) return false;
 		m_liteonScanMethod = LiteOnScanMethod::CounterSamples;
 		if (!SeekToLBA(firstAudio)) return false;
 		bool havePosition = false;
@@ -99,7 +102,7 @@ bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalancePro
 		// A command accepted with empty/stale bytes does not establish support.
 		// A healthy disc may have zero counters; advancing positions are enough.
 		for (int attempt = 0; attempt < 8; ++attempt) {
-            if (MonitoredReadStopped()) return false;
+            if (LiteOnScanStopped(current)) return false;
 			BYTE cdb[12] = {};
 			cdb[0] = 0xF3; cdb[1] = 0x0E;
 			BYTE buf[16] = {};
@@ -108,7 +111,7 @@ bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalancePro
 			if (!SendSCSIWithSense(cdb, 12, buf, sizeof(buf), &sk, &asc, &ascq,
 				true, 60, &transferred) || transferred < 8 || transferred > sizeof(buf))
 				return false;
-            if (MonitoredReadStopped()) return false;
+            if (LiteOnScanStopped(current)) return false;
 			if (buf[2] >= 60 || buf[3] >= 75) return false;
 			const DWORD msf = DWORD(buf[1]) * 4500 + DWORD(buf[2]) * 75 + buf[3];
 			if (msf >= 150) {
@@ -145,15 +148,16 @@ bool ScsiDrive::SupportsLiteOnScan(DWORD firstAudio, DWORD lastAudio, BalancePro
 	return true;
 }
 
-bool ScsiDrive::LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop) {
-	if (MonitoredReadStopped() || startLBA > endLBA || m_liteonScanMethod == LiteOnScanMethod::Unknown)
+bool ScsiDrive::LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsStop,
+    const std::function<bool()>& current) {
+	if (m_jitter.active || m_feTe.active || LiteOnScanStopped(current) || startLBA > endLBA || m_liteonScanMethod == LiteOnScanMethod::Unknown)
 		return false;
 	if (m_liteonScanActive && !LiteOnScanStop()) return false;
 	m_liteonLBA = startLBA;
 	m_liteonEndLBA = endLBA;
 	m_liteonPosition.Reset(startLBA, endLBA);
     m_liteonLastC2=0;
-	if (MonitoredReadStopped() || !SeekToLBA(startLBA) || MonitoredReadStopped()) return false;
+	if (LiteOnScanStopped(current) || !SeekToLBA(startLBA) || LiteOnScanStopped(current)) return false;
 	m_liteonScanActive = true;
     auto failedStart = [&] {
         if (!callerOwnsStop) LiteOnScanStop();
@@ -185,7 +189,7 @@ bool ScsiDrive::LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsSto
 		BYTE sk = 0, asc = 0, ascq = 0;
 
         auto sendInit=[&] {
-            return !MonitoredReadStopped() && SendSCSIWithSense(cdb,12,buf.data(),256,&sk,&asc,&ascq);
+            return !LiteOnScanStopped(current) && SendSCSIWithSense(cdb,12,buf.data(),256,&sk,&asc,&ascq);
         };
 
 		// Step A: 0xDF/0xA3
@@ -224,14 +228,15 @@ bool ScsiDrive::LiteOnScanStart(DWORD startLBA, DWORD endLBA, bool callerOwnsSto
 }
 
 bool ScsiDrive::LiteOnScanPoll(int& c1, int& c2, int& cu,
-	DWORD& currentLBA, bool& scanDone, DWORD* measuredSectors, bool* sampleValid, DWORD* requestedSectors) {
+	DWORD& currentLBA, bool& scanDone, DWORD* measuredSectors, bool* sampleValid, DWORD* requestedSectors,
+    const std::function<bool()>& current) {
     if (requestedSectors) *requestedSectors = 0;
 	if (measuredSectors) *measuredSectors = 0;
 	if (sampleValid) *sampleValid = false;
 	c1 = c2 = cu = 0;
 	scanDone = false;
 	currentLBA = m_liteonLBA;
-	if (!m_liteonScanActive || MonitoredReadStopped()) return false;
+	if (!m_liteonScanActive || LiteOnScanStopped(current)) return false;
 	if (m_liteonPosition.complete) {
 		currentLBA = m_liteonEndLBA;
 		scanDone = true;
@@ -242,7 +247,7 @@ bool ScsiDrive::LiteOnScanPoll(int& c1, int& c2, int& cu,
 	auto sendPollCommand = [&](BYTE* cdb, BYTE cdbLength, BYTE* data,
 		DWORD dataSize, const char* stage, DWORD minimumBytes = 0) {
 		for (int attempt = 0; attempt < kCommandAttempts; ++attempt) {
-            if (MonitoredReadStopped()) return false;
+            if (LiteOnScanStopped(current)) return false;
 			sk = asc = ascq = 0;
 			DWORD transferred = 0;
 			if (minimumBytes) std::fill_n(data, dataSize, BYTE(0));
@@ -262,7 +267,7 @@ bool ScsiDrive::LiteOnScanPoll(int& c1, int& c2, int& cu,
 				}
 				return true;
 			}
-            if (MonitoredReadStopped()) return false;
+            if (LiteOnScanStopped(current)) return false;
 			if (attempt + 1 < kCommandAttempts)
 				std::this_thread::sleep_for(
 					std::chrono::milliseconds(200 * (attempt + 1)));
@@ -338,7 +343,7 @@ bool ScsiDrive::LiteOnScanPoll(int& c1, int& c2, int& cu,
 		// A failed chunk invalidates measured duration, but the host still knows
         // exactly which interval was requested. Only use it for targeting.
         if (requestedSectors) *requestedSectors = interval.sectors;
-        const bool coverageKnown = LiteOnScanDriveHead(interval.startLba, interval.sectors);
+        const bool coverageKnown = LiteOnScanDriveHead(interval.startLba, interval.sectors,current);
 
 		std::vector<BYTE> buf(256, 0);
 		BYTE cdb[12] = {};

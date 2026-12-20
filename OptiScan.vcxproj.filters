@@ -52,6 +52,10 @@
     <ClInclude Include="DriveSelection.h"><Filter>Header Files</Filter></ClInclude>
 	<ClInclude Include="DriveCapabilityParsing.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveSettingsGuard.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="LiteOnJitter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="LiteOnMeasurement.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="LiteOnPacketChecks.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="LiteOnMeasurementWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Preservation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="RecoveryCheckpoint.h"><Filter>Header Files</Filter></ClInclude>

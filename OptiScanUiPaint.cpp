@@ -507,7 +507,7 @@ void DrawCommandButton(const DRAWITEMSTRUCT* drawItem)
         case 14: displayLabel = L"Disc fingerprint IDs"; break;
         case 17: displayLabel = L"Verify subchannel burn"; break;
         case 29: displayLabel = L"Pioneer audio quality check"; break;
-        case 32: displayLabel = L"FE/TE servo scan (LiteOn)"; break;
+        case 32: displayLabel = L"FE/TE servo scan (experimental)"; break;
         case kAccurateRipButtonIndex: displayLabel = L"Check AccurateRip"; break;
         case kBatchButtonIndex: displayLabel = L"Batch run"; break;
         case kClearButtonIndex: displayLabel = L"Clear output"; break;

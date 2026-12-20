@@ -121,7 +121,7 @@ Run **Rescan disc** to check [pregaps](#pre-gap-scanning), including [Track 1](#
 > | Drive family | Support level |
 > |---|---|
 > | **Classic Plextor** (PX-708, PX-712, PX-716, PX-755, PX-760, Premium/Premium2) | Best supported for audio extraction and Plextor Q-Check/vendor features |
-> | **LiteOn / MediaTek-based drives** (including some ASUS and Plextor OEM models) | Supported for many ripping, subchannel, jitter/beta, and LiteOn/MediaTek quality-scan features, but some models may have subchannel/pregap quirks |
+> | **LiteOn / MediaTek-based drives** (including some ASUS and Plextor OEM models) | Support varies by model for ripping, subchannel and quality scans. Jitter/beta and FE/TE readback are experimental. |
 > | **Pioneer drives** (BDR/DVR families) | Partially supported; normal extraction and some Pioneer-specific quality checks may work, but not all ripping, writing, subchannel, pregap, or reporting features are supported on every model |
 > | **LG/HL-DT-ST and other MediaTek-based drives** | Partially supported; some models work well for basic operations, while others may need slower reads or may reject raw read, subchannel, pregap, CD-Text, or write-mode commands |
 > | **Generic MMC optical drives** | Basic ripping, writing, and scans may work if the required MMC commands are accepted, but advanced features are not guaranteed |
@@ -199,7 +199,8 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Check for updates** — queries GitHub Releases for newer versions
 - **Help** — built-in test descriptions
 - **Pioneer CD Check** — hardware audio-quality measurement on supported Pioneer drives (`WRITE/READ BUFFER 0xE6`) with Quick 0.05 mm radial sampling or a full-range pass, reporting C1/C2 uncorrectable counts and tracking-error peaks with Pioneer's A/B/C/D grading
-- **Jitter / beta scan** — LiteOn/MediaTek vendor scan (`0xDF/0x1B`) reporting per-time-slice EFM jitter and pit/land asymmetry
+- **Jitter / beta scan (experimental)** — reads [LiteOn/MediaTek raw packets](docs/scsi-quality-scan-commands.md#experimental-jitter-and-beta-readback) for up to 75 audio sectors at a time. The field layout and units are unverified. A rejected probe leaves drive support unconfirmed and says nothing about disc quality. Completed scans save `jitter_scan.csv`. Usable partial results go to `jitter_scan_partial.csv`.
+- **FE/TE servo scan (experimental)** — collects [raw focus and tracking error readings](docs/scsi-quality-scan-commands.md#experimental-fete-readback) over the selected audio tracks. A rejected command leaves FE/TE support unconfirmed. The readings have no verified units and cannot diagnose disc or drive faults. Use Cancel to stop. Completed scans save `fete_scan.csv`. Usable partial results go to `fete_scan_partial.csv`, preserving the previous completed log.
 - **Batch run** — runs several operations in sequence and reuses the TOC and metadata pre-scan while the same source disc can be confirmed
 - **Clear info box** — clears the GUI output pane when idle; doubles as Cancel for the active workflow (or current batch step) while a workflow is running
 
@@ -245,7 +246,7 @@ The table lists each operation by its command number. The **Operations** menu sh
 | 28 | Utilities | Check for updates |
 | 29 | Utilities | Help (test descriptions) |
 | 30 | Drive Tools | Pioneer CD Check (audio quality) |
-| 31 | Drive Tools | Jitter / beta scan (LiteOn) |
+| 31 | Drive Tools | Jitter / beta scan (experimental, LiteOn) |
 | 32 | Drive Tools | Erase CD-RW (rewritable) |
 | 33 | Drive Tools | FE/TE servo scan (experimental, LiteOn) |
 | 34 | Disc Quality | Check CD against AccurateRip |
@@ -1411,7 +1412,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and eight test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and eleven test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1422,6 +1423,9 @@ The Release build writes `OptiScan.exe` and eight test executables to `x64\Relea
 .\x64\Release\OptiScan.Balance.Tests.exe
 .\x64\Release\OptiScan.Bler.Tests.exe
 .\x64\Release\OptiScan.Protection.Tests.exe
+.\x64\Release\OptiScan.Capabilities.Tests.exe
+.\x64\Release\OptiScan.Jitter.Tests.exe
+.\x64\Release\OptiScan.FeTe.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

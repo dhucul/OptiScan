@@ -6,6 +6,7 @@
 #include <cstdio>
 
 void ScsiDrive::SetSpeed(int multiplier, int writeMultiplier) {
+    if (m_holdPrescanSpeed) return;
 	// TOC and hidden-track detection normally reset to maximum. Hold the
 	// drive at 4x through the metadata reads preceding Disc Balance.
 	if (m_balanceRefresh && multiplier == 0) {

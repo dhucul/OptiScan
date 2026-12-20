@@ -17,6 +17,7 @@ namespace {
     std::atomic<bool> g_done{ false };       // worker has finished but not yet joined
     std::atomic<uint64_t> g_jobId{0};
     thread_local int g_outcome = 1;
+    thread_local bool g_published = false;
     std::thread       g_thread;
     std::mutex        g_threadMutex;
 }
@@ -47,7 +48,8 @@ namespace GuiWorker {
                     g_outcome = 1;
                     std::cerr << "\nOperation failed with an unexpected exception.\n";
                 }
-                const int outcome = CompletionOutcome(g_outcome, InterruptHandler::Instance().IsInterrupted());
+                const int outcome = CompletionOutcome(g_outcome,
+                    !g_published && InterruptHandler::Instance().IsInterrupted());
                 g_done.store(true);
                 g_running.store(false);
                 // Completion callbacks post only; the generation travels with the
@@ -64,7 +66,10 @@ namespace GuiWorker {
         return true;
     }
 
-    void SetOutcome(int outcome) { g_outcome = outcome; }
+    void SetOutcome(int outcome, bool published) {
+        g_outcome = outcome;
+        g_published = published;
+    }
     uint64_t CurrentJobId() { return g_jobId.load(); }
 
     bool IsRunning() { return g_running.load(); }
