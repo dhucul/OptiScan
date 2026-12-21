@@ -34,6 +34,7 @@ extern COLORREF OutputDark;
 int SidebarWidth();
 int NavItemTop(int index);
 int GlobalOptionsTop();
+void InstallIsrcCheckboxPainting(HWND box);
 constexpr int kNavItemCount = 6;
 constexpr int kNavItemHeight = 58;
 

@@ -126,6 +126,7 @@ void CreateMainControls(HWND hWnd)
     {
         // Retain native keyboard and screen-reader checkbox semantics.
         SetWindowTheme(hDisableIsrc, L"", L"");
+        InstallIsrcCheckboxPainting(hDisableIsrc);
         SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hOptionFont, TRUE);
         SendMessageW(hDisableIsrc, BM_SETCHECK,
             GlobalOptions::IsIsrcScanningDisabled() ? BST_CHECKED : BST_UNCHECKED, 0);

@@ -189,6 +189,67 @@ static bool IsHighContrastActive()
     return false;
 }
 
+// The classic BUTTON control embosses disabled captions even when
+// WM_CTLCOLORSTATIC supplies a readable theme colour. Keep the native check
+// mark, but draw the locked caption in one pass with the normal option font.
+static void PaintLockedIsrcCheckbox(HWND box, HDC dc)
+{
+    RECT client{};
+    GetClientRect(box, &client);
+    const int saved = SaveDC(dc);
+    SelectObject(dc, hOptionFont);
+
+    // Match the classic checkbox layout: a 12-DIP square plus its trailing
+    // pixel, half a digit of spacing and the label's focus border.
+    SIZE digit{};
+    GetTextExtentPoint32W(dc, L"0", 1, &digit);
+    const int mark = MulDiv(12, GetDpiForWindow(box), USER_DEFAULT_SCREEN_DPI) + 1;
+    RECT caption = client;
+    caption.left = mark + digit.cx / 2 + 2;
+
+    const int clip = SaveDC(dc);
+    IntersectClipRect(dc, 0, 0, caption.left, client.bottom);
+    DefSubclassProc(box, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT | PRF_ERASEBKGND);
+    RestoreDC(dc, clip);
+
+    const HBRUSH background = (HBRUSH)HandleControlColorStatic(GetParent(box), dc, box);
+    FillRect(dc, &caption, background);
+    wchar_t label[128]{};
+    GetWindowTextW(box, label, ARRAYSIZE(label));
+    RECT measured = caption;
+    constexpr UINT flags = DT_WORDBREAK | DT_NOPREFIX;
+    const int height = DrawTextW(dc, label, -1, &measured, flags | DT_CALCRECT);
+    caption.top = max(0, (client.bottom - height - 1) / 2);
+    DrawTextW(dc, label, -1, &caption, flags);
+    RestoreDC(dc, saved);
+}
+
+static LRESULT CALLBACK IsrcCheckboxProc(HWND box, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR)
+{
+    if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(box, IsrcCheckboxProc, id);
+    if (msg == WM_ENABLE && !wp && !IsHighContrastActive()) {
+        // Avoid the classic control painting the embossed label synchronously.
+        InvalidateRect(box, nullptr, FALSE);
+        return 0;
+    }
+    if ((msg == WM_PAINT || msg == WM_PRINTCLIENT) && !IsWindowEnabled(box)
+        && !IsHighContrastActive()) {
+        PAINTSTRUCT ps{};
+        HDC dc = wp ? (HDC)wp : BeginPaint(box, &ps);
+        if (dc) PaintLockedIsrcCheckbox(box, dc);
+        if (!wp) EndPaint(box, &ps);
+        return 0;
+    }
+    return DefSubclassProc(box, msg, wp, lp);
+}
+
+void InstallIsrcCheckboxPainting(HWND box)
+{
+    SetWindowSubclass(box, IsrcCheckboxProc, 1, 0);
+}
+
 static bool IsFiveKWorkArea(const RECT& workArea)
 {
     const int width = workArea.right - workArea.left;
