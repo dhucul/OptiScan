@@ -194,24 +194,31 @@ int OpticalDrive::SelectSecureRipMode(int selectedSpeed) {
 	}
 }
 
-int OpticalDrive::SelectPregapMode() {
+int OpticalDrive::SelectPregapMode(bool* prepareForWrite, bool withSubchannel) {
 	std::cout << "\n=== Pre-gap Extraction ===\n";
 	std::cout << "Pre-gaps are the silent/hidden sections before each track's INDEX 01.\n";
 	std::cout << "Track 1 may contain hidden audio (HTOA) before INDEX 01.\n\n";
-	std::cout << "0. Back to menu\n";
-	std::cout << "1. Include pre-gaps in image (recommended for accurate backup)\n";
-	std::cout << "2. Skip pre-gaps (audio starts at INDEX 01)\n";
-	std::cout << "3. Extract pre-gaps as separate files\n";
-	std::cout << "Choice: ";
-
-	int c = GetMenuChoice("Pre-gap Extraction",
+	std::string options =
 		"0. Back to menu\n"
 		"1. Include pre-gaps in image (recommended for accurate backup)\n"
 		"2. Skip pre-gaps (audio starts at INDEX 01)\n"
-		"3. Extract pre-gaps as separate files",
-		0, 3, 1);
-
+		"3. Extract pre-gaps as separate files";
+	if (prepareForWrite) {
+		*prepareForWrite = false;
+		options += withSubchannel
+			? "\n4. Prepare scanned pre-gaps for writing (BIN/CUE/SUB)\n"
+			  "    Generate clean P/Q. Original subchannels and CD+G are discarded."
+			: "\n4. Prepare scanned pre-gaps for SAO (BIN/CUE)\n"
+			  "    The recorder generates the subchannels.";
+	}
+	std::cout << options << "\nChoice: ";
+	const int c = GetMenuChoice("Pre-gap Extraction", options.c_str(), 0, prepareForWrite ? 4 : 3, 1);
 	if (c == 0) return -1;
+	if (c == 4 && prepareForWrite) {
+		*prepareForWrite = true;
+		std::cout << "Keeping all audio and applying scanned pre-gap lengths at the TOC starts.\n";
+		return static_cast<int>(PregapMode::Include);
+	}
 
 	const char* modes[] = { "", "Including pre-gaps in image", "Skipping pre-gaps", "Extracting pre-gaps separately" };
 	std::cout << modes[c] << "\n";

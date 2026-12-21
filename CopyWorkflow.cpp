@@ -142,9 +142,38 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	if (subch == -1) return false;
 	disc.includeSubchannel = (subch == 1);
 
-	int pregapMode = copier.SelectPregapMode();
-	if (pregapMode == -1) return false;
-	disc.pregapMode = static_cast<PregapMode>(pregapMode);
+	const bool audioOnly = std::all_of(disc.tracks.begin(), disc.tracks.end(), [&](const auto& t) {
+		return t.isAudio || (disc.selectedSession > 0 && t.session != disc.selectedSession);
+	});
+	bool prepareForWrite = false;
+	bool generateSub = false;
+	for (;;) {
+		const int pregapMode = copier.SelectPregapMode(audioOnly ? &prepareForWrite : nullptr, disc.includeSubchannel);
+		if (pregapMode == -1) return false;
+		disc.pregapMode = static_cast<PregapMode>(pregapMode);
+		if (!prepareForWrite) break;
+
+		const auto warnings = ReviewPlaybackCopy(disc, disc.includeSubchannel);
+		if (!warnings.unresolved.empty()) {
+			Console::Warning(warnings.unresolved.c_str());
+			std::cout << '\n';
+			GuiInput::WaitForKey(warnings.unresolved.c_str());
+			if (g_interrupt.IsInterrupted()) return false;
+			continue;
+		}
+		generateSub = disc.includeSubchannel;
+		if (!warnings.preEmphasis.empty()) {
+			const auto prompt = warnings.preEmphasis +
+				"\n\nPrepare a Raw P-W image instead? (Recommended)\n"
+				"Yes = BIN/CUE/SUB with PRE flags\nNo = SAO BIN/CUE without PRE on the disc\nCancel = stop copying";
+			const int choice = GuiInput::PromptYesNoCancel("Preserve pre-emphasis", prompt.c_str());
+			if (choice < 0 || g_interrupt.IsInterrupted()) return false;
+			generateSub = choice == 1;
+		}
+		// The prescan already measured the gaps. This mode needs only the audio read.
+		disc.includeSubchannel = false;
+		break;
+	}
 
 	int errorMode = copier.SelectErrorHandling(disc.includeSubchannel);
 	if (errorMode == -1) return false;
@@ -306,6 +335,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
+	if (prepareForWrite) defaultName += generateSub ? L"_Playback" : L"_SAO";
 	std::wstring path = outputDir + defaultName;
 	Console::Success("Output directory: ");
 	std::wcout << outputDir << L"\n";
@@ -598,22 +628,36 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
+	// Keep the drive's original scan intact for the next operation. Move the
+	// audio buffer, which would otherwise be released on return.
+	DiscInfo prepared;
+	if (prepareForWrite) {
+		auto audio = std::move(disc.rawSectors);
+		prepared = disc;
+		prepared.rawSectors = std::move(audio);
+		if (!PreparePlaybackCopy(prepared, generateSub)) {
+			if (!g_interrupt.IsInterrupted())
+				Console::Error("Cannot prepare the scanned pre-gaps for this audio layout. No image saved.\n");
+			return false;
+		}
+	}
+	const auto& image = prepareForWrite ? prepared : disc;
 	Console::Info("Saving files...\n");
     ArtifactTransaction publication{std::filesystem::path(path)};
-    if (!copier.StageImage(disc, path, publication)) {
+    if (!copier.StageImage(image, path, publication)) {
 		Console::Error("Failed to save!\n");
 		return false;
 	}
 
 	std::vector<DWORD> mismatched;
     const auto stagedBase = publication.NamedPath(path).wstring();
-    if (!copier.VerifyWrittenArtifacts(stagedBase, disc, mismatched)) {
+    if (!copier.VerifyWrittenArtifacts(stagedBase, image, mismatched)) {
 		Console::Error("Written image artifacts did not match in-memory disc data.\n");
 		return false;
 	}
 
 	std::vector<std::wstring> artifacts =
-		CollectPreservationArtifacts(stagedBase, disc);
+		CollectPreservationArtifacts(stagedBase, image);
     const auto logPath = path + L".log";
     if (copier.SaveReadLog(disc, publication.NamedPath(logPath).wstring(), &qReport)) {
         const auto staged = publication.StageNamed(logPath);
@@ -641,7 +685,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 	PreservationManifestContext manifest;
     manifest.qRecovery = &qReport;
-	manifest.workflow = "Full-disc copy";
+	manifest.workflow = !prepareForWrite ? "Full-disc copy" :
+		(generateSub ? GeneratedSubchannelWorkflow : "SAO copy with scanned pregaps");
 	manifest.artifacts = artifacts;
 	manifest.drive = haveDriveCaps ? &driveCaps : nullptr;
 	manifest.dataValidation = hasDataTracks ? &dataValidation : nullptr;
@@ -668,7 +713,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		break;
 	}
 	std::wstring manifestPath = path + L".manifest.json";
-	if (!PublishPreservationSet(publication, disc, manifest, manifestPath)) {
+	if (!PublishPreservationSet(publication, image, manifest, manifestPath)) {
 		Console::Error("Failed to publish the image and preservation manifest.\n");
 		return false;
 	}
@@ -686,7 +731,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	std::wcout << outputDir << L"\n";
 	Console::Info("Output basename: ");
 	std::wcout << path << L"\n";
-    PrintCopyResults(std::cout, copier, disc, path, copyVerificationStatus, qReport);
+    PrintCopyResults(std::cout, copier, image, path, copyVerificationStatus, qReport, nullptr, prepareForWrite);
 	// Reaching this point means extraction, artifact write-back verification,
 	// and manifest creation all succeeded. The independent AccurateRip verdict
 	// is returned separately so an unverified saved copy is not misreported as

@@ -1880,6 +1880,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	if (skipPregapScan) {
 		// Assign default boundaries — pregap data not needed by caller
 		for (auto& t : disc.tracks) {
+			t.pregapUnresolved = t.isAudio && t.trackNumber > 1;
 			t.pregapLBA = t.startLBA;
 			t.index01LBA = t.startLBA;
 		}
@@ -2156,6 +2157,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			continue;
 		}
 		if (disc.tocRepaired && !disc.tocLBAsRecovered) {
+			disc.tracks[i].pregapUnresolved = true;
 			disc.tracks[i].pregapLBA = disc.tracks[i].startLBA;
 			std::cout << "  Track " << std::setw(2) << disc.tracks[i].trackNumber << ": pregap scan skipped (corrupt TOC)\n";
 			continue;
@@ -2363,6 +2365,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				if (g_interrupt.IsInterrupted()) break;
 				if (result.conflicting) ++conflictingCount;
 				else ++unknownCount;
+				disc.tracks[i].pregapUnresolved = true;
 				std::string status = result.conflicting ? "conflicting" : "unknown";
 				if (audioOk < 0.999) {
 					++audioWarnings;

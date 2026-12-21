@@ -7,6 +7,8 @@
 
 inline constexpr char LegacySubchannelCueBanner[] =
     "REM Subchannel indexes. Disc IDs refer to the original TOC.";
+inline constexpr char GeneratedSubchannelCueMarker[] = "REM OptiScan generated P/Q";
+inline constexpr char GeneratedSubchannelWorkflow[] = "Playback copy with generated P/Q";
 
 // Resolve the single BINARY FILE named by a UTF-8 image CUE. Never select
 // independent first-of-extension files from a directory.

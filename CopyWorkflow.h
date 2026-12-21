@@ -13,7 +13,16 @@ enum class CopyVerificationStatus {
 
 void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& disc,
     const std::wstring& base, CopyVerificationStatus audio, const CopyQRecovery::Report& q,
-    const RecoveryRipResult* recovery = nullptr);
+    const RecoveryRipResult* recovery = nullptr, bool prepared = false);
+
+// Copy Disc option 4 only. Review the selected session before reading audio.
+struct PlaybackCopyWarnings {
+    std::string unresolved;
+    std::string preEmphasis;
+};
+PlaybackCopyWarnings ReviewPlaybackCopy(const DiscInfo& disc, bool generateSubchannel);
+// The caller supplies a disposable image after audio verification.
+bool PreparePlaybackCopy(DiscInfo& image, bool generateSubchannel);
 
 bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& workDir,

@@ -46,6 +46,11 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
     auto image = std::make_shared<BurnFidelity::Image>(InspectSource(source, binFile,
         cueFile, subFile, mode, sectors, tracks, [] { return g_interrupt.IsInterrupted(); }));
     if (g_interrupt.IsInterrupted()) return {};
+    if (mode == BurnMode::Archival && source.HasGeneratedPW()) {
+        Console::Error(image->reason.c_str());
+        std::cout << '\n';
+        return {};
+    }
     if (mode == BurnMode::RawAsSaved) {
         bool prompted = false;
         if (!image->ConfirmAsSaved([&](const std::string& message) {

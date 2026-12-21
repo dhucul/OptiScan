@@ -11,6 +11,7 @@ namespace CopyQRecovery { struct ProgramEdge; }
 // This prevents a replacement between hashing and starting the IMAPI stream.
 class BurnSource {
     std::array<HANDLE, 4> files{};
+    bool generatedPW = false;
 public:
     BurnSource() = default;
     BurnSource(const BurnSource&) = delete;
@@ -18,6 +19,10 @@ public:
     ~BurnSource();
     static constexpr const char* IncompletePW =
         "P-W capture incomplete. Q recovery cannot restore missing P or R-W.";
+    static constexpr const char* GeneratedPWWarning =
+        "This playback image contains generated P/Q. Archival preservation requires original "
+        "subchannels. Choose Playback compatibility to write this image.";
+    bool HasGeneratedPW() const { return generatedPW; }
     enum class State { CueOnly, Associated, Incomplete, Rejected };
     static bool DeclaresSub(const std::wstring& cue, const std::wstring& sub);
     State Check(const std::wstring& bin, const std::wstring& cue, const std::wstring& sub,

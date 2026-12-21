@@ -64,6 +64,9 @@ struct TrackInfo {
 	std::string isrc;                // International Standard Recording Code (per-track)
 	bool hasPreemphasis = false;     // CD pre-emphasis flag (bit 0 of TOC control byte)
 	std::optional<QTrackIndexes> qIndexes;
+	// Only the scan can distinguish a failed boundary from a measured zero
+	// when both use the TOC start as the extraction boundary.
+	bool pregapUnresolved = false;
 };
 
 // ── CD-TEXT metadata ────────────────────────────────────────────────────────
@@ -135,6 +138,7 @@ struct DiscInfo {
 	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
 	std::optional<Track1PregapAnchor> track1PregapAnchor;
+	bool generatedSubchannel = false; // Option 4 playback image only, never a drive capture.
 };
 
 // ── TrackInfo ───────────────────────────────────────────────────────────

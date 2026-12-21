@@ -103,6 +103,8 @@
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\OpticalDrive_FileOutput.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteDisc_CueParse.cpp" />
+    <ClCompile Include="..\OpticalDrive_WriteDisc_CueSheet.cpp" />
+    <ClCompile Include="..\OpticalDrive_WriteDisc_CDText.cpp" />
     <ClCompile Include="..\CueSheetImport.cpp" />
     <ClCompile Include="..\AccurateRip.cpp" />
     <ClCompile Include="..\Preservation.cpp" />

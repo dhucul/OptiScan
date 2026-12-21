@@ -22,7 +22,7 @@ const char* AudioResult(bool hasAudio, CopyVerificationStatus audio) {
 }
 
 // Assess only the saved source. Recorder and medium checks still belong to Write Disc.
-std::string BurnResult(OpticalDrive& copier, const std::wstring& base) {
+std::string BurnResult(OpticalDrive& copier, const std::wstring& base, bool prepared) {
     const auto stopped = [] { return g_interrupt.IsInterrupted(); };
     constexpr auto cancelled = "[SKIP] Burn suitability | Source check cancelled.";
     if (stopped()) return cancelled;
@@ -35,8 +35,14 @@ std::string BurnResult(OpticalDrive& copier, const std::wstring& base) {
 
     BurnSource source;
     const auto image = WriteDiscInternal::InspectSource(source, bin, cue, sub,
-        BurnMode::Archival, sectors, tracks, stopped);
+        prepared ? BurnMode::Playback : BurnMode::Archival, sectors, tracks, stopped);
     if (stopped()) return cancelled;
+    if (prepared) {
+        if (!image.ready || image.repaired)
+            return "[WARN] Burn suitability | Generated P/Q failed the playback check. " + image.reason;
+        return "[OK] Burn suitability | Generated P/Q passed playback checks. "
+            "Choose Write Disc option 1 (Playback compatibility). Decline SAO fallback to keep these positions.";
+    }
     if (!image.ready) {
         const auto reason = image.reason.empty() ? "CUE does not declare the SUB" : image.reason;
         const bool hasFullFile = image.sub.size() == sectors;
@@ -51,9 +57,32 @@ std::string BurnResult(OpticalDrive& copier, const std::wstring& base) {
 }
 }
 
+PlaybackCopyWarnings ReviewPlaybackCopy(const DiscInfo& disc, bool generateSubchannel) {
+    std::string unresolved, emphasis;
+    auto add = [](std::string& list, int number) {
+        if (!list.empty()) list += ", ";
+        list += std::to_string(number);
+    };
+    for (const auto& track : disc.tracks) {
+        if (!track.isAudio || (disc.selectedSession && track.session != disc.selectedSession)) continue;
+        if (track.pregapUnresolved) add(unresolved, track.trackNumber);
+        if (!generateSubchannel && track.hasPreemphasis) add(emphasis, track.trackNumber);
+    }
+    PlaybackCopyWarnings warnings;
+    if (!unresolved.empty())
+        warnings.unresolved = "Unknown or conflicting pre-gaps on tracks " + unresolved +
+            ". Option 4 would turn these into zero-length gaps.\n\n"
+            "Choose another extraction option or cancel and rescan the disc.";
+    if (!emphasis.empty())
+        warnings.preEmphasis = "Pre-emphasis detected on tracks " + emphasis +
+            ". OptiScan's SAO writer omits the PRE flags, which can make playback sound too bright. "
+            "Raw P-W keeps the flags on a compatible recorder.";
+    return warnings;
+}
+
 void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& disc,
     const std::wstring& base, CopyVerificationStatus audio, const CopyQRecovery::Report& q,
-    const RecoveryRipResult* recovery) {
+    const RecoveryRipResult* recovery, bool prepared) {
     bool hasAudio = false, hasData = false, omittedPregaps = false;
     for (const auto& track : disc.tracks) {
         if (disc.selectedSession > 0 && track.session != disc.selectedSession) continue;
@@ -64,11 +93,19 @@ void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& d
     }
 
     out << "\nCopy results\n" << AudioResult(hasAudio, audio) << '\n';
-    q.PrintSummary(out);
+    if (prepared && !disc.includeSubchannel) {
+        const auto warnings = ReviewPlaybackCopy(disc, false);
+        if (!warnings.preEmphasis.empty()) out << "[WARN] " << warnings.preEmphasis << '\n';
+    }
+    if (!prepared) q.PrintSummary(out);
     if (!hasAudio)
         out << "[N/A] Burn suitability | The audio CD writer requires audio tracks.\n";
     else if (hasData)
         out << "[WARN] Burn suitability | The audio CD writer cannot preserve data tracks.\n";
+    else if (prepared && !disc.badSectors.empty())
+        out << "[WARN] Burn suitability | The image includes unreadable audio sectors.\n";
+    else if (prepared && !disc.includeSubchannel)
+        out << "SAO image | Open the saved CUE in Write Disc. The recorder generates P/Q.\n";
     else if (!disc.includeSubchannel)
         out << "[SKIP] Burn suitability | No P-W captured. A CUE-only burn regenerates subchannels.\n";
     else if (omittedPregaps)
@@ -80,7 +117,7 @@ void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& d
         out << "[WARN] Burn suitability | Unreadable sectors prevent a complete archival copy. Raw P-W as saved keeps the placeholders.\n";
     else {
         try {
-            out << BurnResult(copier, base) << '\n';
+            out << BurnResult(copier, base, prepared) << '\n';
         } catch (const std::bad_alloc&) {
             out << "[SKIP] Burn suitability | Insufficient memory for the source check.\n";
         }

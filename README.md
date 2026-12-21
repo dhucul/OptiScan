@@ -145,7 +145,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Drive-independent recovery rip** — rebuilds hard sectors from cross-read consensus (per-byte majority voting + jitter alignment) instead of trusting the drive's C2; outputs a `.bin`/`.cue`(/`.sub`) image plus a recovery report
 - **Drive read offset correction** with auto-detection (AccurateRip database, pregap analysis, or manual)
 - **AccurateRip V1 and V2** checksum calculation and online verification. Either full-track checksum can match a reference in the AccurateRip database.
-- **Pre-gap extraction** (include in image, skip, or extract separately)
+- **Pre-gap extraction** (include in image, skip, extract separately, or prepare scanned gaps for writing an audio CD)
 - **Automatic pregap recovery and verification** — OptiScan checks gaps up to 75 frames, retries uncertain boundaries in several Q read formats and tests damaged position packets for a [single-bit correction](#single-bit-q-recovery).
 - **Hidden track detection** — detects hidden audio before Track 1 (HTOA) and after the last track
 - **Subchannel reading** with integrity verification
@@ -706,6 +706,19 @@ The diagnostic menu distinguishes a completed observation from unavailable or in
   - Use **View > Clear output** to cancel. Cancellation or a disc change discards the comparison. The test restores the previous speed request when it finishes.
 - **24 — Seek time analysis** measures SEEK command latency for up to 110 directional pairs with five attempts per pair. The drive requests 1x and reports the read speed at the beginning and end. A rejected request or missing speed reading marks the run incomplete. The test uses audio sectors for preparation and timing. A failed preparation, origin read or seek contributes no timing. Pairs without successful attempts remain unmeasured. The average and standard deviation use the pair medians. The maximum covers every successful destination seek. A spike is an individual seek at least twice its pair median and at least 50 ms above it. High latency alone cannot establish a mechanical fault. The test discards results if the disc changes or the test is cancelled. To cancel, choose **View > Clear output** while the test runs.
 - **26 — Disc balance:** requires sufficient readable samples at two distinct drive-reported speeds. Unverified speed rows are excluded from comparisons and recommendations, and fewer than two distinct verified speeds produce no score. Qualified rows are compared in actual-speed order; equal or worsening timings at distinct speeds remain plateau/regression evidence. Recommendations never exceed the qualified measured speed or cross a measured speed with insufficient readable samples. Failed attempts remain visible even when another repeat succeeds, including failures during the timing re-test; they withhold the suggested rip setting and advise secure extraction with independent verification.
+
+### Prepare an audio copy for writing
+
+Choose **Copy Disc → Pre-gap Extraction → 4** to keep the complete audio and place each scanned gap immediately before the original TOC track start. The copy uses the duration between the scan's Q indexes when available. Otherwise it keeps the ordinary measured gap. A confirmed zero is valid. If any gap is unknown or conflicting, OptiScan lists the affected tracks and returns to the extraction choices before reading audio. Choose another extraction option or cancel and rescan. The earlier **Subchannel Data** selection determines the file set.
+
+| Subchannel Data | Files | Write Disc |
+|---|---|---|
+| **1. Save raw BIN/CUE/SUB** | `_Playback.bin`, `_Playback.cue`, `_Playback.sub` | Open the CUE and choose **1. Playback compatibility**. Use a recorder that supports Raw P-W. Decline SAO fallback if the exact Q positions matter. |
+| **2. Audio only** | `_SAO.bin`, `_SAO.cue` | Open the CUE. The recorder generates the subchannels and controls where metadata replaces position Q. |
+
+If a track uses pre-emphasis, option 4 warns before preparing an SAO image. **Yes** switches to a Raw P-W playback image to preserve the PRE flags. **No** keeps SAO, which omits the flags on the disc and may sound too bright. **Cancel** stops the copy.
+
+The playback SUB contains newly generated P/Q, including position packets on both sides of each pregap boundary. The CUE and manifest identify generated P/Q so Write Disc can reject an archival request before asking for media. Both option 4 outputs discard original R–W graphics and extra subindexes. For an archival capture or CD+G, use **Pre-gap Extraction → 1** with subchannel capture. The manifest and scan logs stay on the computer.
 
 ## Subchannel Data Extraction
 

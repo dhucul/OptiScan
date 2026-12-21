@@ -60,7 +60,7 @@ public:
 	int SelectOffset(bool* outOk = nullptr);
 	int SelectSecureRipMode(int selectedSpeed = 0);
 	SecureRipConfig GetSecureRipConfig(SecureRipMode mode);
-	int SelectPregapMode();
+	int SelectPregapMode(bool* prepareForWrite = nullptr, bool withSubchannel = false);
 	int SelectCacheDefeat();
 	int SelectHideCDRMedia();
 	int SelectSilentMode();

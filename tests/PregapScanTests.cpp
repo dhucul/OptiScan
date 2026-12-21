@@ -788,6 +788,7 @@ static void TestCrcRecovery(OpticalDrive& drive, DiscInfo& disc, std::ostringstr
     }
     Expect("two contrary formats without CRC block the fallback and cannot confirm a repair",
         run(CrcCase::BothChecksumsOmitted) && disc.tracks[3].pregapLBA == 52305 && !disc.tracks[3].qIndexes &&
+        disc.tracks[3].pregapUnresolved &&
         disc.pregapDiagnostics.find("repeated contrary Q at LBA 52280") != std::string::npos &&
         display.str().find("Track  4: --:--             [conflicting]") != std::string::npos &&
         display.str().find("CRC-recovered") == std::string::npos);
@@ -806,11 +807,13 @@ static void TestCrcRecovery(OpticalDrive& drive, DiscInfo& disc, std::ostringstr
                      CrcCase::MissingNeighbor, CrcCase::BadClock, CrcCase::DirectConflict}) {
         Expect("reject unsafe correction and retain measured fallback " + std::to_string(int(bad)),
             run(bad) && disc.tracks[3].pregapLBA == 52281 && !disc.tracks[3].qIndexes &&
+            !disc.tracks[3].pregapUnresolved &&
             display.str().find("Track  4: 0:24 ( 24 frames) [unverified]") != std::string::npos &&
             display.str().find("CRC-recovered") == std::string::npos);
     }
     Expect("a failed repair cannot create a marker on an unknown track",
         run(CrcCase::MultiBit,true) && disc.tracks[3].pregapLBA == 52305 &&
+        disc.tracks[3].pregapUnresolved &&
         display.str().find("Track  4: --:--             [unknown]") != std::string::npos);
     Expect("direct current Q takes priority over a competing damaged packet",
         run(CrcCase::DirectWins,false,21) && disc.tracks[3].pregapLBA == 52281 &&
@@ -1249,6 +1252,8 @@ int main(int argc, char**) {
         slowdowns == 2 && laterReads(2) == 16 && laterReads(4) == 14 && laterReads(8) == 10 &&
         blocks > 40 && blocks <= 120 && audioProbes == 8 && speed == 0);
     Expect("unknown is reported separately from zero", display.str().find("[unknown]") != std::string::npos);
+    Expect("Copy Disc sees the unresolved boundary even though its extraction start equals the TOC",
+        disc.tracks[1].pregapUnresolved && disc.tracks[1].pregapLBA == disc.tracks[1].startLBA);
 
     // Same pattern of failures as the 12-track report. The five previously
     // unknown durations are synthetic fixtures, not guesses about that CD.
@@ -1261,6 +1266,10 @@ int main(int argc, char**) {
     disc = {};
     Expect("12-track selective recovery plus five short verifications",
         drive.ReadTOC(disc) && slowdowns == 10 && speed == 0 && audioProbes == 0);
+    Expect("confirmed zero and successful recoveries remain usable in Copy Disc",
+        disc.tracks.size() == twelve.size() && disc.tracks[8].qIndexes &&
+        disc.tracks[8].qIndexes->index00LBA == disc.tracks[8].qIndexes->index01LBA &&
+        std::none_of(disc.tracks.begin(), disc.tracks.end(), [](const auto& t) { return t.pregapUnresolved; }));
     for (size_t t = 0; t < twelve.size(); ++t) {
         const auto& tr = disc.tracks[t];
         Expect("contiguous image, unchanged INDEX 01 track " + std::to_string(t + 1),

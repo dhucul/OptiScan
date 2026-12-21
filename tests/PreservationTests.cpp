@@ -28,7 +28,7 @@ int RunCueSheetImportTests();
 int RunAuditRegressionTests();
 int RunBurnFidelityTests();
 int RunCopyQRecoveryTests(const std::wstring& checkpointPath);
-int RunWriteRetryTests();
+int RunWriteRetryTests(const std::filesystem::path& temp);
 int RunScanQualityTests();
 int RunDiscRotTests();
 int RunDiagnosticEvidenceTests(const std::filesystem::path& temp);
@@ -1961,7 +1961,9 @@ int main() {
             Check(fallback.find("[OK] Audio integrity") != std::string::npos &&
                 fallback.find("[WARN] Q-channel integrity") != std::string::npos &&
                 fallback.find("unconfirmed Q damage at LBA 12") != std::string::npos &&
-                fallback.find("SAO would regenerate") != std::string::npos && bytes(subPath) == damaged,
+                fallback.find("SAO would regenerate") != std::string::npos &&
+                fallback.find("Write disc option 4") == std::string::npos &&
+                bytes(subPath) == damaged,
                 "Unconfirmed Q damage predicts SAO fallback without changing audio verification or the source");
             auto displaced = expectedSub;
             std::copy_n(expectedSub.begin()+13*SUBCHANNEL_SIZE, SUBCHANNEL_SIZE,
@@ -2412,7 +2414,7 @@ int main() {
     failures += RunAuditRegressionTests();
     failures += RunBurnFidelityTests();
     failures += RunCopyQRecoveryTests((temp / L"q-resume").wstring());
-    failures += RunWriteRetryTests();
+    failures += RunWriteRetryTests(temp);
     failures += RunScanQualityTests();
     failures += RunDiscRotTests();
     failures += RunDiagnosticEvidenceTests(temp);
