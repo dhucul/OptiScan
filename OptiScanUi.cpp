@@ -67,13 +67,19 @@ void HandleSidebarHover(HWND hWnd, int x, int y)
             if (y >= NavItemTop(i) && y < NavItemTop(i) + ScalePx(kNavItemHeight)) hovered = i;
     }
     if (hovered == gHoveredNavIndex) return;
+    const int changedRows[] = { gHoveredNavIndex, hovered };
     gHoveredNavIndex = hovered;
     TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, hWnd, 0 };
     TrackMouseEvent(&tracking);
-    RECT rail{};
-    GetClientRect(hWnd, &rail);
-    rail.right = SidebarWidth();
-    InvalidateRect(hWnd, &rail, FALSE);
+
+    // Keep hover redraws away from the native Global Options checkbox.
+    // Include one pixel around each highlight for its antialiased edges.
+    for (int index : changedRows) {
+        if (index < 0) continue;
+        const int top = NavItemTop(index);
+        const RECT row{ 0, top - 1, SidebarWidth(), top + ScalePx(kNavItemHeight) + 1 };
+        InvalidateRect(hWnd, &row, FALSE);
+    }
 }
 
 bool HandleSidebarClick(HWND hWnd, int x, int y)
