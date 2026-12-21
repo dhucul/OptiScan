@@ -35,6 +35,7 @@ HWND hProgressText;                             // live progress status
 HWND hProgressBar;                              // live progress meter
 HWND hDisableIsrc;
 HFONT hCommandFont;
+HFONT hOptionFont;
 HFONT hOutputFont;
 HBRUSH hDarkEditBrush;
 HBRUSH hOutputSolidBrush;       // solid fallback background for simple controls

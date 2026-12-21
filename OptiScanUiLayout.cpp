@@ -56,6 +56,7 @@ void ShowCompletedSurfaceMap(HWND hWnd)
 void CreateUiFonts()
 {
     if (hCommandFont) DeleteObject(hCommandFont);
+    if (hOptionFont) DeleteObject(hOptionFont);
     if (hOutputFont) DeleteObject(hOutputFont);
 
     // Inter SemiBold (a bundled San-Francisco-style face) for the command
@@ -65,6 +66,11 @@ void CreateUiFonts()
     hCommandFont = CreateFontW(-ScalePx(24), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
         DEFAULT_PITCH | FF_SWISS, UiSemiBoldFamily());
+    // The Global Options checkbox uses regular sidebar text.
+    hOptionFont = CreateFontW(-ScalePx(23), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, UiFamily());
+
     // JetBrains Mono Medium (bundled, SF-Mono-style) for the output panel. It
     // has broad Unicode coverage (General Punctuation, box drawing, block
     // elements, geometric shapes, arrows, symbols) so most of what the
@@ -79,7 +85,7 @@ void CreateUiFonts()
 void ApplyUiFonts()
 {
     if (hMapSize) SendMessageW(hMapSize, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
-    if (hDisableIsrc) SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
+    if (hDisableIsrc) SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hOptionFont, TRUE);
     if (hInfoEdit) OutputControl::SetFont(hInfoEdit, hOutputFont);
     if (hProgressText) SendMessageW(hProgressText, WM_SETFONT, (WPARAM)hOutputFont, TRUE);
     if (hAccessibleEdit) SendMessageW(hAccessibleEdit, WM_SETFONT, (WPARAM)hOutputFont, TRUE);
@@ -120,7 +126,7 @@ void CreateMainControls(HWND hWnd)
     {
         // Retain native keyboard and screen-reader checkbox semantics.
         SetWindowTheme(hDisableIsrc, L"", L"");
-        SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hCommandFont, TRUE);
+        SendMessageW(hDisableIsrc, WM_SETFONT, (WPARAM)hOptionFont, TRUE);
         SendMessageW(hDisableIsrc, BM_SETCHECK,
             GlobalOptions::IsIsrcScanningDisabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     }

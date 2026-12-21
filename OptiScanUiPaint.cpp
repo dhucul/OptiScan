@@ -179,6 +179,12 @@ void DestroyUiResources()
         hCommandFont = nullptr;
     }
 
+    if (hOptionFont)
+    {
+        DeleteObject(hOptionFont);
+        hOptionFont = nullptr;
+    }
+
     if (hOutputFont)
     {
         DeleteObject(hOutputFont);

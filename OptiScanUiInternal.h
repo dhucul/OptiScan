@@ -12,6 +12,7 @@ extern HWND hProgressText;
 extern HWND hProgressBar;
 extern HWND hDisableIsrc;
 extern HFONT hCommandFont;
+extern HFONT hOptionFont;
 extern HFONT hOutputFont;
 extern HBRUSH hDarkEditBrush;
 extern HBRUSH hOutputSolidBrush;
