@@ -6,9 +6,14 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.65 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.66 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.65-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.66-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.66**
+
+- Pregap recovery can reconstruct a gap when the last Q packet before it is missing and both P-channel transitions arrive one frame late. Two independent sweeps must agree.
+- A repeated one-frame P delay at both ends of a pause can also corroborate a directly confirmed Q boundary.
 
 **New in 3.65**
 
@@ -903,6 +908,8 @@ For adjacent audio tracks in the same session, OptiScan starts verification at t
 If the normal scan and 2x recovery still leave a gap unknown, OptiScan automatically searches up to 75 frames on either side of the TOC start for the Q-channel `INDEX 01`. It scans forward and backward, requesting 4x and 8x and retrying at 2x if only one direction succeeded. Drives may round or ignore speed requests. A measured gap that remains unverified, including a measured zero, goes directly to the independent read modes. Verified, recovered and conflicting results skip this extra search.
 
 When the start frame is missing, OptiScan checks elapsed track time against the pregap countdown. Nearby Q timestamps also let it align P-channel pauses and target extra reads. Two independent sweeps must agree on the track start and the exact transition from the preceding track. A pause or a countdown alone cannot establish where a pregap begins.
+
+If one Q packet is missing immediately before the first visible INDEX 00, OptiScan checks whether the P channel changes one frame late at both ends of the gap. The initial backward read must locate the same hole. The forward and backward sweeps independently check the surrounding Q clocks, the pause and the transition to INDEX 01 at the TOC start. A gap inferred this way appears as `[reconstructed]`. The log records the missing address and the P transitions. OptiScan never assumes neighboring tracks have the same gap length.
 
 If reconstruction remains inconclusive and usable positions and scan time remain, OptiScan tries raw P-W, Q-only and audio+Q separately. At least two modes must independently locate the same boundaries in this pass. A conflicting third boundary or an earlier contrary Q vote blocks recovery. Advanced recovery starts with 15 seconds per track. Once a pass locates a candidate boundary, independent checks can use up to 30 seconds total. The limit stays at 384 commands across all passes. The pregap log records any extension. A timeout never counts as agreement.
 

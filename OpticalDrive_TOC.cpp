@@ -292,7 +292,7 @@ using Record = ScsiDrive::QPosition;
 constexpr Form forms[] = {Form::RawPW, Form::QOnly, Form::AudioQ, Form::RawPW, Form::QOnly, Form::AudioQ};
 
 struct PauseVotes {
-	int high = 0, low = 0;
+	int high = 0, low = 0, timed = 0;
 	bool Pause() const { return high >= 2 && !low; }
 	bool Program() const { return low >= 2 && !high; }
 };
@@ -465,9 +465,10 @@ struct PregapProbe : PregapReader {
 			if (std::all_of(data.begin(), data.end(), [shift](const Record& q) { return q.displacement == shift; })) {
 				for (const auto& p : stats.levels) {
 					const int64_t lba = static_cast<int64_t>(p.requested) - shift;
-					if (lba < floor || lba > start) continue;
+					if (lba < floor || lba > static_cast<int64_t>(start) + 1) continue;
 					auto& votes = pause[static_cast<DWORD>(lba)];
 					if (p.pause) ++votes.high; else ++votes.low;
+					if (data.size() >= 2) ++votes.timed;
 				}
 			}
 		}
@@ -492,6 +493,18 @@ struct PregapProbe : PregapReader {
 		if (edge <= floor || edge >= start) return false;
 		auto before = pause.find(edge - 1), at = pause.find(edge);
 		return before != pause.end() && at != pause.end() && before->second.Program() && at->second.Pause();
+	}
+
+	// Only corroborate a boundary already confirmed by Q. Require both
+	// delayed transitions, each repeated on timestamped raw transfers.
+	bool DelayedPauseEdge(DWORD edge) const {
+		if (edge <= floor || edge >= start || start >= track.endLBA) return false;
+		auto level = [&](DWORD at, bool high) {
+			const auto it = pause.find(at);
+			return it != pause.end() && it->second.timed >= 2 &&
+				(high ? it->second.Pause() : it->second.Program());
+		};
+		return level(edge, false) && level(edge + 1, true) && level(start, true) && level(start + 1, false);
 	}
 
 	// Re-read the entire candidate transition independently. A pass votes
@@ -562,6 +575,7 @@ struct PregapProbe : PregapReader {
 		if (!calibrated) details << " unavailable";
 		details << "; tail retries=" << targeted << ", P-guided=" << guided;
 		if (edge && PauseEdge(*edge)) details << ", P corroborates INDEX 00";
+		else if (edge && DelayedPauseEdge(*edge)) details << ", P corroborates INDEX 00 with one-frame delay";
 		else if (pause.empty() && pauseSamples) details << ", P pause seen without reliable timing";
 		else if (pause.empty()) details << ", P unavailable";
 		else details << ", no corroborating P transition";
@@ -748,7 +762,7 @@ struct PregapSweep {
 	std::map<DWORD, std::pair<bool, int>> levels; // pause and raw displacement
 	const char* reason = "insufficient Q positions";
 	int guided = 0;
-	bool inferred = false;
+	bool inferred = false, delayedPause = false;
 
 	explicit PregapSweep(PregapProbe& p, std::optional<Form> only = {})
 		: probe(p), mode(only) {}
@@ -865,7 +879,50 @@ struct PregapSweep {
 		}
 	}
 
-	std::optional<QBoundary> Locate(std::ostream& details, bool trace = true) {
+	// A missing last program packet leaves two possible starts for INDEX 00.
+	// Some discs put BOTH P transitions one sector after Q. Calibrate that
+	// delay at the fully visible INDEX 01, then test it at the leading edge.
+	// Never take the P bit from the unreadable slot as evidence.
+	bool DelayedPauseAt(DWORD edge, DWORD index01) const {
+		if (mode || probe.original || probe.conflicts || index01 != probe.start ||
+			edge <= probe.floor || edge - probe.floor < 3 || edge >= index01 ||
+			index01 - edge < 4 || probe.track.endLBA - index01 < 2 ||
+			probe.problem != edge - 1 || positions.contains(edge - 1)) return false;
+		// The initial backward Q walk must independently bracket this same
+		// one-frame hole. A lost first gap packet is not a usable marker.
+		auto voted = [&](DWORD at, Position expected) {
+			const auto it = probe.observed.find(at);
+			return it != probe.observed.end() && it->second == expected;
+		};
+		if (!voted(edge - 2, Position::Previous) || !voted(edge, Position::Gap) ||
+			!voted(index01, Position::Start)) return false;
+
+		// Require CRC-checked Q clocks on both sides of each transition.
+		// Each P sample must be aligned locally to this sweep's Q timestamps.
+		auto check = [&](DWORD at, Position expected, bool pause) {
+			const auto q = positions.find(at);
+			const auto p = levels.find(at);
+			return q != positions.end() && q->second.crcChecked && q->second.relativeFrames >= 0 &&
+				probe.Classify(q->second) == expected && p != levels.end() &&
+				p->second.first == pause && p->second.second == q->second.displacement;
+		};
+		if (!check(edge - 3, Position::Previous, false) || !check(edge - 2, Position::Previous, false) ||
+			positions.at(edge - 3).relativeFrames + 1 != positions.at(edge - 2).relativeFrames ||
+			!check(index01 - 1, Position::Gap, true)) return false;
+		const int last = positions.at(index01 - 1).relativeFrames;
+		if (last > 1) return false;
+		for (int i = 0; i < 3; ++i) {
+			if (!check(edge + i, Position::Gap, i != 0) ||
+				positions.at(edge + i).relativeFrames != static_cast<int>(index01 - edge) - 1 - i + last ||
+				!check(index01 + i, Position::Start, i == 0) ||
+				positions.at(index01 + i).relativeFrames != i) return false;
+		}
+		for (auto it = levels.upper_bound(edge); it != levels.end() && it->first <= index01; ++it)
+			if (!it->second.first) return false;
+		return true;
+	}
+
+	std::optional<QBoundary> Locate(std::ostream& details, bool trace = true, bool allowDelayedPause = false) {
 		std::optional<DWORD> gap, firstStart, lastBefore;
 		int starts = 0;
 		for (const auto& [lba, q] : positions) {
@@ -964,8 +1021,11 @@ struct PregapSweep {
 			if (frozen) details << "      Frozen zero countdown. Direct index change and elapsed clock agree.\n";
 		}
 		reason = "missing preceding program frames at boundary";
-		if (edge <= probe.floor || !positions.contains(edge - 1) ||
-			(edge - probe.floor > 1 && !positions.contains(edge - 2))) return {};
+		if (edge <= probe.floor || (edge - probe.floor > 1 && !positions.contains(edge - 2))) return {};
+		if (!positions.contains(edge - 1)) {
+			if (!allowDelayedPause || !gap || inferred || !DelayedPauseAt(edge, index01)) return {};
+			delayedPause = true;
+		}
 		const QBoundary boundary{edge, index01};
 		reason = "contradictory track or index";
 		DWORD last = edge - 1;
@@ -1442,7 +1502,9 @@ std::optional<QBoundary> ReconstructPregap(PregapProbe& probe, std::ostream& det
 		probe.drive.SetSpeed(speed);
 		PregapSweep sweep(probe);
 		const int before = probe.commands;
-		const auto result = sweep.Scan(forward) ? sweep.Locate(details) : std::nullopt;
+		// Only the two independent directional sweeps can bridge the missing
+		// program frame. A repeat at the original speed cannot vote for it.
+		const auto result = sweep.Scan(forward) ? sweep.Locate(details, true, speed != 2) : std::nullopt;
 		if (g_interrupt.IsInterrupted()) return {};
 		details << "    Reconstruction " << (forward ? "forward" : "backward")
 			<< " (requested " << speed << "x): " << probe.commands - before << " commands, "
@@ -1453,7 +1515,11 @@ std::optional<QBoundary> ReconstructPregap(PregapProbe& probe, std::ostream& det
 			continue;
 		}
 		details << "edge LBA " << result->edge << ", Q INDEX 01 " << result->index01
-			<< (sweep.inferred ? " (relative time)" : " (direct)") << ".\n";
+			<< (sweep.delayedPause ? " (Q clocks and one-frame P delay)" :
+				sweep.inferred ? " (relative time)" : " (direct)") << ".\n";
+		if (sweep.delayedPause)
+			details << "      Missing Q at LBA " << result->edge - 1 << ". P pause begins at "
+				<< result->edge + 1 << " and ends at " << result->index01 + 1 << ".\n";
 		if (agreed && *agreed != *result) {
 			probe.splitBoundaries = true;
 			details << "    Different speed requests produced different boundaries.\n";
@@ -1549,7 +1615,8 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	}
 	// Find and Confirm have already enforced the Q voting and outlier rules.
 	// P corroboration can change the display, never the accepted boundary.
-	if (edge) return {.boundary = QBoundary{*edge, track.startLBA}, .pCorroborated = probe.PauseEdge(*edge)};
+	if (edge) return {.boundary = QBoundary{*edge, track.startLBA},
+		.pCorroborated = probe.PauseEdge(*edge) || probe.DelayedPauseEdge(*edge)};
 	if (rebuilt) return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
 	// A split between complete boundary measurements deserves a warning,
 	// but only repeated contrary evidence can discard a normal estimate.

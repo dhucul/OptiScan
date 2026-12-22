@@ -14,6 +14,7 @@
 #include <iostream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -76,7 +77,9 @@ enum class Recovery { None, Good, RawDelayed, QOnly, AudioSingle, BadCRC, BadBCD
     EarlierConflict, PartialConflict, UnconfirmedOutlier,
     NoisyCountdown, DistantNoise, SplitElapsed, FrozenClock, ModeSplit, ModeHoles,
     FormattedOnly, OneMode, CancelMode, ReportedStarts, LoggedQ, FrozenPause, AlignedSplit,
-    LoggedLateQ, LoggedDisc, MissingBridge, BoundaryHole, CopiedDisc };
+    LoggedLateQ, LoggedDisc, MissingBridge, BoundaryHole, CopiedDisc, Logged19,
+    LatePause, LateRiseOnly, LateFallOnly, LateOneSpeed, LateBadTime, LateTwoHoles, LateNoGapStart,
+    LateOpposingQ, LateCancel, LateDirect, LateDirectBadEnd, LateDirectBadRise };
 Recovery recovery;
 enum class BoundaryCode { None, Mcn, Isrc, BadCrc, OmittedCrc, BadEncoding, WrongFrame, Split, OtherSlot, MixedError, TransientError };
 BoundaryCode boundaryCode;
@@ -205,6 +208,10 @@ bool Position(DWORD lba, int& track, int& index, bool fine) {
         if (fault == Fault::RefinementConflict) { track = 2; index = 0; return true; }
     }
     if (fault == Fault::LastMissing && lba == starts[1] - 1) return false;
+    if (recovery == Recovery::Logged19) {
+        for (size_t i : {7u,12u,13u,18u})
+            if (lba == starts[i] - gaps[i] - 1) return false;
+    }
     // Repeat the incomplete normal measurements from the D: rescan.
     if (recovery == Recovery::CopiedDisc) {
         for (size_t i : {2u,4u,8u,9u,10u,11u})
@@ -499,6 +506,7 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         ++sweepReads[raw ? Form::RawPW : audio ? Form::AudioQ : Form::QOnly];
         if (recovery == Recovery::CancelMode && !raw && audio) g_interrupt.SetInterrupted(true);
     }
+    if (recovery == Recovery::LateCancel && speed == 8) g_interrupt.SetInterrupted(true);
     if (recovery == Recovery::Cancel || first == cancelRequest ||
         (recovery == Recovery::CancelSweep && speed == 8)) g_interrupt.SetInterrupted(true);
     if ((recovery == Recovery::No4x && speed == 4) || (recovery == Recovery::Only8x && speed != 8) ||
@@ -626,6 +634,9 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         if (count == 11 && lba == starts[1] - gaps[1] &&
             ((recovery == Recovery::PassOutlier && edgeReads == 1) ||
              (recovery == Recovery::PassSplit && edgeReads % 2 == 1))) t = 0;
+        const bool latePause = recovery >= Recovery::LatePause && recovery <= Recovery::LateDirectBadRise;
+        const DWORD opening = edge(1);
+        if (recovery == Recovery::LateOpposingQ && speed == 8 && lba + 1 == opening) t = 1;
         const bool pause = lba < index01(t);
         DWORD relative = pause ? index01(t) - 1 - lba : lba - index01(t);
         if (lateQ && pause) relative = t == 2 ? 0 : relative + 1;
@@ -641,6 +652,7 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         if ((recovery == Recovery::FrozenPause || recovery == Recovery::AlignedSplit) && pause) relative = 0;
         if (recovery == Recovery::MixedReport) relative = 0; // no usable running clock
         if (recovery == Recovery::MixedTiming && pause) ++relative; // ends at 1
+        if (recovery == Recovery::LateBadTime && lba == opening) ++relative;
         if (recovery == Recovery::BadCountdown && pause) relative += 3;
         if (recovery == Recovery::BadElapsed && lba == index01(1) + 3) ++relative;
         if (recovery == Recovery::NoisyCountdown && lba == index01(1) - 6) ++relative;
@@ -721,6 +733,20 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
             if (!raw || count != 3 || first != lba + 2) q[10] ^= 1;
             else ++correctedTailReads;
         }
+        if (recovery == Recovery::Logged19) {
+            // Missing Q addresses from the D: 4x and 8x Track 13 sweeps.
+            static const std::set<DWORD> rejected = {139437,139460,139496,139537,139637,139651,
+                139737,139765,139780,139837,139861,139879,139915,139916,139929,139937,139987};
+            static const std::set<DWORD> otherRejected = {85137,85181,85219,85237,85271,85320,
+                157537,157585,157633,157637,157697,157737,206749,206780,206805,206837,206919,206927,206937};
+            if ((rejected.contains(lba) && !(lba == 139987 && speed == 8)) ||
+                otherRejected.contains(lba)) q[10] ^= 1;
+        }
+        if (latePause && recovery <= Recovery::LateCancel && ((lba + 1 == opening && !(recovery == Recovery::LateOpposingQ && speed == 8)) ||
+            (recovery == Recovery::LateTwoHoles && lba + 2 == opening) ||
+            (recovery == Recovery::LateNoGapStart && lba == opening))) q[10] ^= 1;
+        if (latePause && recovery >= Recovery::LateDirect &&
+            (lba == opening + 6 || lba == starts[1] - 12)) q[10] ^= 1;
         if (recovery == Recovery::BadCRC) q[10] ^= 1;
         if (recovery == Recovery::CopiedDisc && speed == 2 && lba == starts[4] - gaps[4]) q[10] ^= 1;
         if (recovery == Recovery::BoundaryHole && lba == focusMissing && nonPosition) {
@@ -742,7 +768,21 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
             BYTE packed[96]{};
             const bool beforeLoggedGap = alignedQ &&
                 ((lba >= 63309 && lba <= 63311) || (lba >= 130964 && lba <= 130966));
-            BuildPackedSubchannel(packed, q, beforeLoggedGap || q[2] == 0);
+            bool pHigh = beforeLoggedGap || q[2] == 0;
+            if (recovery == Recovery::Logged19) {
+                pHigh = false;
+                for (size_t j = 1; j < starts.size(); ++j)
+                    if (lba > edge(j) && lba <= starts[j]) pHigh = true;
+            }
+            if (latePause) {
+                const bool riseLate = recovery != Recovery::LateFallOnly;
+                const bool fallLate = recovery != Recovery::LateRiseOnly &&
+                    !(recovery == Recovery::LateOneSpeed && speed == 8);
+                pHigh = lba >= opening + riseLate && lba < index01(1) + fallLate;
+                if (recovery == Recovery::LateDirectBadEnd && lba == index01(1)) pHigh = false;
+                if (recovery == Recovery::LateDirectBadRise && lba == opening + 1) pHigh = false;
+            }
+            BuildPackedSubchannel(packed, q, pHigh);
             InterleaveSubchannel(packed, sub);
             if (recovery == Recovery::PNoise || recovery == Recovery::CalibratedHole)
                 for (int k = 0; k < 96; ++k) sub[k] = static_cast<BYTE>((sub[k] & 0x7f) | ((k % 2) << 7));
@@ -1509,6 +1549,56 @@ int main(int argc, char**) {
             disc.tracks[1].startLBA == 3000 && disc.tracks[1].index01LBA == 3000 &&
             disc.tracks[0].endLBA + 1 == disc.tracks[1].pregapLBA;
     };
+    // 2026-12-21 18:18 D: scan. No Q at the last previous-program address.
+    const std::vector<DWORD> toc19{0,14836,27117,37468,49517,57928,70959,85332,96477,105816,
+        117278,128701,139942,157739,168571,177674,187589,198176,206951};
+    std::vector<DWORD> gaps19(toc19.size(),204);
+    gaps19[0] = 0;
+    Reset(toc19,gaps19);
+    recovery = Recovery::Logged19;
+    display.str("");
+    disc = {};
+    bool layout19 = drive.ReadTOC(disc) && disc.tracks.size() == toc19.size() && speed == 0;
+    for (size_t i = 0; layout19 && i < toc19.size(); ++i) {
+        const auto& track = disc.tracks[i];
+        layout19 = !track.pregapUnresolved && track.startLBA == toc19[i] && track.index01LBA == toc19[i] &&
+            track.pregapLBA == toc19[i] - gaps19[i] && (!i || (track.qIndexes &&
+            track.qIndexes->index00LBA == track.pregapLBA && track.qIndexes->index01LBA == toc19[i] &&
+            disc.tracks[i-1].endLBA == track.pregapLBA - 1));
+    }
+    Expect("19-track disc restores the 204-frame Track 13 gap without moving any TOC split",
+        layout19 && display.str().find("Track 13: 2:54 (204 frames) [reconstructed]") != std::string::npos &&
+        display.str().find("[WARN]") == std::string::npos);
+    Expect("the 19-track log retains the missing address and both calibrated reconstruction passes",
+        disc.pregapDiagnostics.find("Stopped at LBA 139737") != std::string::npos &&
+        disc.pregapDiagnostics.find("594 positions, P-guided=0, edge LBA 139738") != std::string::npos &&
+        disc.pregapDiagnostics.find("595 positions, P-guided=0, edge LBA 139738") != std::string::npos &&
+        disc.pregapDiagnostics.find("one-frame P delay") != std::string::npos &&
+        disc.pregapDiagnostics.find("Independent raw P-W") == std::string::npos);
+    Expect("corroborated one-frame P delay verifies the directly read boundaries on Tracks 8, 14 and 19",
+        display.str().find("Track  8: 2:54 (204 frames) [verified]") != std::string::npos &&
+        display.str().find("Track 14: 2:54 (204 frames) [verified]") != std::string::npos &&
+        display.str().find("Track 19: 2:54 (204 frames) [verified]") != std::string::npos &&
+        display.str().find("TOC: 19 tracks | 1 reconstructed") != std::string::npos);
+    for (auto method : {Recovery::LateDirect,Recovery::LateDirectBadRise,Recovery::LateDirectBadEnd}) {
+        const bool matched = method == Recovery::LateDirect;
+        Expect("both P transitions must match before upgrading a directly recovered Q edge " + std::to_string(int(method)),
+            reconstruct(204,0,method) && disc.tracks[1].pregapLBA == 2796 &&
+            display.str().find(matched ? "204 frames) [verified]" : "204 frames) [recovered]") != std::string::npos &&
+            (disc.pregapDiagnostics.find("P corroborates INDEX 00 with one-frame delay") != std::string::npos) == matched);
+    }
+    Expect("a different duration also reconstructs with matching Q clocks and a delayed P window",
+        reconstruct(137,0,Recovery::LatePause) && disc.tracks[1].pregapLBA == 2863 &&
+        display.str().find("[reconstructed]") != std::string::npos && !audioProbes);
+    for (auto bad : {Recovery::LateRiseOnly, Recovery::LateFallOnly, Recovery::LateOneSpeed,
+                     Recovery::LateBadTime, Recovery::LateTwoHoles, Recovery::LateNoGapStart, Recovery::LateOpposingQ}) {
+        Expect("one delayed P edge or inadequate Q evidence cannot set a marker " + std::to_string(int(bad)),
+            reconstruct(204,0,bad) && disc.tracks[1].pregapUnresolved && !disc.tracks[1].qIndexes &&
+            disc.tracks[1].pregapLBA == 3000 && display.str().find("[unknown]") != std::string::npos);
+    }
+    Expect("cancelling delayed P confirmation leaves no marker and restores speed",
+        !reconstruct(204,0,Recovery::LateCancel) && g_interrupt.IsInterrupted() && speed == 0 &&
+        !readsAfterCancel && !disc.tracks[1].qIndexes && notices.str().empty());
     for (int offset : {-75, -3, 1, 75}) {
         Expect("nearby INDEX 01 preserves TOC at offset " + std::to_string(offset),
             reconstruct(90, offset, Recovery::Good) &&
