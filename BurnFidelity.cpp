@@ -939,6 +939,8 @@ bool AllowSAO(const Image& image, bool rawUnavailable, const ConfirmFallback& co
     const auto reason = rawUnavailable ? "The recorder or medium cannot use raw P-W." : image.reason;
     std::string message = reason + "\n\nSAO lets the drive generate subchannels. "
         "Captured P-W, including CD+G, cannot be preserved.";
+    if (std::any_of(image.tracks.begin(), image.tracks.end(), [](const auto& t) { return t.control & 1; }))
+        message += "\nSAO drops pre-emphasis (PRE) flags. Playback may sound too bright.";
     if (image.mode != BurnMode::Playback)
         message += "\nThis will not be an archival copy. Archival verification cannot pass.";
     if (image.playbackPlanned) message += "\nOptiScan will use the playback pregaps.";

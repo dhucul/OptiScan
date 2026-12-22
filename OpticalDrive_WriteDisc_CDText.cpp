@@ -106,6 +106,28 @@ std::vector<BYTE> WriteDiscInternal::BuildCDTextPacks(
 
 	std::vector<BYTE> packs;
 	bool sequenceOverflow = false;
+	bool latin1 = false, substituted = false;
+
+	// The CUE reader supplies UTF-8. CD-Text block 0 uses single-byte
+	// characters, and its size pack must describe the bytes actually sent.
+	auto appendText = [&](std::vector<BYTE>& bytes, const std::string& text) {
+		const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+			text.data(), static_cast<int>(text.size()), nullptr, 0);
+		std::wstring wide(length, L'\0');
+		if (length && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+			static_cast<int>(text.size()), wide.data(), length) == length) {
+			for (wchar_t c : wide) {
+				if (c > 255) {
+					substituted = true;
+					if (c >= 0xdc00 && c <= 0xdfff) continue;
+					c = L'?';
+				}
+				latin1 |= c > 127;
+				bytes.push_back(static_cast<BYTE>(c));
+			}
+		} else if (!text.empty()) substituted = true;
+		bytes.push_back(0);
+	};
 
 	auto buildPacksForType = [&](BYTE packType,
 		const std::string& discStr,
@@ -115,14 +137,12 @@ std::vector<BYTE> WriteDiscInternal::BuildCDTextPacks(
 			std::vector<BYTE> trackNumAtString;
 
 			trackNumAtString.push_back(0x00);
-			for (char c : discStr) textBuf.push_back(static_cast<BYTE>(c));
-			textBuf.push_back(0x00);
+			appendText(textBuf, discStr);
 
 			for (size_t ti = 0; ti < trackStrs.size(); ti++) {
 				BYTE tno = static_cast<BYTE>(tracks[ti].trackNumber);
 				trackNumAtString.push_back(tno);
-				for (char c : trackStrs[ti]) textBuf.push_back(static_cast<BYTE>(c));
-				textBuf.push_back(0x00);
+				appendText(textBuf, trackStrs[ti]);
 			}
 
 			size_t seqBase = packs.size() / 18;
@@ -173,6 +193,7 @@ std::vector<BYTE> WriteDiscInternal::BuildCDTextPacks(
 
 	buildPacksForType(0x80, discTitle, trackTitles);
 	buildPacksForType(0x81, discPerformer, trackPerformers);
+	if (substituted) Console::Warning("CD-Text characters outside Latin-1 were replaced with question marks.\n");
 	if (sequenceOverflow) {
 		Console::Warning("CD-Text exceeds the 256-pack sequence limit; metadata was not emitted\n");
 		return {};
@@ -191,7 +212,7 @@ std::vector<BYTE> WriteDiscInternal::BuildCDTextPacks(
 		BYTE lastTrack = static_cast<BYTE>(tracks.empty() ? 0 : tracks.back().trackNumber);
 
 		BYTE sizeInfo[36] = { 0 };
-		sizeInfo[0] = 0x01;  // ISO-646 / ASCII
+		sizeInfo[0] = latin1 ? 0x00 : 0x01;  // ISO-8859-1 or ISO-646 / ASCII
 		sizeInfo[1] = firstTrack;
 		sizeInfo[2] = lastTrack;
 		sizeInfo[3] = 0x00;

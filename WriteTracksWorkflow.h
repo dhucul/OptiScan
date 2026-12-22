@@ -7,15 +7,10 @@
 #include "OpticalDrive.h"
 #include <string>
 
-// Builds a temporary .bin/.cue from the WAV/FLAC files in a folder, using
-// pregap durations from the source disc's TOC, then writes a new disc.
-//
-// The source disc must be inserted when the workflow starts (its TOC is read
-// from `disc`). After the source-disc reads complete, the user is offered a
-// burner-drive picker; on a same-drive swap they're prompted to insert a
-// blank, on a cross-drive swap `audioDrive` is updated in place. When supplied,
-// `outDriveOrMediaChanged` tells the caller whether its cached TOC is still safe
-// after a cancellation or failure.
+// Write WAV/FLAC tracks with the current source disc's measured pregaps.
+// Select the writer up front, verify the source around audio capture, then
+// swap media or switch drives only after validating the complete image.
+// outDriveOrMediaChanged invalidates the cached TOC even on early failure.
 void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& workDir, wchar_t& audioDrive,
 	int* outStatus = nullptr,

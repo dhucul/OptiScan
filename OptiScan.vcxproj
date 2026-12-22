@@ -186,6 +186,7 @@
     <ClInclude Include="DiscRotQuality.h" />
     <ClInclude Include="DiscRotReadConsistency.h" />
     <ClInclude Include="PregapHistory.h" />
+    <ClInclude Include="PlaybackSubchannel.h" />
     <ClInclude Include="PregapCrc.h" />
     <ClInclude Include="PregapBudget.h" />
     <ClInclude Include="ScsiDrive.h" />

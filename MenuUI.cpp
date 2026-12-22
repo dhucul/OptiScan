@@ -66,31 +66,23 @@ void PrintHelpMenu() {
 		"Creating accurate copies of audio CDs from previously ripped images." });
 
 	PrintEntry({ "4. Write Tracks to Disc Using Current Disc's Pregaps",
-		"Burns a new disc from individual ripped track files (.wav or .flac), using\n"
-		"   the pregap durations of the disc currently in the drive. Files in the\n"
-		"   chosen folder are matched to audio tracks alphabetically. The new disc\n"
-		"   reproduces the source disc's track-to-track gap timing exactly.\n"
+		"Use one WAV or FLAC file per audio track in alphabetical order.\n"
+		"   Keep the source disc in the drive while OptiScan reads its pregaps.\n"
+		"   FLAC files require flac.exe.\n"
 		"\n"
-		"   FLAC inputs are decoded via flac.exe on the system PATH.\n"
+		"   Confirmed Q timings set the pregap durations. Rescan if any internal\n"
+		"   pregap is unknown or conflicting. The track starts follow file lengths.\n"
+		"   Only audio skipped during ripping is read back from the source disc.\n"
+		"   Missing samples are replaced with silence only if you agree.\n"
 		"\n"
-		"   Pregap audio (between INDEX 00 and INDEX 01 of each track) is captured\n"
-		"   fresh from the source disc at write time, with read-offset correction\n"
-		"   applied so it aligns with the ripped WAVs. This preserves non-silent\n"
-		"   pregaps (live albums, DJ sets) so AccurateRip CRCs match - AR's per-\n"
-		"   track CRC actually covers each track *plus* the next track's pregap.\n"
+		"   If an offset shifted samples across a skipped pregap, you can repair\n"
+		"   matching track ends or starts in the temporary image. Choose No for\n"
+		"   edited files. The original files stay unchanged.\n"
 		"\n"
-		"   Write-offset compensation: prompts for an offset to pre-shift the audio\n"
-		"   so the burned disc verifies against AccurateRip. The default suggestion\n"
-		"   is -(read offset), which is correct for most drives. Without this, the\n"
-		"   burned disc's track CRCs are shifted by the burner's write offset and\n"
-		"   will not match AccurateRip / dBpoweramp.\n"
-		"\n"
-		"   Workflow:\n"
-		"     1. Insert the source CD (its TOC supplies the pregap layout)\n"
-		"     2. Pick a folder of one .wav/.flac per audio track\n"
-		"     3. Choose the write-offset compensation\n"
-		"     4. Eject and insert a blank CD-R/CD-RW when prompted\n"
-		"     5. Choose write speed; the burn uses the standard write pipeline.",
+		"   Choose Raw P-W to retain pre-emphasis on a compatible burner. SAO\n"
+		"   drops PRE flags and may make unprocessed audio sound too bright.\n"
+		"   Burner write-offset compensation is separate from source alignment.\n"
+		"   Load blank media only when prompted after image validation.",
 		"Re-burning a CD from your ripped tracks while preserving its track gaps." });
 
 	PrintEntry({ "5. Write Disc from CUE Sheet + Audio Files",

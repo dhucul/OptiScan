@@ -2,23 +2,8 @@
 // WriteTracksWorkflow.cpp - Write ripped track files to disc using the
 // pregap layout of the disc currently in the drive.
 //
-// Workflow:
-//   1. Confirm the inserted disc has audio tracks and show its pregap layout.
-//   2. Pick a folder containing one WAV (or FLAC) per audio track, sorted by
-//      filename. FLAC inputs are decoded to a temp WAV via flac.exe.
-//   3. Validate format (16-bit / 44100 Hz / stereo) and warn on length mismatch
-//      vs the source TOC.
-//   4. Build a temporary .bin (track audio + silence pregaps) and .cue with
-//      matching INDEX 00 / 01 entries.
-//   5. Eject the source disc, wait for a blank, reopen the drive.
-//   6. Reuse the existing WriteDisc() pipeline (blanking, OPC, CUE sheet,
-//      CD-Text, IMAPI fallback).
-//   7. Clean up temp files.
-//
-// Pregaps in the produced disc are silence — the rip workflow drops pregap
-// audio (PregapMode::Skip), so the original gap audio is not recoverable from
-// the track files. Gap *durations* are preserved exactly.
-// ============================================================================
+// Track files use the TOC extraction split. Reinsert only skipped PCM,
+// then apply the measured Q countdown independently to the CUE indexes.
 #define NOMINMAX
 #include "WriteTracksWorkflow.h"
 #include "CueValidation.h"
@@ -33,9 +18,13 @@
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
 #include "PioneerVendor.h"
+#include "ImageSource.h"
+#include "PlaybackSubchannel.h"
+#include "WorkflowChecks.h"
+#include "WriteDiscInternal.h"
 #include <algorithm>
-#include <cctype>
-#include <climits>
+#include <cstring>
+#include <filesystem>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -48,298 +37,287 @@
 
 namespace {
 
-// Per-track state for a write built from the source disc's pregap layout.
-// The PCM-payload half lives in WavPayload (AudioFileSource.h) because the
-// CUE-sheet write workflow needs exactly that half and none of the rest.
+// A skipped interval belongs to the PCM stream. A Q countdown describes the
+// placement of INDEX 00 in that stream. They need not have the same length.
 struct TrackSource : WavPayload {
-    DWORD pregapSectors = 0;       // silence sectors emitted before this track's audio
-    DWORD binStartLBA = 0;         // BIN LBA of INDEX 01 (audio start)
-    DWORD binPregapLBA = 0;        // BIN LBA of INDEX 00 (pregap start) - only valid if pregapSectors > 0
-    // Source-disc pregap audio captured at write time, offset-corrected.  Used
-    // to preserve non-silent pregaps (live albums, continuous mixes) that the
-    // PregapMode::Skip rip discards.  Empty -> fall back to silence.
-    std::vector<std::vector<BYTE>> pregapAudio;
-    // Offset-corrected sectors immediately BEFORE this track's pregap, read
-    // contiguously across the boundary so they carry the true audio for the
-    // last few LBAs of the previous track's INDEX 01 region.  Used to repair
-    // the previous track's gap-corrupted last WAV sector(s).  Captured even
-    // when the pregap audio itself can't be read (drive refusing INDEX 00).
-    std::vector<std::vector<BYTE>> headOverlap;
+    const TrackInfo* track = nullptr;
+    DWORD skippedSectors = 0;
+    DWORD cueGap = 0;
+    DWORD binStartLBA = 0;
+    DWORD CueEdge() const { return binStartLBA - cueGap; }
+    std::vector<BYTE> gapAudio;
+    // Only the stereo samples that crossed a skipped interval during ripping
+    // are candidates for repair. Zero offset never changes file audio.
+    std::vector<BYTE> crossed, corrected;
+    uint64_t repairAt = 0;
 };
 
-// Append a track's PCM payload as 2352-byte sectors, padding the last sector
-// with zeros if the WAV doesn't end on a sector boundary. Bails out if the
-// WAV file delivers fewer bytes than the "data" chunk header promised — a
-// truncated rip would otherwise produce silent-tail tracks with no error.
-bool AppendWavToSectors(std::vector<std::vector<BYTE>>& sectors, const TrackSource& ts) {
-    std::ifstream in(ts.wavPath, std::ios::binary);
-    if (!in) return false;
-    in.seekg(ts.dataOffset);
-
-    DWORD remaining = ts.dataBytes;
-    for (DWORD s = 0; s < ts.sectorCount; s++) {
-        std::vector<BYTE> sec(AUDIO_SECTOR_SIZE, 0);
-        DWORD toRead = (remaining < AUDIO_SECTOR_SIZE) ? remaining : AUDIO_SECTOR_SIZE;
-        if (toRead > 0) {
-            in.read(reinterpret_cast<char*>(sec.data()), toRead);
-            DWORD got = static_cast<DWORD>(in.gcount());
-            if (got != toRead) {
-                // Short read: the WAV is shorter than its declared data size,
-                // or a stream error occurred. Either way the caller would get
-                // silent-tail audio, which would shift every following track
-                // and corrupt AccurateRip CRCs. Fail loudly instead.
-                return false;
-            }
-            remaining -= got;
+bool PlanSourceTracks(const DiscInfo& disc, std::vector<TrackSource>& sources) {
+    std::string unresolved;
+    for (const auto& t : disc.tracks) {
+        if (!t.isAudio) continue;
+        auto& input = sources.emplace_back();
+        input.track = &t;
+        if (sources.size() == 1) continue;  // No track-one prefix in this workflow.
+        if (t.pregapUnresolved) {
+            if (!unresolved.empty()) unresolved += ", ";
+            unresolved += std::to_string(t.trackNumber);
+            continue;
         }
-        sectors.push_back(std::move(sec));
-    }
-    return true;
-}
-
-void AppendSilenceSectors(std::vector<std::vector<BYTE>>& sectors, DWORD count) {
-    for (DWORD i = 0; i < count; i++) {
-        sectors.emplace_back(AUDIO_SECTOR_SIZE, 0);
-    }
-}
-
-DWORD ComputeMarginSectors(int driveReadOffset) {
-    DWORD marginSectors = 2;
-    if (driveReadOffset != 0) {
-		const int64_t signedOffset = static_cast<int64_t>(driveReadOffset);
-		const int64_t absoluteOffset = signedOffset < 0 ? -signedOffset : signedOffset;
-        DWORD needed = static_cast<DWORD>(
-			(absoluteOffset * 4 + AUDIO_SECTOR_SIZE - 1)
-            / AUDIO_SECTOR_SIZE) + 1;
-        if (needed > marginSectors) marginSectors = needed;
-    }
-    return marginSectors;
-}
-
-// Read just the boundary sectors immediately BEFORE a pregap and apply offset
-// correction.  These sit in the previous track's INDEX 01 (normal audio) range,
-// so they read reliably even on drives that refuse to return pregap (INDEX 00)
-// audio.  Used to repair the previous track's last WAV sector — corrupted by
-// the rip's ApplyOffsetCorrection shifting samples across the PregapMode::Skip
-// gap.
-//
-// Reads marginSectors before the pregap plus one sector AT pregapStart so the
-// offset shift has a "next" sector to pull bytes from (typical CD drives can
-// read the very first sector of a pregap region — it's the deeper sectors that
-// some firmware refuses).  If even that one sector fails, falls back to reading
-// just the boundary sectors and accepts that the very last byte-tail of the
-// last overlap sector will be zero-padded (24 bytes for offset 6) — still much
-// better than leaving the rip's gap corruption in place.
-//
-// Returns false only when even the boundary sectors are unreadable.
-bool ReadBoundaryOverlap(OpticalDrive& copier, DWORD pregapStart,
-    int driveReadOffset, DWORD marginSectors,
-    std::vector<std::vector<BYTE>>& outHeadOverlap) {
-    outHeadOverlap.clear();
-    if (pregapStart < marginSectors) return false;
-
-    DWORD readStart = pregapStart - marginSectors;
-    DWORD readCount = marginSectors + 1;  // +1 sector for the offset shift target
-
-    std::vector<std::vector<BYTE>> readBuf(readCount,
-        std::vector<BYTE>(AUDIO_SECTOR_SIZE, 0));
-
-    auto& drive = copier.GetDriveRef();
-    for (DWORD j = 0; j < readCount; j++) {
-        if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) return false;
-        if (!drive.ReadSectorAudioOnly(readStart + j, readBuf[j].data())) {
-            if (j < marginSectors) {
-                // A boundary-overlap sector itself is unreadable — give up;
-                // burning silence here would corrupt the previous track's
-                // tail audio in the BIN.
-                return false;
-            }
-            // The +1 shift-target sector failed (drives that refuse INDEX 00
-            // hit this).  Leave it zero-filled and stop reading.  The last
-            // `byteOffset` bytes of the last overlap sector will end up zero
-            // after ApplySampleOffset, but that tiny tail sits right at the
-            // pregap boundary — typically inside the CRC's 16-sector edge
-            // trim, so it doesn't break track CRCs.
-            break;
-        }
-    }
-
-    if (driveReadOffset != 0) {
-        copier.ApplySampleOffset(readBuf, driveReadOffset);
-    }
-
-    outHeadOverlap.reserve(marginSectors);
-    for (DWORD j = 0; j < marginSectors; j++) {
-        outHeadOverlap.push_back(std::move(readBuf[j]));
-    }
-    return true;
-}
-
-// Read the pregap region [pregapStart, pregapEnd] (inclusive LBAs) from the
-// source disc and return its sectors, with the drive's read offset applied so
-// the captured audio is at "true" sample positions — matching the offset-
-// corrected WAVs from the rip.  Reads a small margin on each end so the
-// offset shift doesn't push samples past the boundaries.
-//
-// Returns false on any read failure; the caller should fall back to silence
-// for the pregap audio AND attempt ReadBoundaryOverlap separately to still get
-// the head-overlap data needed for the boundary repair.
-bool ReadPregapAudio(OpticalDrive& copier, DWORD pregapStart, DWORD pregapEnd,
-    int driveReadOffset, DWORD marginSectors,
-    std::vector<std::vector<BYTE>>& outSectors,
-    std::vector<std::vector<BYTE>>& outHeadOverlap) {
-    outHeadOverlap.clear();
-    if (pregapEnd < pregapStart) { outSectors.clear(); return true; }
-
-    DWORD readStart = (pregapStart >= marginSectors) ? pregapStart - marginSectors : 0;
-    DWORD readEnd = pregapEnd + marginSectors;
-    DWORD readCount = readEnd - readStart + 1;
-
-    std::vector<std::vector<BYTE>> readBuf(readCount,
-        std::vector<BYTE>(AUDIO_SECTOR_SIZE, 0));
-    auto& drive = copier.GetDriveRef();
-    for (DWORD j = 0; j < readCount; j++) {
-        if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) return false;
-        if (!drive.ReadSectorAudioOnly(readStart + j, readBuf[j].data())) {
+        const auto& previous = *sources[sources.size() - 2].track;
+        if (t.startLBA <= previous.startLBA || t.pregapLBA <= previous.startLBA ||
+            t.pregapLBA > t.startLBA || t.startLBA > t.endLBA) {
+            Console::Error("Invalid source pregap boundaries. Rescan the disc.\n");
             return false;
         }
+        input.skippedSectors = t.startLBA - t.pregapLBA;
+        input.cueGap = input.skippedSectors;
+        if (t.qIndexes) {
+            const auto [edge, start] = *t.qIndexes;
+            if (edge <= previous.startLBA || edge > start || start > t.endLBA ||
+                start - edge >= t.startLBA - previous.startLBA) {
+                Console::Error("Invalid Q indexes. Rescan the disc.\n");
+                return false;
+            }
+            input.cueGap = start - edge;
+        }
+    }
+    if (sources.empty()) {
+        Console::Error("No audio tracks on this disc - pregap layout cannot be derived.\n");
+        return false;
+    }
+    if (!unresolved.empty()) {
+        Console::Error(("Unknown or conflicting pregaps on tracks " + unresolved +
+            ". Rescan the disc before writing tracks.\n").c_str());
+        return false;
+    }
+    return true;
+}
+
+bool PlanBin(std::vector<TrackSource>& sources, DWORD& total) {
+    uint64_t cursor = 0;
+    DWORD previousStart = 0;
+    for (auto& source : sources) {
+        cursor += source.skippedSectors;
+        if (cursor + source.sectorCount > CueValidation::maxProgram) {
+            Console::Error("Track files and gaps exceed the absolute MSF address range.\n");
+            return false;
+        }
+        if (source.cueGap && cursor <= uint64_t(previousStart) + source.cueGap) {
+            Console::Error("The preceding audio file is too short for the measured pregap.\n");
+            return false;
+        }
+        source.binStartLBA = previousStart = static_cast<DWORD>(cursor);
+        cursor += source.sectorCount;
+    }
+    total = static_cast<DWORD>(cursor);
+    return true;
+}
+
+bool SameSource(OpticalDrive& copier, const DiscInfo& disc) {
+    const auto now = copier.GetDriveRef().ReadMediaIdentity();
+    if (disc.mediaIdentity || now) return disc.mediaIdentity == now;
+    // Some storage drivers never provide a change counter. Compare a fresh
+    // TOC under the tray lock instead of relying on Test Unit Ready.
+    DiscInfo live;
+    return copier.ReadFullTOC(live) && disc.leadOutLBA == live.leadOutLBA &&
+        std::equal(disc.tracks.begin(), disc.tracks.end(), live.tracks.begin(), live.tracks.end(),
+            [](const TrackInfo& a, const TrackInfo& b) {
+                return a.trackNumber == b.trackNumber && a.startLBA == b.startLBA &&
+                    a.isAudio == b.isAudio && a.session == b.session && a.hasPreemphasis == b.hasPreemphasis;
+            });
+}
+
+// In byte coordinates the rip omitted [A,B). Corrected audio for that gap
+// comes from [A+shift,B+shift). A positive shift carries bytes from B into
+// the previous WAV tail. A negative shift carries bytes before A into the
+// next WAV head. Read their union once, without speculative margin sectors.
+bool ReadPregapAudio(ScsiDrive& drive, const TrackSource& previous, TrackSource& source,
+    int offset, bool& missing) {
+    const auto& t = *source.track;
+    const auto& prev = *previous.track;
+    constexpr int64_t sectorSize = AUDIO_SECTOR_SIZE;
+    const int64_t shift = int64_t(offset) * 4;
+    const int64_t a = int64_t(t.pregapLBA) * sectorSize;
+    const int64_t b = int64_t(t.startLBA) * sectorSize;
+    const int64_t first = a + std::min<int64_t>(0, shift);
+    const int64_t end = b + std::max<int64_t>(0, shift);
+    if (first < int64_t(prev.startLBA) * sectorSize || end > (int64_t(t.endLBA) + 1) * sectorSize) {
+        Console::Error("The read offset extends beyond the adjacent tracks.\n");
+        return false;
     }
 
-    if (driveReadOffset != 0) {
-        copier.ApplySampleOffset(readBuf, driveReadOffset);
+    const auto gapBytes = static_cast<size_t>(b - a);
+    const auto patchBytes = static_cast<size_t>(std::abs(shift));
+    const auto gapOffset = static_cast<size_t>(a + shift - first);
+    std::vector<BYTE> audio(gapBytes + patchBytes, 0);
+    bool complete = true;
+    missing = false;
+    for (int64_t pos = first; pos < end;) {
+        if (g_interrupt.IsInterrupted()) return false;
+        const int64_t within = pos % sectorSize;
+        const int64_t next = std::min(end, pos + sectorSize - within);
+        BYTE sector[AUDIO_SECTOR_SIZE];
+        if (drive.ReadSectorAudioOnly(static_cast<DWORD>(pos / sectorSize), sector)) {
+            std::copy_n(sector + within, next - pos, audio.data() + (pos - first));
+        } else {
+            complete = false;
+            // A failed optional repair read must never discard readable PCM.
+            if (pos < b + shift && next > a + shift) missing = true;
+        }
+        pos = next;
     }
 
-    DWORD pregapCount = pregapEnd - pregapStart + 1;
-    DWORD startIdx = pregapStart - readStart;
-
-    outHeadOverlap.reserve(startIdx);
-    for (DWORD j = 0; j < startIdx; j++) {
-        outHeadOverlap.push_back(std::move(readBuf[j]));
+    const auto exact = [](const TrackSource& file) {
+        const auto& tr = *file.track;
+        return file.dataBytes == (int64_t(tr.endLBA) - tr.startLBA + 1) * AUDIO_SECTOR_SIZE;
+    };
+    if (!complete && !missing)
+        Console::Warning("Gap audio is intact, but boundary repair data could not be read.\n");
+    if (complete && shift && exact(previous) && exact(source) &&
+        prev.session == t.session && prev.endLBA + 1 == t.pregapLBA &&
+        patchBytes <= std::min(previous.dataBytes, source.dataBytes)) {
+        const auto left = audio.begin(), right = audio.begin() + gapBytes;
+        const auto crossed = shift > 0 ? right : left;
+        const auto corrected = shift > 0 ? left : right;
+        if (!std::equal(crossed, crossed + patchBytes, corrected)) {
+            source.crossed.assign(crossed, crossed + patchBytes);
+            source.corrected.assign(corrected, corrected + patchBytes);
+            const uint64_t start = uint64_t(source.binStartLBA) * AUDIO_SECTOR_SIZE;
+            source.repairAt = shift > 0 ? start - gapBytes - patchBytes : start;
+        }
     }
-
-    outSectors.clear();
-    outSectors.reserve(pregapCount);
-    for (DWORD j = 0; j < pregapCount; j++) {
-        outSectors.push_back(std::move(readBuf[startIdx + j]));
-    }
-
+    if (gapOffset) std::memmove(audio.data(), audio.data() + gapOffset, gapBytes);
+    audio.resize(gapBytes);
+    source.gapAudio = std::move(audio);
     return true;
 }
 
 bool WriteSourcesToBin(const std::wstring& binPath, std::vector<TrackSource>& sources) {
     std::ofstream bin(binPath, std::ios::binary | std::ios::trunc);
     if (!bin) return false;
-
-    std::vector<BYTE> sector(AUDIO_SECTOR_SIZE, 0);
-    auto writeSector = [&](const std::vector<BYTE>* source) {
-        std::fill(sector.begin(), sector.end(), 0);
-        if (source && !source->empty()) {
-            memcpy(sector.data(), source->data(),
-                std::min<size_t>(source->size(), AUDIO_SECTOR_SIZE));
-        }
-        bin.write(reinterpret_cast<const char*>(sector.data()), sector.size());
-        return bin.good();
-    };
-
+    std::vector<char> buffer(1024 * 1024);
     for (auto& source : sources) {
-        if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) return false;
-
-        const bool hasPregapAudio =
-            source.pregapAudio.size() == source.pregapSectors;
-        for (DWORD i = 0; i < source.pregapSectors; ++i) {
-            if ((i & 63u) == 0 &&
-                (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey())) return false;
-            if (!writeSector(hasPregapAudio ? &source.pregapAudio[i] : nullptr)) return false;
+        if (g_interrupt.IsInterrupted()) return false;
+        if (source.gapAudio.size() != uint64_t(source.skippedSectors) * AUDIO_SECTOR_SIZE)
+            return false;
+        for (size_t pos = 0; pos < source.gapAudio.size();) {
+            if (g_interrupt.IsInterrupted()) return false;
+            const auto bytes = std::min(buffer.size(), source.gapAudio.size() - pos);
+            if (!bin.write(reinterpret_cast<const char*>(source.gapAudio.data() + pos), bytes)) return false;
+            pos += bytes;
         }
-        source.pregapAudio.clear();
-        source.pregapAudio.shrink_to_fit();
-
+        source.gapAudio = std::vector<BYTE>{};
         std::ifstream wav(source.wavPath, std::ios::binary);
-        if (!wav) return false;
-        wav.seekg(source.dataOffset);
-        DWORD remaining = source.dataBytes;
-        for (DWORD i = 0; i < source.sectorCount; ++i) {
-            if ((i & 63u) == 0 &&
-                (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey())) return false;
-            std::fill(sector.begin(), sector.end(), 0);
-            const DWORD request = (std::min)(remaining, static_cast<DWORD>(AUDIO_SECTOR_SIZE));
-            if (request > 0) {
-                wav.read(reinterpret_cast<char*>(sector.data()), request);
-                if (static_cast<DWORD>(wav.gcount()) != request) return false;
-                remaining -= request;
-            }
-            bin.write(reinterpret_cast<const char*>(sector.data()), sector.size());
-            if (!bin) return false;
+        if (!wav.seekg(source.dataOffset)) return false;
+        size_t remaining = source.dataBytes;
+        while (remaining) {
+            if (g_interrupt.IsInterrupted()) return false;
+            const auto bytes = std::min(remaining, buffer.size());
+            if (!wav.read(buffer.data(), bytes) || !bin.write(buffer.data(), bytes)) return false;
+            remaining -= bytes;
+        }
+        const DWORD padding = source.sectorCount * AUDIO_SECTOR_SIZE - source.dataBytes;
+        if (padding) {
+            std::fill_n(buffer.data(), padding, char{});
+            if (!bin.write(buffer.data(), padding)) return false;
         }
     }
-
     bin.close();
     return bin.good();
 }
 
-bool PatchBoundaryOverlaps(const std::wstring& binPath,
-    std::vector<TrackSource>& sources, int& repaired) {
-    repaired = 0;
-    std::fstream bin(binPath, std::ios::binary | std::ios::in | std::ios::out);
+bool RepairSkippedAudio(const std::wstring& path, const std::vector<TrackSource>& sources, int offset) {
+    std::fstream bin(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!bin) return false;
-    std::vector<BYTE> sector(AUDIO_SECTOR_SIZE, 0);
-
+    std::vector<const TrackSource*> matches;
+    std::string tracks;
     for (size_t i = 1; i < sources.size(); ++i) {
-        auto& overlap = sources[i].headOverlap;
-        if (overlap.empty()) continue;
-        const DWORD pos = sources[i].binPregapLBA;
-        const DWORD count = static_cast<DWORD>(overlap.size());
-        if (pos < count) { overlap.clear(); continue; }
-
-        const uint64_t bytePos = static_cast<uint64_t>(pos - count) * AUDIO_SECTOR_SIZE;
-        bin.seekp(static_cast<std::streamoff>(bytePos));
-        if (!bin) return false;
-        for (const auto& source : overlap) {
-            std::fill(sector.begin(), sector.end(), 0);
-            if (!source.empty()) {
-                memcpy(sector.data(), source.data(),
-                    std::min<size_t>(source.size(), AUDIO_SECTOR_SIZE));
-            }
-            bin.write(reinterpret_cast<const char*>(sector.data()), sector.size());
-            if (!bin) return false;
-        }
-        overlap.clear();
-        ++repaired;
+        const auto& source = sources[i];
+        if (source.crossed.empty()) continue;
+        std::vector<BYTE> actual(source.crossed.size());
+        if (!bin.seekg(source.repairAt) ||
+            !bin.read(reinterpret_cast<char*>(actual.data()), actual.size())) return false;
+        if (actual != source.crossed) continue; // Different rip, edit or already gap-corrected.
+        matches.push_back(&source);
+        if (!tracks.empty()) tracks += ", ";
+        tracks += std::to_string(sources[offset > 0 ? i - 1 : i].track->trackNumber);
+    }
+    if (matches.empty()) return true;
+    const std::string message = "The " + std::string(offset > 0 ? "ends" : "starts") +
+        " of these tracks match audio shifted across a skipped pregap: " + tracks +
+        ".\n\nReplace " + std::to_string(std::abs(int64_t(offset))) +
+        " stereo samples per track in the burn image with the aligned source audio? "
+        "Choose No for edited tracks. Original files are unchanged.";
+    if (g_interrupt.IsInterrupted()) return false;
+    if (!GuiInput::PromptYesNo("Repair skipped pregap boundaries", message.c_str(), true))
+        return !g_interrupt.IsInterrupted();
+    for (const auto* match : matches) {
+        if (g_interrupt.IsInterrupted() || !bin.seekp(match->repairAt) ||
+            !bin.write(reinterpret_cast<const char*>(match->corrected.data()), match->corrected.size()))
+            return false;
     }
     bin.close();
     return bin.good();
 }
 
-bool WriteTempCue(const std::wstring& cuePath, const std::wstring& binFileName,
-    const std::vector<TrackSource>& sources, const DiscInfo& disc,
-    const std::vector<int>& audioTrackIdx) {
+// Drive metadata is raw CD-Text. Preserve UTF-8 when present and convert
+// legacy single-byte Latin-1 into a single, quoted UTF-8 CUE field.
+std::string CueText(const std::string& text) {
+    const bool utf8 = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        text.data(), static_cast<int>(text.size()), nullptr, 0) > 0;
+    std::string out;
+    for (unsigned char c : text) {
+        if (c < 0x20 || c == 0x7f) out += ' ';
+        else if (c == '"') out += '\'';
+        else if (!utf8 && c >= 128) {
+            out += static_cast<char>(0xc0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3f));
+        } else out += static_cast<char>(c);
+    }
+    return out;
+}
 
-    std::ofstream cue(cuePath);
-    if (!cue) return false;
-
-    if (!disc.cdText.albumTitle.empty())
-        cue << "TITLE \"" << disc.cdText.albumTitle << "\"\n";
-    if (!disc.cdText.albumArtist.empty())
-        cue << "PERFORMER \"" << disc.cdText.albumArtist << "\"\n";
-
-    // Use just the filename in the FILE directive — the .cue and .bin live
-    // side-by-side in the temp folder.
-    std::string narrowBin;
-    {
-        int len = WideCharToMultiByte(CP_UTF8, 0, binFileName.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (len > 0) {
-			narrowBin.resize(len);
-			if (WideCharToMultiByte(CP_UTF8, 0, binFileName.c_str(), -1,
-				narrowBin.data(), len, nullptr, nullptr) != len)
-				return false;
-			narrowBin.pop_back();
+bool WritePlaybackSub(const std::wstring& path, const std::vector<TrackSource>& sources,
+    const std::string& catalog, DWORD total) {
+    std::ofstream sub(path, std::ios::binary | std::ios::trunc);
+    if (!sub) return false;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        auto track = *sources[i].track;
+        track.pregapLBA = sources[i].CueEdge();
+        track.startLBA = sources[i].binStartLBA;
+        track.endLBA = (i + 1 == sources.size() ? total : sources[i + 1].CueEdge()) - 1;
+        for (DWORD at = track.pregapLBA; at <= track.endLBA; ++at) {
+            if (at % 1024 == 0 && g_interrupt.IsInterrupted()) return false;
+            BYTE raw[SUBCHANNEL_SIZE];
+            BuildPlaybackSubchannel(raw, track, at, catalog);
+            if (!sub.write(reinterpret_cast<const char*>(raw), sizeof(raw))) return false;
         }
     }
-    cue << "FILE \"" << narrowBin << "\" BINARY\n";
+    sub.close();
+    return sub.good();
+}
+
+bool WriteTempCue(const std::wstring& cuePath, const std::wstring& binPath,
+    const std::vector<TrackSource>& sources, const DiscInfo& disc,
+    const std::wstring& subPath) {
+    std::ofstream cue(cuePath, std::ios::binary | std::ios::trunc);
+    if (!cue) return false;
+    if (!subPath.empty()) {
+        // ArtifactTransaction creates ASCII scratch filenames.
+        cue << GeneratedSubchannelCueMarker << "\nREM Subchannel in "
+            << std::filesystem::path(subPath).filename().string() << '\n';
+    }
+    if (!disc.cdText.albumTitle.empty())
+        cue << "TITLE \"" << CueText(disc.cdText.albumTitle) << "\"\n";
+    if (!disc.cdText.albumArtist.empty())
+        cue << "PERFORMER \"" << CueText(disc.cdText.albumArtist) << "\"\n";
+
+    cue << "FILE \"" << std::filesystem::path(binPath).filename().string() << "\" BINARY\n";
 
     for (size_t i = 0; i < sources.size(); i++) {
         const auto& ts = sources[i];
-        const auto& tr = disc.tracks[audioTrackIdx[i]];
+        const auto& tr = *ts.track;
 
         cue << "  TRACK " << std::setfill('0') << std::setw(2) << tr.trackNumber << " AUDIO\n";
         cue << std::setfill(' ');
@@ -349,20 +327,20 @@ bool WriteTempCue(const std::wstring& cuePath, const std::wstring& binFileName,
             int idx0 = tr.trackNumber - 1;
             if (static_cast<size_t>(idx0) < disc.cdText.trackTitles.size() &&
                 !disc.cdText.trackTitles[idx0].empty()) {
-                cue << "    TITLE \"" << disc.cdText.trackTitles[idx0] << "\"\n";
+                cue << "    TITLE \"" << CueText(disc.cdText.trackTitles[idx0]) << "\"\n";
             }
             if (static_cast<size_t>(idx0) < disc.cdText.trackArtists.size() &&
                 !disc.cdText.trackArtists[idx0].empty()) {
-                cue << "    PERFORMER \"" << disc.cdText.trackArtists[idx0] << "\"\n";
+                cue << "    PERFORMER \"" << CueText(disc.cdText.trackArtists[idx0]) << "\"\n";
             }
         }
         if (!tr.isrc.empty()) {
             cue << "    ISRC " << tr.isrc << "\n";
         }
 
-        if (ts.pregapSectors > 0) {
+        if (ts.cueGap > 0) {
             std::ostringstream m;
-            FormatMSF(ts.binPregapLBA, m);
+            FormatMSF(ts.CueEdge(), m);
             cue << "    INDEX 00 " << m.str() << "\n";
         }
         std::ostringstream m;
@@ -370,19 +348,18 @@ bool WriteTempCue(const std::wstring& cuePath, const std::wstring& binFileName,
         cue << "    INDEX 01 " << m.str() << "\n";
     }
 
+    cue.close();
     return cue.good();
 }
 
 // Wait until the drive reports media is ready (after disc swap).
 bool WaitForDiscReady(OpticalDrive& copier, int timeoutSec) {
-    DiscInfo probe;
     for (int i = 0; i < timeoutSec; i++) {
         if (InterruptHandler::Instance().IsInterrupted() ||
             InterruptHandler::Instance().CheckEscapeKey()) {
             return false;
         }
-        // ReadTOC succeeds even on blank media when the drive reports no TOC
-        // — for our purposes we just want to confirm the drive has settled.
+        // TEST UNIT READY also works before a blank disc has a TOC.
         BYTE testCmd[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
         BYTE sk = 0, asc = 0, ascq = 0;
         if (copier.GetDriveRef().SendSCSIWithSense(testCmd, sizeof(testCmd),
@@ -394,21 +371,35 @@ bool WaitForDiscReady(OpticalDrive& copier, int timeoutSec) {
     return false;
 }
 
-void CleanupSources(std::vector<TrackSource>& sources) {
-    for (auto& ts : sources) {
-        if (!ts.tempWavPath.empty()) {
-            DeleteFileW(ts.tempWavPath.c_str());
-        }
+// Refuse a damaged or misaligned generated SUB before a media swap or erase.
+bool ValidatePlaybackImage(OpticalDrive& copier, const std::wstring& bin, const std::wstring& cue,
+    const std::wstring& sub, const std::vector<TrackSource>& sources) {
+    std::vector<OpticalDrive::TrackWriteInfo> tracks;
+    DWORD sectors = 0;
+    std::string title, performer, catalog;
+    if (!copier.LoadWriteSource(bin, cue, sub, tracks, sectors, title, performer, catalog) ||
+        tracks.size() != sources.size()) return false;
+    if (sub.empty()) return true;
+    BurnSource files;
+    const auto plan = WriteDiscInternal::InspectSource(files, bin, cue, sub, BurnMode::Playback,
+        sectors, tracks, [] { return g_interrupt.IsInterrupted(); });
+    if (!files.HasGeneratedPW() || !plan.CanWriteRaw() || plan.repaired ||
+        plan.tracks.size() != sources.size()) return false;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto t = plan.Expected(plan.tracks[i]);
+        if (t.index01 != sources[i].binStartLBA || t.edge != sources[i].CueEdge() ||
+            bool(t.control & 1) != sources[i].track->hasPreemphasis) return false;
     }
+    return true;
 }
 
 }  // namespace
 
 void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
-	const std::wstring& workDir, wchar_t& audioDrive, int* outStatus,
-	bool* outDriveOrMediaChanged) {
-	if (outStatus) *outStatus = 1;
-	if (outDriveOrMediaChanged) *outDriveOrMediaChanged = false;
+    const std::wstring& workDir, wchar_t& audioDrive, int* outStatus,
+    bool* outDriveOrMediaChanged) {
+    if (outStatus) *outStatus = 1;
+    if (outDriveOrMediaChanged) *outDriveOrMediaChanged = false;
 
     Console::Info("\n(Enter 0 at any prompt to go back to menu)\n");
     Console::BoxHeading("How this workflow uses discs");
@@ -438,17 +429,36 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         }
     }
 
-    // ── 1. Validate disc has audio tracks ──────────────────────────────
-    std::vector<int> audioTrackIdx;
-    for (int i = 0; i < static_cast<int>(disc.tracks.size()); i++) {
-        if (disc.tracks[i].isAudio) audioTrackIdx.push_back(i);
+    // Validate the audio layout before selecting the writer.
+    std::vector<TrackSource> sources;
+    if (!PlanSourceTracks(disc, sources)) return;
+    std::string emphasis;
+    for (const auto& source : sources) {
+        if (!source.track->hasPreemphasis) continue;
+        if (!emphasis.empty()) emphasis += ", ";
+        emphasis += std::to_string(source.track->trackNumber);
     }
-    if (audioTrackIdx.empty()) {
-        Console::Error("No audio tracks on this disc - pregap layout cannot be derived.\n");
-        return;
+    bool generateSub = false;
+    if (!emphasis.empty()) {
+        const auto warning = "The source disc uses pre-emphasis on tracks " + emphasis +
+            ". SAO omits PRE flags. Unprocessed audio may sound too bright.";
+        Console::Warning((warning + "\n").c_str());
+        if (WorkflowChecks::SimulationRequested()) {
+            if (!GuiInput::PromptYesNo("Pre-emphasis", (warning +
+                "\n\nOnly SAO simulation is available. Simulate without PRE?").c_str(), true)) return;
+        } else {
+            const auto message = warning +
+                "\n\nPreserve the PRE flags with generated Raw P-W?\n"
+                "Yes = preserve PRE on a compatible burner. Decline SAO fallback to keep PRE.\n"
+                "No = write without PRE, for example if the files have been de-emphasized.\n"
+                "Cancel = stop.";
+            const int answer = GuiInput::PromptYesNoCancel("Preserve pre-emphasis", message.c_str());
+            if (answer < 0 || g_interrupt.IsInterrupted()) return;
+            generateSub = answer == 1;
+        }
     }
 
-    // ── 2. Pick burner drive up front ──────────────────────────────────
+    // Pick burner drive up front
     // Mirrors the Write Disc (option 3) flow: surface the drive selector now
     // so the user knows which drive will burn before sitting through the long
     // source-disc reads. The actual swap (close source / open burner) is
@@ -498,23 +508,20 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             // burner.)
             DriveCapabilities caps;
             if (copier.DetectDriveCapabilities(caps) &&
-				!(caps.writesCDR || caps.writesCDRW)) {
-				Console::Error("Drive does not support CD-R/CD-RW writing.\n");
+                !(caps.writesCDR || caps.writesCDRW)) {
+                Console::Error("Drive does not support CD-R/CD-RW writing.\n");
                 return;
             }
         }
     }
 
-    // ── 3. Show pregap layout from source TOC ──────────────────────────
+    // Show the measured playback layout.
     Console::BoxHeading("Source disc pregap layout");
-    int totalPregapFrames = 0;
+    uint64_t totalPregapFrames = 0;
     int tracksWithPregap = 0;
-    for (size_t i = 0; i < audioTrackIdx.size(); i++) {
-        const auto& tr = disc.tracks[audioTrackIdx[i]];
-        DWORD pregap = 0;
-        if (i > 0 && tr.pregapLBA > 0 && tr.pregapLBA < tr.startLBA) {
-            pregap = tr.startLBA - tr.pregapLBA;
-        }
+    for (const auto& input : sources) {
+        const auto& tr = *input.track;
+        const DWORD pregap = input.cueGap;
         DWORD sectors = (tr.endLBA >= tr.startLBA) ? (tr.endLBA - tr.startLBA + 1) : 0;
         int sec = static_cast<int>(sectors / 75);
         std::cout << "  Track " << std::setw(2) << tr.trackNumber
@@ -523,17 +530,17 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         if (pregap > 0) {
             std::cout << "  Pregap " << std::setw(2) << pregap / 75 << "s "
                 << std::setw(2) << pregap % 75 << "f";
-            totalPregapFrames += static_cast<int>(pregap);
+            totalPregapFrames += pregap;
             tracksWithPregap++;
         }
         std::cout << "\n";
     }
     Console::Info("Total: ");
-    std::cout << audioTrackIdx.size() << " audio track(s), "
+    std::cout << sources.size() << " audio track(s), "
         << tracksWithPregap << " with internal pregap ("
-        << totalPregapFrames << " frames silence to insert)\n";
+        << totalPregapFrames << " frames of pregap)\n";
 
-    // ── 4. Prompt for input folder via native folder picker ────────────
+    // Prompt for input folder via native folder picker
     Console::Info("\nChoose the folder containing the ripped track files (.wav / .flac)...\n");
     Console::Info("Files are matched to audio tracks in alphabetical order.\n");
     std::wstring folder = GuiInput::PromptForFolder(
@@ -550,75 +557,45 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         Console::Error("No .wav or .flac files found in folder.\n");
         return;
     }
-    if (files.size() != audioTrackIdx.size()) {
+    if (files.size() != sources.size()) {
         Console::Error("File count mismatch: ");
         std::cout << files.size() << " audio file(s) in folder, but disc has "
-            << audioTrackIdx.size() << " audio track(s).\n";
+            << sources.size() << " audio track(s).\n";
         return;
     }
 
     Console::Success("Matched files:\n");
     for (size_t i = 0; i < files.size(); i++) {
         std::cout << "  Track " << std::setw(2)
-            << disc.tracks[audioTrackIdx[i]].trackNumber << " <- ";
+            << sources[i].track->trackNumber << " <- ";
         size_t slash = files[i].find_last_of(L"\\/");
         std::wcout << (slash == std::wstring::npos ? files[i] : files[i].substr(slash + 1)) << L"\n";
     }
 
-    // ── 5. Probe / decode each file ────────────────────────────────────
+    // Probe / decode each file
     ArtifactTransaction scratch(std::filesystem::path(workDir) / L"burn");
     const auto binPath = scratch.ScratchFile(L"image.bin").wstring();
     const auto cuePath = scratch.ScratchFile(L"image.cue").wstring();
-    if (binPath.empty() || cuePath.empty()) {
+    const auto subPath = generateSub ? scratch.ScratchFile(L"image.sub").wstring() : std::wstring{};
+    if (binPath.empty() || cuePath.empty() || (generateSub && subPath.empty())) {
         Console::Error("Cannot create a private folder for burn preparation.\n");
         return;
     }
 
-    std::vector<TrackSource> sources(files.size());
     bool anyMismatch = false;
     for (size_t i = 0; i < files.size(); i++) {
         if (g_interrupt.IsInterrupted()) return;
         TrackSource& ts = sources[i];
-        ts.originalPath = files[i];
-
-        if (EndsWithLower(files[i], L".flac")) {
-            const auto tempWav = scratch.ScratchFile(
-                L"input-" + std::to_wstring(i) + L".wav").wstring();
-            Console::Info("Decoding ");
-            size_t slash = files[i].find_last_of(L"\\/");
-            std::wcout << (slash == std::wstring::npos ? files[i] : files[i].substr(slash + 1));
-            std::cout << "...\n";
-            ts.tempWavPath = tempWav;
-            if (!DecodeFlacToWav(files[i], tempWav, scratch)) {
-                // The transaction owns all decoded files and keeps them if a decoder is still active.
-                if (!g_interrupt.IsInterrupted()) Console::Error("FLAC decode failed. Aborting.\n");
-                return;
-            }
-            ts.wavPath = tempWav;
-        }
-        else {
-            ts.wavPath = files[i];
-        }
-
+        const auto tempWav = scratch.ScratchFile(L"input-" + std::to_wstring(i) + L".wav").wstring();
+        if (EndsWithLower(files[i], L".flac"))
+            std::wcout << L"Decoding " << std::filesystem::path(files[i]).filename().wstring() << L"...\n";
         std::string err;
-        if (!ProbeWavFile(ts.wavPath, ts, err)) {
+        if (!PrepareAudioFile(files[i], tempWav, ts, err, scratch)) {
             Console::Error("Track ");
-            std::cout << (i + 1) << ": " << err << "\n";
-            CleanupSources(sources);
+            std::cout << ts.track->trackNumber << ": " << err << "\n";
             return;
         }
-
-		const uint64_t sectorCount =
-			(static_cast<uint64_t>(ts.dataBytes) + AUDIO_SECTOR_SIZE - 1)
-			/ AUDIO_SECTOR_SIZE;
-		if (sectorCount > MAXDWORD) {
-			Console::Error("Track is too large to represent as CD sectors.\n");
-			CleanupSources(sources);
-			return;
-		}
-		ts.sectorCount = static_cast<DWORD>(sectorCount);
-
-        const auto& tr = disc.tracks[audioTrackIdx[i]];
+        const auto& tr = *ts.track;
         DWORD expectedSectors = (tr.endLBA >= tr.startLBA) ? (tr.endLBA - tr.startLBA + 1) : 0;
         if (expectedSectors != 0 && ts.sectorCount != expectedSectors) {
             anyMismatch = true;
@@ -628,144 +605,87 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         }
     }
 
-    uint64_t plannedSectors = static_cast<uint64_t>(totalPregapFrames);
-    for (const auto& input : sources) plannedSectors += input.sectorCount;
-    if (plannedSectors > CueValidation::maxProgram) {
-        Console::Error("Track files and gaps exceed the absolute MSF address range.\n");
-        CleanupSources(sources);
-        return;
-    }
+    DWORD totalBinSectors = 0;
+    if (!PlanBin(sources, totalBinSectors)) return;
     if (anyMismatch) {
         Console::Warning("Track lengths differ from the source TOC - the new disc's track\n");
         Console::Info("boundaries will follow the FILE lengths, not the source TOC.\n");
         if (!GuiInput::PromptYesNo("Continue?",
             "Track lengths differ from the source TOC. Continue?")) {
-            CleanupSources(sources);
             return;
         }
     }
 
-    // ── 6. Drive read offset + read pregap audio from source disc ──────
-    // The rip workflow uses PregapMode::Skip, so the WAV files don't contain
-    // the audio that lived between INDEX 00 and INDEX 01 of each track.  For
-    // discs with non-silent pregaps (live albums, continuous mixes), filling
-    // those regions with silence shifts the *previous* track's AccurateRip
-    // CRC range — AR's CRC for track i covers [startLBA[i], startLBA[i+1]-1],
-    // which includes track i+1's pregap.  We capture that audio fresh from
-    // the source disc here, with read-offset correction so it aligns with
-    // the WAV samples (which were also offset-corrected at rip time).
+    // Check the original scan after file selection and again before releasing
+    // the tray. Restore PureRead while the source drive is still open.
     int sourceReadOffset = 0;
     bool sourceReadOffsetKnown = false;
+    std::string unreadable;
     {
-    PioneerVendor pioneerProbe(copier.GetDriveRef());
-    const bool isPioneer = pioneerProbe.IsPioneerDrive();
-    PioneerPureReadModeGuard sourceReadPureRead(copier.GetDriveRef(), isPioneer,
-        PureReadMode::Perfect, /*requestRealTime=*/true);
-    if (isPioneer) {
-        if (sourceReadPureRead.engaged())
-            Console::Success("Pioneer PureRead Perfect confirmed for source pregap reads.\n");
-        else
-            Console::Warning("Pioneer PureRead Perfect could not be enabled for source pregap reads.\n");
-    }
+        auto& drive = copier.GetDriveRef();
+        DriveDoorLockGuard lock(drive);
+        const auto unchanged = [&] {
+            if (SameSource(copier, disc)) return true;
+            if (outDriveOrMediaChanged) *outDriveOrMediaChanged = true;
+            Console::Error("The source disc changed or could not be verified. Rescan before writing.\n");
+            return false;
+        };
+        if (g_interrupt.IsInterrupted() || !unchanged()) return;
+        PioneerVendor pioneerProbe(copier.GetDriveRef());
+        const bool isPioneer = pioneerProbe.IsPioneerDrive();
+        PioneerPureReadModeGuard sourceReadPureRead(copier.GetDriveRef(), isPioneer,
+            PureReadMode::Perfect, /*requestRealTime=*/true);
+        if (isPioneer) {
+            if (sourceReadPureRead.engaged())
+                Console::Success("Pioneer PureRead Perfect confirmed for source pregap reads.\n");
+            else
+                Console::Warning("Pioneer PureRead Perfect could not be enabled for source pregap reads.\n");
+        }
 
-    Console::Info("\nDetecting drive read offset...\n");
-    OffsetDetectionResult sourceOffsetResult;
-    sourceReadOffsetKnown = copier.DetectDriveOffset(sourceOffsetResult);
-    sourceReadOffset = sourceOffsetResult.offset;
-    if (sourceReadOffsetKnown) {
-        Console::Success("Source-drive read offset detected: ");
-        std::cout << sourceReadOffset << " samples ("
-            << sourceOffsetResult.details << ")\n";
-    }
-    else {
-        Console::Warning("Source-drive read offset is unknown; using 0 samples "
-            "for pregap alignment.\n");
-    }
-    if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-        Console::Warning("\n*** Cancelled by user ***\n");
-        CleanupSources(sources);
-        return;
-    }
+        Console::Info("\nDetecting drive read offset...\n");
+        OffsetDetectionResult sourceOffsetResult;
+        sourceReadOffsetKnown = copier.DetectDriveOffset(sourceOffsetResult);
+        sourceReadOffset = sourceReadOffsetKnown ? sourceOffsetResult.offset : 0;
+        if (sourceReadOffsetKnown) {
+            Console::Success("Source-drive read offset detected: ");
+            std::cout << sourceReadOffset << " samples ("
+                << sourceOffsetResult.details << ")\n";
+        }
+        else {
+            Console::Warning("Source-drive read offset is unknown; using 0 samples "
+                "for pregap alignment.\n");
+        }
+        if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+            Console::Warning("\n*** Cancelled by user ***\n");
+            return;
+        }
 
-    int pregapTracks = 0;
-    for (size_t i = 1; i < sources.size(); i++) {
-        const auto& tr = disc.tracks[audioTrackIdx[i]];
-        if (tr.pregapLBA > 0 && tr.pregapLBA < tr.startLBA) pregapTracks++;
-    }
-
-    DWORD marginSectors = ComputeMarginSectors(sourceReadOffset);
-    int boundaryReadFallbacks = 0;
-    int boundaryReadFailures = 0;
-    if (pregapTracks > 0) {
-        Console::Info("Reading pregap audio from source disc (");
-        std::cout << pregapTracks << " track(s) with pregap)...\n";
-        int processed = 0;
-        for (size_t i = 1; i < sources.size(); i++) {
-            const auto& tr = disc.tracks[audioTrackIdx[i]];
-            if (!(tr.pregapLBA > 0 && tr.pregapLBA < tr.startLBA)) continue;
-            processed++;
-
-            std::cout << "  [" << processed << "/" << pregapTracks << "] track "
-                << tr.trackNumber << " (" << (tr.startLBA - tr.pregapLBA)
-                << " sectors)... " << std::flush;
-
-            bool pregapOk = ReadPregapAudio(copier, tr.pregapLBA, tr.startLBA - 1,
-                sourceReadOffset, marginSectors,
-                sources[i].pregapAudio, sources[i].headOverlap);
-            if (pregapOk) {
-                std::cout << "ok\n";
-            }
-            else {
-                if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-                    std::cout << "cancelled\n";
-                    Console::Warning("\n*** Cancelled by user ***\n");
-                    CleanupSources(sources);
-                    return;
-                }
-                // Pregap audio itself unreadable (some drives refuse INDEX 00
-                // sectors) — fall back to silence pregap, but still try to grab
-                // just the boundary-overlap sectors so we can repair the
-                // previous track's gap-corrupted last WAV sector.
-                sources[i].pregapAudio.clear();
-                if (ReadBoundaryOverlap(copier, tr.pregapLBA, sourceReadOffset,
-                    marginSectors, sources[i].headOverlap)) {
-                    Console::Warning("pregap read failed - silence pregap, "
-                        "boundary repair OK\n");
-                    boundaryReadFallbacks++;
-                }
-                else {
-                    if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-                        Console::Warning("\n*** Cancelled by user ***\n");
-                        CleanupSources(sources);
-                        return;
-                    }
-                    Console::Error("pregap + boundary read failed\n");
-                    boundaryReadFailures++;
-                }
+        for (size_t i = 1; i < sources.size(); ++i) {
+            auto& input = sources[i];
+            if (!input.skippedSectors) continue;
+            if (g_interrupt.IsInterrupted() || (disc.mediaIdentity && !unchanged())) return;
+            std::cout << "Reading " << input.skippedSectors << " omitted sector(s) before track "
+                << input.track->trackNumber << "...\n";
+            bool missing = false;
+            if (!ReadPregapAudio(drive, sources[i - 1], input, sourceReadOffset, missing)) return;
+            if (missing) {
+                if (!unreadable.empty()) unreadable += ", ";
+                unreadable += std::to_string(input.track->trackNumber);
             }
         }
-        if (boundaryReadFallbacks > 0) {
-            Console::Info("");
-            std::cout << boundaryReadFallbacks
-                << " track(s) used silence-pregap + boundary repair (drive "
-                "refused INDEX 00 sectors).\n";
+        if (isPioneer && !sourceReadPureRead.Restore()) {
+            Console::Error("Failed to restore the source drive's previous PureRead state. Burn aborted.\n");
+            return;
         }
-        if (boundaryReadFailures > 0) {
-            Console::Warning("");
-            std::cout << boundaryReadFailures
-                << " track(s) had unreadable boundary sectors - burned disc "
-                "may have CRC mismatches at those track boundaries.\n";
-        }
+        if (g_interrupt.IsInterrupted() || !unchanged()) return;
     }
-
-    // ── 7. Write-offset compensation ───────────────────────────────────
-    if (isPioneer && !sourceReadPureRead.Restore()) {
-        Console::Error("Failed to restore the source drive's previous PureRead "
-            "state. Burn aborted.\n");
-        CleanupSources(sources);
-        return;
+    if (!unreadable.empty()) {
+        const std::string warning = "Unreadable pregap audio before tracks " + unreadable +
+            ". Only the missing samples would be replaced with silence.";
+        Console::Warning((warning + "\n").c_str());
+        if (!GuiInput::PromptYesNo("Incomplete pregap audio", (warning + "\n\nContinue?").c_str(), true))
+            return;
     }
-    } // Source-drive PureRead is restored before querying or opening the burner.
 
     int burnerReadOffset = 0;
     bool burnerReadOffsetKnown = false;
@@ -789,55 +709,19 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
     int writeOffsetCompensation = SelectWriteOffset(burnerReadOffset,
         burnerReadOffsetKnown);
-    if (writeOffsetCompensation == WRITE_OFFSET_BACK) {
-        CleanupSources(sources);
-        return;
-    }
-
-    // ── 8. Compute BIN layout ──────────────────────────────────────────
-    DWORD cursor = 0;
-    for (size_t i = 0; i < sources.size(); i++) {
-        const auto& tr = disc.tracks[audioTrackIdx[i]];
-        DWORD pregap = 0;
-        // Track 1 has no internal pregap in the BIN — the standard 150-frame
-        // pregap is added by WriteAudioSectors.
-        if (i > 0 && tr.pregapLBA > 0 && tr.pregapLBA < tr.startLBA) {
-            pregap = tr.startLBA - tr.pregapLBA;
-        }
-        sources[i].pregapSectors = pregap;
-        if (pregap > 0) {
-            sources[i].binPregapLBA = cursor;
-            cursor += pregap;
-        }
-        sources[i].binStartLBA = cursor;
-        cursor += sources[i].sectorCount;
-    }
-    DWORD totalBinSectors = cursor;
+    if (writeOffsetCompensation == WRITE_OFFSET_BACK || g_interrupt.IsInterrupted()) return;
 
     Console::Info("Building temp image (");
     std::cout << totalBinSectors << " sectors, "
         << (static_cast<long long>(totalBinSectors) * AUDIO_SECTOR_SIZE / (1024 * 1024))
         << " MB)...\n";
 
-    // ── 9. Build BIN sectors in memory, apply offset, write to disk ────
-    if (!WriteSourcesToBin(binPath, sources)) {
-        Console::Error("Failed writing temp BIN file.\n");
-        DeleteFileW(binPath.c_str());
-        CleanupSources(sources);
+    if (!WriteSourcesToBin(binPath, sources) || !RepairSkippedAudio(binPath, sources, sourceReadOffset)) {
+        if (!g_interrupt.IsInterrupted()) Console::Error("Failed writing the temporary audio image.\n");
         return;
     }
-
-    int streamedBoundaryRepairs = 0;
-    if (!PatchBoundaryOverlaps(binPath, sources, streamedBoundaryRepairs)) {
-        Console::Error("Failed repairing track boundaries in temp BIN.\n");
-        DeleteFileW(binPath.c_str());
-        CleanupSources(sources);
-        return;
-    }
-    if (streamedBoundaryRepairs > 0) {
-        std::cout << "Repaired " << streamedBoundaryRepairs
-            << " track boundary(ies) (offset-correction gap fix).\n";
-    }
+    for (const auto& input : sources)
+        if (!input.tempWavPath.empty()) DeleteFileW(input.tempWavPath.c_str());
 
     if (writeOffsetCompensation != 0) {
         Console::Info("Applying write-offset compensation: ");
@@ -846,35 +730,20 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         const uint64_t totalBytes = static_cast<uint64_t>(totalBinSectors) * AUDIO_SECTOR_SIZE;
         if (!ApplyFileSampleOffset(binPath, writeOffsetCompensation, totalBytes)) {
             Console::Error("Failed applying write-offset compensation.\n");
-            DeleteFileW(binPath.c_str());
-            CleanupSources(sources);
             return;
         }
     }
 
-
-
-    if (!WriteTempCue(cuePath, std::filesystem::path(binPath).filename().wstring(), sources, disc, audioTrackIdx)) {
-        Console::Error("Failed writing temp CUE file.\n");
-        DeleteFileW(binPath.c_str());
-        DeleteFileW(cuePath.c_str());
-        CleanupSources(sources);
+    if ((generateSub && !WritePlaybackSub(subPath, sources, disc.mcn, totalBinSectors)) ||
+        !WriteTempCue(cuePath, binPath, sources, disc, subPath) ||
+        !ValidatePlaybackImage(copier, binPath, cuePath, subPath, sources)) {
+        if (!g_interrupt.IsInterrupted()) Console::Error("Could not prepare a valid playback image.\n");
         return;
     }
-
-    if (!copier.ValidatePreparedImage(binPath, cuePath)) return;
+    if (g_interrupt.IsInterrupted()) return;
     Console::Success("Temp image ready.\n");
 
-    // The decoded WAV temp files for FLAC inputs are no longer needed once
-    // the BIN has been built.
-    CleanupSources(sources);
-
-    auto removeTemps = [&]() {
-        DeleteFileW(binPath.c_str());
-        DeleteFileW(cuePath.c_str());
-    };
-
-    // ── 10. Load blank into the burner drive (chosen at step 2) ────────
+    // Load blank into the burner drive (chosen at step 2)
     if (burnerDrive == audioDrive) {
         // Same drive — eject the source disc and wait for the user to insert a blank.
         Console::BoxHeading("Time to swap discs");
@@ -891,7 +760,6 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
         if (!GuiInput::PromptForBlankDisc(audioDrive, audioDrive)) {
             Console::Info("Cancelled.\n");
-            removeTemps();
             return;
         }
         if (outDriveOrMediaChanged) *outDriveOrMediaChanged = true;
@@ -901,12 +769,10 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         Sleep(2000);
         if (!copier.Open(audioDrive)) {
             Console::Error("Failed to reopen drive after disc swap.\n");
-            removeTemps();
             return;
         }
         if (!WaitForDiscReady(copier, 30)) {
             Console::Error("Drive did not become ready with the new disc.\n");
-            removeTemps();
             return;
         }
         PrintDriveIdentity(audioDrive, "Using burner drive");
@@ -931,7 +797,6 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             if (!copier.Open(audioDrive) && outDriveOrMediaChanged) {
                 *outDriveOrMediaChanged = true;
             }
-            removeTemps();
             return;
         }
         if (outDriveOrMediaChanged) *outDriveOrMediaChanged = true;
@@ -941,12 +806,10 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         if (!copier.GetDriveRef().TestUnitReady()) {
             if (!GuiInput::PromptForBlankDisc(burnerDrive, sourceDrive)) {
                 Console::Info("Cancelled.\n");
-                removeTemps();
                 return;
             }
             if (!copier.GetDriveRef().WaitForDriveReady(30)) {
                 Console::Error("Drive did not become ready with a disc.\n");
-                removeTemps();
                 return;
             }
         }
@@ -954,25 +817,22 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         // Now that we're open on the burner, verify it actually supports writing.
         DriveCapabilities caps;
         if (copier.DetectDriveCapabilities(caps) &&
-			!(caps.writesCDR || caps.writesCDRW)) {
-			Console::Error("Selected burner drive does not support CD-R/CD-RW writing.\n");
-            removeTemps();
+            !(caps.writesCDR || caps.writesCDRW)) {
+            Console::Error("Selected burner drive does not support CD-R/CD-RW writing.\n");
             return;
         }
     }
 
-    // ── 11. Detect rewritable / blank if necessary ─────────────────────
+    // Detect rewritable / blank if necessary
     // Quiet: WriteDisc re-reports the media type just before the burn, so
     // suppress the duplicate readout here.
     bool isFull = false, isRewritable = false;
     if (!copier.CheckRewritableDisk(isFull, isRewritable, /*quiet=*/true)) {
         Console::Error("Cannot determine inserted disc type.\n");
-        removeTemps();
         return;
     }
     if (isFull && !isRewritable) {
         Console::Error("Inserted disc is full and not rewritable.\n");
-        removeTemps();
         return;
     }
 
@@ -987,9 +847,9 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             "2. Full erase\n"
             "3. Cancel",
             1, 3, 1, &ok);
-        if (!ok || c == 3) { Console::Info("Cancelled.\n"); removeTemps(); return; }
-		if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 1), outStatus) ||
-			g_interrupt.IsInterrupted()) { removeTemps(); return; }
+        if (!ok || c == 3) { Console::Info("Cancelled.\n"); return; }
+        if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 1), outStatus) ||
+            g_interrupt.IsInterrupted()) return;
         wasBlanked = true;
     }
     else if (isRewritable && !isFull) {
@@ -1001,10 +861,10 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             "2. Quick erase first\n"
             "3. Full erase first",
             1, 3, 1, &ok);
-        if (!ok) { Console::Info("Cancelled.\n"); removeTemps(); return; }
+        if (!ok) { Console::Info("Cancelled.\n"); return; }
         if (c == 2 || c == 3) {
-			if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 2), outStatus) ||
-				g_interrupt.IsInterrupted()) { removeTemps(); return; }
+            if (!ContinueAfterErase(copier.BlankRewritableDisk(c == 2), outStatus) ||
+                g_interrupt.IsInterrupted()) return;
             wasBlanked = true;
         }
     }
@@ -1020,13 +880,9 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         1, 2, 1, &calibrationOk);
     if (!calibrationOk) {
         Console::Info("Write cancelled.\n");
-        removeTemps();
         return;
     }
     bool useCal = (calibChoice == 1);
 
-    // ── 12. Burn ───────────────────────────────────────────────────────
-	ReportRecording(copier.WriteDisc(binPath, cuePath, L"", speed, useCal, wasBlanked), outStatus);
-
-    removeTemps();
+    ReportRecording(copier.WriteDisc(binPath, cuePath, subPath, speed, useCal, wasBlanked), outStatus);
 }

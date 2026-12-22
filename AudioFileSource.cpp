@@ -214,7 +214,7 @@ bool ApplyFileSampleOffset(const std::wstring& binPath, int offsetSamples,
     auto writeZeros = [&](uint64_t count) {
         while (count > 0) {
             const size_t chunk = static_cast<size_t>((std::min<uint64_t>)(count, buffer.size()));
-            std::fill(buffer.begin(), buffer.begin() + chunk, 0);
+            std::fill(buffer.begin(), buffer.begin() + chunk, char{});
             output.write(buffer.data(), chunk);
             if (!output) return false;
             count -= chunk;

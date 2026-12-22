@@ -1186,45 +1186,27 @@ The console shows a short summary and the path to a timestamped report in **Burn
 
 **Question answered:** *"Can I burn a new disc from my individual ripped tracks while keeping the original CD's track-to-track gap timing?"*
 
-This workflow takes a folder of ripped audio files (one `.wav` or `.flac` per audio track) plus the source disc's TOC and produces a new burned CD whose pregap durations match the source disc frame-for-frame.
+Menu item 4 builds a temporary audio image from one WAV or FLAC file per audio track. Keep the original disc in the selected source drive until OptiScan finishes preparing the image.
 
-The flow:
+1. Check the scanned layout. If any internal pregap is unknown or conflicting, OptiScan stops and identifies the tracks to rescan. A measured zero is valid.
+2. If the source uses pre-emphasis, choose **Yes** to generate P/Q with the PRE flags for a compatible Raw P-W recorder. Choose **No** for SAO without PRE, for example if the files have already been de-emphasized. **Cancel** stops preparation. Decline any later SAO fallback to keep PRE. Simulation supports SAO only.
+3. Select the burner and folder. Files are matched alphabetically. FLAC decoding requires `flac.exe`. Each file must contain 16-bit, 44.1 kHz stereo PCM. Confirm any length mismatch before continuing.
+4. OptiScan requests a tray lock and checks the source disc before and after capture. A changed or lost media counter stops preparation. Drives that never report a counter use a fresh TOC comparison, which cannot distinguish discs with identical layouts.
+5. Review any warnings about unreadable audio, choose burner write-offset compensation and review any proposed sample repairs. OptiScan validates the BIN, CUE and any generated SUB before requesting a disc swap or erase. Follow the prompts to load a blank CD-R or CD-RW.
 
-1. The source disc must be in the drive when the workflow starts — its TOC supplies the pregap layout (`startLBA - pregapLBA` per track).
-2. The user picks a folder; files are matched to audio tracks alphabetically. FLAC inputs are decoded to a temporary WAV via `flac.exe`.
-3. Each WAV is validated as 16-bit / 44100 Hz / stereo PCM. Sector counts are checked against the source TOC; mismatches produce a confirmation prompt.
-4. A temporary `.bin` is built containing `[track 1][gap][track 2][gap][track 3]…` where each gap equals the source disc's pregap for the following track. A matching `.cue` is generated with `INDEX 00` / `INDEX 01` entries reflecting the BIN-relative LBAs, plus any CD-Text and ISRC carried in the source TOC.
-5. The user is prompted to eject the source disc and insert a blank CD-R/CD-RW. The drive is reopened and the standard `WriteDisc` pipeline is invoked (blanking, OPC, write-mode negotiation, CUE sheet, CD-Text, IMAPI fallback).
-6. Temp files are cleaned up after the burn.
+**Pregap timing and audio**
 
-**Write-offset compensation:**
+Rip Tracks skips audio between the extraction boundary and the next TOC start. Write Tracks restores those samples once. When confirmed Q indexes differ from the TOC, their countdown sets the duration of `INDEX 00` relative to the new `INDEX 01`. This moves the marker without duplicating audio or moving later tracks. The first track's hidden audio (HTOA) is excluded.
 
-For the burned disc to verify against AccurateRip / dBpoweramp, the audio must be pre-shifted by the burner's write offset before sending it to the drive. Otherwise the drive's write offset shifts every sample on the new disc, and the resulting per-track CRCs won't match the AccurateRip database.
+A positive read offset can move samples from the next track into the previous track's tail. A negative offset can affect the following track's head. OptiScan offers a repair only for full-length files when the affected samples match the skipped-gap pattern. **Yes** replaces just those samples in the temporary image. **No** keeps the file audio. The original files are never modified. A zero offset requires no repair.
 
-The workflow detects the drive's read offset (from the AccurateRip drive database) and offers four choices:
+An unreadable sector outside the required audio cannot silence a readable gap. When required samples are missing, OptiScan lists the affected tracks. Continuing with silence requires confirmation and affects only those samples. Either missing audio or an uncorrected boundary can cause a verification mismatch.
 
-1. **Apply −(read offset)** — recommended default; correct for the common case where write offset = −read offset.
-2. **Apply +(read offset)** — for drives where write and read offsets share a sign.
-3. **Manual entry** — if you've calibrated the combined offset for your specific burner.
-4. **No compensation (0)** — only correct for drives with a true zero combined offset.
+**Write-offset compensation**
 
-After the burn, run **option 13 — Compare disc CRCs (Original vs. Copy)** to confirm the detected sample offset is zero. If it's non-zero, that's the residual you should add to the next burn's compensation value.
+The source drive's offset aligns captured audio. The burner's offset shifts the completed BIN separately. If the burner's read offset is known, you can apply either sign, enter a calibrated value manually, or leave compensation at zero. An unknown burner offers manual entry or zero. OptiScan streams the shift through a temporary file and pads the exposed edge with silence. Use **option 13 — Compare disc CRCs (Original vs. Copy)** to check the residual offset.
 
-The shift is applied to the in-memory BIN sector list (peak ≈3× audio size during the shift). Shifted samples that fall off the start/end of the disc are zero-padded; for typical drive offsets (≤500 samples) this falls well inside AccurateRip's skip window (5 sectors at each disc boundary).
-
-**Pregap audio capture:**
-
-Because the rip workflow uses `PregapMode::Skip` and discards gap audio, the WAV files don't contain it. To preserve AccurateRip CRC accuracy on discs with non-silent pregaps (live albums, continuous mixes, DJ sets), the Write Tracks workflow re-reads each track's pregap region directly from the source disc that's still in the drive — with read-offset correction applied so the captured audio aligns sample-for-sample with the WAVs.
-
-This matters because AccurateRip's CRC for track *i* is computed over `[startLBA[i] .. startLBA[i+1] - 1]`, which **includes** the pregap audio that lives between INDEX 00 and INDEX 01 of track *i+1*. If that region contains music (not silence) and you replace it with silence on the new disc, track *i*'s CRC won't match — even though track *i*'s own audio is bit-perfect.
-
-For typical pop CDs all pregaps are silence and the captured audio is also silence; the result is identical. The fix only changes anything when the source disc actually had audio in pregap regions.
-
-**Limitations:**
-
-- Track 1's hidden-track region (HTOA) is not carried over — the user's track 1 file is taken at face value and the new disc gets only the standard 150-frame mandatory pregap before track 1.
-- Write-offset compensation requires you to know your burner's write offset (or guess via −read offset). The Write Disc workflow (option 3) does not yet apply this compensation; it burns the BIN as-supplied.
-- Pregap reads can fail on damaged discs; in that case the workflow falls back to silence for that track's pregap and prints a warning. The downstream track may then fail AR.
+The temporary CUE uses UTF-8 and accepts legacy Latin-1 titles and performers. The CD-Text writer uses ASCII or Latin-1 and warns when it must replace unsupported characters. Actual CD-Text delivery depends on recorder support.
 
 ---
 
@@ -1456,7 +1438,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and twelve test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and fifteen test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1471,6 +1453,9 @@ The Release build writes `OptiScan.exe` and twelve test executables to `x64\Rele
 .\x64\Release\OptiScan.Jitter.Tests.exe
 .\x64\Release\OptiScan.FeTe.Tests.exe
 .\x64\Release\OptiScan.Chipset.Tests.exe
+.\x64\Release\OptiScan.Erase.Tests.exe
+.\x64\Release\OptiScan.Batch.Tests.exe
+.\x64\Release\OptiScan.WriteTracks.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

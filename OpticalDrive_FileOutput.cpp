@@ -15,6 +15,7 @@
 #include <string_view>
 #include "ArtifactTransaction.h"
 #include "ImageSource.h"
+#include "PlaybackSubchannel.h"
 // ... other includes as needed
 
 namespace {
@@ -150,40 +151,15 @@ bool PreparePlaybackCopy(DiscInfo& image, bool generateSubchannel) {
 	image.includeSubchannel = generateSubchannel;
 	image.generatedSubchannel = generateSubchannel;
 	if (!generateSubchannel) return true;
-	const bool catalog = image.mcn.size() == 13 && image.mcn.find_first_not_of("0123456789") == std::string::npos;
 	for (const auto& t : image.tracks) {
 		if (image.selectedSession && t.session != image.selectedSession) continue;
 		for (DWORD at = t.pregapLBA; at <= t.endLBA; ++at) {
 			if (at % 1024 == 0 && g_interrupt.IsInterrupted()) return false;
 			auto& sector = image.rawSectors[at];
 			if (sector.size() < AUDIO_SECTOR_SIZE) return false;
-			const bool pause = at < t.startLBA;
-			const DWORD relative = pause ? t.startLBA - at : at - t.startLBA;
-			const DWORD absolute = at + 150;
-			PregapCrc::Packet q{};
-			// Keep both sides of each boundary and the entire countdown
-			// free of catalog/ISRC packets, including the final program frame.
-			if (!pause && relative >= 20 && t.endLBA - at >= 20) {
-				if (catalog && at % 100 == 99)
-					EncodeMCN(q.data(), image.mcn.c_str(), BYTE(at % 75));
-				else if (at % 100 == 49 && t.isrc.size() == 12) {
-					EncodeISRC(q.data(), t.isrc.c_str(), BYTE(at % 75));
-					if (PregapCrc::DecodeQMetadata(q) != t.isrc) q = {};
-				}
-			}
-			if (!q[0]) {
-				BuildPositionQ(q.data(), t.hasPreemphasis ? 1 : 0, BYTE(t.trackNumber), pause ? 0 : 1,
-					BYTE(relative / 4500), BYTE(relative / 75 % 60), BYTE(relative % 75),
-					BYTE(absolute / 4500), BYTE(absolute / 75 % 60), BYTE(absolute % 75));
-			} else if (t.hasPreemphasis) {
-				q[0] |= 0x10;
-				SubchannelFillCRC(q.data());
-			}
-			BYTE packed[SUBCHANNEL_SIZE];
-			BuildPackedSubchannel(packed, q.data(), pause);
 			sector.reserve(RAW_SECTOR_SIZE);
 			sector.resize(RAW_SECTOR_SIZE);
-			InterleaveSubchannel(packed, sector.data() + AUDIO_SECTOR_SIZE);
+			BuildPlaybackSubchannel(sector.data() + AUDIO_SECTOR_SIZE, t, at, image.mcn);
 		}
 	}
 	return true;

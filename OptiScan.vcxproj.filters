@@ -110,6 +110,7 @@
     <ClInclude Include="DiscRotQuality.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscRotReadConsistency.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="PregapHistory.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="PlaybackSubchannel.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="PregapCrc.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="PregapBudget.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScsiDrive.h"><Filter>Header Files</Filter></ClInclude>
