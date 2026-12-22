@@ -30,14 +30,11 @@
 // "This index does not name a file" - an index that never appeared.
 constexpr size_t kCueNoFile = static_cast<size_t>(-1);
 
-// Red Book maximum addressable audio, 79:57:74 inclusive. Past this a burn
-// needs an overburn-capable drive and blank, so it is a warning, not a limit.
+#include "CueValidation.h"
+// Compatibility warning for nominal 80-minute media. Actual capacity varies.
 constexpr uint64_t kMaxAudioSectors = 359850;
 
-// No CD, overburned or not, addresses beyond 100 minutes. A layout past this
-// can never be written, so callers should refuse it rather than spend the time
-// and disk space materializing an image the drive is guaranteed to reject.
-constexpr uint64_t kUnburnableSectors = 450000;
+constexpr uint64_t kUnburnableSectors = CueValidation::maxProgram;
 
 struct CueFileRef {
     std::wstring path;          // absolute, resolved against the CUE's directory

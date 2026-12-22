@@ -6,6 +6,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "AudioFileSource.h"
+#include "ArtifactTransaction.h"
 #include "ConsoleColors.h"
 #include "Constants.h"
 #include "GuiInput.h"
@@ -145,7 +146,9 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
 
 // Decode a FLAC file to a temp WAV using flac.exe. Returns false if flac.exe
 // is missing or the decode fails.
-bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPath) {
+bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPath,
+    ArtifactTransaction& scratch) {
+    if (g_interrupt.IsInterrupted()) return false;
     std::wstring cmd = L"flac --decode --silent --force -o \"" + outWavPath + L"\" \"" + flacPath + L"\"";
 
     STARTUPINFOW si = { sizeof(si) };
@@ -157,36 +160,21 @@ bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPat
         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    bool cancelled = false;
-    DWORD waitResult = WAIT_TIMEOUT;
-    while ((waitResult = WaitForSingleObject(pi.hProcess, 100)) == WAIT_TIMEOUT) {
-        if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
-            cancelled = true;
-            // TerminateProcess is asynchronous. Keep the process handle and
-            // wait until it is signalled so CleanupSources cannot delete the
-            // output WAV while flac.exe is still writing it. This blocks only
-            // the workflow worker; the GUI message loop remains responsive.
-            const BOOL terminateIssued =
-                TerminateProcess(pi.hProcess, ERROR_CANCELLED);
-            if (terminateIssued) {
-                waitResult = WaitForSingleObject(pi.hProcess, INFINITE);
-            }
-            else {
-                // The process may have exited between the polling wait and
-                // TerminateProcess. Waiting on the valid handle covers that
-                // race and also prevents cleanup from overtaking a decoder
-                // that Windows refused to terminate.
-                waitResult = WaitForSingleObject(pi.hProcess, INFINITE);
-            }
-            break;
-        }
-    }
+    const auto result = WaitForDecoder(
+        [&](DWORD ms) { return WaitForSingleObject(pi.hProcess, ms); },
+        [&] { TerminateProcess(pi.hProcess, ERROR_CANCELLED); },
+        [] { return g_interrupt.IsInterrupted(); });
     DWORD exitCode = 1;
-    const bool processExited = waitResult == WAIT_OBJECT_0 &&
-        GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode != STILL_ACTIVE;
+    const bool decoded = result == DecoderWait::Finished &&
+        GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode == 0;
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    return !cancelled && processExited && exitCode == 0;
+    if (result == DecoderWait::Unconfirmed) {
+        scratch.RetainScratch();
+        Console::Error("Decoder exit unconfirmed. Temporary files retained at ");
+        std::wcout << outWavPath << L"\n";
+    }
+    return decoded && !g_interrupt.IsInterrupted();
 }
 
 // Collect .wav / .flac files from a folder, sorted alphabetically (case-insensitive).
@@ -386,13 +374,14 @@ bool FlacDecoderAvailable() {
 // PrepareAudioFile - decode if needed, probe, and size in sectors
 // ============================================================================
 bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
-    WavPayload& out, std::string& err) {
+    WavPayload& out, std::string& err, ArtifactTransaction& scratch) {
     err.clear();
     out = WavPayload{};
     out.originalPath = path;
 
     if (EndsWithLower(path, L".flac")) {
-        if (!DecodeFlacToWav(path, tempWavPath)) {
+        if (!DecodeFlacToWav(path, tempWavPath, scratch)) {
+            if (g_interrupt.IsInterrupted()) { err = "FLAC decoding cancelled"; return false; }
             // Distinguish "no decoder" from "decoder rejected this file" so the
             // user isn't told to install FLAC when FLAC is already installed.
             err = FlacDecoderAvailable()

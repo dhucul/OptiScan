@@ -304,7 +304,7 @@ public:
 	bool ParseCueSheet(const std::wstring& cueFile,
 		std::vector<TrackWriteInfo>& tracks,
 		std::string& discTitle, std::string& discPerformer,
-		std::string& discMCN, bool printLayout = true);
+		std::string& discMCN, bool printLayout = true, DWORD imageSectors = MAXDWORD);
 
 	bool WriteAudioSectors(const std::wstring& binFile,
 		const std::wstring& subFile,

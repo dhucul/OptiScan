@@ -1,0 +1,25 @@
+
+Scanning pregaps...
+  Track  1: 0:00 (  0 frames) [verified]
+  Track  2: 1:70 (145 frames) [verified]
+  Track  3: 1:43 (118 frames) [verified]
+  Track  4: 1:68 (143 frames) [verified]
+  Track  5: 1:65 (140 frames) [verified]
+  Track  6: 1:60 (135 frames) [verified]
+  Track  7: 2:58 (208 frames) [verified]
+  Track  8: 2:22 (172 frames) [verified]
+  Track  9: 2:62 (212 frames) [verified]
+  Track 10: 2:55 (205 frames) [verified]
+  Track 11: 2:33 (183 frames) [verified]
+  Track 12: 2:50 (200 frames) [verified]
+  Track 13: 0:00 (  0 frames) [confirmed no pregap]
+  Track 14: 1:32 (107 frames) [verified]
+  Track 15: 1:57 (132 frames) [verified]
+  Track 16: 1:45 (120 frames) [verified]
+  Track 17: 2:62 (212 frames) [verified]
+  Track 18: 1:45 (120 frames) [verified]
+  Track 19: 2:63 (213 frames) [verified]
+  Track 20: 2:48 (198 frames) [verified]
+  Track 21: 3:10 (235 frames) [verified]
+
+TOC: 21 tracks

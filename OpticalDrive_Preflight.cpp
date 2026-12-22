@@ -2,6 +2,7 @@
 #include "OpticalDrive.h"
 #include "CopyQRecovery.h"
 #include "QRecoveryRead.h"
+#include "QRecoverySpeed.h"
 #include "BurnFidelity.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
@@ -21,16 +22,11 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         return !stopped();
     }
     Console::Info("Checking Q-channel CRCs in the captured subchannels...\n");
-    const WORD initial = drive.GetCurrentSpeed();
-    std::optional<ScopedDriveSpeed> restore;
-    int lastPass = -1;
+    PassSpeeds speeds(drive, maxSpeed);
     auto read = [&](const Target& t, unsigned pass) -> std::optional<PregapCrc::Packet> {
-        if (int(pass) != lastPass) {
-            if (!restore) restore.emplace(drive);
-            lastPass = int(pass);
-            const int speed = RetrySpeed(initial, pass, maxSpeed);
-            std::cout << "Q CRC recovery pass " << pass + 1 << ", requesting " << speed << "x\n";
-            drive.SetSpeed(speed);
+        if (const auto speed = speeds.Begin(pass, stopped); !speed.empty()) {
+            report.passSpeeds.push_back("pass " + std::to_string(pass + 1) + " | " + speed);
+            std::cout << "Q CRC recovery " << report.passSpeeds.back() << '\n';
         }
         if (stopped()) return {};
         if (report.reads && report.reads % 256 == 0)

@@ -118,6 +118,7 @@
     <ClInclude Include="CopyWorkflow.h" />
     <ClInclude Include="CopyQRecovery.h" />
     <ClInclude Include="QRecoveryRead.h" />
+    <ClInclude Include="QRecoverySpeed.h" />
     <ClInclude Include="SubchannelBurnCheck.h" />
     <ClInclude Include="CueSheetImport.h" />
     <ClInclude Include="DiscTypes.h" />

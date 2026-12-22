@@ -34,6 +34,7 @@ using Packet = BurnFidelity::Q;
 std::filesystem::path logRoot;
 std::function<std::optional<Packet>(DWORD,unsigned)> scripted;
 std::map<DWORD,unsigned> attempts;
+std::map<DWORD,std::vector<std::pair<unsigned,DWORD>>> qWindows;
 std::function<void(DWORD,unsigned,BurnFidelity::PW&)> mutatePW;
 int formatted=0, tocReads=0;
 BYTE leadOut=70;
@@ -113,7 +114,7 @@ void Reset(Mode next) {
     surfaceRead={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
     surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
     trayDepth=lockCalls=unlockCalls=identityQueries=0;
-    scripted={}; mutatePW={}; attempts.clear(); formatted=tocReads=0; leadOut=70;
+    scripted={}; mutatePW={}; attempts.clear(); qWindows.clear(); formatted=tocReads=0; leadOut=70;
     mode = next; audioReads = rawReads = seekCalls = 0; boundaryReads.clear();
     g_interrupt.SetInterrupted(false);
 }
@@ -1162,6 +1163,8 @@ std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(DWORD first,DWORD 
         throw std::runtime_error("Unexpected diagnostic Q read");
     BYTE audio[AUDIO_SECTOR_SIZE]{};
     BurnFidelity::PW pw{};
+    if (scripted)
+        qWindows[stats.trace.requested].emplace_back(attempts[stats.trace.requested]+1,count);
     if (ReadSector(stats.trace.requested,audio,pw.data())) {
         stats.trace.present=true;
         stats.trace.bytes=BurnFidelity::Extract(pw);
@@ -1189,6 +1192,15 @@ bool ScsiDrive::GetActualSpeed(WORD& read, WORD& write) {
     read=seekFixture.speed ? seekFixture.speed() : m_currentSpeed;
     write=0;
     return true;
+}
+ScsiDrive::SpeedSnapshot ScsiDrive::CaptureInspectionSpeeds(DriveCapabilities&) {
+    return {OpenSession(), m_currentSpeed, 0, false};
+}
+bool ScsiDrive::VerifyInspectionSpeeds(const SpeedSnapshot&, DriveCapabilities&) {
+    throw std::runtime_error("Unexpected speed restore on diagnostic drive");
+}
+bool ScsiDrive::RequestInspectionSpeed(const SpeedSnapshot&, WORD) {
+    throw std::runtime_error("No speeds advertised by diagnostic drive");
 }
 int ScsiDrive::GetLowestHonoredSpeed(bool apply) { if (apply) SetSpeed(1); return 1; }
 bool ScsiDrive::SpinDown() { return true; }
@@ -3081,6 +3093,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         check(has("Single-bit CRC reconstructable: 1") && has("Multi-bit CRC reconstructable: 3") &&
             has("Recovered by matching rereads: 2") && attempts[17]==3 && attempts[40]==5,
             "17: distinguish matching rereads from inference at INDEX 01 start and INDEX 02/99 interiors");
+        check(attempts[40]==5 && qWindows[40]==std::vector<std::pair<unsigned,DWORD>>{{3,3},{4,7}},
+            "17: fixed-speed recovery keeps single, three-sector, seven-sector and single reads in order");
         check(sample.rawSectors==original && sample.selectedSession==2 && sample.pregapMode==PregapMode::Skip &&
             !sample.tracks[0].qIndexes && formatted==0,"17: scan leaves image, selection and physical boundaries untouched");
         const auto logMark=text.find("Subchannel log: ");
@@ -3094,7 +3108,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             detail=data.str();
         }
         check(detail.find("LBA 40 original Q=")!=std::string::npos && detail.find(" stored=")!=std::string::npos &&
-            detail.find(" calculated=")!=std::string::npos && detail.find("Pass 4 requested 1x")!=std::string::npos &&
+            detail.find(" calculated=")!=std::string::npos && detail.find("Pass 4 | no change (no eligible read rate) | actual read speed 4.0x (704 kB/s)")!=std::string::npos &&
+            has("Raw Q recovery pass 4 | no change (no eligible read rate) | actual read speed 4.0x") &&
             detail.find("LBA 40 result: multi-bit CRC reconstructable")!=std::string::npos &&
             detail.find("LBA 20 original | raw read failed")!=std::string::npos,
             "17: diagnostic log retains original bytes, CRCs, retry outcomes and per-LBA decisions");

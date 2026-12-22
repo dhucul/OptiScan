@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../QRecoverySpeed.h"
 #include "../ScsiFieldPointer.h"
 #include "../PioneerVendor.h"
 #include <filesystem>
@@ -31,6 +32,12 @@ struct Fake {
     int mark=-1;
     DWORD servoAt=MAXDWORD, hardwareAt=0, hardwareEnd=0;
     WORD writeRate=3520;
+    std::vector<WORD> qRequests;
+    std::vector<DWORD> qRates;
+    int qReports=0, perfRequests=0;
+    std::map<WORD,WORD> acceptedRates;
+    uint32_t medium=1;
+    bool qReject=false, qIgnore=false;
     int calls=0, afterCancel=0, reads=0, readsAfterChange=0, cacheHits=0;
     WORD speed=1760;
     bool lost=false;
@@ -53,7 +60,7 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     if(dev.t==Test::Removed) return std::nullopt; // Sense alone must stop the scan.
     const bool swapped=((dev.t==Test::Swap || dev.t==Test::RetrySwap) && dev.combined>0) ||
         (dev.t==Test::LateSwap && dev.ready>1);
-    return MediaIdentity{m_openSession,swapped?2u:1u};
+    return MediaIdentity{m_openSession,swapped?2u:dev.medium};
 }
 QuickC2::Reporting OpticalDrive::C2Profile(C2Mode) {
     if(dev.t==Test::KnownBad)return QuickC2::Reporting::Unreliable;
@@ -144,6 +151,7 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
             return respond(t==Test::Truncated?13:60);
         }
         if(c[2]!=0x2a || t==Test::MissingPage)return reject();
+        ++dev.qReports;
         if(t==Test::LateWriter && ++dev.modeReads==1)return reject(4,0x44);
         b[1]=38;b[8]=0x2a;b[9]=30;
         if(t==Test::Writer || t==Test::IncompleteRW || t==Test::Truncated || t==Test::ShortPerf || t==Test::DefaultRW || t==Test::CancelMode || t==Test::BadLength || t==Test::Blank ||
@@ -155,6 +163,19 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         else if(b[11] && t!=Test::NoWriteSpeed && t!=Test::LateWriter && t!=Test::MissingWriteDrift)write16(b+36,dev.writeRate);
         return respond(40);
     case 0xac:
+        ++dev.perfRequests;
+        if (!dev.qRates.empty() && c[10]==3) {
+            const DWORD total=8+16*DWORD(dev.qRates.size());
+            if (total>len || c[9]<dev.qRates.size()) throw std::runtime_error("short speed buffer");
+            b[3]=BYTE(total-4);
+            for (size_t i=0; i<dev.qRates.size(); ++i) {
+                BYTE* field=b+16+16*i;
+                write16(field,WORD(dev.qRates[i]>>16));
+                write16(field+2,WORD(dev.qRates[i]));
+                write16(field+6,176); // write speed must never become a read target
+            }
+            return respond(total);
+        }
         if(t!=Test::ShortPerf)return reject();
         b[3]=20;b[22]=0x1b;return respond(23);
     case 0xdf:
@@ -197,6 +218,13 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         memcpy(dev.page.data(),b+8,52);return respond(len);
     case 0x3b:++dev.buffers;return reject();
     case 0xbb:
+        if (!dev.qRates.empty()) {
+            dev.qRequests.push_back(WORD(c[2]<<8 | c[3]));
+            if (dev.qReject) return reject();
+            if (dev.qIgnore) return respond(0);
+            if (!dev.acceptedRates.empty() && !dev.acceptedRates.contains(dev.qRequests.back()))
+                return reject();
+        }
         if(c[4]==255 && c[5]==255)++dev.maxWrite;
         if(t==Test::IgnoredRate && dev.selects)return respond(0);
         dev.writeRate=WORD((WORD(c[4])<<8)|c[5]);
@@ -204,7 +232,9 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         if(++dev.sets==14 && t==Test::BadRestore)return reject();
         if(dev.sets==14 && t==Test::IgnoreSpeed)return respond(0);
         if(t==Test::CancelSpeed && dev.sets==1)g_interrupt.SetInterrupted(true);
-        dev.speed=WORD((c[2]<<8)|c[3]);return respond(0);
+        dev.speed=WORD((c[2]<<8)|c[3]);
+        if (!dev.acceptedRates.empty()) dev.speed=dev.acceptedRates.at(dev.speed);
+        return respond(0);
     case 0x43:
         if(sessionCase() && c[2]==2 && t!=Test::NoSessionInfo){
             // Full TOC, two single-track sessions. Ends are exclusive.
@@ -358,11 +388,170 @@ void verifySector(Test format, RawSectorLayout expected){
 }
 }
 
+void testQPasses() {
+    ScsiDrive drive;
+    drive.Open(L'X');
+    const auto running=[] { return false; };
+    // Learn supported commands only through the production capability sweep.
+    // The simulated descriptors deliberately include unselectable rates.
+    constexpr WORD ten=1760, tenReported=1764, sixteen=2816, sixteenReported=2823;
+    auto prepare=[&](Test device, std::map<WORD,WORD> rates) {
+        drive.Open(L'X');
+        dev=Fake(device);
+        dev.speed=4234;
+        dev.qRates={706,1411,1764,2823};
+        dev.acceptedRates=std::move(rates);
+        dev.acceptedRates[4234]=4234;
+        DriveCapabilities caps;
+        if(!drive.ReadDriveMetadata(caps)) throw std::runtime_error("speed test metadata");
+        drive.ReadDrivePerformance(caps,true);
+        if(caps.speedRestoreFailed || dev.speed!=4234) throw std::runtime_error("speed test setup");
+        dev.qRequests.clear();
+        dev.sets=dev.calls=dev.qReports=dev.perfRequests=0;
+    };
+    dev=Fake(Test::Writer);
+    dev.speed=4234;
+    dev.qRates={1764,2823};
+    {
+        CopyQRecovery::PassSpeeds speed(drive,16);
+        check(dev.calls==0,"Q recovery does no probing until the first bad sector");
+        const auto line=speed.Begin(0,running);
+        check(!dev.perfRequests && dev.qRequests.empty() && line.find("no eligible")!=std::string::npos &&
+            line.find("actual read speed 24.0x")!=std::string::npos,
+            "Q recovery never treats recording performance descriptors as selectable read speeds");
+    }
+    prepare(Test::Writer,{{ten,tenReported},{sixteen,sixteenReported},{WORD{704},WORD{2117}}});
+    {
+        CopyQRecovery::PassSpeeds speed(drive,16);
+        const auto first=speed.Begin(0,running);
+        const int reports=dev.qReports;
+        const auto duplicate=speed.Begin(0,running);
+        const auto second=speed.Begin(1,running);
+        const auto third=speed.Begin(2,running);
+        const auto fourth=speed.Begin(3,running);
+        check(first.find("actual read speed 16.0x (2823 kB/s)")!=std::string::npos &&
+            duplicate.empty() && second.find("10.0x (1764 kB/s)")!=std::string::npos &&
+            third==fourth && fourth.find("actual read speed 10.0x")!=std::string::npos &&
+            dev.qReports==reports+3 && dev.qRequests==std::vector<WORD>{2816,1760} && !dev.perfRequests,
+            "Q recovery replays only verified commands, excludes clamped rates and checks all four passes");
+    }
+    check(dev.speed==4234 && dev.writeRate==3520 && dev.qRequests.back()==4234,
+        "Q recovery restores original read and retains selected write rate");
+    prepare(Test::Control,{{ten,tenReported}});
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        const auto line=speed.Begin(0,running);
+        check(dev.qRequests==std::vector<WORD>{1760} && line.find("actual read speed 10.0x")!=std::string::npos,
+            "Q recovery accepts a verified read-only drive without a write speed");
+    }
+    check(dev.speed==4234,"Q recovery restores the read-only drive");
+    prepare(Test::Writer,{{ten,tenReported}});
+    dev.t=Test::NoWriteSpeed;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        check(speed.Begin(0,running).find("initial settings unavailable")!=std::string::npos && !dev.sets,
+            "Q recovery leaves unknown writer settings untouched");
+    }
+    prepare(Test::Writer,{{ten,tenReported}});
+    dev.medium=2;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        speed.Begin(0,running);
+        check(dev.qRequests.empty(),"Q recovery rejects read settings verified on another disc");
+    }
+    dev.t=Test::UnknownIdentity;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        speed.Begin(0,running);
+        check(dev.qRequests.empty(),"Q recovery makes no speculative requests without media identity");
+    }
+    prepare(Test::Writer,{{sixteen,sixteenReported}});
+    dev.speed=2823;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        speed.Begin(0,running);
+        const int reports=dev.qReports;
+        for(unsigned p=1;p<4;++p) speed.Begin(p,running);
+        check(dev.qRequests.empty() && dev.qReports==reports+3,
+            "Single-speed Q recovery reads back all four passes without any SET");
+    }
+    prepare(Test::Writer,{{ten,tenReported}});
+    dev.qReject=true;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        const auto line=speed.Begin(0,running);
+        speed.Begin(1,running);
+        check(line.find("rejected")!=std::string::npos && line.find("actual read speed 24.0x")!=std::string::npos &&
+            dev.qRequests==std::vector<WORD>{1760},"Q recovery reports rejection and drops the failed setting");
+    }
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        speed.Begin(0,running);
+        check(dev.qRequests.size()==1,"Q recovery forgets rejected rates for subsequent scans");
+    }
+    prepare(Test::Writer,{{ten,tenReported}});
+    dev.qIgnore=true;
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        const auto line=speed.Begin(0,running);
+        check(line.find("actual read speed 24.0x")!=std::string::npos &&
+            line.find("differs")!=std::string::npos && line.find("above configured limit")!=std::string::npos,
+            "Q recovery exposes ignored requests and actual speed above the cap");
+    }
+    prepare(Test::Writer,{{ten,tenReported}});
+    std::ostringstream warning;
+    auto old=std::cerr.rdbuf(warning.rdbuf());
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        speed.Begin(0,running);
+        dev.qIgnore=true;
+    }
+    std::cerr.rdbuf(old);
+    check(dev.qRequests==std::vector<WORD>{1760,4234,4234} && dev.speed==1764 &&
+        drive.GetCurrentSpeed()==1764 && warning.str().find("Could not verify")!=std::string::npos,
+        "Q recovery retries and warns when restoration returns GOOD but the original speed is not restored");
+    prepare(Test::Writer,{{ten,tenReported}});
+    warning.str("");
+    old=std::cerr.rdbuf(warning.rdbuf());
+    {
+        CopyQRecovery::PassSpeeds speed(drive,10);
+        speed.Begin(0,running);
+        dev.medium=2;
+    }
+    std::cerr.rdbuf(old);
+    check(dev.qRequests==std::vector<WORD>{ten} && warning.str().find("Skipping")!=std::string::npos,
+        "Q recovery skips restoration on replacement media");
+    dev=Fake(Test::SkipSpeed);
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        check(speed.Begin(0,running).find("actual read speed unavailable")!=std::string::npos && !dev.sets,
+            "Q recovery never claims a requested speed when the device returns zero");
+    }
+    prepare(Test::Writer,{{ten,tenReported}});
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        speed.Begin(0,running);
+        const int before=dev.calls;
+        check(speed.Begin(1,[]{return true;}).empty() && before==dev.calls,
+            "Cancelled Q recovery does no further probing");
+    }
+    check(dev.speed==4234,"Q recovery restores speed on cancellation");
+    {
+        CopyQRecovery::PassSpeeds speed(drive,0);
+        speed.Begin(0,running);
+        drive.Close();
+        drive.Open(L'X');
+        dev.speed=2823;
+    }
+    check(dev.speed==2823,"Q recovery does not restore a speed to a replacement drive session");
+}
+
 int main(){
     root=fs::temp_directory_path()/(L"OptiScan-capabilities-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
     constexpr auto normal=RawSectorLayout::DataC2Sub, reversed=RawSectorLayout::DataSubC2;
+    testQPasses();
     auto r=run(Test::Control);
     check(!r.status && r.saved && r.profile.compactLayout==normal,"full 294-byte layout verified on two or more positions");
     check(r.has("Drive C2 reporting     INCONCLUSIVE") && r.has("validated C2 +0") &&

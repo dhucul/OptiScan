@@ -1,4 +1,5 @@
 #pragma once
+#include "CueValidation.h"
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -16,8 +17,13 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
     bool* legacySubchannel = nullptr) {
     if (legacySubchannel) *legacySubchannel = false;
     image.clear();
-    std::ifstream input(std::filesystem::path(cue), std::ios::binary);
-    if (!input) { error = "Cannot open CUE sheet."; return false; }
+    std::ifstream source(std::filesystem::path(cue), std::ios::binary);
+    std::string bytes;
+    if (!CueValidation::Read(source, bytes) || bytes.find('\0') != bytes.npos) {
+        error = "Empty, oversized (16 MiB limit), changing or invalid CUE sheet.";
+        return false;
+    }
+    std::istringstream input(std::move(bytes));
     std::string line;
     unsigned files = 0;
     while (std::getline(input, line)) {
@@ -36,7 +42,8 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
             row.get();
             std::getline(row, name, '"');
         } else row >> name;
-        if (++files != 1 || !(row >> kind) || kind != "BINARY" ||
+        std::string extra;
+        if (++files != 1 || !(row >> kind) || kind != "BINARY" || (row >> extra) ||
             name.empty() || name.find('\0') != std::string::npos) {
             error = "Select a single-image BINARY CUE; use Write from CUE for audio-file layouts.";
             return false;

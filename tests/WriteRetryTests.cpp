@@ -43,6 +43,7 @@ bool ScsiDrive::SendSCSIWithSense(void* rawCdb, BYTE, void* buffer, DWORD bytes,
         return ReadLeadAreaToc(cdb,buffer,bytes,sk,asc,transferred);
     if (cdb[0]==0x43 && cdb[6]==0xaa && bytes==12)
         return ReadDiagnosticLeadOut(buffer,transferred);
+    if (cdb[0] == 0xac && cdb[10] == 3) return false; // No read rates advertised.
     if (cdb[0] != 0x2A) throw std::runtime_error("Unexpected command in write retry test");
     const DWORD address = (static_cast<DWORD>(cdb[2]) << 24) |
         (static_cast<DWORD>(cdb[3]) << 16) | (static_cast<DWORD>(cdb[4]) << 8) | cdb[5];

@@ -174,6 +174,11 @@ bool ScsiDrive::SendSCSIWithDetails(void*,BYTE,void*,DWORD,ScsiCommandSense&,boo
 bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE* asc,BYTE* ascq,
     bool,DWORD,DWORD* transferred) {
     auto cmd=static_cast<BYTE*>(c);auto b=static_cast<BYTE*>(buf);
+    if (cmd[0]==0x43) {
+        const bool ok=SendSCSI(c,10,buf,n,true,60);
+        if (transferred) *transferred=ok ? n : 0;
+        return ok;
+    }
     if (!buf || !transferred) Unexpected();
     if (key) *key=0;
     if (asc) *asc=0;

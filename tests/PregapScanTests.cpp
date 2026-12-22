@@ -377,6 +377,11 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
     BYTE*, BYTE*, BYTE*, bool dataIn, DWORD timeout, DWORD* transferred) {
     if (g_interrupt.IsInterrupted()) ++readsAfterCancel;
     const auto* cdb = static_cast<const BYTE*>(cmd);
+    if (len == 10 && cdb[0] == 0x43) {
+        const bool ok = SendSCSI(cmd, len, output, bytes, dataIn, timeout);
+        if (transferred) *transferred = ok ? bytes : 0;
+        return ok;
+    }
     const DWORD count = cdb[8];
     const bool raw = cdb[10] == 1, audio = cdb[9] != 0;
     const DWORD stride = (audio ? AUDIO_SECTOR_SIZE : 0) + (raw ? SUBCHANNEL_SIZE : 16);

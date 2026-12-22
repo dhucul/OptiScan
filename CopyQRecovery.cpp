@@ -24,8 +24,6 @@ bool AtAddress(const Packet& q, DWORD lba) {
     return frame >= 150 && DWORD(frame - 150) == lba;
 }
 
-constexpr std::array speeds{8, 4, 2, 1};
-
 struct TrackEvidence {
     const TrackInfo& track;
     DWORD edge, index01;
@@ -400,12 +398,6 @@ void MergeSubchannel(DWORD lba, BYTE* saved, const BYTE* fresh) {
     std::copy(newPW.begin(), newPW.end(), saved);
 }
 
-int RetrySpeed(WORD initialKBps, unsigned pass, int maxSpeed) {
-    int ceiling = std::max(1, int(initialKBps / CD_SPEED_1X));
-    if (maxSpeed > 0) ceiling = std::min(ceiling, maxSpeed);
-    return std::min(ceiling, speeds.at(pass));
-}
-
 std::optional<DWORD> DecodeLeadOut(const std::array<BYTE,12>& toc, int lastTrack) {
     if (toc[0] || toc[1] != 10 || !toc[2] || toc[2] > toc[3] || toc[3] != lastTrack ||
         lastTrack > 99 || (toc[5] >> 4) != 1 || toc[6] != 0xaa) return {};
@@ -519,8 +511,8 @@ static Status CheckCapture(const Capture& capture, Report& report, const Read& r
     }
     if (report.checked != capture.Size()) return Status::InvalidLayout;
 
-    // Sweep in disc order at each speed. The original bad packet never votes.
-    for (unsigned pass = 0; pass < speeds.size() && !pending.empty(); ++pass) {
+    // Sweep in disc order for each reread strategy. The original bad packet never votes.
+    for (unsigned pass = 0; pass < PassCount && !pending.empty(); ++pass) {
         // Keep the ordered evidence for all four passes, including votes
         // that disagreed with an eventual pair of matching rereads.
         for (auto& item : pending) {
@@ -645,6 +637,7 @@ void Report::Write(std::ostream& out) const {
     out << "# Q CRC: " << checked << " checked, " << recovered.size() + unresolved.size()
         << " invalid, " << reads << " rereads, " << recovered.size()
         << " recovered, " << unresolved.size() << " unresolved\n";
+    for (const auto& speed : passSpeeds) out << "# Q CRC recovery " << speed << '\n';
     for (const auto lba : recovered) out << "# Q CRC recovered LBA " << lba << '\n';
     for (const auto lba : crcOnly) out << "# Q CRC-only repair LBA " << lba << '\n';
     for (const auto lba : multiBit) out << "# Q multi-bit CRC reconstructed (inferred) LBA " << lba << '\n';

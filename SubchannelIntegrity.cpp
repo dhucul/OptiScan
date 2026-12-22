@@ -4,6 +4,7 @@
 #include "FileUtils.h"
 #include "InterruptHandler.h"
 #include "QRecoveryRead.h"
+#include "QRecoverySpeed.h"
 #include "SubchannelBurnCheck.h"
 #include <chrono>
 #include <cstdio>
@@ -353,7 +354,6 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     }
     log.file << "Expected audio sectors: " << total << " | Requested speed: " << scanSpeed << "x (0=max)\n";
     ScopedDriveSpeed restore(m_drive,scanSpeed);
-    const WORD initial=m_drive.GetCurrentSpeed();
     std::vector<ScanSector> samples;
     std::vector<Reading> readings;
     samples.reserve(total);
@@ -462,17 +462,15 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     }
     errorCount=int(raw.affected);
     Report recovery;
-    int lastPass=-1, requested=0;
+    PassSpeeds speeds(m_drive,scanSpeed);
     auto retry=[&](const Target& t,unsigned pass)->std::optional<Q> {
-        if (lastPass!=int(pass)) {
-            lastPass=int(pass);
-            requested=RetrySpeed(initial,pass,scanSpeed);
-            std::cout << "Raw Q recovery pass " << pass+1 << ", requesting " << requested << "x\n";
-            m_drive.SetSpeed(requested);
+        if (const auto speed=speeds.Begin(pass,Stopped); !speed.empty()) {
+            std::cout << "Raw Q recovery pass " << pass+1 << " | " << speed << '\n';
+            log.file << "Pass " << pass+1 << " | " << speed << '\n';
         }
         if (Stopped()) return {};
         const auto packet=check ? check->Retry(m_drive,t,pass) : ReadRaw(m_drive,t,pass);
-        log.file << "Pass " << pass+1 << " requested " << requested << "x | ";
+        log.file << "Pass " << pass+1 << " | ";
         LogPacket(log.file,t.lba,"reread",packet);
         return packet;
     };

@@ -150,6 +150,8 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_lastSeekASC = 0;
 		m_lastSeekASCQ = 0;
 		m_lastSeekUnsupported = false;
+		m_rateMedia.reset();
+		m_readRequests.clear();
 		m_lowestHonoredSpeed = -1;       // Re-probe the speed floor per drive/media
 		m_c2Functional = true;
 		m_c2Mode = C2Mode::NotSupported;
@@ -317,7 +319,12 @@ bool ScsiDrive::RequestSpeed(int multiplier, int writeMultiplier) {
 
 bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 	WORD* outActualRead, WORD* outActualWrite) {
-	if (!RequestSpeed(multiplier, writeMultiplier)) return false;
+	const auto media = multiplier > 0 && multiplier <= CD_SPEED_MAX / CD_SPEED_1X &&
+		!MonitoredReadStopped() ? ReadMediaIdentity() : std::nullopt;
+	if (!RequestSpeed(multiplier, writeMultiplier)) {
+		if (media) RecordReadRate(*media, WORD(multiplier * CD_SPEED_1X), 0);
+		return false;
+	}
 
 	// For "max" requests, command success is considered success. Only read
 	// back the actual speed when a caller wants it (out-pointer supplied), so
@@ -361,6 +368,11 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(80));
 	}
+
+	// Q recovery needs a confirmed read setting, independent of whether the
+	// writer matched. Never cache the broader diagnostic tolerance.
+	if (media && !MonitoredReadStopped() && ReadMediaIdentity() == media)
+		RecordReadRate(*media, requestedRead, lastRead);
 
 	if (outActualRead) *outActualRead = lastRead;
 	if (outActualWrite) *outActualWrite = lastWrite;

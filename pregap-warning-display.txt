@@ -1,0 +1,18 @@
+
+Scanning pregaps...
+  Track  1: 0:32 ( 32 frames) [reconstructed]
+  Track  2: 0:10 ( 10 frames) [verified]
+  Track  3: 0:02 (  2 frames) [Q-confirmed]
+  Track  4: 0:25 ( 25 frames) [CRC-recovered]
+  Track  5: 0:03 (  3 frames) [Q-confirmed]
+  Track  6: 0:40 ( 40 frames) [verified]
+  Track  7: 0:72 ( 72 frames) [Q-confirmed]
+  Track  8: 0:45 ( 45 frames) [verified]
+  Track  9: 0:03 (  3 frames) [verified]
+  Track 10: 0:03 (  3 frames) [Q-confirmed]
+  Track 11: 1:20 ( 95 frames) [verified]
+  Track 12: 0:05 (  5 frames) [verified]
+
+TOC: 12 tracks | 1 reconstructed | 4 Q-confirmed | 1 CRC-recovered
+[WARN] Subchannel anomalies | CRC repair: 4 | TOC/Q mismatch: 3,5,7,10
+       Consider a disc quality scan.

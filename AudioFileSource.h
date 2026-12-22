@@ -38,9 +38,25 @@ void FormatMSF(DWORD lba, std::ostringstream& out);
 // 16-bit / 44100 Hz / stereo PCM, with the reason in `err`.
 bool ProbeWavFile(const std::wstring& path, WavPayload& out, std::string& err);
 
+class ArtifactTransaction;
+enum class DecoderWait { Finished, Cancelled, Unconfirmed };
+
+template<class Wait, class Stop, class Cancelled>
+DecoderWait WaitForDecoder(Wait wait, Stop stop, Cancelled cancelled) {
+    for (;;) {
+        const DWORD result = wait(100);
+        if (result == WAIT_OBJECT_0) return DecoderWait::Finished;
+        if (result == WAIT_TIMEOUT && !cancelled()) continue;
+        // An asynchronous stop can race natural exit. Only a signalled
+        // process permits cleanup. A failed wait must never authorize it.
+        stop();
+        return wait(2000) == WAIT_OBJECT_0 ? DecoderWait::Cancelled : DecoderWait::Unconfirmed;
+    }
+}
 // Decode a FLAC file to a temp WAV using flac.exe. Returns false if flac.exe
 // is missing or the decode fails.
-bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPath);
+bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPath,
+                     ArtifactTransaction& scratch);
 
 // True when flac.exe can be found on PATH or beside the executable. Checked
 // up front so a CUE full of FLAC references fails before anything is decoded,
@@ -50,7 +66,7 @@ bool FlacDecoderAvailable();
 // Extension-dispatching wrapper: .flac decodes to `tempWavPath` first, .wav is
 // probed in place. Fills every WavPayload field including sectorCount.
 bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
-                      WavPayload& out, std::string& err);
+                      WavPayload& out, std::string& err, ArtifactTransaction& scratch);
 
 // Delete any temp WAVs the payloads created and clear their tempWavPath.
 void CleanupTempWavs(std::vector<WavPayload>& payloads);

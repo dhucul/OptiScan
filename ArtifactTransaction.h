@@ -75,6 +75,8 @@ public:
         entries.push_back({target, {}, directory / (L"old-" + index), false, false, check});
         return true;
     }
+    // A child process may still have an outstanding write in this directory.
+    void RetainScratch() noexcept { retainRecovery = true; }
     std::filesystem::path ScratchFile(const std::wstring& name) const {
         if (directory.empty() || name.empty() || name == L"." || name == L".." ||
             std::filesystem::path(name).filename() != name) return {};

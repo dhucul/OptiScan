@@ -91,7 +91,7 @@ bool OpticalDrive::LoadWriteSource(const std::wstring& binFile,
 	totalSectors = static_cast<DWORD>(sectorCount);
 
 	// Parse CUE sheet -- also extracts TITLE/PERFORMER/CATALOG for CD-Text and MCN
-	if (!ParseCueSheet(cueFile, tracks, discTitle, discPerformer, discMCN, printLayout)) {
+	if (!ParseCueSheet(cueFile, tracks, discTitle, discPerformer, discMCN, printLayout, totalSectors)) {
 		Console::Error("Failed to parse CUE sheet\n");
 		return false;
 	}
@@ -110,6 +110,10 @@ bool OpticalDrive::LoadWriteSource(const std::wstring& binFile,
 		Console::Info("Trimming to audio content: ");
 		std::cout << audioSectors << " of " << totalSectors << " sectors\n";
 		totalSectors = audioSectors;
+	}
+	if (totalSectors > CueValidation::maxProgram) {
+		Console::Error("Audio lead-out exceeds 99:59:74 absolute MSF.\n");
+		return false;
 	}
 	// Validate every range after any enhanced-CD trim. This also catches
 	// unsigned underflow produced by a malformed INDEX 00 before any writer can
@@ -151,16 +155,18 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 	std::vector<TrackWriteInfo>& tracks,
 	std::string& discTitle, std::string& discPerformer,
-	std::string& discMCN, bool printLayout) {
+	std::string& discMCN, bool printLayout, DWORD imageSectors) {
 
+	tracks.clear();
+	discTitle.clear();
+	discPerformer.clear();
+	discMCN.clear();
 	std::ifstream rawFile(cueFile, std::ios::binary);
-	if (!rawFile.is_open()) {
-		Console::Error("Cannot open CUE file: ");
-		std::wcout << cueFile << L"\n";
+	std::string cueBytes;
+	if (!CueValidation::Read(rawFile, cueBytes) || cueBytes.find('\0') != cueBytes.npos) {
+		Console::Error("Empty, oversized (16 MiB limit), changing or invalid CUE sheet.\n");
 		return false;
 	}
-	std::string cueBytes((std::istreambuf_iterator<char>(rawFile)),
-		std::istreambuf_iterator<char>());
 	if (cueBytes.size() >= 3 && static_cast<unsigned char>(cueBytes[0]) == 0xEF &&
 		static_cast<unsigned char>(cueBytes[1]) == 0xBB &&
 		static_cast<unsigned char>(cueBytes[2]) == 0xBF) {
@@ -173,17 +179,28 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 	}
 	std::wistringstream file(cueText);
 
-	discTitle.clear();
-	discPerformer.clear();
-	discMCN.clear();
-	tracks.clear();
-
 	std::wstring line;
 	TrackWriteInfo currentTrack = {};
 	currentTrack.hasPregap = false;
 	bool inTrack = false;
 	int fileCount = 0;
-
+	bool hasStart = false;
+	bool seenData = false;
+	int previousIndex = -1;
+	DWORD previousTime = 0;
+	size_t lineNo = 0;
+	auto fail = [&](const char* reason) {
+		tracks.clear();
+		Console::Error("Invalid CUE: ");
+		std::cerr << "line " << lineNo << ": " << reason << '\n';
+		return false;
+	};
+	auto finish = [&]() {
+		if (!inTrack) return true;
+		if (!hasStart) return fail("missing INDEX 01");
+		tracks.push_back(currentTrack);
+		return true;
+	};
 	auto extractQuoted = [](const std::wstring& ln, const std::wstring& keyword) -> std::string {
 		size_t pos = ln.find(keyword);
 		if (pos == std::wstring::npos) return {};
@@ -196,6 +213,7 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		};
 
 	while (std::getline(file, line)) {
+		++lineNo;
 		// Trim leading whitespace
 		size_t start = line.find_first_not_of(L" \t");
 		if (start == std::wstring::npos) continue;
@@ -205,7 +223,12 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		TrimTrailing(line);
 		if (line.empty()) continue;
 
-		if (line.find(L"FILE") == 0) {
+		std::wistringstream row(line);
+		std::wstring keyword, extra;
+		row >> keyword;
+		std::transform(keyword.begin(), keyword.end(), keyword.begin(), ::towupper);
+		if (keyword == L"FILE") {
+			if (inTrack) return fail("unexpected FILE after TRACK");
 			fileCount++;
 			if (fileCount > 1) {
 				Console::Error("Multi-file CUE sheets are not supported\n");
@@ -213,45 +236,33 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 				return false;
 			}
 		}
-		else if (line.find(L"CATALOG") == 0 && !inTrack) {
-			// CATALOG specifies the disc's 13-digit Media Catalog Number (EAN/UPC)
-			std::wistringstream iss(line);
-			std::wstring cmd, catalog;
-			iss >> cmd >> catalog;
+		else if (keyword == L"CATALOG" && !inTrack) {
+			std::wstring catalog;
+			row >> catalog;
+			if (catalog.size() != 13 || catalog.find_first_not_of(L"0123456789") != catalog.npos || (row >> extra))
+				return fail("CATALOG must have exactly 13 digits");
 			discMCN = WideToUTF8(catalog);
 		}
-		else if (line.find(L"TRACK") == 0) {
-			if (inTrack && currentTrack.trackNumber > 0) {
-				tracks.push_back(currentTrack);
-			}
-			inTrack = true;
+		else if (keyword == L"TRACK") {
+			if (!fileCount) return fail("TRACK before FILE");
+			if (!finish()) return false;
 			currentTrack = {};
-			currentTrack.hasPregap = false;
-			currentTrack.dataMode = 0;
-
-			if (line.find(L"AUDIO") != std::wstring::npos) {
-				currentTrack.isAudio = true;
-				currentTrack.dataMode = 0;
-			}
-			else if (line.find(L"MODE1/2352") != std::wstring::npos) {
-				currentTrack.isAudio = false;
-				currentTrack.dataMode = 1;
-			}
-			else if (line.find(L"MODE2/2352") != std::wstring::npos) {
-				currentTrack.isAudio = false;
-				currentTrack.dataMode = 2;
-			}
-			else {
-				Console::Warning("Unsupported track mode in CUE: ");
-				std::wcout << line << L"\n";
-				Console::Info("Only AUDIO, MODE1/2352, and MODE2/2352 are supported\n");
-				tracks.clear();
-				return false;
-			}
-
-			std::wistringstream iss(line);
-			std::wstring cmd;
-			iss >> cmd >> currentTrack.trackNumber;
+			previousIndex = -1;
+			hasStart = false;
+			std::wstring number, mode;
+			if (!(row >> number >> mode) || (row >> extra) ||
+				!CueValidation::Number(number, currentTrack.trackNumber) || !currentTrack.trackNumber ||
+				(!tracks.empty() && currentTrack.trackNumber <= tracks.back().trackNumber))
+				return fail("invalid or non-increasing TRACK number or extra text");
+			std::transform(mode.begin(), mode.end(), mode.begin(), ::towupper);
+			if (mode == L"AUDIO") currentTrack.dataMode = 0;
+			else if (mode == L"MODE1/2352") currentTrack.dataMode = 1;
+			else if (mode == L"MODE2/2352") currentTrack.dataMode = 2;
+			else return fail("unsupported track mode");
+			currentTrack.isAudio = currentTrack.dataMode == 0;
+			if (seenData && currentTrack.isAudio) return fail("audio follows a data track");
+			seenData |= !currentTrack.isAudio;
+			inTrack = true;
 		}
 		else if (line.find(L"TITLE") == 0) {
 			std::string val = extractQuoted(line, L"TITLE");
@@ -271,47 +282,40 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 					discPerformer = val;
 			}
 		}
-		else if (line.find(L"INDEX") == 0 && inTrack) {
+		else if (keyword == L"INDEX") {
+			if (!inTrack) return fail("INDEX before TRACK");
 			int indexNum = 0;
-			std::wstring timeStr;
-			std::wistringstream iss(line);
-			std::wstring cmd;
-			iss >> cmd >> indexNum >> timeStr;
-
-			// Ignore INDEX 00 for data tracks (pregap is not applicable)
-			if (!currentTrack.isAudio && indexNum == 0) continue;
-
-			int mm = 0, ss = 0, ff = 0;
-			wchar_t sep;
-			std::wistringstream tss(timeStr);
-			tss >> mm >> sep >> ss >> sep >> ff;
-
-			DWORD lba = mm * 60 * 75 + ss * 75 + ff;
-
+			std::wstring number, time;
+			uint32_t lba = 0;
+			std::string error;
+			if (!(row >> number >> time) || (row >> extra) ||
+				!CueValidation::Number(number, indexNum) || !CueValidation::Time(time, lba, error))
+				return fail("expected INDEX number MM:SS:FF");
+			if (lba >= imageSectors) return fail("index at or beyond end of BIN");
+			if (indexNum <= previousIndex || (indexNum > 1 && !hasStart) ||
+				(previousIndex >= 0 && lba <= previousTime))
+				return fail("duplicate, inverted or misplaced index");
+			if (!tracks.empty() && lba <= tracks.back().startLBA)
+				return fail("index overlaps the preceding track");
+			previousIndex = indexNum;
+			previousTime = lba;
 			if (indexNum == 0) {
 				currentTrack.pregapLBA = lba;
 				currentTrack.hasPregap = true;
-			}
-			else if (indexNum == 1) {
+			} else if (indexNum == 1) {
+				hasStart = true;
 				currentTrack.startLBA = lba;
-			}
+			} else Console::Warning("CUE sub-index omitted from the two-index layout.\n");
 		}
-		else if (line.find(L"ISRC") == 0 && inTrack) {
-			std::wistringstream iss(line);
-			std::wstring cmd, isrc;
-			iss >> cmd >> isrc;
-			currentTrack.isrcCode = WideToUTF8(isrc);
+		else if (keyword == L"ISRC" && inTrack) {
+			std::wstring code;
+			if (!(row >> code) || (row >> extra) || code.size() != 12 ||
+				code.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != code.npos)
+				return fail("invalid ISRC length or characters");
+			currentTrack.isrcCode = WideToUTF8(code);
 		}
-		else if (line.find(L"PREGAP") == 0 && inTrack) {
-			// PREGAP generates silence not present in the BIN file.
-			// This is different from INDEX 00, which marks an existing region.
-			Console::Warning("PREGAP command detected but not supported (track ");
-			std::cout << currentTrack.trackNumber
-				<< ") -- only INDEX 00 pregaps are handled\n";
-		}
-		else if (line.find(L"POSTGAP") == 0 && inTrack) {
-			Console::Warning("POSTGAP command detected but not supported (track ");
-			std::cout << currentTrack.trackNumber << ")\n";
+		else if (keyword == L"PREGAP" || keyword == L"POSTGAP") {
+			return fail("this BIN writer cannot synthesize gaps; provide a materialized image");
 		}
 		else if (line.find(L"FLAGS") == 0 && inTrack) {
 			Console::Warning("FLAGS command detected but not written (track ");
@@ -319,9 +323,7 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		}
 	}
 
-	if (inTrack && currentTrack.trackNumber > 0) {
-		tracks.push_back(currentTrack);
-	}
+	if (!finish()) return false;
 
 	if (fileCount == 0) {
 		Console::Error("No FILE directive found in CUE sheet\n");
@@ -335,29 +337,9 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		return false;
 	}
 
-	for (size_t i = 0; i < tracks.size(); i++) {
-		if (i > 0 && tracks[i].startLBA <= tracks[i - 1].startLBA) {
-			Console::Error("Track ");
-			std::cout << tracks[i].trackNumber
-				<< " has non-increasing start LBA (expected > "
-				<< tracks[i - 1].startLBA << ", got "
-				<< tracks[i].startLBA << ")\n";
-			tracks.clear();
-			return false;
-		}
-		if (tracks[i].hasPregap && tracks[i].pregapLBA > tracks[i].startLBA) {
-			Console::Warning("Track ");
-			std::cout << tracks[i].trackNumber
-				<< " has pregap LBA (" << tracks[i].pregapLBA
-				<< ") after start LBA (" << tracks[i].startLBA
-				<< ") -- ignoring pregap\n";
-			tracks[i].hasPregap = false;
-		}
-	}
-
 	// Compute endLBA for all tracks except the last.
 	// Must happen BEFORE data track removal so the last audio track inherits
-	// the data track's startLBA as its boundary.
+	// the earliest data-owned sector (including INDEX 00) as its boundary.
 	for (size_t i = 0; i < tracks.size(); i++) {
 		if (i + 1 < tracks.size()) {
 			tracks[i].endLBA = tracks[i + 1].hasPregap

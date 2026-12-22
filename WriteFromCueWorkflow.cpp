@@ -35,6 +35,7 @@
 #include "WriteFeatureGuard.h"
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -96,9 +97,9 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		progress.Update(static_cast<int>(written), static_cast<int>(totalSectors));
 	};
 
-	// One open handle per file, kept across consecutive segments: a single-FILE
-	// CUE with a mid-image PREGAP re-enters the same file after the silence.
-	std::vector<std::unique_ptr<std::ifstream>> handles(files.size());
+	// Segments are in file order. Release the previous handle on each switch.
+	size_t openFile = kCueNoFile;
+	std::ifstream in;
 
 	for (const auto& segment : segments) {
 		if (Cancelled()) { progress.Finish(false); return false; }
@@ -122,16 +123,16 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		if (fileIndex >= files.size()) { progress.Finish(false); return false; }
 		const WavPayload& payload = files[fileIndex];
 
-		if (!handles[fileIndex]) {
-			handles[fileIndex] =
-				std::make_unique<std::ifstream>(payload.wavPath, std::ios::binary);
-			if (!*handles[fileIndex]) {
+		if (openFile != fileIndex) {
+			if (in.is_open()) in.close();
+			in.open(payload.wavPath, std::ios::binary);
+			openFile = fileIndex;
+			if (!in) {
 				progress.Finish(false);
 				Console::Error("Cannot reopen an audio file the CUE names.\n");
 				return false;
 			}
 		}
-		std::ifstream& in = *handles[fileIndex];
 		in.clear();
 		in.seekg(static_cast<std::streamoff>(payload.dataOffset) +
 			static_cast<std::streamoff>(segment.startSector) * AUDIO_SECTOR_SIZE);
@@ -181,7 +182,7 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		}
 	}
 
-	handles.clear();
+	if (in.is_open()) in.close();
 	bin.close();
 	const bool ok = bin.good() && written == totalSectors;
 	progress.Finish(ok, static_cast<int>(totalSectors));
@@ -321,7 +322,25 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
             L"input-" + std::to_wstring(i) + L".wav").wstring();
 
 		std::string fileErr;
-		if (!PrepareAudioFile(sheet.files[i].path, tempWav, payloads[i], fileErr)) {
+        // A separate trailing BINARY data file contributes no PCM, but
+        // its indices still need validation against the real sector count.
+        if (sheet.files[i].typeKeyword == L"BINARY") {
+            for (const auto& t : sheet.tracks) {
+                if (t.isAudio && (t.index01File == i || t.index00File == i)) {
+                    Console::Error("Use the BIN image workflow for binary audio.\n");
+                    return;
+                }
+            }
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(sheet.files[i].path, ec);
+            if (ec || !bytes || bytes % AUDIO_SECTOR_SIZE || bytes / AUDIO_SECTOR_SIZE > UINT32_MAX) {
+                Console::Error("Invalid trailing 2352-byte data image.\n");
+                return;
+            }
+            sectorCounts[i] = static_cast<uint32_t>(bytes / AUDIO_SECTOR_SIZE);
+            continue;
+        }
+		if (!PrepareAudioFile(sheet.files[i].path, tempWav, payloads[i], fileErr, scratch)) {
 			Console::Error("Cannot use an audio file the CUE names:\n");
 			std::wcout << L"  " << sheet.files[i].path << L"\n";
 			Console::Info("  ");
@@ -366,21 +385,6 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	}
 
 	PrintTrackTable(placements, totalSectors);
-
-	// Stop here rather than at WriteDisc's capacity check: that one runs only
-	// after the image exists, and a CUE with oversized PREGAP values can
-	// resolve to tens of gigabytes of generated silence. Writing all of it to
-	// disk just to have the drive reject it spends a lot of the user's time
-	// and free space on a foregone conclusion.
-	if (totalSectors > kUnburnableSectors) {
-		Console::Error("This CUE resolves to more audio than any CD can hold.\n");
-		Console::Info("  ");
-		std::cout << totalSectors << " sectors (" << MsfText(totalSectors)
-			<< ") against a hard ceiling of " << kUnburnableSectors << ".\n";
-		Console::Info("Check the CUE's PREGAP values and the lengths of the "
-			"files it names.\n");
-		return;
-	}
 
 	if (!GuiInput::PromptYesNo("Write this disc?",
 		"The layout above was resolved from the CUE sheet.\n\n"

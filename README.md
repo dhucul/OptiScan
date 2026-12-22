@@ -771,7 +771,7 @@ When ripping, OptiScan asks whether to include subchannel data. Enabling it crea
 
 ### Automatic Q-channel recovery
 
-With subchannel extraction enabled, **Copy Disc** (including Burst and Secure) and **Recovery Rip** check every captured Q-channel CRC before saving. Only failed packets are reread. OptiScan makes up to four passes in disc order, requesting 8×, 4×, 2× and 1× within the current speed setting and the recovery speed limit. The drive may round or ignore speed requests.
+With subchannel extraction enabled, **Copy Disc** (including Burst and Secure) and **Recovery Rip** check every captured Q-channel CRC before saving. Only failed packets are reread. OptiScan makes up to four passes in disc order. For audio it reads a single sector, then windows of up to three and seven sectors, then a single sector again. Recovery uses up to four of the slowest read settings confirmed by earlier speed commands and matching readbacks on the same drive session and disc, bounded by the starting speed and configured limit. Recording performance descriptors alone never qualify a speed. It can reuse a rate or leave the setting alone if no safe change is available. Each pass shows the actual read speed reported by the drive in kB/s and approximate CD multiples, or “unavailable” if the drive cannot report it. This is a drive setting, not measured transfer throughput.
 
 Two separate rereads must return the same CRC-valid Q packet. Position packets must identify the requested disc address. Catalog and ISRC packets must decode correctly and carry the expected frame within the second. Recovery replaces only Q bits and preserves the original audio, data, P and R–W channels.
 

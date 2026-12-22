@@ -10,6 +10,7 @@
 #include "LiteOnScanState.h"
 #include "LiteOnJitter.h"
 #include <functional>
+#include <map>
 #include "PlextorScanState.h"
 #include <windows.h>
 #include "InterruptHandler.h"
@@ -30,6 +31,23 @@ private:
 	uint64_t m_openSession = 0;
 	wchar_t m_driveLetter = 0;   // remembered on Open() so Reopen() can re-target
 	WORD m_currentSpeed = CD_SPEED_MAX;
+	// Only prior successful SET/readback pairs for one mounted disc. Keep the
+	// original command because firmware may round 176 kB/s to 176.4 per 1x.
+	std::optional<MediaIdentity> m_rateMedia;
+	std::map<WORD, WORD> m_readRequests; // reported kB/s -> accepted command
+	void RecordReadRate(MediaIdentity media, WORD request, WORD reported) {
+		if (media.openSession != OpenSession()) return;
+		if (m_rateMedia != media) {
+			m_rateMedia = media;
+			m_readRequests.clear();
+		}
+		std::erase_if(m_readRequests, [request](const auto& p) { return p.second == request; });
+		const int mult = request / CD_SPEED_1X;
+		if (!mult || request % CD_SPEED_1X || reported == CD_SPEED_MAX) return;
+		const int scaled = mult * AUDIO_SECTOR_SIZE * 75;
+		if (reported == request || reported == scaled / 1000 || reported == (scaled + 999) / 1000)
+			m_readRequests[reported] = request;
+	}
 	bool ReadCapabilitiesPage(std::vector<BYTE>& page, bool restoring);
 	bool ReadCurrentSpeed(WORD& read, WORD& write, bool restoring);
 	friend class ScopedBalanceRefresh;
@@ -197,6 +215,17 @@ public:
 		WORD* outActualRead = nullptr, WORD* outActualWrite = nullptr);
 
 	WORD GetCurrentSpeed() const { return m_currentSpeed; }
+	std::map<WORD, WORD> VerifiedReadRates(std::optional<MediaIdentity>& media) const {
+		media.reset();
+		if (m_readRequests.empty() || !m_rateMedia || m_rateMedia->openSession != OpenSession())
+			return {};
+		if (ReadMediaIdentity() != m_rateMedia) return {};
+		media = m_rateMedia;
+		return m_readRequests;
+	}
+	void ForgetReadRate(MediaIdentity media, WORD reported) {
+		if (m_rateMedia == media) m_readRequests.erase(reported);
+	}
 	bool GetActualSpeed(WORD& readSpeed, WORD& writeSpeed);
 
 	// Discovers the lowest read speed the drive will actually honor. Requests 1x
@@ -223,7 +252,7 @@ public:
 	bool ReadSectorQSingle(DWORD lba, int& qTrack, int& qIndex);
 	bool ReadSectorQAdaptive(DWORD lba, int& qTrack, int& qIndex,
 		DWORD pregapLBA, DWORD startLBA);
-	bool ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex);
+	bool ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex, bool* metadata = nullptr);
 	// One READ CD command. Only position records with usable absolute times
 	// are returned. A drive can report a different LBA than the one requested.
 	enum class PregapRead { RawPW, QOnly, AudioQ };
@@ -452,7 +481,7 @@ public:
     std::optional<MediaIdentity> ReadEraseIdentity(DWORD budgetMs);
 
 	// ── MMC disc structure queries (no sector I/O) ───────────
-	bool ReadDiscCapacity(DWORD& lastLBA, int& sessions, int& lastTrack);
+	bool ReadDiscStructure(int& sessions, int& lastTrack);
 	bool ReadTrackInfo(int trackNumber, DWORD& startLBA, DWORD& trackLength,
 		bool& isAudio, int& session, int& mode);
 

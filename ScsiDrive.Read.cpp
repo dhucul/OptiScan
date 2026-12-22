@@ -66,7 +66,10 @@ bool ScsiDrive::ParseRawSubchannel(const BYTE* sub, int& qTrack, int& qIndex) {
 		return false;  // Not a position frame (MCN or ISRC)
 	}
 
-	// Q subchannel stores track/index in BCD
+	// Check both BCD digits before converting raw Q positions.
+	for (int i = 1; i <= 2; ++i)
+		if ((qchannel[i] >> 4) > 9 || (qchannel[i] & 15) > 9) return false;
+	if (qchannel[1] == 0) return false;
 	qTrack = BcdToBin(qchannel[1]);
 	qIndex = BcdToBin(qchannel[2]);
 	return true;
@@ -1018,7 +1021,8 @@ bool ScsiDrive::SeekToLBA(DWORD lba) {
 // 16-byte formatted Q subchannel — no user data — so it works on both audio
 // and data sectors.  Used by the TOC-less scanner to see through data tracks
 // that reject CD-DA-typed reads.
-bool ScsiDrive::ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex) {
+bool ScsiDrive::ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex, bool* metadata) {
+	if (metadata) *metadata = false;
 	BYTE cdb[12] = {};
 	BYTE buffer[16] = {};
 
@@ -1035,7 +1039,12 @@ bool ScsiDrive::ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex) {
 	if (!ReadExact(*this, cdb, 12, buffer, 16)) return false;
 
 	BYTE adr = buffer[0] & 0x0F;
-	if (adr != 1) return false;
+	if (adr != 1) {
+		// MCN/ISRC carry the absolute frame, but no track/index position.
+		if (metadata && (adr == 2 || adr == 3) && buffer[9] == BinToBcd(BYTE(lba % 75)))
+			*metadata = true;
+		return false;
+	}
 
 	if ((buffer[1] & 0xF0) > 0x90 || (buffer[1] & 0x0F) > 0x09) return false;
 	if ((buffer[2] & 0xF0) > 0x90 || (buffer[2] & 0x0F) > 0x09) return false;
@@ -1050,7 +1059,7 @@ bool ScsiDrive::ReadSectorQAnyType(DWORD lba, int& qTrack, int& qIndex) {
 // in milliseconds and work even on discs with damaged/illegal TOCs — the drive
 // has already parsed the lead-in during spin-up and cached the results.
 
-bool ScsiDrive::ReadDiscCapacity(DWORD& lastLBA, int& sessions, int& lastTrack) {
+bool ScsiDrive::ReadDiscStructure(int& sessions, int& lastTrack) {
 	BYTE cdb[10] = {};
 	BYTE buffer[34] = {};
 
@@ -1059,7 +1068,9 @@ bool ScsiDrive::ReadDiscCapacity(DWORD& lastLBA, int& sessions, int& lastTrack) 
 	cdb[7] = 0x00;
 	cdb[8] = sizeof(buffer);
 
-	if (!SendSCSI(cdb, 10, buffer, sizeof(buffer))) return false;
+	DWORD got = 0;
+	if (!SendSCSIWithSense(cdb, 10, buffer, sizeof(buffer), nullptr, nullptr, nullptr, true, 60, &got)
+		|| got < 12 || ((buffer[0] << 8) | buffer[1]) < 10) return false;
 
 	// Last Track Number in Last Session (MSB:LSB)
 	lastTrack = (buffer[11] << 8) | buffer[6];
@@ -1068,32 +1079,14 @@ bool ScsiDrive::ReadDiscCapacity(DWORD& lastLBA, int& sessions, int& lastTrack) 
 	sessions = (buffer[9] << 8) | buffer[4];
 	if (sessions < 1) sessions = 1;
 
-	lastLBA = (static_cast<DWORD>(buffer[16]) << 24) |
-		(static_cast<DWORD>(buffer[17]) << 16) |
-		(static_cast<DWORD>(buffer[18]) << 8) |
-		static_cast<DWORD>(buffer[19]);
-
-	if (lastLBA == 0) {
-		lastLBA = (static_cast<DWORD>(buffer[20]) << 24) |
-			(static_cast<DWORD>(buffer[21]) << 16) |
-			(static_cast<DWORD>(buffer[22]) << 8) |
-			static_cast<DWORD>(buffer[23]);
-	}
-
-	// Reject obviously invalid values — a CD cannot exceed ~90 minutes
-	// (405,000 sectors).  Copy-protected TOCs often return 0xFFFFFFFF or
-	// other absurd LBAs.  Also reject 0 (field not populated).
-	if (lastLBA == 0 || lastLBA > 405000) {
-		lastLBA = 0;
-	}
+	// MMC 51h bytes 16..23 are recording limits in MSF. Neither
+	// describes the recorded program length. Derive it from track extents.
 	if (lastTrack > 99 || lastTrack < 1) {
 		lastTrack = 0;
 	}
-	if (sessions > 10) {
-		sessions = 1;  // No real CD has >10 sessions
-	}
+	if (sessions > 99) sessions = 1;
 
-	return lastLBA > 0 || lastTrack > 0;
+	return lastTrack > 0;
 }
 
 bool ScsiDrive::ReadTrackInfo(int trackNumber, DWORD& startLBA, DWORD& trackLength,
@@ -1104,22 +1097,22 @@ bool ScsiDrive::ReadTrackInfo(int trackNumber, DWORD& startLBA, DWORD& trackLeng
 
 	cdb[0] = 0x52;                   // READ TRACK INFORMATION
 	cdb[1] = 0x01;                   // Address/Number Type = track number
-	cdb[4] = static_cast<BYTE>(trackNumber);
+	if (trackNumber < 1 || trackNumber > 99) return false;
+	cdb[5] = static_cast<BYTE>(trackNumber); // bytes 2..5, big endian
 	cdb[7] = 0x00;
 	cdb[8] = sizeof(buffer);         // Allocation length
 
-	if (!SendSCSI(cdb, 10, buffer, sizeof(buffer))) return false;
-
-	// Byte 2: session number this track belongs to
-	session = buffer[2];
+	DWORD got = 0;
+	if (!SendSCSIWithSense(cdb, 10, buffer, sizeof(buffer), nullptr, nullptr, nullptr, true, 60, &got)
+		|| got < 28 || got > sizeof(buffer) || (buffer[6] & 0x40) || ((buffer[0] << 8) | buffer[1]) < 26
+		|| buffer[2] != trackNumber || !buffer[3] || buffer[3] > 99) return false;
+	if (got >= 34 && ((buffer[0] << 8) | buffer[1]) >= 32 && (buffer[32] || buffer[33])) return false;
+	session = buffer[3];
 
 	// Byte 5, bits 3-0: track mode
-	//   0x00 or 0x02 = audio (2 ch without/with pre-emphasis)
-	//   0x01 or 0x03 = audio (4 ch)
-	//   0x04 = data, uninterrupted
-	//   0x05 = data, incremental
+	// The low four bits carry CD CONTROL. Bit 2 identifies data.
 	mode = buffer[5] & 0x0F;
-	isAudio = (mode <= 0x03);
+	isAudio = (mode & 4) == 0;
 
 	// Bytes 8-11: track start address (LBA, MSB first)
 	startLBA = (static_cast<DWORD>(buffer[8]) << 24) |
@@ -1133,5 +1126,5 @@ bool ScsiDrive::ReadTrackInfo(int trackNumber, DWORD& startLBA, DWORD& trackLeng
 		(static_cast<DWORD>(buffer[26]) << 8) |
 		static_cast<DWORD>(buffer[27]);
 
-	return true;
+	return trackLength != 0 && startLBA < 450000 && trackLength <= 450000 - startLBA;
 }

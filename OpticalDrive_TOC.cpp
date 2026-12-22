@@ -2150,7 +2150,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	const char* firstStatus = "TOC";
 	bool votedFirstPregap = false;
 	std::optional<Track1PregapAnchor> firstAnchor;
-	m_drive.SetSpeed(4);
+	ScopedDriveSpeed restoreOnFailure(m_drive, 4);
 	InitialPregapScan initial(m_drive, details);
 
 	constexpr bool USE_COARSE_PREGAP_SCAN = true;
@@ -2165,12 +2165,12 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		if (track1Start == 0) {
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
-				disc.tracks[0].index01LBA = 150;
+				disc.tracks[0].index01LBA = track1Start;
 				firstStatus = "default";
 			}
 			else {
 				constexpr DWORD MAX_PREGAP_SEARCH = 225;
-				DWORD scanLimit = std::min(MAX_PREGAP_SEARCH, disc.tracks[0].endLBA);
+				DWORD scanLimit = std::min(MAX_PREGAP_SEARCH, disc.tracks[0].endLBA + 1);
 				DWORD index01 = track1Start;
 				bool foundIndex1 = false;
 				int consecutiveIndex1 = 0;
@@ -2216,7 +2216,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
-				disc.tracks[0].index01LBA = 150;
+				disc.tracks[0].index01LBA = track1Start;
 				firstStatus = "default";
 			}
 			else {
@@ -2313,6 +2313,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 						if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
 						int qt = 0, qi = -1;
 						if (!initial.At(lba, scanStart, track1Start, qt, qi) || qt != 1 || qi != 0) break;
+						firstIndex0 = lba;
 						if (lba == 0) break;
 					}
 				}
@@ -2645,6 +2646,13 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		else if (normalGap) {
 			pregapStart = firstIndex0;
 		}
+		if (pregapStart <= disc.tracks[i-1].startLBA) {
+			disc.tracks[i].qIndexes.reset();
+			disc.tracks[i].pregapUnresolved = true;
+			++conflictingCount;
+			PrintPregapRow(details, targetTrack, std::nullopt, "overlaps previous start");
+			continue;
+		}
 		disc.tracks[i].pregapLBA = pregapStart;
 
 		auto& prev = disc.tracks[i - 1];
@@ -2671,6 +2679,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	}
 
 	m_drive.SetSpeed(0);
+	restoreOnFailure.Dismiss();
 	if (!g_interrupt.IsInterrupted()) {
 		std::ostringstream summary;
 		summary << "TOC: " << disc.tracks.size() << " tracks";
@@ -2712,32 +2721,63 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 }
 
 bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
+	// Preserve caller options but invalidate every old layout before I/O.
+	disc.tracks.clear();
+	disc.rawTocEntries.clear();
+	disc.sessionCount = 1;
+	disc.tocRepaired = disc.tocLBAsRecovered = disc.tocSignCorrected = false;
+	disc.leadOutLBA = disc.audioLeadOutLBA = disc.rawLeadOutLBA = 0;
 	disc.track1PregapAnchor.reset();
+	disc.hasHiddenTrack = false;
+	disc.mediaIdentity.reset();
+	disc.pregapDiagnostics.clear();
+	disc.subchannelWarnings.reset();
+	auto readToc = [&](BYTE* cdb, std::vector<BYTE>& buf) {
+		DWORD got = 0;
+		if (g_interrupt.IsInterrupted() ||
+			!m_drive.SendSCSIWithSense(cdb, 10, buf.data(), static_cast<DWORD>(buf.size()),
+				nullptr, nullptr, nullptr, true, 60, &got) ||
+			got < 4 || got > buf.size() || g_interrupt.IsInterrupted()) return false;
+		const DWORD bytes = 2u + ((buf[0] << 8) | buf[1]);
+		return bytes >= 4 && bytes <= got;
+	};
 	BYTE sessionCdb[10] = { 0x43, 0x00, 1, 0, 0, 0, 0, 0, 12, 0 };
 	std::vector<BYTE> sessionBuf(12);
-	if (m_drive.SendSCSI(sessionCdb, 10, sessionBuf.data(), 12)) {
-		if (sessionBuf[3] >= sessionBuf[2]) {
+	if (readToc(sessionCdb, sessionBuf) && sessionBuf[0] == 0 && sessionBuf[1] == 10) {
+		if (sessionBuf[2] && sessionBuf[3] >= sessionBuf[2] && sessionBuf[3] <= 99) {
 			disc.sessionCount = sessionBuf[3] - sessionBuf[2] + 1;
 		}
 	}
 
 	BYTE tocCdb[10] = { 0x43, 0x00, 0, 0, 0, 0, 0, 0x03, 0x24, 0 };
 	std::vector<BYTE> tocBuf(804);
-	if (!m_drive.SendSCSI(tocCdb, 10, tocBuf.data(), 804)) return false;
+	if (!readToc(tocCdb, tocBuf)) {
+		if (!g_interrupt.IsInterrupted()) Console::Error("Could not read a complete disc TOC.\n");
+		return false;
+	}
 
 	int tocLen = (tocBuf[0] << 8) | tocBuf[1];
-	if (tocLen < 2) return false;
 
 	int firstTrack = tocBuf[2];
 	int lastTrack = tocBuf[3];
 	int n = lastTrack - firstTrack + 1;
-	if (n <= 0 || n > 99) return false;
-
-	disc.tracks.clear();
+	if (firstTrack < 1 || lastTrack > 99 || n <= 0 || tocLen != 2 + 8 * (n + 1)) {
+		Console::Error("Invalid TOC length or track count.\n");
+		return false;
+	}
+	for (int i = 0; i <= n; ++i) {
+		const auto* entry = tocBuf.data() + 4 + 8*i;
+		if ((entry[1] >> 4) != 1 || entry[2] != (i == n ? 0xAA : firstTrack + i)) {
+			Console::Error("Invalid TOC track descriptor or missing lead-out.\n");
+			return false;
+		}
+	}
 
 	BYTE fullTocCdb[10] = { 0x43, 0x00, 2, 0, 0, 0, 0, 0x08, 0x00, 0 };
 	std::vector<BYTE> fullToc(2048);
-	bool hasFullToc = m_drive.SendSCSI(fullTocCdb, 10, fullToc.data(), 2048);
+	bool hasFullToc = readToc(fullTocCdb, fullToc) &&
+		(((fullToc[0] << 8) | fullToc[1]) - 2) % 11 == 0;
+	if (g_interrupt.IsInterrupted()) return false;
 
 	// ── Dump raw TOC for offline testing ──
 #ifdef _DEBUG
@@ -2773,7 +2813,10 @@ bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 		int endOffset = (fullTocLen + 2 < 2048) ? fullTocLen + 2 : 2048;
 		BYTE* p = fullToc.data() + 4;
 		BYTE* end = fullToc.data() + endOffset;
-		while (p + 11 <= end) {
+		while (end - p >= 11) {
+			// ADR 5 skip intervals reuse track point values. Only ADR 1 is position data.
+			if ((p[1] >> 4) != 1 || !p[0] || p[0] > 99 || p[2]) { p += 11; continue; }
+			disc.sessionCount = std::max(disc.sessionCount, int(p[0]));
 			int session = p[0];
 			int point = p[3];
 			if (point >= 1 && point <= 99) {
@@ -2788,8 +2831,7 @@ bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 				int pframe = p[10];
 				if (pmin < 100 && psec < 60 && pframe < 75) {
 					DWORD lba = static_cast<DWORD>((pmin * 60 + psec) * 75 + pframe);
-					if (lba >= 150) lba -= 150; else lba = 0;
-					fullTocTrackStart[point] = lba;
+					if (lba >= 150) fullTocTrackStart[point] = lba - 150;
 				}
 			}
 
@@ -2800,7 +2842,7 @@ bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 				int pframe = p[10];
 				if (pmin < 100 && psec < 60 && pframe < 75) {
 					const DWORD rawMsf = static_cast<DWORD>((pmin * 60 + psec) * 75 + pframe);
-					if (rawMsf >= 150) sessionLeadOut[session] = rawMsf - 150;
+					if (rawMsf > 150) sessionLeadOut[session] = rawMsf - 150;
 				}
 			}
 
@@ -2925,15 +2967,7 @@ bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 		disc.audioLeadOutLBA = MAX_VALID_CD_LBA;
 	}
 	if (tocRepaired) {
-		// Fix inverted ranges caused by clamping startLBA past endLBA
-		// (e.g. bogus startLBA=16M clamped to 450k, but endLBA=19999 from
-		// a valid next-track pointer).  Set endLBA = startLBA so the track
-		// has zero length rather than a DWORD-wrapping underflow.
-		for (auto& t : disc.tracks) {
-			if (t.startLBA > t.endLBA) {
-				t.endLBA = t.startLBA;
-			}
-		}
+		// Keep the original snapshot for diagnostics. Validate extents after recovery.
 		disc.tocRepaired = true;
 		Console::SetColor(Console::Color::Yellow);
 		std::cerr << "  TOC contained out-of-range LBAs (corrupt drive response). "
@@ -3038,6 +3072,19 @@ bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 		}
 	}
 
+	for (size_t i = 0; i < disc.tracks.size(); ++i) {
+		const auto& t = disc.tracks[i];
+		const DWORD limit = i + 1 == disc.tracks.size() ? disc.leadOutLBA : disc.tracks[i+1].startLBA;
+		if ((disc.tocRepaired && !disc.tocLBAsRecovered) || t.startLBA > t.endLBA ||
+			t.endLBA >= limit || (i && t.session < disc.tracks[i-1].session) ||
+			(t.session == 1 && t.isAudio && t.endLBA >= disc.audioLeadOutLBA) ||
+			disc.audioLeadOutLBA > disc.leadOutLBA) {
+			Console::Error("Invalid or unrecovered TOC boundaries. Try a TOC-less scan.\n");
+			disc.tracks.clear();
+			disc.leadOutLBA = disc.audioLeadOutLBA = 0;
+			return false;
+		}
+	}
 	for (auto& t : disc.tracks) {
 		t.pregapLBA = t.startLBA;  // safe default until pregap scan runs
 		t.index01LBA = t.startLBA; // default: INDEX 01 matches TOC start

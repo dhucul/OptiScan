@@ -98,33 +98,8 @@ std::wstring TakeFilePath(const std::wstring& in, std::wstring& typeKeyword) {
     return path;
 }
 
-bool ParseMsf(const std::wstring& text, uint32_t& frames, std::string& err) {
-    int mm = 0, ss = 0, ff = 0;
-    wchar_t c1 = 0, c2 = 0;
-    std::wistringstream iss(text);
-    iss >> mm >> c1 >> ss >> c2 >> ff;
-    if (!iss || c1 != L':' || c2 != L':') { err = "malformed MM:SS:FF time"; return false; }
-    iss >> std::ws;
-    if (!iss.eof()) { err = "unexpected text after MM:SS:FF"; return false; }
-    if (mm < 0 || ss < 0 || ff < 0) { err = "negative MM:SS:FF time"; return false; }
-    if (ss > 59) { err = "seconds field exceeds 59"; return false; }
-    if (ff > 74) { err = "frames field exceeds 74"; return false; }
-    if (mm > 99) { err = "minutes field exceeds 99"; return false; }
-    frames = static_cast<uint32_t>(mm) * 4500u + static_cast<uint32_t>(ss) * 75u
-           + static_cast<uint32_t>(ff);
-    return true;
-}
-
-bool ReadNumber(const std::wstring& token, int& value) {
-    if (token.empty()) return false;
-    value = 0;
-    for (wchar_t c : token) {
-        if (c < L'0' || c > L'9') return false;
-        value = value * 10 + (c - L'0');
-        if (value > 99) return false;
-    }
-    return true;
-}
+using CueValidation::Time;
+using CueValidation::Number;
 
 bool IsAbsolutePath(const std::wstring& p) {
     if (p.size() >= 2 && p[1] == L':') return true;                   // C:\...
@@ -158,18 +133,11 @@ void FramesToMsf(uint64_t frames, std::ostream& out) {
 // when the sheet carries no BOM and is not valid UTF-8.
 bool ReadCueText(const std::wstring& path, std::wstring& text,
                  CueSourceEncoding& encoding, std::string& err) {
-    // A configurable application limit, checked before conversion or allocation.
-    constexpr std::streamoff maxCueBytes = 16 * 1024 * 1024;
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) { err = "cannot open the CUE sheet"; return false; }
-    const std::streamoff size = in.tellg();
-    if (size <= 0 || size > maxCueBytes) {
-        err = "empty, unreadable, or oversized CUE sheet (16 MiB limit)"; return false;
-    }
-    std::string bytes(static_cast<size_t>(size), '\0');
-    in.seekg(0);
-    if (!in.read(bytes.data(), size) || in.peek() != std::char_traits<char>::eof() || in.bad()) {
-        err = "CUE sheet could not be read consistently"; return false;
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes;
+    if (!CueValidation::Read(in, bytes)) {
+        err = "empty, unreadable, changing or oversized CUE sheet (16 MiB limit)";
+        return false;
     }
 
     auto byteAt = [&](size_t i) { return static_cast<unsigned char>(bytes[i]); };
@@ -293,7 +261,7 @@ bool WriteImportedCue(const std::wstring& cuePath, const std::wstring& binFileNa
 		cue << "    INDEX 01 " << MsfString(p.binIndex01) << "\n";
 	}
 
-	cue.flush();
+	cue.close();
 	return cue.good();
 }
 
@@ -353,6 +321,8 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
     size_t lineNo = 0;
     size_t currentFile = kCueNoFile;
     size_t currentTrack = static_cast<size_t>(-1);
+    bool pregapSeen[100]{}, postgapSeen[100]{};
+    bool indexedFile = false;
 
     auto fail = [&](const std::string& message) {
         err = "line " + std::to_string(lineNo) + ": " + message;
@@ -375,16 +345,21 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
         if (StartsWithKeyword(line, L"REM", rest)) continue;
 
         if (StartsWithKeyword(line, L"FILE", rest)) {
+            if (currentFile != kCueNoFile && !indexedFile)
+                return fail("previous FILE has no index");
+            indexedFile = false;
             std::wstring typeKeyword;
             std::wstring path = TakeFilePath(rest, typeKeyword);
             if (path.empty()) return fail("FILE directive has no path");
-
+            std::transform(typeKeyword.begin(), typeKeyword.end(), typeKeyword.begin(), ::towupper);
+            if (typeKeyword != L"WAVE" && typeKeyword != L"FLAC" && typeKeyword != L"BINARY")
+                return fail("missing or unsupported FILE type");
             for (auto& ch : path) if (ch == L'/') ch = L'\\';
             if (!IsAbsolutePath(path)) path = out.baseDir + L"\\" + path;
 
-            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-                return fail("the file this CUE references does not exist: " +
-                            WideToUtf8(path));
+            const auto attr = GetFileAttributesW(path.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+                return fail("file does not exist or is a directory: " + WideToUtf8(path));
 
             CueFileRef ref;
             ref.path = path;
@@ -398,7 +373,7 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             std::wstring remainder;
             const std::wstring numberText = TakeArgument(rest, remainder);
             int number = 0;
-            if (!ReadNumber(numberText, number)) return fail("invalid TRACK number");
+            if (!Number(numberText, number)) return fail("invalid TRACK number");
             if (number < 1 || number > 99)
                 return fail("track number is outside 1..99");
 
@@ -419,6 +394,10 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
                 if (out.tracks[i].number == number) { existing = i; break; }
 
             if (existing != static_cast<size_t>(-1)) {
+                const auto& prior = out.tracks[existing];
+                if (existing + 1 != out.tracks.size() || !prior.hasIndex00() ||
+                    prior.index01File != kCueNoFile || prior.index00File == currentFile)
+                    return fail("duplicate TRACK outside a split-file pregap");
                 if (out.tracks[existing].dataMode != dataMode)
                     return fail("track is declared twice with different modes");
                 currentTrack = existing;
@@ -440,13 +419,16 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             std::wstring remainder;
             const std::wstring numberText = TakeArgument(rest, remainder);
             int indexNumber = 0;
-            if (!ReadNumber(numberText, indexNumber)) return fail("invalid INDEX number");
+            if (!Number(numberText, indexNumber)) return fail("invalid INDEX number");
+            if (postgapSeen[track().number]) return fail("INDEX after POSTGAP");
+            if (indexNumber <= 1) indexedFile = true;
 
             uint32_t frames = 0;
             std::string msfErr;
-            if (!ParseMsf(remainder, frames, msfErr)) return fail("INDEX " + msfErr);
+            if (!Time(remainder, frames, msfErr)) return fail("INDEX " + msfErr);
 
             if (indexNumber == 0) {
+                if (track().index01File != kCueNoFile) return fail("INDEX 00 after INDEX 01");
                 if (track().hasIndex00()) return fail("duplicate INDEX 00");
                 track().index00File = currentFile;
                 track().index00Frames = frames;
@@ -457,6 +439,7 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
                 track().index01Frames = frames;
             }
             else {
+                if (track().index01File == kCueNoFile) return fail("sub-index before INDEX 01");
                 // Sub-indices have no representation in SEND CUE SHEET, which
                 // carries INDEX 00 and INDEX 01 only.
                 Console::Warning("Track ");
@@ -468,15 +451,21 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
 
         if (StartsWithKeyword(line, L"PREGAP", rest)) {
             if (!inTrack) return fail("PREGAP appears before any TRACK");
+            if (pregapSeen[track().number] || track().hasIndex00() || track().index01File != kCueNoFile)
+                return fail("duplicate or misplaced PREGAP");
+            pregapSeen[track().number] = true;
             std::string msfErr;
-            if (!ParseMsf(rest, track().pregapFrames, msfErr))
+            if (!Time(rest, track().pregapFrames, msfErr))
                 return fail("PREGAP " + msfErr);
             continue;
         }
         if (StartsWithKeyword(line, L"POSTGAP", rest)) {
             if (!inTrack) return fail("POSTGAP appears before any TRACK");
+            if (postgapSeen[track().number] || track().index01File == kCueNoFile)
+                return fail("duplicate or misplaced POSTGAP");
+            postgapSeen[track().number] = true;
             std::string msfErr;
-            if (!ParseMsf(rest, track().postgapFrames, msfErr))
+            if (!Time(rest, track().postgapFrames, msfErr))
                 return fail("POSTGAP " + msfErr);
             continue;
         }
@@ -526,20 +515,16 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
 
     if (out.files.empty())  { err = "no FILE directive found in the CUE sheet"; return false; }
     if (out.tracks.empty()) { err = "no TRACK found in the CUE sheet"; return false; }
-
+    if (!indexedFile) { err = "final FILE has no index"; return false; }
     for (auto& t : out.tracks) {
         if (t.index01File == kCueNoFile) {
             err = "track " + std::to_string(t.number) + " has no INDEX 01";
             return false;
         }
-        // A same-file INDEX 00 that comes after INDEX 01 is not a pregap at all.
-        if (t.hasIndex00() && t.index00File == t.index01File &&
-            t.index00Frames > t.index01Frames) {
-            Console::Warning("Track ");
-            std::cout << t.number
-                      << ": INDEX 00 comes after INDEX 01 -- ignoring the pregap\n";
-            t.index00File = kCueNoFile;
-            t.index00Frames = 0;
+        if (t.hasIndex00() && (t.index00File > t.index01File ||
+            (t.index00File == t.index01File && t.index00Frames >= t.index01Frames))) {
+            err = "track " + std::to_string(t.number) + " needs INDEX 00 before INDEX 01";
+            return false;
         }
     }
 
@@ -575,7 +560,19 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         return false;
     }
 
+    if (sheet.tracks.empty() || sheet.files.empty() || sheet.tracks.size() > 99) {
+        err = "expected 1..99 tracks and at least one input file";
+        return false;
+    }
     std::vector<CueImportTrack> tracks = sheet.tracks;
+    for (const auto& t : tracks) {
+        if (t.index01File >= fileSectorCounts.size() || t.index01Frames >= fileSectorCounts[t.index01File] ||
+            (t.hasIndex00() && (t.index00File >= fileSectorCounts.size() ||
+                t.index00Frames >= fileSectorCounts[t.index00File]))) {
+            err = "track " + std::to_string(t.number) + " has an index at or past EOF. The audio file is shorter than the CUE says";
+            return false;
+        }
+    }
 
     // ── Data tracks ─────────────────────────────────────────────────────
     // An audio-only burn cannot reproduce a data track's layout, so the only
@@ -678,7 +675,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
                   " points at a file outside the writable range";
             return false;
         }
-        if (frame < fileStart[file] || frame > fileEnd[file]) {
+        if (frame < fileStart[file] || frame >= fileEnd[file]) {
             std::ostringstream m;
             m << "track " << t.number << " " << which << " is at ";
             FramesToMsf(frame, m);
@@ -738,7 +735,11 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         rawBase[i] = running;
         running += (fileEnd[i] - fileStart[i]);
     }
-
+    for (const auto& [cut, amount] : silenceAt) running += amount;
+    if (running + trailingSilence > kUnburnableSectors) {
+        err = "image lead-out exceeds 99:59:74 absolute MSF";
+        return false;
+    }
     auto absOf = [&](size_t file, uint32_t frame) -> uint64_t {
         uint64_t silence = 0;
         for (const auto& kv : silenceAt) {
@@ -771,10 +772,11 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         cursor += count;
     };
 
+    auto cutPoint = silenceAt.begin();
     for (size_t i = firstFile; i <= lastFile; i++) {
         uint32_t prev = fileStart[i];
-        for (const auto& kv : silenceAt) {
-            if (kv.first.first != i) continue;
+        while (cutPoint != silenceAt.end() && cutPoint->first.first == i) {
+            const auto& kv = *cutPoint++;
             const uint32_t cut = kv.first.second;
             pushFileRange(i, prev, cut - prev);
             pushSilence(kv.second);
@@ -853,8 +855,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         FramesToMsf(totalSectors, m);
         Console::Warning("The image is ");
         std::cout << m.str() << " long, past the " << kMaxAudioSectors
-                  << "-sector Red Book maximum. The drive will reject it unless "
-                     "the blank is overburn-capable.\n";
+                  << "-sector compatibility threshold. Check blank capacity and drive support.\n";
     }
     return true;
 }

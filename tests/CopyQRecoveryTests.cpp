@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../CopyQRecovery.h"
+#include "../QRecoverySpeed.h"
 #include "../RecoveryCheckpoint.h"
 #include "../BurnFidelity.h"
 #include <algorithm>
@@ -1550,14 +1551,17 @@ int RunCopyQRecoveryTests(const std::wstring& checkpointPath) {
         report.unresolved == std::vector<DWORD>{lba} && disc.rawSectors.front() == Sector(corrupt),
         "Different control flags, I/O failure and a bad CRC never form a pair");
     test(sequence({std::nullopt, corrupt, clean, clean}) && report.reads == 4 &&
-        disc.rawSectors.front() == Sector(clean), "A late valid pair succeeds on the final slower pass");
+        disc.rawSectors.front() == Sector(clean), "A late valid pair succeeds on the fourth pass");
     test(sequence({corrupt, corrupt, clean, std::nullopt}) && report.recovered.empty() &&
         disc.rawSectors.front() == Sector(corrupt), "One good reread cannot authorize Q replacement");
     const auto displaced = Position(lba + 1);
     test(sequence({displaced, displaced, displaced, displaced}) && report.unresolved.size() == 1 &&
         disc.rawSectors.front() == Sector(corrupt), "Matching Q from a neighboring LBA cannot repair the target");
     std::ostringstream log;
+    report.passSpeeds={"pass 1 | actual read speed 16.0x (2823 kB/s)"};
     report.Write(log);
+    test(log.str().find("# Q CRC recovery pass 1 | actual read speed 16.0x (2823 kB/s)") != std::string::npos,
+        "Q text report retains per-pass readback for the copy and recovery logs");
     test(log.str().find("4 rereads") != std::string::npos &&
         log.str().find("unresolved LBA 52834") != std::string::npos,
         "Q report includes unresolved disc addresses and retry count");
@@ -1577,14 +1581,15 @@ int RunCopyQRecoveryTests(const std::wstring& checkpointPath) {
     SubchannelFillCRC(invalid.data());
     test(sequence({invalid, invalid, Packet{}, Packet{}}) && report.recovered.empty() &&
         report.unresolved.size() == 1, "Invalid BCD and all-zero subchannels cannot vote");
-    test(RetrySpeed(CD_SPEED_MAX, 0) == 8 && RetrySpeed(CD_SPEED_MAX, 1) == 4 &&
-        RetrySpeed(CD_SPEED_MAX, 2) == 2 && RetrySpeed(CD_SPEED_MAX, 3) == 1 &&
-        RetrySpeed(2 * CD_SPEED_1X, 0) == 2, "Q recovery requests lower speeds and respects a slower initial setting");
-
-    test(RetrySpeed(CD_SPEED_MAX,0,2)==2 && RetrySpeed(CD_SPEED_MAX,1,2)==2 &&
-        RetrySpeed(CD_SPEED_MAX,2,2)==2 && RetrySpeed(CD_SPEED_MAX,3,2)==1 &&
-        RetrySpeed(CD_SPEED_1X,0,4)==1 && RetrySpeed(CD_SPEED_MAX,0,0)==8,
-        "A restored fast drive cannot exceed the configured recovery cap during Q retries");
+    test(PlanRates({3528, 2117, 2823, 4234, 2117, 1764, 5645}, 5645, 0) ==
+        std::vector<WORD>{3528, 2823, 2117, 1764},
+        "Q recovery keeps four distinct slowest supported read rates in descending order");
+    test(PlanRates({0, CD_SPEED_MAX, 2823, 1764, 4234}, 4234, 16) ==
+        std::vector<WORD>{2823, 1764} && PlanRates({1764, 4234}, 2823, 0) == std::vector<WORD>{1764},
+        "Q recovery respects the configured cap, starting speed and rounded kB/s values");
+    test(PlanRates({1764}, 4234, 4).empty() && PlanRates({}, 1764, 0).empty() &&
+        PlanRates({1764}, CD_SPEED_MAX, 0).empty() && PlanRates({1764}, 0, 0).empty(),
+        "No invented speed when read rates or the starting setting are unavailable or out of range");
 
     for (auto mode : {PregapMode::Include, PregapMode::Separate, PregapMode::Skip}) {
         auto mixed = Capture(0, corrupt);

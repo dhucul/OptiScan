@@ -312,16 +312,25 @@ ScsiDrive::SpeedSnapshot ScsiDrive::ReadDrivePerformance(DriveCapabilities& caps
 			return (accepted || !changed) && measured && actual == saved.read &&
 				(!saved.write || actualWrite == saved.write);
 		});
+		const auto media = ReadMediaIdentity();
+		std::vector<std::pair<WORD, WORD>> measuredRates;
 		caps.speedSweepAttempted = true;
 		for (int mult : {1,2,4,8,10,12,16,20,24,32,40,48,52}) {
 			if (MonitoredReadStopped() || OpenSession() != saved.session) break;
-			if (!RequestInspectionSpeed(saved,static_cast<WORD>(mult * CD_SPEED_1X))) continue;
+			const WORD request = static_cast<WORD>(mult * CD_SPEED_1X);
+			measuredRates.emplace_back(request, WORD{});
+			if (!RequestInspectionSpeed(saved, request)) continue;
 			changed = true;
 			WORD read = 0, writing = 0;
-			if (!MonitoredReadStopped() && GetActualSpeed(read, writing) && UsableSpeed(read))
+			if (!MonitoredReadStopped() && GetActualSpeed(read, writing) && UsableSpeed(read)) {
 				caps.supportedReadSpeeds.push_back(read);
+				measuredRates.back().second = read;
+			}
 		}
 		caps.speedRestoreFailed = !restore.Finish();
+		if (media && !caps.speedRestoreFailed && !MonitoredReadStopped() && ReadMediaIdentity() == media)
+			for (const auto& [request, actual] : measuredRates)
+				RecordReadRate(*media, request, actual);
 	}
 	if (caps.speedRestoreFailed || MonitoredReadStopped()) return saved;
 

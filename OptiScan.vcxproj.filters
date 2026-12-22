@@ -43,6 +43,7 @@
     <ClInclude Include="CopyWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="CopyQRecovery.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="QRecoveryRead.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="QRecoverySpeed.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SubchannelBurnCheck.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Drive.h"><Filter>Header Files</Filter></ClInclude>

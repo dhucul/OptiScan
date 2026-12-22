@@ -29,6 +29,7 @@ struct Report {
     std::vector<DWORD> subindexes; // INDEX 02..99, including revalidated checkpoint repairs
     // Disputed packets must not be silently corrected by the writer.
     std::vector<DWORD> vetoed;
+    std::vector<std::string> passSpeeds;
     void PrintSummary(std::ostream& out) const;
     void Write(std::ostream& out) const;
 };
@@ -59,7 +60,7 @@ struct ScanSector {
 using AcceptPair = std::function<bool(size_t, const PregapCrc::Packet&)>;
 Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Report& report,
     const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept);
-int RetrySpeed(WORD initialKBps, unsigned pass, int maxSpeed = 0);
+inline constexpr unsigned PassCount = 4;
 bool Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
     RecoveryCheckpoint* checkpoint = nullptr);
 // A later rescue of the main channel or P/R-W must retain a valid Q at this LBA.

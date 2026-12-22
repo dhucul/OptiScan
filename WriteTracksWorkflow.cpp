@@ -21,6 +21,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "WriteTracksWorkflow.h"
+#include "CueValidation.h"
 #include "AudioFileSource.h"
 #include "ArtifactTransaction.h"
 #include "ConsoleColors.h"
@@ -576,6 +577,7 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
     std::vector<TrackSource> sources(files.size());
     bool anyMismatch = false;
     for (size_t i = 0; i < files.size(); i++) {
+        if (g_interrupt.IsInterrupted()) return;
         TrackSource& ts = sources[i];
         ts.originalPath = files[i];
 
@@ -587,9 +589,9 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
             std::wcout << (slash == std::wstring::npos ? files[i] : files[i].substr(slash + 1));
             std::cout << "...\n";
             ts.tempWavPath = tempWav;
-            if (!DecodeFlacToWav(files[i], tempWav)) {
-                Console::Error("FLAC decode failed (is flac.exe on PATH?). Aborting.\n");
-                CleanupSources(sources);
+            if (!DecodeFlacToWav(files[i], tempWav, scratch)) {
+                // The transaction owns all decoded files and keeps them if a decoder is still active.
+                if (!g_interrupt.IsInterrupted()) Console::Error("FLAC decode failed. Aborting.\n");
                 return;
             }
             ts.wavPath = tempWav;
@@ -626,6 +628,13 @@ void RunWriteTracksWorkflow(OpticalDrive& copier, DiscInfo& disc,
         }
     }
 
+    uint64_t plannedSectors = static_cast<uint64_t>(totalPregapFrames);
+    for (const auto& input : sources) plannedSectors += input.sectorCount;
+    if (plannedSectors > CueValidation::maxProgram) {
+        Console::Error("Track files and gaps exceed the absolute MSF address range.\n");
+        CleanupSources(sources);
+        return;
+    }
     if (anyMismatch) {
         Console::Warning("Track lengths differ from the source TOC - the new disc's track\n");
         Console::Info("boundaries will follow the FILE lengths, not the source TOC.\n");
