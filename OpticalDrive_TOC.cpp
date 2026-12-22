@@ -29,46 +29,11 @@
 //
 // Pregap detection accuracy notes:
 // ─────────────────────────────────
-// Each track's INDEX 00→01 boundary is located by reading Q subchannel data
-// sector-by-sector.  Subchannel reads are inherently unreliable on optical
-// drives — the data can lag behind the actual disc position by several
-// sectors, and some drives return stale values at index transitions.
-//
-// To balance speed and accuracy, a two-phase approach is used:
-//
-//   Phase 1 (coarse):  Step through the search window in increments of
-//       COARSE_STEP sectors using single (unvoted) subchannel reads.  A
-//       false positive here only shifts the fine window — it cannot affect
-//       the final boundary — so voting is unnecessary.  This cuts coarse-
-//       phase SCSI commands by 2/3 compared to majority-voted reads.
-//
-//   Phase 2 (fine):  Scan every sector in a ±COARSE_STEP window around the
-//       coarse hit with 3-round majority voting, enforcing ≥3 consecutive
-//       index-0 results to confirm the boundary (or both adjacent
-//       boundaries for a one/two-frame gap).
-//
-//   Backward refinement:  After the fine scan, up to 8 sectors before the
-//       detected boundary are re-checked with majority voting to compensate
-//       for subchannel read displacement (drives often report the index
-//       change a few sectors late).
-//
-// Fallback:  If no coarse hit is found or the fine pass rejects it, it covers
-// the entire search window — equivalent to the original brute-force method.
-//
-// Accuracy vs. the original sector-by-sector approach:
-//   • The fine phase and backward refinement use ReadSectorQ (3-round
-//     majority voting), so boundary determination is identical.
-//   • The coarse pass uses ReadSectorQSingle (no voting).  A false positive
-//     only narrows the fine window — the voted fine pass still controls the
-//     result.  A false negative triggers the full-window fallback.
-//   • For pregaps shorter than COARSE_STEP (rare — standard is 150 frames),
-//     the coarse pass may miss entirely, triggering the full-window fallback.
-//   • Net result: identical accuracy for >99% of discs, ~30% fewer SCSI
-//     commands overall (~2/3 fewer in the coarse phase).
-//
-// If the normal scan fails, work backwards from the trusted TOC start at
-// reduced speed. Only repeated, timestamped Q records can establish a new
-// boundary. Audio readability is diagnostic only.
+// Coarse samples select a window only. The fine scan votes on blocks of
+// absolute Q positions, then rereads the boundary in a fresh block. Missing
+// or displaced packets cannot supply a vote. For adjacent audio tracks the
+// independent verifier walks backwards from INDEX 01, including long gaps.
+// Only recovery may realign a displaced Q stream using calibrated timestamps.
 // ============================================================================
 
 // ── Sign-bug correction for TOC LBAs ────────────────────────────────────
@@ -103,20 +68,196 @@ static bool PregapShouldStop(const std::chrono::steady_clock::time_point& start)
 	return InterruptHandler::Instance().IsInterrupted() || PregapTimedOut(start);
 }
 
+namespace {
+// Successful retries must not erase the failed reads that preceded them.
+void LogRejectedQ(std::ostream& out, const ScsiDrive::PregapReadStats& stats) {
+	if (stats.failed || stats.shortReads || stats.badCrc || stats.nonPosition || stats.invalid || stats.stale)
+		out << "    Rejected Q reads: I/O=" << stats.failed << ", short reads=" << stats.shortReads
+			<< ", CRC=" << stats.badCrc << ", non-position=" << stats.nonPosition
+			<< ", invalid=" << stats.invalid << ", displaced >4=" << stats.stale << ".\n";
+}
+
+// The decoder returns records in request order, including the displacement
+// of each usable packet. Keep rejected slots as compact LBA ranges so a
+// later successful pass never hides which reads needed another attempt.
+void LogRejectedSlots(std::ostream& out, DWORD first, DWORD count, ScsiDrive::PregapRead form,
+	const std::vector<ScsiDrive::QPosition>& data, bool exact) {
+	if (data.size() == count && !exact) return;
+	const char* name = form == ScsiDrive::PregapRead::RawPW ? "raw P-W" :
+		form == ScsiDrive::PregapRead::AudioQ ? "audio+Q" : "Q-only";
+	auto rejected = [&](DWORD from, DWORD to) {
+		if (from >= to) return;
+		out << "    Rejected " << name << " at LBA " << from;
+		if (to - from > 1) out << '-' << to - 1;
+		out << '\n';
+	};
+	DWORD next = first;
+	for (const auto& q : data) {
+		const DWORD requested = static_cast<DWORD>(static_cast<int64_t>(q.lba) + q.displacement);
+		rejected(next, requested);
+		if (exact && q.displacement)
+			out << "    Rejected " << name << " at LBA " << requested << ", Q reports " << q.lba << '\n';
+		next = requested + 1;
+	}
+	rejected(next, first + count);
+}
+
+class InitialPregapScan {
+	using Form = ScsiDrive::PregapRead;
+	static constexpr DWORD Width = 16;
+	struct Label {
+		int track = 0, index = -1;
+		bool operator==(const Label&) const = default;
+	};
+	using Block = std::array<Label, Width>;
+	ScsiDrive& drive;
+	std::ostream& log;
+	Block window{};
+	DWORD next = 0, windowSize = 0, cursor = 0;
+	ScsiDrive::PregapReadStats stats;
+	unsigned displaced = 0;
+	bool singlesOnly = false;
+
+	// Read each slot at most once per command. A matching CRC alone does
+	// not certify that a packet belongs to the sector in this slot.
+	bool Sample(DWORD first, DWORD count, Form form, Block& out) {
+		if (g_interrupt.IsInterrupted()) return false;
+		const auto failures = stats.failed;
+		const auto shorts = stats.shortReads;
+		const auto data = drive.ReadInitialPregapQBlock(first, count, form, stats);
+		LogRejectedSlots(log, first, count, form, data, true);
+		for (const auto& q : data) {
+			if (q.displacement) { ++displaced; continue; }
+			if (q.lba >= first && q.lba - first < count)
+				out[q.lba - first] = {q.track, q.index};
+		}
+		return stats.failed == failures && stats.shortReads == shorts && !g_interrupt.IsInterrupted();
+	}
+
+	// A full transfer may still contain no usable Q. Try the other formats
+	// for missing slots, preserving earlier majorities. Each format must
+	// supply its own two agreeing, address-checked observations.
+	bool Vote(DWORD first, DWORD count, Block& result, DWORD target = MAXDWORD) {
+		result = {};
+		const DWORD begin = target == MAXDWORD ? 0 : target - first;
+		const DWORD end = target == MAXDWORD ? count : begin + 1;
+		DWORD missing = end - begin;
+		for (Form mode : {Form::RawPW, Form::AudioQ, Form::QOnly}) {
+			if (g_interrupt.IsInterrupted()) return false;
+			Block a{}, b{}, c{};
+			if (!Sample(first, count, mode, a)) continue;
+			Sample(first, count, mode, b);
+			for (DWORD i = begin; i < end; ++i) {
+				if (!result[i].track && (!a[i].track || a[i] != b[i])) {
+					Sample(first, count, mode, c);
+					break;
+				}
+			}
+			for (DWORD i = begin; i < end; ++i) {
+				if (result[i].track) continue;
+				if (a[i].track && (a[i] == b[i] || a[i] == c[i])) result[i] = a[i];
+				else if (b[i].track && b[i] == c[i]) result[i] = b[i];
+				else continue;
+				--missing;
+			}
+			if (!missing) break;
+		}
+		return missing < end - begin && !g_interrupt.IsInterrupted();
+	}
+
+	Label Single(DWORD lba) {
+		Block data{};
+		return Vote(lba, 1, data) ? data[0] : Label{};
+	}
+
+public:
+	InitialPregapScan(ScsiDrive& d, std::ostream& out) : drive(d), log(out) {}
+
+	void Report(int track) {
+		displaced += stats.stale;
+		if (displaced) log << "    Track " << track << " initial scan rejected "
+			<< displaced << " Q packets with mismatched absolute addresses.\n";
+		LogRejectedQ(log, stats);
+		stats = {};
+		displaced = 0;
+		windowSize = 0;
+		singlesOnly = false;
+	}
+
+	bool Coarse(DWORD lba, DWORD limit, int& track, int& index) {
+		windowSize = 0;
+		Block sample{};
+		const unsigned before = displaced + stats.stale;
+		for (Form mode : {Form::RawPW, Form::AudioQ, Form::QOnly})
+			if (Sample(lba, 1, mode, sample) && sample[0].track) break;
+		// Some drives lag only on single-sector requests. Give the fine
+		// scan an aligned starting point before counting a coarse miss.
+		if (!sample[0].track && displaced + stats.stale != before && limit - lba > 1)
+			Sample(lba, std::min<DWORD>(4, limit - lba), Form::RawPW, sample);
+		track = sample[0].track;
+		index = sample[0].index;
+		return track && !g_interrupt.IsInterrupted();
+	}
+
+	// Only sequential consumption reuses a block. Rechecks always start
+	// fresh, even when the same sector was just examined in the fine scan.
+	bool Fine(DWORD lba, DWORD limit, int& track, int& index) {
+		if (lba >= limit || g_interrupt.IsInterrupted()) return false;
+		bool emptyBlock = false;
+		if (cursor >= windowSize || next != lba) {
+			windowSize = singlesOnly ? 1 : std::min(Width, limit - lba);
+			// Keep the last sector in a block when splitting a 17-sector tail.
+			if (windowSize == Width && limit - lba == Width + 1) --windowSize;
+			emptyBlock = !Vote(lba, windowSize, window);
+			if (g_interrupt.IsInterrupted()) return false;
+			next = lba;
+			cursor = 0;
+		}
+		auto label = window[cursor++];
+		if (!label.track && windowSize > 1) {
+			label = Single(lba);
+			// Prefer singles for this track only if the entire block failed
+			// and the first single succeeded. Keep partially useful blocks.
+			if (emptyBlock && label.track) {
+				singlesOnly = true;
+				windowSize = 0;
+			}
+		}
+		++next;
+		track = label.track;
+		index = label.index;
+		return track != 0;
+	}
+
+	bool At(DWORD lba, DWORD floor, DWORD last, int& track, int& index) {
+		windowSize = 0;
+		if (lba < floor || lba > last) return false;
+		const DWORD first = lba - std::min<DWORD>(2, lba - floor);
+		const DWORD end = lba + std::min<DWORD>(2, last - lba);
+		Block data{};
+		const auto label = !singlesOnly && end > first && Vote(first, end - first + 1, data, lba)
+			? data[lba - first] : Single(lba);
+		track = label.track;
+		index = label.index;
+		return track != 0;
+	}
+};
+}
+
 // A one/two-frame gap cannot satisfy the normal three-sector rule. Require
 // both adjacent boundaries instead, using the existing voted Q reader.
-static bool ConfirmShortPregap(ScsiDrive& drive, DWORD firstIndex0, int count,
+static bool ConfirmShortPregap(InitialPregapScan& scan, DWORD floor, DWORD firstIndex0, int count,
 	DWORD index01, int track, int previousTrack,
 	const std::chrono::steady_clock::time_point& clock, DWORD& missingPosition) {
 	if (count < 1 || count > 2 || firstIndex0 == 0 || firstIndex0 >= index01
 		|| index01 - firstIndex0 != static_cast<DWORD>(count) || PregapShouldStop(clock)) return false;
 	int qt = 0, qi = -1;
-	if (!drive.ReadSectorQ(firstIndex0 - 1, qt, qi)) {
+	if (!scan.At(firstIndex0 - 1, floor, index01, qt, qi)) {
 		missingPosition = firstIndex0 - 1;
 		return false;
 	}
 	if (qt != previousTrack || qi < 1 || PregapShouldStop(clock)) return false;
-	if (!drive.ReadSectorQ(index01, qt, qi)) {
+	if (!scan.At(index01, floor, index01, qt, qi)) {
 		missingPosition = index01;
 		return false;
 	}
@@ -163,12 +304,26 @@ using PregapCrc::DecodeQMetadata;
 struct BoundaryMetadata {
 	DWORD target = MAXDWORD;
 	std::optional<PregapCrc::Packet> packet;
-	unsigned matches = 0;
+	unsigned matches = 0, metadataReads = 0;
 	bool inconsistent = false;
 
-	void Observe(const ScsiDrive::PregapReadStats::Trace& trace, Form form) {
-		if (target == MAXDWORD || trace.requested != target || !trace.present || inconsistent) return;
+	// Track actual position errors separately from the metadata. Only repeated
+	// damage in the boundary window with no valid reread warrants a warning.
+	struct PositionReads { unsigned errors = 0; bool validated = false; };
+	std::map<DWORD, PositionReads> positions;
+	void Observe(const ScsiDrive::PregapReadStats& stats, Form form, const std::vector<Record>& data) {
+		if (target == MAXDWORD) return;
+		auto nearby = [&](DWORD at) { return std::max(at, target) - std::min(at, target) <= 4; };
+		for (DWORD at : stats.damagedPositions)
+			if (nearby(at)) ++positions[at].errors;
+		for (const auto& q : data)
+			if (nearby(q.lba) && q.displacement == 0 && q.crcChecked) positions[q.lba].validated = true;
+		const auto& trace = stats.trace;
+		if (trace.requested != target || !trace.present) return;
 		const auto& q = trace.bytes;
+		const auto adr = q[0] & 15;
+		if (adr == 2 || adr == 3) ++metadataReads;
+		if (inconsistent) return;
 		if ((q[0] & 0x40) || !DecodeQMetadata(q) || BcdToBin(q[9]) != target % 75 ||
 			(packet && !std::equal(q.begin(), q.begin() + 10, packet->begin()))) {
 			inconsistent = true;
@@ -184,9 +339,13 @@ struct BoundaryMetadata {
 		++matches;
 	}
 
-	bool Explains(const ScsiDrive::PregapReadStats& stats) const {
-		return matches >= 2 && !inconsistent && !stats.failed && !stats.shortReads &&
-			!stats.badCrc && !stats.invalid && !stats.stale;
+	// An unsupported read format supplies no packet. Its transport errors
+	// remain in the log but cannot contradict checksummed target packets.
+	bool Explains() const { return matches >= 2 && !inconsistent; }
+	bool UnresolvedDamage() const {
+		return std::any_of(positions.begin(), positions.end(), [](const auto& p) {
+			return p.second.errors >= 2 && !p.second.validated;
+		});
 	}
 };
 
@@ -194,6 +353,7 @@ struct BoundaryMetadata {
 // never adjustments to the TOC, the image, or the audio sample offset.
 struct PregapReader {
 	ScsiDrive& drive;
+	std::ostream& log;
 	const DiscInfo& disc;
 	const TrackInfo& track;
 	const DWORD start, floor;
@@ -204,8 +364,8 @@ struct PregapReader {
 	bool exhausted = false;
 	const char* reason = "Q transition not established";
 
-	PregapReader(ScsiDrive& d, const DiscInfo& info, const TrackInfo& t, DWORD low)
-		: drive(d), disc(info), track(t), start(t.startLBA), floor(low) {}
+	PregapReader(ScsiDrive& d, const DiscInfo& info, const TrackInfo& t, DWORD low, std::ostream& out)
+		: drive(d), log(out), disc(info), track(t), start(t.startLBA), floor(low) {}
 
 	bool Stop() {
 		if (g_interrupt.IsInterrupted() || exhausted) return true;
@@ -237,7 +397,8 @@ struct PregapReader {
 		const DWORD requested = stats.trace.requested;
 		if (requested == MAXDWORD) stats.trace.requested = metadata.target;
 		data = drive.ReadPregapQBlock(from, count, form, stats);
-		metadata.Observe(stats.trace, form);
+		LogRejectedSlots(log, from, count, form, data, false);
+		metadata.Observe(stats, form, data);
 		stats.trace.requested = requested;
 		if (Stop()) return false;
 		valid += static_cast<int>(data.size());
@@ -264,8 +425,9 @@ struct PregapProbe : PregapReader {
 	bool crcRecovered = false;
 	DWORD problem;
 
-	PregapProbe(ScsiDrive& d, const DiscInfo& info, const TrackInfo& p, const TrackInfo& t, std::optional<DWORD> measured)
-		: PregapReader(d, info, t, p.startLBA), prev(p), original(measured), problem(start) {}
+	PregapProbe(ScsiDrive& d, const DiscInfo& info, const TrackInfo& p, const TrackInfo& t,
+		std::optional<DWORD> measured, std::ostream& out)
+		: PregapReader(d, info, t, p.startLBA, out), prev(p), original(measured), problem(start) {}
 
 	Position Classify(const Record& q) const {
 		if (q.track == prev.trackNumber && q.index >= 1) return Position::Previous;
@@ -1329,6 +1491,7 @@ struct PregapResult {
 	bool conflicting = false;
 	bool reconstructed = false;
 	bool crcRecovered = false;
+	bool pCorroborated = false;
 };
 
 PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackInfo& prev,
@@ -1341,9 +1504,9 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 		return {};
 	}
 	details << "  Track " << std::setw(2) << track.trackNumber
-		<< (original ? ": verifying short or zero pregap" : ": starting advanced pregap recovery")
+		<< (original ? ": verifying pregap" : ": starting advanced pregap recovery")
 		<< " (requesting 2x)...\n";
-	PregapProbe probe(drive, disc, prev, track, original);
+	PregapProbe probe(drive, disc, prev, track, original, details);
 	if (!original) probe.metadata.target = missingPosition;
 	drive.SetSpeed(2);
 	struct RestoreSpeed {
@@ -1360,15 +1523,33 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	probe.ReportBudget(details);
 	if (g_interrupt.IsInterrupted()) return {};
 
+	// Report cumulative failures even when a later pass found the boundary.
+	LogRejectedQ(details, probe.stats);
 	if (!original) {
 		// Metadata can explain a missing position, never a conflicting observation.
-		if (probe.metadata.Explains(probe.stats) && !probe.exhausted && !probe.conflicts &&
+		if (probe.metadata.Explains() && !probe.exhausted && !probe.conflicts &&
 			!probe.splitBoundaries && !probe.crcRecovered && (!rebuilt || rebuilt->index01 == track.startLBA)) {
 			details << "    Validated " << (((*probe.metadata.packet)[0] & 15) == 2 ? "MCN" : "ISRC")
 				<< " at LBA " << missingPosition << " explains the missing position.\n";
-		} else warnings.advancedRecovery.push_back(track.trackNumber);
+			if (!edge && probe.metadata.UnresolvedDamage()) {
+				details << "    Repeated position errors near LBA " << missingPosition
+					<< " remain unresolved despite valid metadata.\n";
+				warnings.advancedRecovery.push_back(track.trackNumber);
+			}
+		} else if (!edge && !probe.splitBoundaries && probe.conflicts < 2) {
+			// Even a sound reconstruction cannot validate malformed metadata.
+			// A normal retry or a single stray packet is not a quality warning.
+			const bool suspectMetadata = probe.metadata.metadataReads >= 2 &&
+				!probe.metadata.Explains();
+			if (suspectMetadata)
+				details << "    Repeated metadata at LBA " << missingPosition
+					<< " could not explain the missing Q position.\n";
+			if (!rebuilt || suspectMetadata) warnings.advancedRecovery.push_back(track.trackNumber);
+		}
 	}
-	if (edge) return {QBoundary{*edge, track.startLBA}};
+	// Find and Confirm have already enforced the Q voting and outlier rules.
+	// P corroboration can change the display, never the accepted boundary.
+	if (edge) return {.boundary = QBoundary{*edge, track.startLBA}, .pCorroborated = probe.PauseEdge(*edge)};
 	if (rebuilt) return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
 	// A split between complete boundary measurements deserves a warning,
 	// but only repeated contrary evidence can discard a normal estimate.
@@ -1389,7 +1570,6 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 struct FirstTrackScan : PregapReader {
 	enum class Result { Inconclusive, Direct, Timing, Repaired, TocMismatch };
 	using Positions = std::map<DWORD, Record>;
-	std::ostream& log;
 	const DWORD last;
 	Positions seen; // contradictions only, never stitched into a passing sweep
 	std::set<DWORD> formatted;
@@ -1402,16 +1582,17 @@ struct FirstTrackScan : PregapReader {
 	unsigned direct = 0, timed = 0;
 
 	FirstTrackScan(ScsiDrive& d, const DiscInfo& info, std::ostream& out)
-		: PregapReader(d, info, info.tracks.front(), 0), log(out),
+		: PregapReader(d, info, info.tracks.front(), 0, out),
 		  last(std::min<DWORD>(106, track.endLBA)) {}
 
-	// The basic reader returns labels only. A displaced drive can report
-	// the expected pair at the wrong addresses, even on repeated reads.
+	// Independently verify the raw CRC, relative clock and exact positions.
 	static bool CheckAnchor(ScsiDrive& drive, const TrackInfo& t, std::ostream& details) {
 		const DWORD first = t.startLBA ? t.startLBA - 1 : 0;
 		const DWORD count = t.startLBA - first + 1;
 		ScsiDrive::PregapReadStats stats;
 		const auto positions = drive.ReadPregapQBlock(first, count, Form::RawPW, stats);
+		LogRejectedSlots(details, first, count, Form::RawPW, positions, true);
+		LogRejectedQ(details, stats);
 		if (g_interrupt.IsInterrupted()) return false;
 		if (positions.size() != count) {
 			details << "    Track 1 anchor lacks CRC-checked Q at the requested sectors.\n";
@@ -1727,8 +1908,10 @@ static std::optional<Track1PregapAnchor> CheckLongGapAnchor(ScsiDrive& drive, co
     const DWORD start = track.startLBA;
     if (g_interrupt.IsInterrupted() || start < 5 || track.endLBA < start) return {};
     ScsiDrive::PregapReadStats stats;
-    const auto data = drive.ReadPregapQBlock(start - 5,
-        6 + std::min<DWORD>(4, track.endLBA - start), Form::RawPW, stats);
+    const DWORD count = 6 + std::min<DWORD>(4, track.endLBA - start);
+    const auto data = drive.ReadPregapQBlock(start - 5, count, Form::RawPW, stats);
+    LogRejectedSlots(details, start - 5, count, Form::RawPW, data, false);
+    LogRejectedQ(details, stats);
     if (g_interrupt.IsInterrupted()) return {};
     const Record* before = nullptr;
     const Record* at = nullptr;
@@ -1817,7 +2000,7 @@ static std::string SubchannelWarningText(const SubchannelWarnings& warnings) {
 			text << tracks[i];
 		}
 	};
-	group("Advanced recovery", warnings.advancedRecovery);
+	group("Unresolved Q readings", warnings.advancedRecovery);
 	group("CRC repair", warnings.crcRepair);
 	group("TOC/Q mismatch", warnings.tocQMismatch);
 	group("Conflicting pregaps", warnings.conflictingPregaps);
@@ -1841,7 +2024,7 @@ static std::filesystem::path SavePregapLog(const DiscInfo& disc, wchar_t driveLe
 	std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d-%02d-%02d-%03d",
 		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
 	std::ostringstream log;
-	log << "# OptiScan pregap diagnostics\n# Completed (local): " << stamp << '\n';
+	log << PregapHistory::Header << "\n# Completed (local): " << stamp << '\n';
 	if (driveLetter) log << "# Drive: " << static_cast<char>(driveLetter) << ":\n";
 	log << "# " << summary << "\n# TOC starts (track=LBA):";
 	for (const auto& track : disc.tracks) log << ' ' << track.trackNumber << '=' << track.startLBA;
@@ -1901,6 +2084,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	bool votedFirstPregap = false;
 	std::optional<Track1PregapAnchor> firstAnchor;
 	m_drive.SetSpeed(4);
+	InitialPregapScan initial(m_drive, details);
 
 	constexpr bool USE_COARSE_PREGAP_SCAN = true;
 	constexpr int MAX_CONSECUTIVE_READ_FAILS = 10;  // was 5
@@ -1930,7 +2114,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				for (DWORD lba = 0; lba < scanLimit; lba++) {
 					if (PregapShouldStop(t1Clock)) break;
 					int qTrack = 0, qIndex = -1;
-					bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
+					bool readOk = initial.Fine(lba, scanLimit, qTrack, qIndex);
 					if (!readOk) {
 						foundIndex1 = false; consecutiveIndex1 = 0;
 						totalFails++;
@@ -1986,7 +2170,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					for (DWORD lba = scanStart; lba < track1Start; lba += COARSE_STEP) {
 						if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
 						int qTrack = 0, qIndex = -1;
-						if (m_drive.ReadSectorQSingle(lba, qTrack, qIndex)) {
+						if (initial.Coarse(lba, track1Start, qTrack, qIndex)) {
 							coarseFails = 0;
 							if (qTrack == 1 && qIndex == 0) {
 								coarseHit = lba;
@@ -2016,14 +2200,14 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					DWORD fineEnd = coarseFound ? (coarseHit + COARSE_STEP < track1Start ? coarseHit + COARSE_STEP : track1Start) : track1Start;
 
 					// Reset failure tally — coarse uses single (unvoted) reads;
-					// fine uses 3-vote ReadSectorQ. A flaky single-read budget
+					// fine requires matching block reads. A flaky single-read budget
 					// shouldn't pre-disable the more reliable voted pass.
 					totalFails = 0;
 					int consecutiveFails = 0;
 					for (DWORD lba = fineStart; lba < fineEnd; lba++) {
 						if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
 						int qTrack = 0, qIndex = -1;
-						bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
+						bool readOk = initial.Fine(lba, fineEnd, qTrack, qIndex);
 						if (!readOk) {
 							if (consecutiveIndex0 < 3) { foundIndex0 = false; consecutiveIndex0 = 0; }
 							totalFails++;
@@ -2061,7 +2245,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					for (DWORD lba = firstIndex0 - 1; lba >= backLimit; lba--) {
 						if (PregapShouldStop(t1Clock)) { trackSkipped = true; break; }
 						int qt = 0, qi = -1;
-						if (!m_drive.ReadSectorQ(lba, qt, qi) || qt != 1 || qi != 0) break;
+						if (!initial.At(lba, scanStart, track1Start, qt, qi) || qt != 1 || qi != 0) break;
 						if (lba == 0) break;
 					}
 				}
@@ -2087,16 +2271,16 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	if (!disc.tracks.empty() && disc.tracks.front().isAudio &&
 		(!disc.tocRepaired || disc.tocLBAsRecovered) && !g_interrupt.IsInterrupted()) {
 		const auto& t = disc.tracks.front();
-		if (t.startLBA > SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession)) {
-			const auto anchor = CheckLongGapAnchor(m_drive, t, warnings, details);
-			if (votedFirstPregap) firstAnchor = anchor;
-		}
-		if (t.startLBA <= SHORT_GAP && (!disc.selectedSession || t.session == disc.selectedSession)) {
+		if (!disc.selectedSession || t.session == disc.selectedSession) {
+			std::optional<Track1PregapAnchor> longAnchor;
+			if (t.startLBA > SHORT_GAP) {
+				longAnchor = CheckLongGapAnchor(m_drive, t, warnings, details);
+			}
 			int matches = 0;
 			for (int pass = 0; pass < 3 && matches < 2 && !g_interrupt.IsInterrupted(); ++pass) {
 				auto matchesIndex = [&](DWORD lba, int expected) {
 					int number = 0, index = -1;
-					const bool ok = m_drive.ReadSectorQ(lba, number, index);
+					const bool ok = initial.At(lba, 0, t.endLBA, number, index);
 					details << "    First track pass " << pass + 1 << " LBA " << lba;
 					if (ok) details << " track=" << number << " index=" << index;
 					else details << " Q unavailable";
@@ -2107,10 +2291,13 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				if (!g_interrupt.IsInterrupted() && matchesIndex(t.startLBA, 1)) ++matches;
 			}
 			const bool verified = matches == 2 && !g_interrupt.IsInterrupted() &&
-				FirstTrackScan::CheckAnchor(m_drive, t, details);
+				(t.startLBA > SHORT_GAP ? longAnchor.has_value() : FirstTrackScan::CheckAnchor(m_drive, t, details));
+			// The protection scan may sample the prefix only after both
+			// the earlier INDEX 00 run and the final transition are confirmed.
+			if (verified && votedFirstPregap) firstAnchor = longAnchor;
 			firstStatus = verified ? "verified" : "TOC only";
 			details << "First track Q verification: " << matches << " matching passes.\n";
-			if (!verified && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
+			if (!verified && t.startLBA <= SHORT_GAP && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
 				FirstTrackScan scan(m_drive, disc, details);
 				const auto result = scan.Run();
 				scan.ReportBudget(details);
@@ -2141,8 +2328,10 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	}
 	if (!disc.tracks.empty() && !g_interrupt.IsInterrupted()) {
 		const auto& t = disc.tracks.front();
-		if (t.isAudio && (!disc.selectedSession || t.session == disc.selectedSession))
+		if (t.isAudio && (!disc.selectedSession || t.session == disc.selectedSession)) {
+			initial.Report(t.trackNumber);
 			PrintPregapRow(details, t.trackNumber, t.index01LBA - t.pregapLBA, firstStatus);
+		}
 	}
 
 	// ── Tracks 2+ ───────────────────────────────────────────────────────
@@ -2190,7 +2379,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			for (DWORD lba = scanStart; lba < trackStart; lba += COARSE_STEP) {
 				if (PregapShouldStop(trackClock)) { trackSkipped = true; break; }
 				int qTrack = 0, qIndex = -1;
-				if (m_drive.ReadSectorQSingle(lba, qTrack, qIndex)) {
+				if (initial.Coarse(lba, trackStart, qTrack, qIndex)) {
 					coarseFails = 0;
 					if (qTrack == disc.tracks[i - 1].trackNumber && qIndex >= 1) sawEarlierProgram = true;
 					if (qTrack == targetTrack && qIndex == 0) {
@@ -2242,7 +2431,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			for (DWORD lba = fineStart; lba < fineEnd; lba++) {
 				if (PregapShouldStop(trackClock)) { trackSkipped = true; break; }
 				int qTrack = 0, qIndex = -1;
-				bool readOk = m_drive.ReadSectorQ(lba, qTrack, qIndex);
+				bool readOk = initial.Fine(lba, fineEnd, qTrack, qIndex);
 				if (!readOk) {
 					if (lba == trackStart - 1) missingPosition = lba;
 					previousProgram = false;
@@ -2275,7 +2464,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					}
 				}
 			}
-			shortGapConfirmed = !trackSkipped && ConfirmShortPregap(m_drive, firstIndex0,
+			shortGapConfirmed = !trackSkipped && ConfirmShortPregap(initial, scanFloor, firstIndex0,
 				consecutiveIndex0, trackStart, targetTrack, disc.tracks[i - 1].trackNumber, trackClock, missingPosition);
 			if (trackSkipped || (foundAny && consecutiveIndex0 >= 3) || shortGapConfirmed || !coarseFound) break;
 			// A rejected coarse hit must not hide a later real pregap.
@@ -2294,7 +2483,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				// conflicting repeat, however, needs independent recovery.
 				if (PregapShouldStop(trackClock)) { trackSkipped = !fineBoundaryConfirmed; break; }
 				int qt = 0, qi = -1;
-				if (!m_drive.ReadSectorQ(lba, qt, qi)) { trackSkipped = !fineBoundaryConfirmed; break; }
+				if (!initial.At(lba, scanFloor, trackStart, qt, qi)) { trackSkipped = !fineBoundaryConfirmed; break; }
 				if (fineBoundaryConfirmed && (qt != disc.tracks[i - 1].trackNumber || qi < 1)) {
 					trackSkipped = true;
 					break;
@@ -2310,15 +2499,17 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		}
 
 		if (g_interrupt.IsInterrupted()) break;
+		initial.Report(targetTrack);
 		const bool normalGap = (foundAny && consecutiveIndex0 >= 3) || shortGapConfirmed;
 		// A clean previous-track reading right up to INDEX 01 establishes
 		// zero. A failed final read or unconfirmed short gap does not.
 		const bool needsRecovery = trackSkipped || (!normalGap && !previousAtLastFrame);
 		const DWORD original = normalGap ? firstIndex0 : trackStart;
 		const auto& prior = disc.tracks[i - 1];
-		const bool verify = !needsRecovery && trackStart - original <= SHORT_GAP &&
+		const bool verify = !needsRecovery &&
 			prior.isAudio && prior.session == disc.tracks[i].session && trackStart > prior.startLBA &&
 			prior.endLBA == trackStart - 1;
+		bool pCorroborated = false;
 		bool normalOnly = false;
 		bool reconstructed = false;
 		bool qConfirmed = false;
@@ -2333,12 +2524,19 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				verify ? std::optional<DWORD>(original) : std::nullopt, details, warnings,
 				trackSkipped ? MAXDWORD : missingPosition);
 			if (g_interrupt.IsInterrupted()) break;
+			// Keep the TOC mismatch diagnostic when long-gap verification
+			// cannot establish both boundaries.
+			if (verify && trackStart - original > SHORT_GAP && !result.boundary) {
+				CheckLongGapAnchor(m_drive, disc.tracks[i], warnings, details);
+				if (g_interrupt.IsInterrupted()) break;
+			}
 			if (result.boundary) {
 				const auto& q = *result.boundary;
 				// Q may place both indexes after the TOC. Keep those sectors
 				// in this track's continuous image and preserve the TOC split.
 				pregapStart = std::min(q.edge, trackStart);
 				disc.tracks[i].qIndexes = QTrackIndexes{q.edge, q.index01};
+				pCorroborated = result.pCorroborated;
 				reconstructed = result.reconstructed;
 				crcRecovered = result.crcRecovered;
 				qConfirmed = reconstructed && (verify || (q.edge >= trackStart && q.index01 > q.edge));
@@ -2379,10 +2577,6 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		}
 		else if (normalGap) {
 			pregapStart = firstIndex0;
-			if (trackStart - pregapStart > SHORT_GAP && prior.isAudio &&
-				prior.session == disc.tracks[i].session && prior.endLBA == trackStart - 1)
-				CheckLongGapAnchor(m_drive, disc.tracks[i], warnings, details);
-			if (g_interrupt.IsInterrupted()) break;
 		}
 		disc.tracks[i].pregapLBA = pregapStart;
 
@@ -2395,22 +2589,22 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		if (crcRecovered) warnings.crcRepair.push_back(targetTrack);
 		else if (qConfirmed) ++qConfirmedCount;
 		else if (reconstructed) ++reconstructedCount;
-		else if (needsRecovery && frames) ++recoveredCount;
 		const char* status = "";
 		if (normalOnly) status = "unverified";
 		else if (crcRecovered) status = "CRC-recovered";
 		else if (qConfirmed) status = "Q-confirmed";
 		else if (reconstructed) status = "reconstructed";
-		else if (verify && original != pregapStart) status = "corrected";
+		else if ((verify && (frames || original != pregapStart)) || pCorroborated) status = "verified";
 		else if ((verify || needsRecovery) && !frames) status = "confirmed no pregap";
-		else if (needsRecovery) status = "recovered";
-		else if (verify) status = "verified";
+		else if (needsRecovery) {
+			status = "recovered";
+			++recoveredCount;
+		}
 		PrintPregapRow(details, targetTrack, frames, status);
 	}
 
 	m_drive.SetSpeed(0);
 	if (!g_interrupt.IsInterrupted()) {
-		disc.pregapDiagnostics = details.str();
 		std::ostringstream summary;
 		summary << "TOC: " << disc.tracks.size() << " tracks";
 		if (recoveredCount) summary << " | " << recoveredCount << " recovered";
@@ -2422,13 +2616,17 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		if (unknownCount) summary << " | " << unknownCount << " unknown";
 		if ((unknownCount || conflictingCount) && !audioWarnings) summary << " (sampled audio OK)";
 		std::cout << '\n' << summary.str() << std::endl;
-		if (!disc.pregapDiagnostics.empty() && (!disc.tocRepaired || disc.tocLBAsRecovered)) {
+		const bool saveLog = !details.view().empty() && (!disc.tocRepaired || disc.tocLBAsRecovered);
+		if (saveLog) {
 			disc.subchannelWarnings = std::move(warnings);
 			const auto notice = SubchannelWarningText(*disc.subchannelWarnings);
 			if (!notice.empty()) {
 				Console::Warning(notice.c_str());
-				disc.pregapDiagnostics += "[WARN] " + notice;
+				details << "[WARN] " << notice;
 			}
+		}
+		disc.pregapDiagnostics = PregapHistory::GroupObservations(details.view());
+		if (saveLog) {
 			const auto path = SavePregapLog(disc, m_drive.GetDriveLetter(), summary.str());
 			if (path.empty()) std::cout << "Warning: Could not save the pregap log.\n";
 			else std::wcout << L"Pregap log: " << path.native() << std::endl;

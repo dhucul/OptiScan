@@ -1,12 +1,21 @@
 #define NOMINMAX
 #include "ScsiDrive.h"
+#include "InterruptHandler.h"
 
-// The normal Q reader returns only a track/index pair. Recovery also needs
-// the absolute address so a drive's subcode lag cannot move the boundary.
+std::vector<ScsiDrive::QPosition> ScsiDrive::ReadInitialPregapQBlock(
+	DWORD first, DWORD count, PregapRead form, PregapReadStats& stats) {
+	EnsureCddaReadForm(first);
+	if (g_interrupt.IsInterrupted()) return {};
+	return ReadPregapQBlock(first, count, form, stats);
+}
+
+// Keep the reported absolute address and its offset from the requested slot.
+// The normal scan requires exact alignment. Recovery can calibrate offsets.
 std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(
 	DWORD first, DWORD count, PregapRead form, PregapReadStats& stats) {
 	std::vector<QPosition> positions;
 	stats.levels.clear();
+	stats.damagedPositions.clear();
 	stats.trace = {stats.trace.requested};
 	if (!count || count > 24 || first > MAXDWORD - (count - 1)) return positions;
 
@@ -61,14 +70,21 @@ std::vector<ScsiDrive::QPosition> ScsiDrive::ReadPregapQBlock(
 		const bool checked = raw || stored != 0;
 		if (checked && stored != crc && stored != (crc ^ 0xffff)) {
 			if (trace) trace->result = "CRC mismatch";
+			stats.damagedPositions.push_back(requested);
 			++stats.badCrc; continue;
 		}
 		if (trace) trace->result = "invalid BCD/time";
 		auto bcd = [](BYTE v) { return v < 0xa0 && (v & 15) <= 9; };
 		if (!bcd(q[1]) || !bcd(q[2]) || !bcd(q[7]) || !bcd(q[8]) || !bcd(q[9])
-			|| q[8] >= 0x60 || q[9] >= 0x75) { ++stats.invalid; continue; }
+			|| q[8] >= 0x60 || q[9] >= 0x75) {
+			stats.damagedPositions.push_back(requested);
+			++stats.invalid; continue;
+		}
 		const int absolute = BcdToBin(q[7]) * 4500 + BcdToBin(q[8]) * 75 + BcdToBin(q[9]);
-		if (absolute < 150) { ++stats.invalid; continue; }
+		if (absolute < 150) {
+			stats.damagedPositions.push_back(requested);
+			++stats.invalid; continue;
+		}
 		const DWORD lba = static_cast<DWORD>(absolute - 150);
 		if (std::max(lba, requested) - std::min(lba, requested) > 4) {
 			if (trace) trace->result = "displaced";

@@ -21,7 +21,7 @@ enum class Fault { None, NoRaw, Hardware, Short, Recovered, Two, Uniform, Single
     ShortLead, SwapLead, Revisited, WrongAddress };
 enum class Format { None, Compact, CompactZero, Extended, D8 };
 enum class Prefix { Clean, EndsAtOne, Short, NoVotes, BadAnchor, Shifted, Data, BadClock,
-    WrongIndex, BadStart, BadCountdown, LostSector, Swap, Cancel, CancelPrescan, SwapAtCheck };
+    WrongIndex, ContraryLastFrame, BadStart, BadCountdown, LostSector, Swap, Cancel, CancelPrescan, SwapAtCheck };
 fs::path prescanRoot;
 struct Device {
     Fault fault=Fault::None;
@@ -94,7 +94,10 @@ void PrefixQ(BYTE* sub,DWORD at,bool anchor) {
     DWORD absolute=at+150;
     if (anchor && dev.prefix==Prefix::Shifted) ++absolute;
     const bool wrong=dev.prefix==Prefix::WrongIndex && anchor && at==dev.start;
-    const bool noGap=dev.prefix==Prefix::NoVotes && !anchor;
+    // Only the independent rereads contradict the raw anchor. The first
+    // INDEX 00 run and the protection scanner's sample window are intact.
+    const bool noGap=!anchor && (dev.prefix==Prefix::NoVotes ||
+        (dev.prefix==Prefix::ContraryLastFrame && dev.prescan && at+1==dev.start));
     const bool data=dev.prefix==Prefix::Data && anchor;
     const DWORD clock=relative+((dev.prefix==Prefix::BadClock && anchor) ||
         (dev.prefix==Prefix::BadCountdown && !dev.prescan) ? 3u : 0u);
@@ -200,7 +203,8 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
             if (at!=dev.start-150 || cmd[8]!=3) Unexpected();
             if (dev.prefix==Prefix::SwapAtCheck) {dev.changed=true;return fail(6,0x28);}
         }
-        const bool anchor=dev.prescan && cmd[8]>1;
+        // Distinguish the dedicated ten-sector TOC anchor from normal voted blocks.
+        const bool anchor=dev.prescan && at+5==dev.start && cmd[8]==10;
         if (dev.prefix==Prefix::CancelPrescan && anchor) g_interrupt.SetInterrupted(true);
         if (dev.prefix==Prefix::Short && anchor) *transferred=n-1;
         for (DWORD i=0;i<cmd[8];++i)
@@ -638,6 +642,10 @@ int main() {
     check(skipped(Prefix::Data),"a data control bit vetoes a track 1 audio pregap");
     check(skipped(Prefix::BadClock),"a bad relative clock vetoes the track 1 anchor");
     check(skipped(Prefix::WrongIndex),"INDEX 02 cannot substitute for the program transition");
+    check(skipped(Prefix::ContraryLastFrame) && !d.track1PregapAnchor &&
+        d.pregapDiagnostics.find("TOC anchor 450 Q indexes 0 -> 1")!=std::string::npos &&
+        d.pregapDiagnostics.find("First track Q verification: 0 matching passes")!=std::string::npos,
+        "contradictory Track 1 rereads prevent the protection scan from sampling the prefix");
     check(skipped(Prefix::BadStart,450,1),"bad CRC at the start of the sample window blocks audio reads");
     check(skipped(Prefix::BadCountdown,450,1),"an inconsistent countdown blocks pregap samples");
     setup();

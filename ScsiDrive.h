@@ -240,6 +240,9 @@ public:
 		// levels in request coordinates until a timestamp offset is known.
 		struct PLevel { DWORD requested; bool pause; };
 		std::vector<PLevel> levels;
+		// Requested slots with bad position CRCs or invalid position encoding
+		// in the last transfer. Failed commands supply no position evidence.
+		std::vector<DWORD> damagedPositions;
 		// Capture only the requested slot during a focused boundary read.
 		// The payload is diagnostic even when the position fails validation.
 		struct Trace {
@@ -250,6 +253,9 @@ public:
 			const char* result = "not returned";
 		} trace;
 	};
+	// Discover the supported CD-DA request before the normal pregap scan.
+	std::vector<QPosition> ReadInitialPregapQBlock(DWORD first, DWORD count, PregapRead form,
+		PregapReadStats& stats);
 	std::vector<QPosition> ReadPregapQBlock(DWORD first, DWORD count, PregapRead form,
 		PregapReadStats& stats);
 	// Reads the Q-subchannel CONTROL nibble (bit0=pre-emphasis, bit1=copy

@@ -13,8 +13,38 @@
 // Only direct observations from a completed scan are reusable. Textual
 // estimates, rejected Q packets and conclusions based on history never vote.
 namespace PregapHistory {
+inline constexpr char Header[] = "# OptiScan pregap diagnostics";
 inline constexpr char Footer[] = "# End OptiScan pregap diagnostics";
 inline constexpr char Prefix[] = "# Q-boundary-v1 ";
+
+inline constexpr char Section[] = "# Direct Q observations v1";
+
+// Keep the diagnostic text and the direct records in one completed file.
+// Move each observation exactly once so a long run of rejected reads never
+// pushes a vote outside the bounded tail read. Never promote display labels.
+inline std::string GroupObservations(std::string_view text) {
+	std::string diagnostics, rows;
+	diagnostics.reserve(text.size());
+	while (!text.empty()) {
+		const auto at = text.find(Prefix);
+		if (at == std::string_view::npos) break;
+		const auto end = text.find('\n', at);
+		if (end == std::string_view::npos) break;
+		if (at && text[at - 1] != '\n') {
+			diagnostics.append(text.substr(0, end + 1));
+		} else {
+			diagnostics.append(text.substr(0, at));
+			rows.append(text.substr(at, end + 1 - at));
+		}
+		text.remove_prefix(end + 1);
+	}
+	diagnostics.append(text);
+	if (!rows.empty()) {
+		if (!diagnostics.empty() && diagnostics.back() != '\n') diagnostics += '\n';
+		diagnostics.append(Section).append("\n").append(rows);
+	}
+	return diagnostics;
+}
 
 inline uint64_t Hash(std::string_view bytes) {
 	uint64_t h = 14695981039346656037ull;
@@ -85,14 +115,38 @@ Prior Lookup(const std::filesystem::path& directory, const std::string& key,
 	const std::string prefix = std::string(Prefix) + key + ' ';
 	for (const auto& path : paths) {
 		if (stop()) return {};
-		if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec ||
-			fs::file_size(path, ec) > 4 * 1024 * 1024 || ec) continue;
-		std::ifstream file(path);
+		if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec) continue;
+		const auto size = fs::file_size(path, ec);
+		if (ec) continue;
+		// Older logs have interleaved rows. Retain their original size limit.
+		// New files have at most 99 rows with a 99-track TOC in each key.
+		const bool large = size > 4 * 1024 * 1024;
+		std::ifstream file(path, std::ios::binary);
+		char header[sizeof(Header) + 1]{};
+		if (!file.getline(header, sizeof(header))) continue;
+		std::string_view title(header, static_cast<size_t>(file.gcount() - 1));
+		if (title.ends_with('\r')) title.remove_suffix(1);
+		if (title != Header) continue;
 		std::string line, row;
-		if (!std::getline(file, line) || line != "# OptiScan pregap diagnostics") continue;
+		auto readLine = [&]() {
+			if (!std::getline(file, line)) return false;
+			if (line.ends_with('\r')) line.pop_back();
+			return true;
+		};
+		if (large) {
+			constexpr std::streamoff tail = 512 * 1024;
+			file.seekg(-tail, std::ios::end);
+			file.ignore(tail, '\n'); // discard the partial line at the seek point
+			while (readLine() && line != Section) {}
+			if (!file || line != Section) continue;
+		}
 		bool complete = false;
-		while (std::getline(file, line)) {
-			if (line == Footer) { complete = file.peek() == EOF; break; }
+		while (readLine()) {
+			if (line == Footer) {
+				complete = (!large || !file.eof()) && file.peek() == EOF;
+				break;
+			}
+			if (large && !line.starts_with(Prefix)) break;
 			if (line.starts_with(prefix)) {
 				if (!row.empty()) break;
 				row = line;

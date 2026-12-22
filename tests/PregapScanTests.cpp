@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -75,9 +76,9 @@ enum class Recovery { None, Good, RawDelayed, QOnly, AudioSingle, BadCRC, BadBCD
     EarlierConflict, PartialConflict, UnconfirmedOutlier,
     NoisyCountdown, DistantNoise, SplitElapsed, FrozenClock, ModeSplit, ModeHoles,
     FormattedOnly, OneMode, CancelMode, ReportedStarts, LoggedQ, FrozenPause, AlignedSplit,
-    LoggedLateQ, LoggedDisc, MissingBridge, BoundaryHole };
+    LoggedLateQ, LoggedDisc, MissingBridge, BoundaryHole, CopiedDisc };
 Recovery recovery;
-enum class BoundaryCode { None, Mcn, Isrc, BadCrc, OmittedCrc, BadEncoding, WrongFrame, Split, OtherSlot, MixedError };
+enum class BoundaryCode { None, Mcn, Isrc, BadCrc, OmittedCrc, BadEncoding, WrongFrame, Split, OtherSlot, MixedError, TransientError };
 BoundaryCode boundaryCode;
 enum class FirstCase { Off, Clean, Shifted, MissingLast, MissingStart, MissingBoth, Frozen, NoClock,
     WrongClock, Contrary, LateTransition, NoCrc, NoRaw, RawOnly, QOnly, RawHole, RawStart, RawShifted, BadAddress,
@@ -85,7 +86,7 @@ enum class FirstCase { Off, Clean, Shifted, MissingLast, MissingStart, MissingBo
     FastShift, FastBadCrc, FastBadClock, OpposingStart, UncertainStart,
     DiscMcn, Isrc, CorruptMcn, OmittedIsrc, MalformedIsrc, Cancel };
 FirstCase firstCase;
-int firstSpeed, anchorReads;
+int firstSpeed, anchorReads, prefixReads;
 std::array<bool,107> firstCoverage{};
 enum class CrcCase { Off, Logged, Previous, TooFew, Split, MultiBit, WrongLba, WrongCount,
     WrongTrack, Metadata, ChecksumOnly, ChecksumRawOnly, ChecksumQOnly, ChecksumAudioQ,
@@ -103,6 +104,11 @@ DWORD reversalOffset;
 int singleDelay;
 DWORD cancelRequest;
 int blocks, slowdowns, audioProbes;
+bool initialRequest, rejectQOnly;
+int initialBlocks, initialQOnlyBlocks;
+enum class InitialFault { None, Stale, Ahead, SingleOnly, OneValid, RawUnavailable, BadTime, FirstStale, StaleSingles,
+    EmptyBlocks, QOnlyBlocks, MissingSlot, CancelFallback, LoneVote, DelayedAudioBlocks };
+InitialFault initialFault;
 int startOffset;
 std::map<int, std::vector<DWORD>> readsAtSpeed;
 std::map<ScsiDrive::PregapRead, int> sweepReads;
@@ -132,7 +138,7 @@ void Reset(std::vector<DWORD> positions, std::vector<DWORD> pregaps, Fault injec
     recovery = Recovery::None;
     boundaryCode = BoundaryCode::None;
     firstCase = FirstCase::Off;
-    firstSpeed = anchorReads = 0;
+    firstSpeed = anchorReads = prefixReads = 0;
     firstCoverage.fill(false);
     crcCase = CrcCase::Off;
     crcRawShift = 0;
@@ -145,6 +151,9 @@ void Reset(std::vector<DWORD> positions, std::vector<DWORD> pregaps, Fault injec
     singleDelay = 0;
     cancelRequest = MAXDWORD;
     blocks = slowdowns = audioProbes = 0;
+    initialRequest = rejectQOnly = false;
+    initialBlocks = initialQOnlyBlocks = 0;
+    initialFault = InitialFault::None;
     readsAtSpeed.clear();
     sweepReads.clear();
     seeks.clear();
@@ -191,11 +200,16 @@ bool Position(DWORD lba, int& track, int& index, bool fine) {
         index = track == 2 ? 0 : 1;
         return true;
     }
-    if (fine && lba == starts[1] - gaps[1] - 1 && votedAt[lba] == 2) {
+    if (fine && lba == starts[1] - gaps[1] - 1 && votedAt[lba] >= 3) {
         if (fault == Fault::RefinementMissing) return false;
         if (fault == Fault::RefinementConflict) { track = 2; index = 0; return true; }
     }
     if (fault == Fault::LastMissing && lba == starts[1] - 1) return false;
+    // Repeat the incomplete normal measurements from the D: rescan.
+    if (recovery == Recovery::CopiedDisc) {
+        for (size_t i : {2u,4u,8u,9u,10u,11u})
+            if (lba >= starts[i] - 450 && lba < starts[i]) return false;
+    }
     if (fault == Fault::FiveFailures) {
         for (size_t i : {2u, 4u, 8u, 9u, 11u})
             if (lba >= starts[i] - 450 && lba < starts[i]) return false;
@@ -232,7 +246,7 @@ bool Position(DWORD lba, int& track, int& index, bool fine) {
     if (fault == Fault::CancelFirstRefinement && lba < starts[0]) {
         const DWORD boundary = starts[0] - 145;
         track = 1; index = lba >= boundary ? 0 : 1;
-        if (fine && lba == boundary - 1 && votedAt[lba] == 2) {
+        if (fine && lba == boundary - 1 && votedAt[lba] >= 3) {
             g_interrupt.SetInterrupted(true); index = 0;
         }
         return true;
@@ -289,8 +303,9 @@ bool ScsiDrive::ReadSectorsAudioOnly(DWORD first, DWORD count, BYTE* audio) {
     return true;
 }
 void ScsiDrive::SetSpeed(int read, int) { speed = read; if (read == 2) ++slowdowns; }
-bool ScsiDrive::ReadSectorQSingle(DWORD lba, int& track, int& index) { return Position(lba, track, index, false); }
-bool ScsiDrive::ReadSectorQ(DWORD lba, int& track, int& index) { return Position(lba, track, index, true); }
+// The normal reader discovers the CD-DA form before each request. Pass
+// the fixture through the real raw/formatted decoder, including timestamps.
+void ScsiDrive::EnsureCddaReadForm(DWORD) { initialRequest = true; }
 bool ScsiDrive::ReadSectorAudioOnly(DWORD, BYTE* data, C2ReadTrace*) {
     if (g_interrupt.IsInterrupted()) ++readsAfterCancel;
     ++audioProbes;
@@ -364,6 +379,8 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         bytes != stride * count || !transferred || timeout > 5 || (!audio && cdb[1] != 0) ||
         first + count > starts.back() + 3000 || (!raw && cdb[10] != 2))
         throw std::runtime_error("Invalid recovery command");
+    const bool initial = initialRequest;
+    initialRequest = false;
     if (playbackImage) {
         if (first + count > playbackImage->sectors) return false;
         for (DWORD i = 0; i < count; ++i) {
@@ -376,6 +393,68 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
             }
         }
         *transferred = bytes;
+        return true;
+    }
+    // Full-size transfers can lack any usable position records even though
+    // singles work. Apply this to the independent verifier as well.
+    if (initialFault == InitialFault::EmptyBlocks && first > 100 && count > 1) {
+        *transferred = bytes;
+        std::memset(output, 0, bytes);
+        return true;
+    }
+    if (rejectQOnly && !audio) return false;
+    if (initial) {
+        if (count > 1) ++initialBlocks;
+        if (count > 1 && !audio) ++initialQOnlyBlocks;
+        if (first > 100 && count > 1 && audio &&
+            (initialFault == InitialFault::QOnlyBlocks || initialFault == InitialFault::CancelFallback)) {
+            if (!raw && initialFault == InitialFault::CancelFallback) g_interrupt.SetInterrupted(true);
+            *transferred = bytes;
+            std::memset(output, 0, bytes);
+            return true;
+        }
+        if ((initialFault == InitialFault::SingleOnly && count > 1) ||
+            (initialFault == InitialFault::RawUnavailable && raw)) return false;
+        *transferred = bytes;
+        for (DWORD i = 0; i < count && !g_interrupt.IsInterrupted(); ++i) {
+            const DWORD requested = first + i;
+            int track = 0, index = -1;
+            if (initialFault == InitialFault::MissingSlot && count > 1 &&
+                requested == starts[1] - gaps[1]) continue;
+            if (!Position(requested,track,index,count > 1)) continue;
+            DWORD at = requested;
+            if (initialFault == InitialFault::DelayedAudioBlocks && requested > 1000 && audio && count > 1)
+                at -= 3;
+            if (initialFault == InitialFault::StaleSingles && count == 1 && requested >= 3) {
+                at -= 3;
+                track = 1; index = 1;
+            }
+            if (requested >= starts[1] - 450 && requested < starts[1]) {
+                // OneValid still has reliable singles. LoneVote also displaces
+                // every single-sector retry after the first block observation.
+                const bool lone = initialFault == InitialFault::LoneVote;
+                if (initialFault == InitialFault::Stale ||
+                    ((lone || initialFault == InitialFault::OneValid) && count > 1 && votedAt[requested] != 1) ||
+                    (lone && count == 1 && votedAt[requested] > 0)) {
+                    at -= 3;
+                    track = 1; index = 1;
+                }
+                if (initialFault == InitialFault::Ahead && count > 1) ++at;
+            }
+            if (initialFault == InitialFault::FirstStale && requested + 1 == starts[0]) {
+                at = starts.back(); track = static_cast<int>(starts.size()); index = 1;
+            }
+            DWORD absolute = at + 150;
+            BYTE q[12]{}, packed[96]{};
+            BuildPositionQ(q,0,BYTE(track),BYTE(index),0,0,0,BYTE(absolute / 4500),
+                BYTE((absolute / 75) % 60),BYTE(initialFault == InitialFault::BadTime &&
+                    requested >= starts[1]-450 ? 75 : absolute % 75));
+            BYTE* slot = static_cast<BYTE*>(output) + stride*i + (audio ? AUDIO_SECTOR_SIZE : 0);
+            if (raw) {
+                BuildPackedSubchannel(packed,q,index == 0);
+                InterleaveSubchannel(packed,slot);
+            } else std::copy_n(q,12,slot);
+        }
         return true;
     }
     // Count the quick anchor separately from per-track recovery budgets.
@@ -402,6 +481,7 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
     readsAtSpeed[speed].push_back(first);
     const bool prefix = firstCase != FirstCase::Off && first < 107;
     if (prefix) {
+        ++prefixReads;
         if (first + count > 107 || first + count > starts[1])
             throw std::runtime_error("Track 1 sweep crossed its read window");
         std::fill_n(firstCoverage.begin() + first, count, true);
@@ -485,6 +565,9 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
         if (crcRawShift && raw && lba >= 52000)
             lba = static_cast<DWORD>(static_cast<int>(lba) - crcRawShift);
         if (recovery == Recovery::Stale) lba += 12;
+        // Simulate a bad 2x boundary and a missing 8x start. The 4x
+        // sweep sees both transitions directly, 8x must use its clocks.
+        if (recovery == Recovery::CopiedDisc && speed == 8 && lba == starts[4]) continue;
         size_t t = starts.size() - 1;
         while (t && lba < edge(t)) --t;
         const DWORD absolute = lba + 150;
@@ -630,7 +713,8 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
                 if (boundaryCode == BoundaryCode::WrongFrame) { q[9] = 0x12; SubchannelFillCRC(q); }
                 if (boundaryCode == BoundaryCode::Split && !raw) EncodeMCN(q, "1234567890123", frame);
             }
-            if (boundaryCode == BoundaryCode::MixedError && lba == target + 2) q[10] ^= 1;
+            if (lba == target + 2 && (boundaryCode == BoundaryCode::MixedError ||
+                (boundaryCode == BoundaryCode::TransientError && speed == 2))) q[10] ^= 1;
         }
         if (recovery == Recovery::BadRelativeBCD && !pause) { q[5] = 0x1a; SubchannelFillCRC(q); }
         if (recovery == Recovery::PauseDelayed && lba == edge(1)) {
@@ -638,6 +722,7 @@ bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE len, void* output, DWORD bytes
             else ++correctedTailReads;
         }
         if (recovery == Recovery::BadCRC) q[10] ^= 1;
+        if (recovery == Recovery::CopiedDisc && speed == 2 && lba == starts[4] - gaps[4]) q[10] ^= 1;
         if (recovery == Recovery::BoundaryHole && lba == focusMissing && nonPosition) {
             if (raw) q[10] ^= 1;
             else { q[0] = 2; SubchannelFillCRC(q); }
@@ -928,6 +1013,22 @@ static void TestFocusedRecovery(OpticalDrive& drive, DiscInfo& disc, std::ostrin
         std::ofstream(history / L"Pregap_valid.log") << head << row << tail;
         Expect("a complete direct observation is recognized in the same directory",
             lookup().agrees && lookup().modes == 1 && !lookup().conflict);
+        const auto large = history / L"Pregap_large.log";
+        const auto opposing = PregapHistory::Observation(key,52280,52305,2,L'H');
+        const auto writeLarge = [&](const std::string& rows) {
+            std::ofstream file(large, std::ios::binary);
+            file << head << std::string(4 * 1024 * 1024, 'x') << '\n' << PregapHistory::Section
+                << '\n' << rows << tail;
+        };
+        writeLarge(opposing);
+        Expect("a conflicting direct observation in a large log still vetoes confirmation",
+            lookup().agrees && lookup().conflict);
+        writeLarge(row + "\n" + opposing);
+        Expect("duplicate observations in a large log cannot supply a vote or veto",
+            lookup().modes == 1 && !lookup().conflict);
+        writeLarge(opposing + "X");
+        Expect("a damaged observation in a large log cannot override the valid file",
+            lookup().modes == 1 && !lookup().conflict);
     }
     prepareHole(24,2,7);
     Expect("same TOC with different audio cannot borrow a previous vote",
@@ -998,7 +1099,7 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         return display.str().find(std::string("Track  1: 0:32 ( 32 frames) [") + label + "]") != std::string::npos;
     };
     Expect("verified first gap needs one exact anchor and no advanced recovery",
-        run(FirstCase::Off) && anchorReads == 1 && blocks == 1 && status("verified"));
+        run(FirstCase::Off) && anchorReads == 1 && !prefixReads && slowdowns == 1 && status("verified"));
     Expect("matching labels displaced by one frame cannot verify the wrong Track 1 start",
         run(FirstCase::FastShift) && anchorReads == 1 && blocks && status("TOC only") &&
         disc.pregapDiagnostics.find("anchor mismatch at Q LBA 32 displacement=-1") != std::string::npos &&
@@ -1007,10 +1108,10 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         Expect("bad anchor CRC or clock routes to independent verification " + std::to_string(int(faultCase)),
             run(faultCase) && anchorReads == 1 && blocks && status("Q-confirmed"));
     Expect("the zero-gap fast path validates only LBA zero",
-        run(FirstCase::Off,0) && anchorReads == 1 && blocks == 1 &&
+        run(FirstCase::Off,0) && anchorReads == 1 && !prefixReads && slowdowns == 1 &&
         display.str().find("Track  1: 0:00 (  0 frames) [verified]") != std::string::npos);
     Expect("first track recovers after the basic check fails at LBA 31",
-        run(FirstCase::Clean) && status("Q-confirmed") && blocks <= 80 &&
+        run(FirstCase::Clean) && status("Q-confirmed") && prefixReads > 0 && prefixReads <= 79 &&
         std::all_of(firstCoverage.begin(), firstCoverage.end(), [](bool read) { return read; }) &&
         readsAtSpeed.size() == 3 && sweepReads.size() == 3 && !readsAtSpeed[2].empty());
     const auto text = ReadLog(ReportedLog());
@@ -1077,7 +1178,11 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
     for (DWORD first : {0u,1u,2u,75u})
         Expect("bounded verification at Track 1 origin " + std::to_string(first),
             run(FirstCase::Clean,first) && display.str().find("[Q-confirmed]") != std::string::npos);
-    Expect("long first gaps stay outside the short-gap recovery path", run(FirstCase::Clean,76) && blocks == 2);
+    Expect("long first gap needs matching labels and an exact raw TOC anchor",
+        run(FirstCase::Off,95) && display.str().find("Track  1: 1:20 ( 95 frames) [verified]") != std::string::npos);
+    Expect("missing Q at a long first gap retains the TOC without entering the short-gap sweep",
+        run(FirstCase::Clean,76) && prefixReads == 1 &&
+        display.str().find("Track  1: 1:01 ( 76 frames) [TOC only]") != std::string::npos);
     Expect("silent audio disables Track 1 scan history", run(FirstCase::RawOnly) && status("TOC only") &&
         disc.pregapDiagnostics.find(PregapHistory::Prefix) == std::string::npos);
     Expect("one direct mode saves one Track 1 observation", run(FirstCase::RawOnly,32,50) && status("TOC only") &&
@@ -1176,6 +1281,41 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
     reportRoot = logs.root;
 }
 
+static void TestLargeHistory(OpticalDrive& drive, DiscInfo& disc, std::ostringstream& display,
+    const ScanLogFixture& logs) {
+    reportRoot = logs.root / L"large history";
+    std::vector<DWORD> positions{32}, lengths{32};
+    for (DWORD i = 1; i < 42; ++i) {
+        positions.push_back(3000 * i);
+        lengths.push_back(10);
+    }
+    auto scan = [&](FirstCase mode) {
+        Reset(positions, lengths);
+        firstCase = mode;
+        if (mode == FirstCase::RawOnly) initialFault = InitialFault::DelayedAudioBlocks;
+        recovery = Recovery::Good;
+        sampleSeed = 50;
+        display.str("");
+        disc = {};
+        return drive.ReadTOC(disc) && logReadyBeforeHidden && speed == 0;
+    };
+    Expect("delayed audio blocks keep the complete large log and a single direct Track 1 mode",
+        scan(FirstCase::RawOnly) && fs::file_size(ReportedLog()) > 4 * 1024 * 1024 &&
+        disc.pregapDiagnostics.find("Rejected raw P-W at LBA") != std::string::npos &&
+        disc.pregapDiagnostics.find(PregapHistory::Prefix) != std::string::npos &&
+        display.str().find("Track  1: 0:32 ( 32 frames) [TOC only]") != std::string::npos);
+    const auto large = ReportedLog();
+    Expect("a different format can confirm Track 1 using a completed log over 4 MiB",
+        scan(FirstCase::QOnly) && display.str().find("Track  1: 0:32 ( 32 frames) [Q-confirmed]") != std::string::npos &&
+        disc.pregapDiagnostics.find("Prior Track 1 observation") != std::string::npos);
+    if (fs::is_regular_file(large)) {
+        fs::resize_file(large, fs::file_size(large) - 1);
+        Expect("a truncated large log cannot corroborate the remaining single format",
+            scan(FirstCase::QOnly) && display.str().find("Track  1: 0:32 ( 32 frames) [TOC only]") != std::string::npos);
+    }
+    reportRoot = logs.root;
+}
+
 int main(int argc, char**) {
     {
         using std::chrono::seconds;
@@ -1221,14 +1361,13 @@ int main(int argc, char**) {
         disc.subchannelWarnings->crcRepair.empty() && disc.subchannelWarnings->tocQMismatch.empty() &&
         disc.subchannelWarnings->conflictingPregaps.empty() &&
         display.str().find("[WARN]") == std::string::npos && firstText.find("[WARN]") == std::string::npos);
-    Expect("original track display", display.str().find("  Track  2: 1:70 (145 frames)\n") != std::string::npos);
+    Expect("original track display", display.str().find("  Track  2: 1:70 (145 frames) [verified]\n") != std::string::npos);
     Expect("first track status on the same row", display.str().find("  Track  1: 0:00 (  0 frames) [verified]\n") != std::string::npos);
     if (argc > 1) { std::cout.rdbuf(previousOutput); return failures ? 1 : 0; }
-    // A normal scan must retain the coarse/fine read budget. In particular,
-    // do not replace the scanner with voted reads of every gap sector.
-    Expect("only two extra voted reads for the first TOC anchor", singles == 413 && voted == 1044);
-    Expect("19 long anchors cost one block each, only the zero gap needs recovery",
-        blocks == 19 + 4 && slowdowns == 1 && edgeReads == 2);
+    Expect("coarse samples and voted blocks bound initial scan cost",
+        singles <= 420 && initialBlocks > 0 && initialBlocks < 240);
+    Expect("each adjacent track receives two independent boundary passes",
+        blocks < 520 && slowdowns == 20 && edgeReads == 40);
 
     for (DWORD gap : {0u,1u,2u,3u,150u,151u,435u,449u,450u,451u,465u,600u,900u,1500u,2999u}) GapCase(gap);
     GapCase(150, Fault::FalseCoarse);
@@ -1264,8 +1403,8 @@ int main(int argc, char**) {
     recovery = Recovery::Good;
     display.str("");
     disc = {};
-    Expect("12-track selective recovery plus five short verifications",
-        drive.ReadTOC(disc) && slowdowns == 10 && speed == 0 && audioProbes == 0);
+    Expect("12-track selective recovery plus six verifications",
+        drive.ReadTOC(disc) && slowdowns == 11 && speed == 0 && audioProbes == 0);
     Expect("confirmed zero and successful recoveries remain usable in Copy Disc",
         disc.tracks.size() == twelve.size() && disc.tracks[8].qIndexes &&
         disc.tracks[8].qIndexes->index00LBA == disc.tracks[8].qIndexes->index01LBA &&
@@ -1276,19 +1415,20 @@ int main(int argc, char**) {
             tr.startLBA == positions[t] && tr.index01LBA == positions[t] &&
             tr.pregapLBA == positions[t] - twelve[t] && (!t || disc.tracks[t - 1].endLBA + 1 == tr.pregapLBA));
     }
-    Expect("advanced recovery stays visible after success including a confirmed zero",
-        disc.subchannelWarnings && disc.subchannelWarnings->advancedRecovery == std::vector<int>{3,5,9,10,12} &&
+    Expect("successful recovery stays in diagnostics including a confirmed zero",
+        disc.subchannelWarnings && disc.subchannelWarnings->advancedRecovery.empty() &&
         disc.subchannelWarnings->crcRepair.empty() && disc.subchannelWarnings->tocQMismatch.empty() &&
-        display.str().find("[WARN] Subchannel anomalies | Advanced recovery: 3,5,9,10,12\n") != std::string::npos);
-    Expect("distinct recovered and zero messages", display.str().find("[recovered]") != std::string::npos &&
+        display.str().find("[WARN]") == std::string::npos &&
+        disc.pregapDiagnostics.find("Track  9: starting advanced pregap recovery") != std::string::npos);
+    Expect("distinct verified and zero messages", display.str().find("[recovered]") == std::string::npos &&
         display.str().find("[confirmed no pregap]") != std::string::npos);
     {
         std::istringstream rows(display.str());
         int trackRows = 0;
         for (std::string row; std::getline(rows, row); )
             if (row.starts_with("  Track ")) ++trackRows;
-        Expect("one result per track plus a compact recovery count",
-            trackRows == 12 && display.str().find("TOC: 12 tracks | 4 recovered") != std::string::npos);
+        Expect("one result per track without counting verified boundaries as recovered",
+            trackRows == 12 && display.str().find("TOC: 12 tracks\n") != std::string::npos);
         Expect("technical details are available only in the log",
             display.str().find("Q scan:") == std::string::npos &&
             display.str().find("requesting 2x") == std::string::npos &&
@@ -1296,7 +1436,7 @@ int main(int argc, char**) {
             disc.pregapDiagnostics.find("boundary passes agree") != std::string::npos);
     }
     // Check the combined display, including a TOC-only first track and
-    // unresolved markers beside both recovered and verified results.
+    // unresolved markers beside verified results.
     const std::vector<DWORD> mixed{32,10,0,24,0,40,73,45,3,0,95,5};
     Reset(positions, mixed);
     recovery = Recovery::MixedReport;
@@ -1308,10 +1448,13 @@ int main(int argc, char**) {
         display.str().find("Track  4: 0:24 ( 24 frames) [unverified]") != std::string::npos &&
         display.str().find("Track  5: --:--             [unknown]") != std::string::npos &&
         display.str().find("Track  7: 0:73 ( 73 frames) [unverified]") != std::string::npos &&
-        display.str().find("Track  9: 0:03 (  3 frames) [recovered]") != std::string::npos &&
+        display.str().find("Track  9: 0:03 (  3 frames) [verified]") != std::string::npos &&
         display.str().find("Track 10: --:--             [unknown]") != std::string::npos &&
-        display.str().find("Track 12: 0:05 (  5 frames) [recovered]") != std::string::npos &&
-        display.str().find("TOC: 12 tracks | 2 recovered | 3 unverified | 2 unknown (sampled audio OK)") != std::string::npos);
+        display.str().find("Track 12: 0:05 (  5 frames) [verified]") != std::string::npos &&
+        display.str().find("TOC: 12 tracks | 3 unverified | 2 unknown (sampled audio OK)") != std::string::npos);
+    Expect("only unresolved tracks appear in the mixed scan warning",
+        disc.subchannelWarnings && disc.subchannelWarnings->advancedRecovery == std::vector<int>{5,10} &&
+        display.str().find("Unresolved Q readings: 5,10") != std::string::npos);
     for (size_t t = 1; t < mixed.size(); ++t) {
         const auto& tr = disc.tracks[t];
         Expect("mixed scan preserves image boundary for track " + std::to_string(t + 1),
@@ -1323,7 +1466,7 @@ int main(int argc, char**) {
     const auto mixedText = ReadLog(mixedLog);
     Expect("one path line points to the mixed scan log and earlier scans survive",
         mixedLog != firstLog && logReadyBeforeHidden && ReadLog(firstLog) == firstText &&
-        mixedText.find("2 recovered | 3 unverified | 2 unknown") != std::string::npos);
+        mixedText.find("3 unverified | 2 unknown") != std::string::npos);
     Expect("standalone log includes normal, verification and failed reconstruction evidence",
         mixedText.find("Track  3 normal scan at LBA 6000 measured 0 frames") != std::string::npos &&
         mixedText.find("Track  5: --:--") != std::string::npos &&
@@ -1347,7 +1490,7 @@ int main(int argc, char**) {
         display.str().find("Track  5: 0:17 ( 17 frames) [reconstructed]") != std::string::npos &&
         display.str().find("Track 10: 0:06 (  6 frames) [reconstructed]") != std::string::npos &&
         display.str().find("Track  1: 0:32 ( 32 frames) [Q-confirmed]") != std::string::npos &&
-        display.str().find("2 recovered | 2 reconstructed | 3 Q-confirmed | 1 unverified") != std::string::npos &&
+        display.str().find("TOC: 12 tracks | 2 reconstructed | 3 Q-confirmed | 1 unverified") != std::string::npos &&
         display.str().find("Reconstruction") == std::string::npos &&
         display.str().find("[unknown]") == std::string::npos && !audioProbes);
     for (size_t t = 1; t < timed.size(); ++t) {
@@ -1451,8 +1594,8 @@ int main(int argc, char**) {
         disc.pregapDiagnostics.find("independent boundaries disagree") != std::string::npos);
     Expect("contradictory independent boundaries warn even without an initial measurement",
         disc.subchannelWarnings && disc.subchannelWarnings->conflictingPregaps == std::vector<int>{2} &&
-        disc.subchannelWarnings->advancedRecovery == std::vector<int>{2} &&
-        display.str().find("Advanced recovery: 2 | Conflicting pregaps: 2") != std::string::npos &&
+        disc.subchannelWarnings->advancedRecovery.empty() &&
+        display.str().find("Subchannel anomalies | Conflicting pregaps: 2") != std::string::npos &&
         display.str().find("[WARN]") == display.str().rfind("[WARN]"));
     Expect("cancel while checking the third format without committing prior matches",
         !reconstruct(9, 2, Recovery::CancelMode) && g_interrupt.IsInterrupted() && speed == 0 &&
@@ -1461,6 +1604,97 @@ int main(int argc, char**) {
     // Use the reported TOC with synthetic shifts, labels and durations.
     // The original log contained no individual frames to replay.
     const std::vector<DWORD> reported{32,14937,29797,52305,63312,75240,87245,102692,117460,130967,146267,163202};
+    const std::vector<DWORD> copiedGaps{32,10,2,25,3,40,72,45,3,3,95,5};
+    Reset(reported,copiedGaps);
+    recovery = Recovery::Good;
+    display.str("");
+    disc = {};
+    Expect("all twelve copied pregaps verify, including the 95-frame Track 11",
+        drive.ReadTOC(disc) && disc.tracks.size()==reported.size() &&
+        display.str().find("Track 11: 1:20 ( 95 frames) [verified]")!=std::string::npos &&
+        edgeReads == 22 && disc.tracks[10].pregapLBA==146172 &&
+        disc.tracks[10].startLBA==146267 && disc.tracks[9].endLBA==146171);
+    // December 21 D: log. Simulated read failures, real TOC and gap lengths.
+    Reset(reported,copiedGaps);
+    recovery = Recovery::CopiedDisc;
+    initialFault = InitialFault::Stale;
+    display.str("");
+    disc = {};
+    const bool completed = drive.ReadTOC(disc);
+    const auto rescan = display.str();
+    const auto saved = ReadLog(ReportedLog());
+    bool layout = completed && disc.tracks.size() == reported.size();
+    for (size_t i = 0; layout && i < reported.size(); ++i) {
+        const auto& track = disc.tracks[i];
+        std::ostringstream row;
+        row << "Track " << std::setw(2) << i+1 << ": ";
+        const auto begin = rescan.find(row.str());
+        layout = begin != std::string::npos && track.startLBA == reported[i] &&
+            track.pregapLBA == reported[i] - copiedGaps[i] && !track.pregapUnresolved &&
+            (!i || (track.qIndexes && track.qIndexes->index00LBA == track.pregapLBA &&
+                track.qIndexes->index01LBA == reported[i] && disc.tracks[i-1].endLBA + 1 == track.pregapLBA)) &&
+            rescan.substr(begin,rescan.find('\n',begin)-begin).ends_with(i==4 ? "[reconstructed]" : "[verified]");
+    }
+    Expect("D: copy verifies eleven tracks, reconstructs Track 5 and preserves every boundary", layout);
+    Expect("confirmed recovery and agreeing sweeps produce no quality warning",
+        rescan.find("TOC: 12 tracks | 1 reconstructed\n") != std::string::npos &&
+        rescan.find("[WARN]") == std::string::npos && disc.subchannelWarnings &&
+        disc.subchannelWarnings->advancedRecovery.empty() && saved.find("[WARN]") == std::string::npos);
+    size_t attempts = 0;
+    for (size_t pos = 0; (pos = saved.find("starting advanced pregap recovery",pos)) != std::string::npos; ++pos)
+        ++attempts;
+    Expect("copy diagnostic log retains rejected addresses, all seven retries and both Track 5 sweeps",
+        attempts == 7 && saved.find("Rejected raw P-W at LBA 14487, Q reports 14484") != std::string::npos &&
+        saved.find("Rejected raw P-W at LBA 63309") != std::string::npos &&
+        rescan.find("Rejected ") == std::string::npos &&
+        saved.find("Track 2 initial scan rejected") != std::string::npos &&
+        saved.find("Track  5 normal scan at LBA 63312 incomplete") != std::string::npos &&
+        saved.find("Q INDEX 01 63312 (direct)") != std::string::npos &&
+        saved.find("Q INDEX 01 63312 (relative time)") != std::string::npos &&
+        saved.find("2/2 boundary passes agree") != std::string::npos &&
+        saved.find("P corroborates INDEX 00") != std::string::npos &&
+        saved.find("Track 11: starting advanced pregap recovery") != std::string::npos &&
+        rescan.find("advanced pregap recovery") == std::string::npos);
+    for (auto mode : {Recovery::PNoise,Recovery::QOnly}) {
+        Reset({0,3000},{0,10},Fault::LaterQMissing);
+        recovery = mode;
+        display.str("");
+        disc = {};
+        Expect("a recovered Q edge without a reliable P transition stays recovered " + std::to_string(int(mode)),
+            drive.ReadTOC(disc) && disc.tracks[1].pregapLBA==2990 &&
+            display.str().find("10 frames) [recovered]") != std::string::npos &&
+            display.str().find("TOC: 2 tracks | 1 recovered") != std::string::npos &&
+            display.str().find("[WARN]") == std::string::npos);
+    }
+    Reset(reported,copiedGaps);
+    initialFault = InitialFault::StaleSingles;
+    recovery = Recovery::Good;
+    display.str("");
+    disc = {};
+    const bool copied = drive.ReadTOC(disc);
+    bool verified = copied && disc.tracks.size() == reported.size() && disc.subchannelWarnings &&
+        disc.subchannelWarnings->advancedRecovery.empty() &&
+        disc.pregapDiagnostics.find("mismatched absolute addresses") != std::string::npos &&
+        disc.pregapDiagnostics.find("Corrected initial estimate") == std::string::npos;
+    for (size_t i = 0; verified && i < reported.size(); ++i) {
+        const auto& t = disc.tracks[i];
+        verified = t.startLBA == reported[i] && t.pregapLBA == reported[i] - copiedGaps[i] &&
+            (!i || (t.qIndexes && t.qIndexes->index00LBA == t.pregapLBA &&
+                t.qIndexes->index01LBA == t.startLBA && disc.tracks[i-1].endLBA+1 == t.pregapLBA));
+    }
+    Expect("aligned blocks rescue the 12-track scan when all singles lag three frames",
+        verified && display.str().find("Track 11: 1:20 ( 95 frames) [verified]") != std::string::npos);
+    Reset(reported,copiedGaps);
+    initialFault = InitialFault::LoneVote;
+    recovery = Recovery::RawDelayed;
+    display.str("");
+    disc = {};
+    Expect("stale majority is discarded before the calibrated recovery pass",
+        drive.ReadTOC(disc) && disc.tracks[1].pregapLBA==14927 &&
+        disc.pregapDiagnostics.find("Track 2 initial scan rejected")!=std::string::npos &&
+        disc.pregapDiagnostics.find("normal scan at LBA 14937 incomplete")!=std::string::npos &&
+        display.str().find("10 frames) [verified]")!=std::string::npos &&
+        disc.pregapDiagnostics.find("calibration (frames) raw=3")!=std::string::npos);
     // Replay the writer's actual program stream through the production scanner.
     wchar_t file[32768]{};
     const DWORD pathLength = GetEnvironmentVariableW(L"OPTISCAN_TEST_PREGAP_SUB",file,32768);
@@ -1501,7 +1735,7 @@ int main(int argc, char**) {
     display.str("");
     disc = {};
     Expect("three unresolved tracks receive automatic mode comparison on the reported layout",
-        drive.ReadTOC(disc) && display.str().find("2 recovered | 3 reconstructed") != std::string::npos &&
+        drive.ReadTOC(disc) && display.str().find("TOC: 12 tracks | 3 reconstructed") != std::string::npos &&
         !audioProbes && speed == 0);
     for (size_t t = 1; t < reported.size(); ++t) {
         const DWORD shifted = t == 2 || t == 4 || t == 9 ? 1u : 0u;
@@ -1555,14 +1789,14 @@ int main(int argc, char**) {
     firstCase = FirstCase::DiscMcn;
     display.str("");
     disc = {};
-    Expect("the reported disc preserves three independent groups after successful recovery",
+    Expect("the reported disc preserves CRC and TOC warnings after successful recovery",
         drive.ReadTOC(disc) && disc.subchannelWarnings &&
-        disc.subchannelWarnings->advancedRecovery == std::vector<int>{3,5,9,10,12} &&
+        disc.subchannelWarnings->advancedRecovery.empty() &&
         disc.subchannelWarnings->crcRepair == std::vector<int>{4} &&
         disc.subchannelWarnings->tocQMismatch == std::vector<int>{3,5,7,10} &&
         disc.tracks[3].pregapLBA == 52280 && disc.tracks[6].startLBA == 87245 &&
         display.str().find("[unknown]") == std::string::npos);
-    const std::string warning = "[WARN] Subchannel anomalies | Advanced recovery: 3,5,9,10,12"
+    const std::string warning = "[WARN] Subchannel anomalies"
         " | CRC repair: 4 | TOC/Q mismatch: 3,5,7,10\n       Consider a disc quality scan.";
     Expect("one compact warning reaches console and logs without raw sector detail",
         display.str().find(warning) != std::string::npos &&
@@ -1628,15 +1862,15 @@ int main(int argc, char**) {
         return ok && speed == 0 && disc.tracks[1].index01LBA == 3000 &&
             disc.tracks[1].startLBA == 3000 && disc.tracks[0].endLBA + 1 == disc.tracks[1].pregapLBA;
     };
-    for (DWORD gap : {0u,1u,2u,3u,5u,7u,10u,14u,15u,16u,24u,25u,45u,73u,75u}) {
+    for (DWORD gap : {0u,1u,2u,3u,5u,7u,10u,14u,15u,16u,24u,25u,45u,73u,75u,76u,95u,150u,450u,600u}) {
         Expect("automatic verification " + std::to_string(gap), verify(gap, gap, Recovery::Good) &&
             slowdowns == 1 && edgeReads == 2 && disc.tracks[1].pregapLBA == 3000 - gap &&
             display.str().find(gap ? "[verified]" : "[confirmed no pregap]") != std::string::npos);
     }
-    Expect("routine short-gap verification does not produce warnings",
+    Expect("routine pregap verification does not produce warnings",
         display.str().find("[WARN]") == std::string::npos);
-    Expect("long normal gap needs only one anchor block", verify(76,76,Recovery::Good) &&
-        !slowdowns && blocks == 1 && disc.subchannelWarnings &&
+    Expect("long normal gap requires independent boundary passes", verify(76,76,Recovery::Good) &&
+        slowdowns == 1 && edgeReads == 2 && disc.subchannelWarnings &&
         disc.subchannelWarnings->tocQMismatch.empty());
     for (int offset : {-10,10}) {
         Reset({0,3000},{0,DWORD(150+offset)});
@@ -1648,22 +1882,99 @@ int main(int argc, char**) {
             drive.ReadTOC(disc) && disc.subchannelWarnings &&
             disc.subchannelWarnings->tocQMismatch==std::vector<int>{2} &&
             disc.tracks[1].startLBA==3000 && disc.tracks[1].pregapLBA==2850 &&
-            disc.tracks[0].endLBA==2849 && blocks==1 && !slowdowns);
+            disc.tracks[0].endLBA==2849 && slowdowns==1);
     }
     Expect("unavailable long anchor is logged without inventing a discrepancy",
         verify(150,150,Recovery::BadCRC) && disc.subchannelWarnings &&
         disc.subchannelWarnings->tocQMismatch.empty() &&
-        disc.pregapDiagnostics.find("unchecked")!=std::string::npos);
-    for (auto [actual, initial] : {std::pair{10u,7u}, {24u,25u}, {5u,0u}, {0u,3u}}) {
-        Expect("correct normal result " + std::to_string(initial) + " to " + std::to_string(actual),
+        disc.pregapDiagnostics.find("unchecked")!=std::string::npos &&
+        display.str().find("150 frames) [unverified]")!=std::string::npos);
+    Expect("long gap needs independent evidence even when the TOC anchor matches",
+        verify(95,95,Recovery::MissingBoundary) && disc.tracks[1].pregapLBA == 2905 &&
+        display.str().find("95 frames) [unverified]") != std::string::npos &&
+        disc.pregapDiagnostics.find("TOC anchor 3000 Q indexes 0 -> 1") != std::string::npos);
+    for (DWORD gap : {95u,300u}) {
+        Reset({0,3000},{0,gap});
+        initialFault = InitialFault::EmptyBlocks;
+        recovery = Recovery::Good;
+        disc = {};
+        display.str("");
+        Expect("full but empty Q blocks retain single-sector measurement " + std::to_string(gap),
+            drive.ReadTOC(disc) && !disc.tracks[1].pregapUnresolved &&
+            disc.tracks[1].pregapLBA == 3000-gap && disc.tracks[0].endLBA == 2999-gap &&
+            disc.pregapDiagnostics.find("normal scan at LBA 3000 measured " + std::to_string(gap) +
+                " frames") != std::string::npos &&
+            display.str().find(gap == 95 ? "95 frames) [verified]" : "300 frames) [unverified]") != std::string::npos &&
+            disc.subchannelWarnings && disc.subchannelWarnings->advancedRecovery.empty() && speed == 0);
+    }
+    for (auto inject : {InitialFault::QOnlyBlocks,InitialFault::MissingSlot}) {
+        Reset({0,3000},{0,95});
+        initialFault = inject;
+        recovery = Recovery::Good;
+        display.str("");
+        disc = {};
+        Expect(inject == InitialFault::QOnlyBlocks ? "formatted blocks replace unusable audio blocks" :
+            "only the missing boundary slot needs single-sector votes",
+            drive.ReadTOC(disc) && initialQOnlyBlocks > 0 && singles < 40 &&
+            disc.pregapDiagnostics.find("normal scan at LBA 3000 measured 95 frames") != std::string::npos &&
+            display.str().find("95 frames) [verified]") != std::string::npos);
+    }
+    Reset({0,3000},{0,95});
+    initialFault = InitialFault::CancelFallback;
+    recovery = Recovery::Good;
+    disc = {};
+    Expect("cancellation in alternate block mode stops before the next command",
+        !drive.ReadTOC(disc) && g_interrupt.IsInterrupted() && !readsAfterCancel && !hiddenCalls && !speed);
+
+    Reset({450,3000},{450,95});
+    initialFault = InitialFault::FirstStale;
+    recovery = Recovery::Good;
+    display.str("");
+    disc = {};
+    Expect("a good raw anchor cannot survive missing address-checked Track 1 votes",
+        drive.ReadTOC(disc) && !disc.track1PregapAnchor &&
+        disc.pregapDiagnostics.find("TOC anchor 450 Q indexes 0 -> 1") != std::string::npos &&
+        disc.pregapDiagnostics.find("First track Q verification: 0 matching passes") != std::string::npos &&
+        display.str().find("450 frames) [TOC only]") != std::string::npos);
+    for (auto inject : {InitialFault::Stale,InitialFault::Ahead,InitialFault::OneValid,
+                        InitialFault::BadTime,InitialFault::SingleOnly,InitialFault::RawUnavailable,InitialFault::LoneVote}) {
+        Reset({0,3000},{0,10});
+        initialFault = inject;
+        recovery = Recovery::Good;
+        display.str("");
+        disc = {};
+        const bool singleRescue = inject==InitialFault::Ahead || inject==InitialFault::OneValid;
+        const bool usable = singleRescue || inject==InitialFault::SingleOnly || inject==InitialFault::RawUnavailable;
+        Expect("initial Q validation and fallback " + std::to_string(int(inject)),
+            drive.ReadTOC(disc) && disc.tracks[1].pregapLBA == 2990 &&
+            display.str().find("10 frames) [verified]") != std::string::npos &&
+            disc.pregapDiagnostics.find(usable ? "normal scan at LBA 3000 measured 10 frames" :
+                "normal scan at LBA 3000 incomplete") != std::string::npos &&
+            ((usable && !singleRescue) || inject==InitialFault::BadTime ||
+             disc.pregapDiagnostics.find("mismatched absolute addresses") != std::string::npos));
+    }
+    Reset({32,3000},{32,95});
+    initialFault = InitialFault::FirstStale;
+    recovery = Recovery::Good;
+    display.str("");
+    disc = {};
+    Expect("stale Track 1 labels cannot win a vote, independent recovery remains available",
+        drive.ReadTOC(disc) && display.str().find("32 frames) [Q-confirmed]") != std::string::npos &&
+        disc.pregapDiagnostics.find("First track pass 1 LBA 31 Q unavailable") != std::string::npos);
+    for (auto [actual, initial] : {std::pair{10u,7u}, {95u,92u}, {24u,25u}, {5u,0u}, {0u,3u}}) {
+        const auto revision = "Corrected initial estimate from " + std::to_string(initial) +
+            " to " + std::to_string(actual) + " frames.";
+        Expect("show verified and log both measurements for " + std::to_string(initial) + " to " + std::to_string(actual),
             verify(actual,initial,Recovery::Good) && disc.tracks[1].pregapLBA == 3000 - actual &&
-            display.str().find("[corrected]") != std::string::npos &&
-            disc.pregapDiagnostics.find("Corrected initial estimate") != std::string::npos);
+            display.str().find(" " + std::to_string(actual) + " frames) [verified]") != std::string::npos &&
+            display.str().find("[corrected]") == std::string::npos &&
+            display.str().find(revision) == std::string::npos &&
+            disc.pregapDiagnostics.find(revision) != std::string::npos);
     }
     Expect("no verification evidence never certifies zero", verify(0,0,Recovery::None) &&
         display.str().find("Track  2: 0:00 (  0 frames) [unverified]") != std::string::npos &&
         display.str().find("[confirmed no pregap]") == std::string::npos);
-    for (DWORD gap : {0u,1u,2u,24u,25u,73u,75u}) {
+    for (DWORD gap : {0u,1u,2u,24u,25u,73u,75u,95u,150u}) {
         Expect("missing Q next to measured gap " + std::to_string(gap),
             verify(gap,gap,Recovery::MissingBoundary) && disc.tracks[1].pregapLBA == 3000 - gap &&
             display.str().find("[unverified]") != std::string::npos &&
@@ -1833,7 +2144,7 @@ int main(int argc, char**) {
             Expect(std::string(singlesOnly ? "single" : "block") + " confirms real gap " +
                 std::to_string(gap), drive.ReadTOC(disc) && disc.tracks[1].pregapLBA == 3000 - gap &&
                 disc.tracks[0].endLBA == 2999 - gap &&
-                display.str().find(gap ? "[recovered]" : "[confirmed no pregap]") != std::string::npos);
+                display.str().find(gap ? (singlesOnly ? "[recovered]" : "[verified]") : "[confirmed no pregap]") != std::string::npos);
         }
     }
     for (int delay : {3, -3, 4, -4}) {
@@ -1884,7 +2195,7 @@ int main(int argc, char**) {
     display.str("");
     disc = {};
     Expect("failed repeat preserves verified fine boundary", drive.ReadTOC(disc) &&
-        votedAt[2849] == 2 && disc.tracks[1].pregapLBA == 2850 && disc.tracks[0].endLBA == 2849 &&
+        votedAt[2849] >= 4 && disc.tracks[1].pregapLBA == 2850 && disc.tracks[0].endLBA == 2849 &&
         disc.tracks[1].index01LBA == 3000 && display.str().find("[unknown]") == std::string::npos);
     for (auto problem : {Fault::ShortBeforeMissing, Fault::RefinementConflict}) {
         Reset({0,3000}, {0,150}, problem);
@@ -1910,10 +2221,11 @@ int main(int argc, char**) {
     Expect("one missing final Q read triggers recovery", drive.ReadTOC(disc) && disc.tracks[1].pregapLBA == 2999);
     // Give the normal label reader a missing boundary, then use the real
     // subchannel decoder to distinguish metadata from bad or missing packets.
-    auto metadataScan = [&](BoundaryCode code, Fault missing, DWORD gap) {
+    auto metadataScan = [&](BoundaryCode code, Fault missing, DWORD gap, bool unsupported = false) {
         Reset({0,3000}, {0,gap}, missing);
         recovery = Recovery::Good;
         boundaryCode = code;
+        rejectQOnly = unsupported;
         display.str("");
         disc = {};
         return drive.ReadTOC(disc) && disc.subchannelWarnings && speed == 0 &&
@@ -1926,6 +2238,15 @@ int main(int argc, char**) {
             display.str().find("[WARN]") == std::string::npos &&
             disc.subchannelWarnings->advancedRecovery.empty() &&
             ReadLog(ReportedLog()).find("at LBA 3000 explains the missing position") != std::string::npos);
+        Expect("valid boundary metadata survives unsupported Q-only commands " + std::to_string(int(code)),
+            metadataScan(code, Fault::ShortEndMissing, 2, true) && disc.tracks[1].pregapLBA == 2998 &&
+            display.str().find("[reconstructed]") != std::string::npos &&
+            display.str().find("[WARN]") == std::string::npos &&
+            disc.subchannelWarnings->advancedRecovery.empty() &&
+            disc.pregapDiagnostics.find("at LBA 3000 explains the missing position") != std::string::npos &&
+            disc.pregapDiagnostics.find("Rejected Q-only at LBA") != std::string::npos &&
+            disc.pregapDiagnostics.find("Rejected Q reads: I/O=") != std::string::npos &&
+            disc.pregapDiagnostics.find("Rejected Q reads: I/O=0,") == std::string::npos);
         Expect("metadata before a zero gap does not manufacture a marker or a quality warning",
             metadataScan(code, Fault::LastMissing, 0) && disc.tracks[1].pregapLBA == 3000 &&
             display.str().find("[unknown]") != std::string::npos &&
@@ -1937,16 +2258,40 @@ int main(int argc, char**) {
             display.str().find("[WARN]") == std::string::npos);
     }
     for (auto code : {BoundaryCode::BadCrc, BoundaryCode::OmittedCrc, BoundaryCode::BadEncoding,
-                      BoundaryCode::WrongFrame, BoundaryCode::Split, BoundaryCode::OtherSlot,
-                      BoundaryCode::MixedError, BoundaryCode::None}) {
-        Expect("unproven or unrelated metadata cannot suppress recovery warnings " + std::to_string(int(code)),
+                      BoundaryCode::WrongFrame, BoundaryCode::Split}) {
+        Expect("unvalidated repeated boundary metadata retains its warning " + std::to_string(int(code)),
             metadataScan(code, Fault::ShortEndMissing, 2) &&
             disc.subchannelWarnings->advancedRecovery == std::vector<int>{2} &&
-            display.str().find("[WARN] Subchannel anomalies | Advanced recovery: 2") != std::string::npos);
+            display.str().find("[WARN] Subchannel anomalies | Unresolved Q readings: 2") != std::string::npos &&
+            disc.pregapDiagnostics.find("Repeated metadata at LBA 3000") != std::string::npos);
+    }
+    Expect("persistent CRC damage beside valid metadata still warns independently",
+        metadataScan(BoundaryCode::MixedError, Fault::ShortEndMissing, 2) &&
+        disc.subchannelWarnings->advancedRecovery == std::vector<int>{2} &&
+        display.str().find("[WARN] Subchannel anomalies | Unresolved Q readings: 2") != std::string::npos &&
+        disc.pregapDiagnostics.find("at LBA 3000 explains the missing position") != std::string::npos &&
+        disc.pregapDiagnostics.find("Repeated position errors near LBA 3000") != std::string::npos);
+    Expect("a valid reread clears neighboring position damage without hiding the rejected packets",
+        metadataScan(BoundaryCode::TransientError, Fault::ShortEndMissing, 2) &&
+        disc.subchannelWarnings->advancedRecovery.empty() &&
+        display.str().find("[WARN]") == std::string::npos &&
+        disc.pregapDiagnostics.find("at LBA 3000 explains the missing position") != std::string::npos &&
+        disc.pregapDiagnostics.find("Rejected raw P-W at LBA 3002") != std::string::npos);
+    Expect("unsupported Q-only commands cannot excuse corrupt MCN packets",
+        metadataScan(BoundaryCode::BadCrc, Fault::ShortEndMissing, 2, true) &&
+        disc.subchannelWarnings->advancedRecovery == std::vector<int>{2} &&
+        disc.pregapDiagnostics.find("Repeated metadata at LBA 3000") != std::string::npos);
+    for (auto code : {BoundaryCode::OtherSlot, BoundaryCode::None}) {
+        Expect("unrelated metadata does not flag a directly confirmed boundary " + std::to_string(int(code)),
+            metadataScan(code, Fault::ShortEndMissing, 2) && disc.tracks[1].pregapLBA == 2998 &&
+            disc.subchannelWarnings->advancedRecovery.empty() &&
+            display.str().find("2 frames) [verified]") != std::string::npos &&
+            display.str().find("[WARN]") == std::string::npos);
     }
     TestFocusedRecovery(drive, disc, display, logs);
     TestCrcRecovery(drive, disc, display, logs);
     TestFirstTrackRecovery(drive, disc, display, logs);
+    TestLargeHistory(drive, disc, display, logs);
     const size_t beforeCancel = logs.Count();
     Reset({750,3000}, {750,5}, Fault::NoQ);
     recovery = Recovery::Cancel;

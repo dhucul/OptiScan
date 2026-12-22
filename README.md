@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.64 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.65 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.64-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.65-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.65**
+
+- Pregap scans check the sector addresses returned by the drive and use independent reads to verify track boundaries. The log keeps the original measurements and rejected readings.
+- Valid MCN or ISRC data can explain a missing position even when the drive rejects Q-only commands. Persistent errors near the boundary still trigger a warning.
+- New pregap logs larger than 4 MiB can now confirm a matching observation on a later scan.
 
 **New in 3.64**
 
@@ -157,7 +163,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Drive read offset correction** with auto-detection (AccurateRip database, pregap analysis, or manual)
 - **AccurateRip V1 and V2** checksum calculation and online verification. Either full-track checksum can match a reference in the AccurateRip database.
 - **Pre-gap extraction** (include in image, skip, extract separately, or prepare scanned gaps for writing an audio CD)
-- **Automatic pregap recovery and verification** — OptiScan checks gaps up to 75 frames, retries uncertain boundaries in several Q read formats and tests damaged position packets for a [single-bit correction](#single-bit-q-recovery).
+- **Automatic pregap recovery and verification** — OptiScan checks gaps of every length between adjacent audio tracks in the same session, retries uncertain boundaries in several Q read formats and tests damaged position packets for a [single-bit correction](#single-bit-q-recovery).
 - **Hidden track detection** — detects hidden audio before Track 1 (HTOA) and after the last track
 - **Subchannel reading** with integrity verification
 - **Whole-disc raw subchannel capture** for both audio and mixed-mode data sectors
@@ -892,7 +898,7 @@ Because timing is created in real time:
 
 **Copy Disc → Include pre-gaps in image** keeps the audio continuous, even when a boundary remains unknown. Recovery runs automatically during pregap detection with either subchannel output setting. It leaves the TOC track starts (`INDEX 01`) unchanged. For Track 1, OptiScan keeps the audio from sector zero to the first TOC start even if the Q scan fails.
 
-For adjacent audio tracks in the same session, OptiScan checks the final 15 frames before each short or uncertain track start and reads farther back when needed. It measures subchannel displacement at the known track start for each supported read mode. A repeatable P-channel pause can guide extra Q reads. P alone cannot set an index. Independent passes must confirm the transition on both sides. If one pass disagrees, three passes must agree. Two disagreements leave the boundary unresolved. For gaps longer than 75 frames, a separate short Q read checks the transition at the TOC start. The scan flags an earlier or later start and keeps the TOC split. Missing or conflicting evidence leaves the anchor marked unchecked in the scan log.
+For adjacent audio tracks in the same session, OptiScan starts verification at the TOC track start and reads backward in blocks until it finds the previous track. This includes zero-length gaps and gaps longer than 75 frames. It measures subchannel displacement at the known track start for each supported read mode. A repeatable P-channel pause can guide extra Q reads. P alone cannot set an index. Independent passes must confirm the transition on both sides. If one pass disagrees, three passes must agree. Two disagreements leave the boundary unresolved. If verification of a measured gap longer than 75 frames fails, a separate Q read checks the transition at the TOC start. This check alone cannot verify the gap length. The scan flags an earlier or later start and keeps the TOC split. Missing or conflicting evidence leaves the anchor marked unchecked in the scan log.
 
 If the normal scan and 2x recovery still leave a gap unknown, OptiScan automatically searches up to 75 frames on either side of the TOC start for the Q-channel `INDEX 01`. It scans forward and backward, requesting 4x and 8x and retrying at 2x if only one direction succeeded. Drives may round or ignore speed requests. A measured gap that remains unverified, including a measured zero, goes directly to the independent read modes. Verified, recovered and conflicting results skip this extra search.
 
@@ -912,7 +918,7 @@ When an adjacent audio track still has an unknown or unverified gap, OptiScan ta
 
 Each directly confirming format must read the target with a valid CRC, observe the actual transitions and agree with the surrounding program and countdown. P-channel pauses alone cannot set a marker. The pregap log records the requested addresses, raw Q bytes, ADR, stored and calculated CRC, raw time fields, and rejection reasons. The console still shows one row per track.
 
-For a second opinion, repeat the scan or use another drive with the same OptiScan working directory. The final pass checks up to 48 recent logs in `PregapLogs`. It matches the TOC, session selection and two audio fingerprints from the adjacent tracks. Silent or unreadable samples disable history matching. A previous direct observation can add at most one vote and requires a matching current observation from another format or a fresh read following cache eviction. A different drive letter alone is insufficient. Conflicting observations block confirmation. Older logs without versioned boundary records are diagnostic only.
+For a second opinion, repeat the scan or use another drive with the same OptiScan working directory. The final pass checks up to 48 recent logs in `PregapLogs`. It matches the TOC, session selection and two audio fingerprints from the adjacent tracks. Silent or unreadable samples disable history matching. A previous direct observation can add at most one vote and requires a matching current observation from another format or a fresh read following cache eviction. A different drive letter alone is insufficient. Conflicting observations block confirmation. New logs group direct observations at the end so even scans with more than 4 MiB of diagnostics can supply evidence. Older logs over 4 MiB and logs without versioned boundary records are diagnostic only.
 
 ### Single-bit Q recovery
 
@@ -922,9 +928,9 @@ OptiScan rereads the surrounding raw frames and checks program continuity, the c
 
 ### Track 1 verification
 
-Track 1 has no preceding track to mark the beginning of its pregap. OptiScan keeps all audio from sector zero to the first start listed in the table of contents (TOC). For starts at sectors 0 through 75, two of up to three passes must agree on the track and index labels. A raw read then verifies the absolute addresses, relative times and CRCs. If the start is at sector zero, only that sector needs checking.
+Track 1 has no preceding track to mark the beginning of its pregap. OptiScan keeps all audio from sector zero to the first start listed in the table of contents (TOC). For starts at any sector, two of up to three passes must agree on the track and index labels. A separate raw read checks the absolute addresses, relative times and CRCs. If the start is at sector zero, only that sector needs checking.
 
-If this check fails, OptiScan scans sectors 0–106 or up to the end of Track 1, whichever comes first. It requests 2×, 4× and 8× with raw P–W, Q-only and audio+Q. Each pass calibrates the offset from distinct timestamps within eight sectors of the boundary. If just one speed works, OptiScan can still try four raw read layouts at that speed and reread the neighboring frames to check a [single-bit repair](#single-bit-q-recovery). Repeating one format at different speeds counts as one vote.
+If this check fails for a start beyond sector 75, OptiScan keeps the prefix and reports `[TOC only]`. Copy Protection Check skips the prefix in that case. For starts at sectors 0–75 that fail verification, OptiScan scans sectors 0–106 or up to the end of Track 1, whichever comes first. It requests 2×, 4× and 8× with raw P–W, Q-only and audio+Q. Each pass calibrates the offset from distinct timestamps within eight sectors of the boundary. If just one speed works, OptiScan can still try four raw read layouts at that speed and reread the neighboring frames to check a [single-bit repair](#single-bit-q-recovery). Repeating one format at different speeds counts as one vote.
 
 #### Example of a 32-frame gap
 
@@ -945,12 +951,11 @@ A prior scan can support one current direct observation if it used a different f
 
 | Scan result | Meaning |
 |---|---|
-| `[verified]` | Extra checks confirmed the measured short gap. For Track 1 this includes a CRC-checked raw read at the exact TOC boundary. |
+| `[verified]` | Extra reads confirmed the displayed pregap length. When the initial scan is incomplete, agreeing Q boundary passes and a matching P-channel pause transition also earn this label. If the final length differs from the initial estimate, the pregap diagnostic log records both lengths, even when the final length is zero. For Track 1, verification includes a CRC-checked raw read at the exact TOC boundary. |
 | `[TOC only]` | Track 1 retains its TOC start and all leading audio because Q verification was inconclusive. |
 | `[CRC-recovered]` | A unique one-bit repair of a repeated raw Q packet agrees with the surrounding frames. The row shows the resulting Q duration. |
 | `[Q-confirmed]` | Independent formats established the gap after an inconclusive verification or found a gap beginning at or after the TOC address. The row shows the Q-channel duration. |
-| `[corrected]` | Independent passes established a different length, which can be zero. The rip log records both lengths. |
-| `[recovered]` | Repeated position reads confirmed the transition into `INDEX 00`. The image CUE uses that boundary. |
+| `[recovered]` | Repeated Q reads located the pregap after an incomplete scan, but no reliable P-channel transition corroborated it. The image CUE uses the confirmed Q boundary. |
 | `[reconstructed]` | Independent sweeps or read modes agree. Track 1 uses the countdown and elapsed clocks to confirm the interval from sector zero to the TOC start. For later tracks a positive length runs from the observed `INDEX 00` to the original TOC start. The log records the Q start separately if it differs. A reconstructed zero adds no marker. |
 | `[confirmed no pregap]` | The previous track runs directly up to the next track start. |
 | `[unverified]` | Verification was inconclusive. OptiScan keeps the normal measurement from this scan, including a measured zero. Positive lengths retain their `INDEX 00` marker. |
@@ -963,18 +968,18 @@ The console shows one row per track. The summary counts recovered, reconstructed
 
 ### Automatic subchannel warnings
 
-After a pregap scan, OptiScan shows one warning if any of the following occurred, even when recovery succeeded.
+A retry alone leaves the warning summary clear. OptiScan records rejected sector addresses, read errors and recovery passes in the pregap log. It combines the following issues into one warning.
 
-- **Advanced recovery** lists tracks where the normal scan could not establish a pregap or confirm a zero gap and OptiScan started recovery between adjacent audio tracks.
+- **Unresolved Q readings** lists unexplained missing boundaries and repeated boundary metadata that could not be validated. When repeated, CRC-valid MCN or ISRC packets explain the missing position, failed commands in another read format stay in the log. Repeated CRC or encoding errors within four sectors of that metadata still trigger a warning if no aligned, CRC-checked read resolves them. Successful retries and agreeing reconstructions alone do not trigger a warning.
 - **CRC repair** lists tracks where recovery used a corrected Q packet, including Track 1.
 - **TOC/Q mismatch** lists tracks where Q establishes a different start from the table of contents. Track 1 can show `[TOC only]` and still trigger this warning when a consistent, direct transition contradicts the TOC. The CUE keeps the TOC start.
 - **Conflicting pregaps** lists tracks where repeated Q readings contradict the initial measurement or complete recovery passes disagree and no replacement is confirmed. A single outlier resolved by agreeing passes stays quiet.
 
-Routine short-gap verification stays quiet. When a catalog number (MCN) or recording code (ISRC) replaces a Q position, OptiScan checks the encoding, frame number and CRC on repeated reads at the missing frame. If the metadata explains the interruption on its own, the log records it without a disc quality warning. A gap can still be `[unknown]` because metadata supplies no track position.
+Routine verification stays quiet for gaps of every length. When a catalog number (MCN) or recording code (ISRC) replaces a Q position, OptiScan checks the encoding, frame number and CRC on repeated reads at the missing frame. If the metadata explains the interruption on its own, the log records it without a disc quality warning. A gap can still be `[unknown]` because metadata supplies no track position.
 
 A track can appear in several groups. The console shows a count for groups with more than eight tracks. The pregap log includes the same warning below the individual scan results.
 
-The preservation manifest records every affected track number under `subchannel_warnings` in `advanced_recovery_tracks`, `crc_repair_tracks`, `toc_q_mismatch_tracks` and `conflicting_pregap_tracks`. A clean scan produces four empty lists. A missing or skipped audio scan produces `null`.
+The preservation manifest uses `advanced_recovery_tracks` for the unresolved Q readings group. It records the affected track numbers under `subchannel_warnings` in `advanced_recovery_tracks`, `crc_repair_tracks`, `toc_q_mismatch_tracks` and `conflicting_pregap_tracks`. A clean scan produces four empty lists. A missing or skipped audio scan produces `null`.
 
 A warning can coexist with a verified AccurateRip result. It describes the subchannel readings and leaves the audio verification result unchanged. If disc condition is a concern, run a disc quality scan or compare the results on another drive.
 
@@ -1251,8 +1256,8 @@ A failed C2 request is retried with plain audio. Rejected formats, short transfe
 
 A pregap is the audio between `INDEX 00` and `INDEX 01`. It can contain silence, music or a live transition. To keep all of it in the image, choose **Copy Disc → Include pre-gaps in image**. The scan and recovery steps run automatically, even if you turn off raw subchannel output.
 
-1. **Locate the gap.** OptiScan requests 4× and samples every 15 sectors in a window of up to 450 sectors before a track start. It then checks individual sectors near the candidate with repeated Q reads and looks back up to eight sectors to refine the boundary.
-2. **Verify short gaps.** A gap of one or two frames needs both adjacent boundaries. For adjacent audio tracks, OptiScan checks zero and short gaps up to 75 frames and retries missing or uncertain boundaries. [Track 1 has a separate check](#track-1-verification) that preserves the audio before its TOC start.
+1. **Locate the gap.** OptiScan requests 4× and samples every 15 sectors in a window of up to 450 sectors before a track start. It then reads blocks of up to 16 sectors. If a block lacks reliable positions, OptiScan tries other Q formats and rereads unresolved sectors individually. It keeps the positions already confirmed in the block. Each Q packet must have a valid absolute timestamp that matches the requested sector before it can vote. The fine scan requires two matching reads and checks up to eight earlier sectors with fresh reads. The diagnostic log lists rejected sector addresses and counts packets with mismatched timestamps.
+2. **Verify the gap.** OptiScan independently checks gaps of every length between adjacent audio tracks in the same session, including zero. It verifies the track start and the transition from the preceding track. A gap of one or two frames needs both adjacent boundaries. [Track 1 has a separate check](#track-1-verification) that preserves the audio before its TOC start.
 3. **Recover missing positions.** OptiScan compares timestamps across read formats and speeds, checks the countdown and elapsed clocks, and tries [focused reads](#focused-verification-of-missing-q-frames) and [CRC recovery](#single-bit-q-recovery) when needed. If verification remains inconclusive, it keeps a measured gap as `[unverified]` unless repeated evidence contradicts it.
 
 See [pregap scan results](#pregap-scan-results) for the status labels and [CUE sheets and AccurateRip](#cue-sheets-and-accuraterip) for the difference between the TOC and confirmed Q markers. To inspect a boundary without starting a copy, run **Rescan disc** and open the [pregap log](#getting-a-pregap-log-without-copying-the-disc) shown below the summary.
