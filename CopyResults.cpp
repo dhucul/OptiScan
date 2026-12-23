@@ -3,6 +3,8 @@
 #include "CopyQRecovery.h"
 #include "InterruptHandler.h"
 #include "WriteDiscInternal.h"
+#include "ArtifactTransaction.h"
+#include <algorithm>
 #include <new>
 #include <ostream>
 
@@ -122,4 +124,68 @@ void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& d
             out << "[SKIP] Burn suitability | Insufficient memory for the source check.\n";
         }
     }
+}
+
+namespace DiscCopy {
+uint64_t SpaceRequired(const DiscInfo& disc, bool generateSub, const SecureRipConfig& config) {
+    // Separate pregaps move to their own files but still consume image space.
+    // Allow for both CSV logs, Q repair history, validation and manifest LBAs.
+    uint64_t required = 1024 * 1024;
+    const bool sub = disc.includeSubchannel || generateSub;
+    const uint64_t secureRows = config.mode > SecureRipMode::Disabled
+        ? static_cast<uint64_t>(config.maxPasses) + 1 : 0; // sweeps plus rescue
+    const uint64_t perSector = (sub ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE)
+        + 96 + (disc.includeSubchannel ? 192 : 0) + 96 * secureRows;
+    for (const auto& t : disc.tracks) {
+        if (disc.selectedSession && disc.selectedSession != t.session) continue;
+        const DWORD start = disc.pregapMode == PregapMode::Skip ? t.startLBA : t.pregapLBA;
+        if (start <= t.endLBA) required += (uint64_t{t.endLBA} - start + 1) * perSector;
+        if (disc.pregapMode == PregapMode::Separate && t.pregapLBA < t.startLBA)
+            required += sub ? 8192 : 4096; // extra file allocation rounding
+    }
+    return required;
+}
+
+bool MissingAudio(const DiscInfo& disc) {
+    size_t index = 0;
+    bool expected = false;
+    for (const auto& t : disc.tracks) {
+        if (disc.selectedSession && disc.selectedSession != t.session) continue;
+        const DWORD start = disc.pregapMode == PregapMode::Skip ? t.startLBA : t.pregapLBA;
+        if (start > t.endLBA) continue;
+        expected |= t.isAudio;
+        for (uint64_t at = start; at <= t.endLBA && index < disc.rawSectors.size(); ++at, ++index) {
+            if (!t.isAudio) continue;
+            const auto& bytes = disc.rawSectors[index];
+            if (bytes.size() >= AUDIO_SECTOR_SIZE && std::any_of(bytes.begin(),
+                bytes.begin() + AUDIO_SECTOR_SIZE, [](BYTE b) { return b != 0; })) return false;
+        }
+    }
+    return expected;
+}
+
+bool MustAbort(const DiscInfo& disc, int errorMode, bool invalidData) {
+    return errorMode == 1 && (disc.errorCount || invalidData ||
+        (disc.includeSubchannel && disc.missingSubchannelSectors));
+}
+
+void CorrectOffset(OpticalDrive& drive, DiscInfo& disc) {
+    if (disc.driveOffset) drive.ApplyOffsetCorrection(disc, disc.pregapMode == PregapMode::Skip);
+}
+
+bool StageLogs(OpticalDrive& drive, const DiscInfo& disc, const CopyQRecovery::Report& q,
+    const SecureRipResult* secure, ArtifactTransaction& publication, const std::wstring& base,
+    std::vector<std::wstring>& artifacts) {
+    if (publication.Stopped() || disc.readLog.empty()) return false;
+    const auto readPath = publication.StageNamed(base + L".log");
+    if (readPath.empty() || !drive.SaveReadLog(disc, readPath.wstring(), &q)) return false;
+    artifacts.push_back(readPath.wstring());
+    if (secure) {
+        const auto securePath = publication.StageNamed(base + L"_secure.log");
+        if (securePath.empty() || !drive.SaveSecureRipLog(*secure, securePath.wstring(),
+            disc.pregapDiagnostics)) return false;
+        artifacts.push_back(securePath.wstring());
+    }
+    return !publication.Stopped();
+}
 }

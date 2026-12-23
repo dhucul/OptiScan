@@ -23,13 +23,32 @@ namespace WriteDiscInternal {
         std::wstring bin, cue, sub;
         std::shared_ptr<BurnFidelity::Image> checked;
     public:
+        bool Pin(const std::wstring& binFile, const std::wstring& cueFile);
         std::shared_ptr<BurnFidelity::Image> Check(const std::wstring& binFile,
             const std::wstring& cueFile, const std::wstring& subFile, BurnMode mode,
-            DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks);
+            DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks,
+            const std::string& catalog = {});
     };
 
     BurnFidelity::Result TryRawPW(ScsiDrive& drive, const std::wstring& bin,
         const std::shared_ptr<BurnFidelity::Image>& image, int speed, bool simulate);
+    // A drive can consume UNIT ATTENTION during a fallback read. Keep that
+    // evidence as well as the OS insertion counter across all readback phases.
+    class ReadbackMedia {
+        ScsiDrive& drive;
+        BalanceProbeEvidence evidence;
+        ScopedBalanceReads monitor;
+        const std::optional<MediaIdentity> original;
+    public:
+        explicit ReadbackMedia(ScsiDrive& recorder)
+            : drive(recorder), monitor(recorder, &evidence), original(recorder.ReadMediaIdentity()) {}
+        bool Unchanged() {
+            if (!original || drive.ReadMediaIdentity() != original) evidence.mediumChanged = true;
+            return !evidence.mediumChanged;
+        }
+        bool Changed() const { return evidence.mediumChanged; }
+    };
+
     Recording VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
         const BurnFidelity::Image& image, WriteMethod method);
 
@@ -76,7 +95,8 @@ namespace WriteDiscInternal {
 		DWORD binSector, bool& isInPregap);
 
 	// Drive configuration
-	bool PrepareDriveForWrite(ScsiDrive& drive, int subchannelMode, bool quiet = false, bool simulate = false);
+	enum class WriteSetup { Ready, Unsupported, Failed };
+	WriteSetup PrepareDriveForWrite(ScsiDrive& drive, int subchannelMode, bool quiet = false, bool simulate = false);
 	bool BuildAndSendCueSheet(ScsiDrive& drive,
 		const std::vector<OpticalDrive::TrackWriteInfo>& tracks,
 		DWORD totalSectors, int subchannelMode, bool verbose = true, bool quiet = false,
@@ -93,5 +113,5 @@ namespace WriteDiscInternal {
 
 	bool SendCDTextToDevice(ScsiDrive& drive, const std::vector<BYTE>& packs);
 	bool SendCDTextLeadInToDevice(ScsiDrive& drive, const std::vector<BYTE>& packs,
-		bool* wroteAnyLeadInFrame = nullptr);
+		bool& safeToRetry);
 }

@@ -1,4 +1,5 @@
 #include "CopyWorkflow.h"
+#include "RecoveryRipWorkflow.h"
 #include "FileUtils.h"
 #include "ConsoleColors.h"
 #include "AccurateRip.h"
@@ -12,15 +13,30 @@
 #include "ArtifactTransaction.h"
 #include "CopyQRecovery.h"
 #include "ImageSource.h"
-#include "BurnSource.h"
-#include "WriteDiscInternal.h"
-#include "WorkflowChecks.h"
-#include "WriteFeatureGuard.h"
 #include <windows.h>
 #include <iostream>
 #include <algorithm>
 
 namespace {
+bool ConfirmCopyReplacement(const std::vector<std::filesystem::path>& existing) {
+	const auto directory = existing.front().parent_path().u8string();
+	std::string message = "Replace " + std::to_string(existing.size()) +
+		" existing file(s) in this directory?\n";
+	message.append(directory.begin(), directory.end());
+	message += "\n";
+	std::wcout << L"Existing copy files:\n";
+	for (size_t i = 0; i < existing.size(); ++i) {
+		std::wcout << existing[i].wstring() << L'\n';
+		if (i >= 8) continue;
+		const auto name = existing[i].filename().u8string();
+		message += "\n";
+		message.append(name.begin(), name.end());
+	}
+	if (existing.size() > 8) message += "\n... See the output log for the complete list.";
+	message += "\n\nChoose No to keep the existing files and discard this copy.";
+	return GuiInput::PromptYesNo("Replace existing copy?", message.c_str(), true);
+}
+
 // Best-effort: on Pioneer drives, enable PureRead + Quiet speed mode +
 // Fragile/Rental CD slow-rotation mode before extracting audio. The user
 // chooses the PureRead mode (Master interpolates unreadable samples for a
@@ -105,6 +121,14 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	} rawSectorRelease{ disc };
 	if (outVerificationStatus)
 		*outVerificationStatus = copyVerificationStatus;
+	RecoverySource source(copier.GetDriveRef(), disc);
+	auto current = [&] {
+		if (source.Current()) return true;
+		if (!g_interrupt.IsInterrupted())
+			Console::Error("The source disc changed or is unavailable. Scan the disc again.\n");
+		return false;
+	};
+	if (!current()) return false;
 	Console::Info("\n(Enter 0 at any prompt to go back to menu)\n");
 
 	{
@@ -189,7 +213,6 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 
 	disc.loggingOutput = LogOutput::File;
 
-	bool hasAccurateStream = false;
 	DriveCapabilities driveCaps;
 	bool haveDriveCaps = false;
 
@@ -199,7 +222,6 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		if (copier.DetectDriveCapabilities(driveCaps)) {
 			haveDriveCaps = true;
 			disc.enableC2Detection = isBurstMode ? false : driveCaps.supportsC2ErrorReporting;
-			hasAccurateStream = driveCaps.supportsAccurateStream;
 			std::cout << " done.\n";
 
 			TryApplyPioneerAudioPreset(copier);
@@ -216,25 +238,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 				}
 			}
 
-			if (hasAccurateStream && !isBurstMode) {
+			if (driveCaps.supportsAccurateStream)
 				Console::Info("Drive supports Accurate Stream (jitter-free reads).\n");
-
-				if (secureConfig.mode == SecureRipMode::Fast) {
-					secureConfig.minPasses = 1;
-					secureConfig.cacheDefeat = false;
-				}
-				else if (secureConfig.mode == SecureRipMode::Standard) {
-					secureConfig.minPasses = 2;
-					secureConfig.cacheDefeat = false;
-				}
-				else if (secureConfig.mode == SecureRipMode::Paranoid) {
-					secureConfig.cacheDefeat = false;
-				}
-			}
-			// No separate message for burst — the later auto-disable block handles it
-			else if (hasAccurateStream && isBurstMode) {
-				Console::Info("Drive supports Accurate Stream - cache defeat unnecessary in burst mode.\n");
-			}
 		}
 		else {
 			disc.enableC2Detection = false;
@@ -247,21 +252,19 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	if (!offsetOk) return false;
 	disc.driveOffset = offset;
 
-	if (hasAccurateStream) {
-		// Both read paths (standard + secure + burst) have cache defeat disabled
-		// so skip the prompt entirely
-		disc.enableCacheDefeat = false;
-		Console::Info("Cache defeat auto-disabled (Accurate Stream drive).\n");
+	const bool secure = !isBurstMode && secureConfig.mode > SecureRipMode::Disabled;
+	if (secure) {
+		// Jitter-free positioning gives no guarantee about cached data.
+		disc.enableCacheDefeat = secureConfig.cacheDefeat = true;
+		Console::Info("Secure audio verification requires independent rereads.\n");
 	}
-	else {
+	else if (isBurstMode) {
 		int cacheDefeat = copier.SelectCacheDefeat();
 		if (cacheDefeat == -1) return false;
-		disc.enableCacheDefeat = (cacheDefeat == 1);
-
-		// Sync user's choice into secureConfig so both paths are consistent
-		if (secureConfig.mode != SecureRipMode::Disabled) {
-			secureConfig.cacheDefeat = disc.enableCacheDefeat;
-		}
+		disc.enableCacheDefeat = cacheDefeat == 1;
+	}
+	else {
+		disc.enableCacheDefeat = false;
 	}
 
 	// Hide CDR Media (Plextor only) — applied just before the read,
@@ -341,6 +344,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	std::wcout << outputDir << L"\n";
 	std::wcout << L"Using filename: " << path << L"\n";
 
+	if (!current()) return false;
 	struct FeatureRestore {
 		ScsiDrive& drive;
 		bool& hide;
@@ -372,24 +376,26 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	{
-		DWORD estSectors = 0;
-		for (const auto& t : disc.tracks) {
-			if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
-			DWORD start = (disc.pregapMode == PregapMode::Skip) ? t.startLBA : t.pregapLBA;
-			if (t.endLBA >= start) estSectors += (t.endLBA - start + 1);
-		}
-		if (estSectors > 0 && !copier.CheckDiskSpace(outputDir, estSectors)) {
-			char buf[160];
+		const auto required = DiscCopy::SpaceRequired(disc, generateSub, secureConfig);
+		ULARGE_INTEGER available{};
+		if (GetDiskFreeSpaceExW(outputDir.c_str(), &available, nullptr, nullptr) &&
+			available.QuadPart < required) {
+			char buf[176];
 			std::snprintf(buf, sizeof(buf),
-				"Insufficient free space at output path (need ~%llu MB). Continue anyway?",
-				static_cast<unsigned long long>(estSectors) * AUDIO_SECTOR_SIZE / (1024 * 1024));
-			if (!GuiInput::PromptYesNo("Low disk space", buf)) {
+				"Insufficient free space for the image and reports (need ~%llu MiB). Continue anyway?",
+				(required + 1048575) / 1048576);
+			if (!GuiInput::PromptYesNo("Low disk space", buf, true)) {
 				Console::Info("Copy cancelled.\n");
 				return false;
 			}
 		}
 	}
 
+	std::optional<DriveDoorLockGuard> captureLock;
+	captureLock.emplace(copier.GetDriveRef());
+	if (!current()) return false;
+	PioneerPureReadSummary pureReadSummary;
+	std::string pureReadOutcome;
 	PioneerPureReadSession pureReadSession(copier.GetDriveRef());
 	const bool pureReadMonitoring = pureReadSession.Begin();
 	bool pureReadFinalized = false;
@@ -397,21 +403,13 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		if (!pureReadMonitoring || pureReadFinalized) return;
 		pureReadFinalized = true;
 
-		PioneerPureReadSummary summary;
-		if (!pureReadSession.Finish(summary)) {
+		if (!pureReadSession.Finish(pureReadSummary)) {
 			Console::Warning("Pioneer Real-Time PureRead counters could not be read after extraction.\n");
 			return;
 		}
 
-		PrintPioneerPureReadSummary(summary);
-		std::wstring reportPath = path + L"_pureread.log";
-		if (SavePioneerPureReadSummary(reportPath, summary, "Full-disc copy", readOutcome)) {
-			Console::Success("PureRead diagnostic log saved to: ");
-			std::wcout << reportPath << L"\n";
-		}
-		else {
-			Console::Warning("Could not save the PureRead diagnostic log.\n");
-		}
+		PrintPioneerPureReadSummary(pureReadSummary);
+		pureReadOutcome = readOutcome;
 	};
 	if (pureReadMonitoring) {
 		Console::Info("Pioneer Real-Time PureRead monitoring started for this read session.\n");
@@ -422,9 +420,10 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	prog.SetLabel("Reading");
 	prog.Start();
 
-    // Keep the same medium loaded through extraction and the Q rereads.
-    std::optional<DriveDoorLockGuard> captureLock;
-    if (disc.includeSubchannel) captureLock.emplace(copier.GetDriveRef());
+	if (!current()) {
+		prog.Finish(false);
+		return false;
+	}
 	bool readSuccess = false;
 	SecureRipResult secureResult;
 
@@ -437,44 +436,23 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			MakeProgressCallback(&prog));
 	}
 
-	if (!readSuccess) {
+	if (!readSuccess || !current()) {
 		prog.Finish(false);
 		finishPureReadMonitoring("Failed before completion");
 		return false;
 	}
 	prog.Finish(true);
 
-	auto extractedAnyAudio = [](const DiscInfo& d) {
-		for (size_t i = 0; i < d.rawSectors.size(); i++) {
-			const auto& s = d.rawSectors[i];
-			size_t n = (s.size() < static_cast<size_t>(AUDIO_SECTOR_SIZE))
-				? s.size() : static_cast<size_t>(AUDIO_SECTOR_SIZE);
-			for (size_t j = 0; j < n; j++) {
-				if (s[j] != 0) return true;
-			}
-		}
-		return false;
-	};
-
-	// ── Sanity guard: did we actually extract any audio? ─────────────
-	// The per-sector read paths substitute a zero-filled sector whenever a
-	// read fails, and both ReadDiscBurst/ReadDiscSecure return success even if
-	// every sector failed. Two failure shapes both end up as an all-zero rip:
-	//   (a) the drive rejects our CD-DA READ CD form outright (e.g. some
-	//       Hitachi-LG HL-DT-ST units) — every read fails and is zero-filled;
-	//   (b) the drive returns digital silence with GOOD status.
-	// Without this check the workflow would save a large all-zero .bin and
-	// report "Copy complete", and VerifyWrittenFile (memory-vs-file) would
-	// "pass" because both sides are identical zeros. A real audio CD is never
-	// entirely silent, so an all-zero buffer means extraction failed — this is
-	// the authoritative signal (a failed read always leaves a zeroed sector).
+	// Inspect only selected audio payloads. Neither MODE1 bytes nor P-W
+	// can establish that the drive actually delivered PCM.
 	{
-		bool anyAudio = extractedAnyAudio(disc);
+		bool anyAudio = !DiscCopy::MissingAudio(disc);
 
 		if (!disc.rawSectors.empty() && !anyAudio && disc.enableC2Detection && !isBurstMode) {
 			Console::Warning("\nInitial read produced only silence while C2 reads were enabled.\n");
 			Console::Info("Retrying extraction once with C2 disabled for this drive...\n");
 
+			if (!current()) return false;
 			disc.rawSectors.clear();
 			disc.badSectors.clear();
 			disc.errorCount = 0;
@@ -504,12 +482,12 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 				copier.GetDriveRef().SetSilentMode(false);
 			}
 
-			if (!readSuccess) {
+			if (!readSuccess || !current()) {
 				finishPureReadMonitoring("C2-disabled retry failed");
 				return false;
 			}
 
-			anyAudio = extractedAnyAudio(disc);
+			anyAudio = !DiscCopy::MissingAudio(disc);
 			if (anyAudio) {
 				Console::Success("Retry succeeded with C2 disabled.\n");
 			}
@@ -554,8 +532,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 				return false;
 			}
 			if (!GuiInput::PromptYesNo("No audio extracted",
-				"No audio data was extracted - the result is completely silent.\n\n"
-				"Save the empty (all-zero) file anyway?")) {
+				"All selected audio tracks are silent. Data tracks may still contain data.\n\n"
+				"Save this copy anyway?", true)) {
 				Console::Info("Copy cancelled - no file written.\n");
 				return false;
 			}
@@ -563,37 +541,33 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
-	// Error-handling policy: "Abort on error" refuses to save a rip that still
-	// contains unrecoverable sectors. Burst aborts mid-read (handled in the burst
-	// engine); the secure path runs its full multi-pass recovery first, so the
-	// abort decision is made here on whatever stayed unrecoverable. Skip modes
-	// (2/3) fall through and save with the bad sectors zero-filled. errorCount
-	// counts only hard-unrecoverable sectors; sectors that got best-effort data
-	// but fell short of secure verification are reported in the secure log.
-	if (errorMode == 1 && disc.errorCount > 0) {
-		char abortMsg[176];
-		std::snprintf(abortMsg, sizeof(abortMsg),
-			"\nAborting: %d sector(s) could not be read and error handling is set to \"Abort on error\".\n",
-			disc.errorCount);
-		Console::Error(abortMsg);
-		Console::Info("No file was written. Re-run with a skip mode to save a best-effort (zero-filled) copy.\n");
+	// Strict mode covers physical P-W even when a separate PCM rescue
+	// succeeded. Generated playback P-W is not a requested physical read.
+	if (DiscCopy::MustAbort(disc, errorMode, false)) {
+		Console::Error("Abort on error: unreadable sectors or missing requested P-W. No image saved.\n");
 		return false;
 	}
+	CopyQRecovery::Report qReport;
+	if (!current() || !CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, speed,
+		nullptr, [&] { return !current(); })) return false;
+	captureLock.reset();
+	if (!current()) return false;
 
-    CopyQRecovery::Report qReport;
-    if (!CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, speed)) return false;
-    captureLock.reset();
-
-	// Ensure offset correction is applied before saving.
-	if (disc.driveOffset != 0) {
-		copier.ApplyOffsetCorrection(disc);
-	}
-
+	DiscCopy::CorrectOffset(copier, disc);
+	if (source.Stopped()) return false;
 	DataValidationSummary dataValidation;
 	const bool hasDataTracks = ValidateDataTracks(disc, dataValidation);
+	const bool invalidData = hasDataTracks && !dataValidation.AllValid();
+	if (DiscCopy::MustAbort(disc, errorMode, invalidData)) {
+		Console::Error("Abort on error: raw data-track validation failed. No image saved.\n");
+		return false;
+	}
+	if (invalidData) Console::Warning("Invalid raw data sectors retained. See the validation report.\n");
+	if (source.Stopped()) return false;
 	PreservationOffsetResult preservationOffset =
 		AnalyzePreservationWriteOffset(disc);
 
+	if (source.Stopped()) return false;
 	bool accurateRipVerificationPerformed = false;
 	AccurateRipVerificationResult accurateRipResult =
 		AccurateRipVerificationResult::Inconclusive;
@@ -628,6 +602,7 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
+	if (source.Stopped()) return false;
 	// Keep the drive's original scan intact for the next operation. Move the
 	// audio buffer, which would otherwise be released on return.
 	DiscInfo prepared;
@@ -643,36 +618,41 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 	const auto& image = prepareForWrite ? prepared : disc;
 	Console::Info("Saving files...\n");
-    ArtifactTransaction publication{std::filesystem::path(path)};
-    if (!copier.StageImage(image, path, publication)) {
-		Console::Error("Failed to save!\n");
+	bool declined = false;
+	ArtifactTransaction publication{std::filesystem::path(path),
+		[&] { return source.Stopped(); },
+		[&](const auto& existing) {
+			declined = !ConfirmCopyReplacement(existing);
+			return !declined && current();
+		}};
+	if (!copier.StageImage(image, path, publication)) {
+		if (!publication.Stopped()) Console::Error("Failed to save!\n");
 		return false;
 	}
 
 	std::vector<DWORD> mismatched;
     const auto stagedBase = publication.NamedPath(path).wstring();
-    if (!copier.VerifyWrittenArtifacts(stagedBase, image, mismatched)) {
-		Console::Error("Written image artifacts did not match in-memory disc data.\n");
+	if (publication.Stopped() || !copier.VerifyWrittenArtifacts(stagedBase, image, mismatched)) {
+		if (!publication.Stopped()) Console::Error("Written image artifacts did not match in-memory disc data.\n");
 		return false;
 	}
 
 	std::vector<std::wstring> artifacts =
 		CollectPreservationArtifacts(stagedBase, image);
-    const auto logPath = path + L".log";
-    if (copier.SaveReadLog(disc, publication.NamedPath(logPath).wstring(), &qReport)) {
-        const auto staged = publication.StageNamed(logPath);
-        if (staged.empty()) return false;
-        artifacts.push_back(staged.wstring());
-    }
-
-    if (secureConfig.mode != SecureRipMode::Disabled && secureConfig.mode != SecureRipMode::Burst) {
-        const auto secureLogPath = path + L"_secure.log";
-        if (copier.SaveSecureRipLog(secureResult, publication.NamedPath(secureLogPath).wstring(), disc.pregapDiagnostics)) {
-            const auto staged = publication.StageNamed(secureLogPath);
-            if (staged.empty()) return false;
-            artifacts.push_back(staged.wstring());
-        }
-    }
+	if (!DiscCopy::StageLogs(copier, disc, qReport, secure ? &secureResult : nullptr,
+			publication, path, artifacts)) {
+		if (!publication.Stopped()) Console::Error("Failed to save the required copy logs.\n");
+		return false;
+	}
+	if (!pureReadOutcome.empty()) {
+		const auto report = publication.StageNamed(path + L"_pureread.log");
+		if (report.empty() || !SavePioneerPureReadSummary(report.wstring(),
+			pureReadSummary, "Full-disc copy", pureReadOutcome)) {
+			Console::Error("Failed to save the PureRead diagnostic log.\n");
+			return false;
+		}
+		artifacts.push_back(report.wstring());
+	}
 
 	if (hasDataTracks) {
 		const auto validationPath = publication.StageNamed(path + L"_data_validation.txt").wstring();
@@ -684,7 +664,9 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	}
 
 	PreservationManifestContext manifest;
-    manifest.qRecovery = &qReport;
+	manifest.qRecovery = &qReport;
+	manifest.copyReadMode = isBurstMode ? "Burst" : secure ? secureResult.log.modeName : "Single pass";
+	manifest.copyRead = isBurstMode ? nullptr : &secureResult;
 	manifest.workflow = !prepareForWrite ? "Full-disc copy" :
 		(generateSub ? GeneratedSubchannelWorkflow : "SAO copy with scanned pregaps");
 	manifest.artifacts = artifacts;
@@ -713,8 +695,9 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		break;
 	}
 	std::wstring manifestPath = path + L".manifest.json";
-	if (!PublishPreservationSet(publication, image, manifest, manifestPath)) {
-		Console::Error("Failed to publish the image and preservation manifest.\n");
+	if (!current() || !PublishPreservationSet(publication, image, manifest, manifestPath)) {
+		if (declined) Console::Info("Copy cancelled. Existing files kept.\n");
+		else if (!publication.Stopped()) Console::Error("Failed to publish the image and preservation manifest.\n");
 		return false;
 	}
 	Console::Success("Preservation manifest saved to: ");
@@ -725,7 +708,8 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			<< preservationOffset.confidencePercent << "% confidence (not applied).\n";
 	}
 
-	copier.Eject();
+	// The commit is final. A late Stop or disc swap still suppresses eject.
+	if (source.Current()) copier.Eject();
 
 	Console::Info("\nCopy saved. Files written to: ");
 	std::wcout << outputDir << L"\n";
@@ -737,220 +721,4 @@ bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	// is returned separately so an unverified saved copy is not misreported as
 	// a failed workflow.
 	return true;
-}
-
-void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
-	wchar_t& audioDrive, int* outStatus) {
-	if (outStatus) *outStatus = 1;
-    const std::wstring cueFile = GuiInput::PromptForFile(
-        L"Choose the image CUE sheet to write", L"CUE sheets", L"*.cue", workDir);
-    if (cueFile.empty()) return;
-    std::wstring binFile, subFile;
-    std::string sourceError;
-    bool legacySubchannel = false;
-    if (!ResolveCueImage(cueFile, binFile, sourceError, &legacySubchannel)) {
-        Console::Error(sourceError.c_str());
-        return;
-    }
-    if (legacySubchannel) {
-        Console::Warning("This older subchannel CUE changes track starts and AccurateRip IDs. "
-            "Use the original .cue for a TOC-preserving copy.\n");
-    }
-    auto companion = std::filesystem::path(binFile).replace_extension(L".sub");
-    std::error_code companionError;
-    if (std::filesystem::is_regular_file(companion, companionError) &&
-        BurnSource::DeclaresSub(cueFile, companion.wstring())) subFile = companion.wstring();
-    std::vector<OpticalDrive::TrackWriteInfo> validatedTracks;
-    DWORD validatedSectors = 0;
-    std::string title, performer, mcn;
-    if (!copier.LoadWriteSource(binFile, cueFile, subFile, validatedTracks,
-        validatedSectors, title, performer, mcn)) return;
-    std::wcout << L"Source image: " << binFile << L"\n";
-
-    BurnMode mode = BurnMode::Playback;
-    const bool audioOnly = std::all_of(validatedTracks.begin(), validatedTracks.end(),
-        [](const auto& t) { return t.isAudio; });
-    if (!subFile.empty() && audioOnly) {
-        bool ok = false;
-        const int choice = GetMenuChoice("Audio CD write mode",
-            "1. Playback compatibility (recommended)\n"
-            "    Keep validated pregap lengths at the CUE track starts.\n\n"
-            "2. Archival preservation\n"
-            "    Keep captured timing, including any TOC/Q differences.\n\n"
-            "3. Raw P-W as saved (even with errors)\n"
-            "    Write the SUB unchanged. No archival certification.",
-            1, 3, 1, &ok);
-        if (!ok) return;
-        if (choice == 2) mode = BurnMode::Archival;
-        if (choice == 3) mode = BurnMode::RawAsSaved;
-    }
-
-    // Give the user a chance to stop before requesting or erasing any media.
-    WriteDiscInternal::SourceReview review;
-    if (audioOnly && !WorkflowChecks::SimulationRequested() &&
-        !review.Check(binFile, cueFile, subFile, mode, validatedSectors, validatedTracks)) {
-        if (outStatus) *outStatus = 2;
-        return;
-    }
-
-	if (!PrepareFileWriter(copier, audioDrive) || g_interrupt.IsInterrupted()) return;
-
-	// ── FIX #4: Early check — verify drive supports writing ─────────
-	DriveCapabilities caps;
-	if (copier.DetectDriveCapabilities(caps)) {
-		if (!(caps.writesCDR || caps.writesCDRW)) {
-			Console::Error("Drive does not support CD-R/CD-RW writing\n");
-			return;
-		}
-	}
-
-	// Plextor-only: optional test-write + VariRec tuning
-	bool plxTestWrite = false;
-	bool plxVariRecOn = false;
-	int  plxVariRecOff = 0;
-	if (copier.SelectPlextorWriteOptions(plxTestWrite, plxVariRecOn, plxVariRecOff) == -1) {
-		return;
-	}
-
-    bool restoreTest = false, restoreVariRec = false;
-    WriteFeatureGuard featureGuard{copier.GetDriveRef(), restoreTest, restoreVariRec};
-    if (mode == BurnMode::RawAsSaved && (plxTestWrite || WorkflowChecks::SimulationRequested())) {
-        Console::Error("Raw P-W as saved does not support test writing. No disc was written.\n");
-        return;
-    }
-    if (plxTestWrite || WorkflowChecks::SimulationRequested()) {
-        bool full = false, rewritable = false, blank = false;
-        if (!copier.CheckRewritableDisk(full, rewritable, true, &blank) || !blank) {
-            Console::Error("Simulation requires a blank disc; existing media will not be erased.\n");
-            return;
-        }
-    }
-	// Detect disc type and status. Quiet: WriteDisc re-reports the media type
-	// just before the burn, so suppress the duplicate readout here.
-	bool isFull, isRewritable;
-	if (!copier.CheckRewritableDisk(isFull, isRewritable, /*quiet=*/true)) {
-		Console::Error("Cannot determine disc type\n");
-		return;
-	}
-
-	if (isFull && !isRewritable) {
-		Console::Error("Disc is full and not rewritable - cannot write\n");
-		return;
-	}
-
-	bool wasBlanked = false;
-
-	// Offer to erase only if the disc is actually CD-RW
-	if (isRewritable && isFull) {
-		Console::Warning("CD-RW disc is full. Erase it first?\n");
-		std::cout << "1. Quick erase (fast, recommended)\n";
-		std::cout << "2. Full erase (thorough, slower)\n";
-		std::cout << "3. Cancel\n";
-		std::cout << "Choice: ";
-		bool ok = false;
-		int choice = GetMenuChoice("Erase full CD-RW before writing?",
-			"1. Quick erase (fast, recommended)\n"
-			"2. Full erase (thorough, slower)\n"
-			"3. Cancel",
-			1, 3, 1, &ok);
-
-		if (!ok || choice == 3) {
-			Console::Info("Write cancelled\n");
-			return;
-		}
-
-		bool quickBlank = (choice == 1);
-		if (!ContinueAfterErase(copier.BlankRewritableDisk(quickBlank), outStatus) || g_interrupt.IsInterrupted()) {
-			return;
-		}
-		wasBlanked = true;
-
-		if (!GuiInput::PromptYesNo("Continue?", "Continue with writing now?")) return;
-	}
-	else if (isRewritable && !isFull && !plxTestWrite && !WorkflowChecks::SimulationRequested()) {
-		// CD-RW with space — optionally erase before writing
-		Console::Info("CD-RW disc detected with available space.\n");
-		std::cout << "1. Write directly\n";
-		std::cout << "2. Quick erase first\n";
-		std::cout << "3. Full erase first\n";
-		std::cout << "4. Erase only (no write)\n";
-		std::cout << "Choice: ";
-		bool ok = false;
-		int choice = GetMenuChoice("CD-RW with free space - what now?",
-			"1. Write directly\n"
-			"2. Quick erase first\n"
-			"3. Full erase first\n"
-			"4. Erase only (no write)",
-			1, 4, 1, &ok);
-		if (!ok) { Console::Info("Write cancelled\n"); return; }
-
-		// ── FIX #1: Erase-only now offers quick vs full blank ───────
-		if (choice == 4) {
-			std::cout << "\nErase type:\n";
-			std::cout << "1. Quick erase (fast)\n";
-			std::cout << "2. Full erase (thorough)\n";
-			std::cout << "Choice: ";
-			bool eraseOk = false;
-			int eraseType = GetMenuChoice("Erase type",
-				"1. Quick erase (fast)\n"
-				"2. Full erase (thorough)",
-				1, 2, 1, &eraseOk);
-			if (!eraseOk) { Console::Info("Cancelled\n"); return; }
-			const auto erased = copier.BlankRewritableDisk(eraseType == 1);
-			if (outStatus) *outStatus = erased == EraseResult::Verified ? EraseOnlyVerified : EraseOutcome(erased);
-			return;
-		}
-
-		if (choice == 2 || choice == 3) {
-			bool quickBlank = (choice == 2);
-			if (!ContinueAfterErase(copier.BlankRewritableDisk(quickBlank), outStatus) || g_interrupt.IsInterrupted()) {
-				return;
-			}
-			wasBlanked = true;
-
-			if (!GuiInput::PromptYesNo("Continue?", "Continue with writing now?")) return;
-		}
-	}
-
-	int speed = copier.SelectWriteSpeed();
-
-	// Ask about power calibration
-	Console::Info("\nUse power calibration?\n1. Yes (recommended)\n2. No\nChoice: ");
-	bool calibrationOk = false;
-	int calibChoice = GetMenuChoice("Use power calibration?",
-		"Optical Power Calibration tunes laser power to the loaded disc.\n\n"
-		"1. Yes (recommended)\n"
-		"2. No",
-		1, 2, 1, &calibrationOk);
-	if (!calibrationOk) {
-		Console::Info("Write cancelled.\n");
-		return;
-	}
-	bool useCal = (calibChoice == 1);
-
-    // Apply write features after media preparation, immediately before burning.
-	if (plxTestWrite) {
-        restoreTest = true;
-		if (copier.GetDriveRef().SetPlextorTestWrite(true)) {
-			Console::Warning("TEST WRITE MODE - laser will stay at read power; nothing will be burned.\n");
-		}
-		else {
-			Console::Error("Test Write is unavailable. Write cancelled.\n");
-            return;
-		}
-	}
-	if (plxVariRecOn) {
-        restoreVariRec = true;
-		if (copier.GetDriveRef().SetVariRecCD(true, plxVariRecOff)) {
-			Console::Info("VariRec applied (offset ");
-			std::cout << plxVariRecOff << ")\n";
-		}
-		else {
-			Console::Warning("VariRec: drive rejected the request - using factory strategy.\n");
-			plxVariRecOn = false;
-		}
-	}
-
-	ReportRecording(copier.WriteDisc(binFile, cueFile, subFile, speed, useCal,
-		wasBlanked, mode, plxTestWrite, &review), outStatus);
 }

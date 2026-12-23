@@ -201,16 +201,13 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		tracks.push_back(currentTrack);
 		return true;
 	};
-	auto extractQuoted = [](const std::wstring& ln, const std::wstring& keyword) -> std::string {
-		size_t pos = ln.find(keyword);
-		if (pos == std::wstring::npos) return {};
-		size_t q1 = ln.find(L'"', pos + keyword.size());
-		if (q1 == std::wstring::npos) return {};
-		size_t q2 = ln.find(L'"', q1 + 1);
-		if (q2 == std::wstring::npos) return {};
-		std::wstring val = ln.substr(q1 + 1, q2 - q1 - 1);
-		return WideToUTF8(val);
-		};
+	auto extractQuoted = [](const std::wstring& ln) -> std::string {
+		const auto first = ln.find(L'"');
+		if (first == ln.npos) return {};
+		const auto last = ln.find(L'"', first + 1);
+		if (last == ln.npos) return {};
+		return WideToUTF8(ln.substr(first + 1, last - first - 1));
+	};
 
 	while (std::getline(file, line)) {
 		++lineNo;
@@ -252,8 +249,8 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 			std::wstring number, mode;
 			if (!(row >> number >> mode) || (row >> extra) ||
 				!CueValidation::Number(number, currentTrack.trackNumber) || !currentTrack.trackNumber ||
-				(!tracks.empty() && currentTrack.trackNumber <= tracks.back().trackNumber))
-				return fail("invalid or non-increasing TRACK number or extra text");
+				currentTrack.trackNumber != static_cast<int>(tracks.size()) + 1)
+				return fail("expected consecutive TRACK numbers starting at 01");
 			std::transform(mode.begin(), mode.end(), mode.begin(), ::towupper);
 			if (mode == L"AUDIO") currentTrack.dataMode = 0;
 			else if (mode == L"MODE1/2352") currentTrack.dataMode = 1;
@@ -264,8 +261,8 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 			seenData |= !currentTrack.isAudio;
 			inTrack = true;
 		}
-		else if (line.find(L"TITLE") == 0) {
-			std::string val = extractQuoted(line, L"TITLE");
+		else if (keyword == L"TITLE") {
+			std::string val = extractQuoted(line);
 			if (!val.empty()) {
 				if (inTrack)
 					currentTrack.title = val;
@@ -273,8 +270,8 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 					discTitle = val;
 			}
 		}
-		else if (line.find(L"PERFORMER") == 0) {
-			std::string val = extractQuoted(line, L"PERFORMER");
+		else if (keyword == L"PERFORMER") {
+			std::string val = extractQuoted(line);
 			if (!val.empty()) {
 				if (inTrack)
 					currentTrack.performer = val;
@@ -295,7 +292,7 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 			if (indexNum <= previousIndex || (indexNum > 1 && !hasStart) ||
 				(previousIndex >= 0 && lba <= previousTime))
 				return fail("duplicate, inverted or misplaced index");
-			if (!tracks.empty() && lba <= tracks.back().startLBA)
+			if (!tracks.empty() && lba <= previousTime)
 				return fail("index overlaps the preceding track");
 			previousIndex = indexNum;
 			previousTime = lba;
@@ -317,10 +314,19 @@ bool OpticalDrive::ParseCueSheet(const std::wstring& cueFile,
 		else if (keyword == L"PREGAP" || keyword == L"POSTGAP") {
 			return fail("this BIN writer cannot synthesize gaps; provide a materialized image");
 		}
-		else if (line.find(L"FLAGS") == 0 && inTrack) {
-			Console::Warning("FLAGS command detected but not written (track ");
-			std::cout << currentTrack.trackNumber << ")\n";
+		else if (keyword == L"FLAGS" && inTrack) {
+			std::wstring flag;
+			if (!(row >> flag)) return fail("empty FLAGS command");
+			do {
+				std::transform(flag.begin(), flag.end(), flag.begin(), ::towupper);
+				if (flag == L"PRE") currentTrack.preEmphasis = true;
+				else if (flag == L"DCP" || flag == L"4CH" || flag == L"SCMS")
+					Console::Warning("Unsupported CUE track flag omitted.\n");
+				else return fail("unknown track flag");
+			} while (row >> flag);
 		}
+		else if (keyword != L"REM" && keyword != L"SONGWRITER" && keyword != L"CDTEXTFILE")
+			return fail("unknown or misplaced CUE directive");
 	}
 
 	if (!finish()) return false;

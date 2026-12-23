@@ -16,6 +16,7 @@ enum class PioneerCdCheckScanMode;
 struct PioneerCdCheckSummary;
 struct SurfaceMapPlot;
 namespace WriteDiscInternal { class SourceReview; }
+namespace BurnFidelity { enum class Result; }
 namespace CopyQRecovery { struct Report; }
 class RecoveryCheckpoint;
 class ArtifactTransaction;
@@ -286,6 +287,7 @@ public:
 		std::string isrcCode;
 		std::string title;     // CD-Text: track title from CUE TITLE command
 		std::string performer; // CD-Text: track performer from CUE PERFORMER command
+		bool preEmphasis = false;
 	};
 
     bool LoadWriteSource(const std::wstring& binFile, const std::wstring& cueFile,
@@ -319,7 +321,7 @@ public:
 	bool VerifyWrittenDisc(const std::vector<TrackWriteInfo>& tracks);
 
 	// IMAPI2 fallback path used when the drive rejects raw-SCSI CUE SHEET writes.
-	bool WriteDiscIMAPI(const std::wstring& binFile,
+	BurnFidelity::Result WriteDiscIMAPI(const std::wstring& binFile,
 		const std::vector<TrackWriteInfo>& tracks,
 		DWORD totalSectors, int speed);
 
@@ -363,7 +365,8 @@ private:
 	bool ReadSectorWithRetry(DWORD lba, BYTE* data, int sectorSize, bool isAudio,
 		bool includeSubchannel, int& retryCount, bool detectC2, int* c2Errors);
 	bool ReadSectorSecure(DWORD lba, BYTE* data, int sectorSize, bool isAudio,
-		const SecureRipConfig& config, SecureSectorResult& result, DWORD maxLBA = 0);
+		const SecureRipConfig& config, SecureSectorResult& result,
+		const std::function<bool()>& prepareReread);
 	// Recovery-rip per-sector consensus rescue. Rebuilds the 2352-byte audio
 	// payload of one hard sector into audioOut by aligned per-byte voting.
 	bool RescueSectorConsensus(DWORD lba, BYTE* audioOut, const RecoveryRipConfig& cfg,

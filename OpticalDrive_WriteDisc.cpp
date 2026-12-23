@@ -17,6 +17,16 @@
 // WriteDisc - Write disc from .bin/.cue/.sub files
 // ============================================================================
 namespace {
+std::string SaoLoss(const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::string& catalog) {
+    std::string loss;
+    if (!catalog.empty() || std::any_of(tracks.begin(), tracks.end(),
+        [](const auto& t) { return !t.isrcCode.empty(); }))
+        loss += "SAO omits catalog and ISRC metadata.\n";
+    if (std::any_of(tracks.begin(), tracks.end(), [](const auto& t) { return t.preEmphasis; }))
+        loss += "SAO drops pre-emphasis (PRE) flags. Playback may sound too bright.\n";
+    return loss;
+}
+
 bool ConfirmSAO(const std::string& message) {
     Console::Warning("Raw P-W unavailable. ");
     std::cout << message << '\n';
@@ -29,9 +39,16 @@ bool ConfirmSAO(const std::string& message) {
 }
 }
 
+bool WriteDiscInternal::SourceReview::Pin(const std::wstring& binFile, const std::wstring& cueFile) {
+    if (source.Pin(binFile, cueFile)) return true;
+    Console::Error("Cannot lock the matching CUE and BIN for recording.\n");
+    return false;
+}
+
 std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
     const std::wstring& binFile, const std::wstring& cueFile, const std::wstring& subFile,
-    BurnMode mode, DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks) {
+    BurnMode mode, DWORD sectors, const std::vector<OpticalDrive::TrackWriteInfo>& tracks,
+    const std::string& catalog) {
     if (g_interrupt.IsInterrupted()) return {};
     if (checked) {
         // The writer reparses the CUE and BIN before using the reviewed plan.
@@ -43,6 +60,7 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
         Console::Error("Image layout changed after validation. Select the image again.\n");
         return {};
     }
+    if (!Pin(binFile, cueFile)) return {};
     auto image = std::make_shared<BurnFidelity::Image>(InspectSource(source, binFile,
         cueFile, subFile, mode, sectors, tracks, [] { return g_interrupt.IsInterrupted(); }));
     if (g_interrupt.IsInterrupted()) return {};
@@ -67,7 +85,20 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
             return {};
         }
     }
-    if (g_interrupt.IsInterrupted() || !BurnFidelity::AllowSAO(*image, false, ConfirmSAO)) return {};
+    if (g_interrupt.IsInterrupted()) return {};
+    if (image->missingAudio && !GuiInput::PromptYesNo("Unrecovered source audio",
+        "The preservation manifest reports unreadable audio sectors. The BIN may contain silence "
+        "or other replacement samples. Readback can only check this damaged image.\n\n"
+        "Write it anyway?", true)) {
+        g_interrupt.SetInterrupted(true);
+        return {};
+    }
+    if (g_interrupt.IsInterrupted()) return {};
+    const auto loss = SaoLoss(tracks, catalog);
+    if (!image->CanWriteRaw() && image->reason.empty() && !loss.empty() &&
+        !ConfirmSAO(loss + "\nContinue with SAO?")) return {};
+    if (!BurnFidelity::AllowSAO(*image, false,
+        [&](const std::string& message) { return ConfirmSAO(loss + message); })) return {};
     bin = binFile;
     cue = cueFile;
     sub = subFile;
@@ -95,7 +126,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
         [](const TrackWriteInfo& t) { return t.isAudio; });
     WriteDiscInternal::SourceReview localReview;
     auto image = audioOnly && !simulate
-        ? (review ? *review : localReview).Check(binFile, cueFile, subFile, mode, totalSectors, tracks)
+        ? (review ? *review : localReview).Check(binFile, cueFile, subFile, mode, totalSectors, tracks, discMCN)
         : std::make_shared<BurnFidelity::Image>();
     if (!image || g_interrupt.IsInterrupted()) return Recording::Failed;
     if (mode == BurnMode::RawAsSaved && !image->CanWriteRaw()) {
@@ -198,8 +229,9 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		BYTE trackInfoCmd[10] = { 0x52, 0x01, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x24, 0x00 };
 		BYTE trackInfoResp[36] = { 0 };
 		BYTE sk = 0, asc = 0, ascq = 0;
+		DWORD transferred = 0;
 		if (!m_drive.SendSCSIWithSense(trackInfoCmd, sizeof(trackInfoCmd),
-			trackInfoResp, sizeof(trackInfoResp), &sk, &asc, &ascq, true)) {
+			trackInfoResp, sizeof(trackInfoResp), &sk, &asc, &ascq, true, 60, &transferred)) {
 			Console::Error("Could not determine writable disc capacity (");
 			std::cout << m_drive.GetSenseDescription(sk, asc, ascq) << ")\n";
 			return false;
@@ -207,7 +239,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 
 		const WORD responseLength =
 			(static_cast<WORD>(trackInfoResp[0]) << 8) | trackInfoResp[1];
-		if (responseLength < 26) {
+		if (transferred < 28 || transferred > sizeof(trackInfoResp) || responseLength < 26) {
 			Console::Error("Drive returned incomplete track-capacity data\n");
 			return false;
 		}
@@ -305,6 +337,9 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		}
 	}
 
+	// Retain media-change notifications consumed by speed selection or OPC.
+	BalanceProbeEvidence media;
+	ScopedBalanceReads monitor(m_drive, &media);
 	// Set drive write speed BEFORE power calibration (OPC is speed-dependent).
 	// SET CD SPEED is only a request: modern media/firmware commonly clamp a
 	// 1x request to 4x, 8x, or another supported write strategy. Read back the
@@ -352,6 +387,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		}
 	}
 
+	if (m_drive.MonitoredReadStopped()) return Recording::Failed;
 	// Power calibration
 	if (usePowerCalibration && !simulate) {
 		if (!PerformPowerCalibration()) {
@@ -359,6 +395,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		}
 	}
 
+    if (m_drive.MonitoredReadStopped()) return Recording::Failed;
     if (captured && !simulate) {
         const auto changes = image->Changes();
         std::string fallbackTracks;
@@ -380,10 +417,10 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             }
             const auto raw = WriteDiscInternal::TryRawPW(m_drive, binFile, image, speed, simulate);
             if (raw == BurnFidelity::Result::Written) return completed(WriteMethod::RawPW);
+            if (raw == BurnFidelity::Result::FinalizationUnconfirmed) return Recording::FinalizationUnconfirmed;
             if (raw == BurnFidelity::Result::Failed || g_interrupt.IsInterrupted()) return Recording::Failed;
             if (!BurnFidelity::AllowSAO(*image, true, [&](const std::string& message) {
-                if (!hasIdentifiers) return ConfirmSAO(message);
-                return ConfirmSAO("SAO will omit the catalog number and ISRC metadata.\n\n" + message);
+                return ConfirmSAO(SaoLoss(tracks, discMCN) + message);
             })) return Recording::Failed;
             // Recorder ownership changed. Re-check without allowing a second erase.
             if (!ensureBlankWritableMedia(false, false) || !verifyCapacity()) return Recording::Failed;
@@ -407,7 +444,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
         Console::Warning("Drive does not advertise SAO CD-Text support. Skipping CD-Text.\n");
     constexpr int subchannelMode = 0;
 
-	if (g_interrupt.IsInterrupted()) return Recording::Failed;
+	if (m_drive.MonitoredReadStopped()) return Recording::Failed;
 	// ── CD-Text: choose a delivery method BEFORE sending the cue sheet ───
 	// Two mechanisms:
 	//   1. WRITE BUFFER (0x3B): the classic Plextor vendor path. The drive
@@ -446,7 +483,9 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	// ── Send the disc layout (cue sheet) once, flagged for a CD-Text lead-in
 	// only when we will write that lead-in ourselves ───────────────────
 	bool layoutAccepted = false;
-	if (WriteDiscInternal::PrepareDriveForWrite(m_drive, subchannelMode, false, simulate)) {
+	const auto setup = WriteDiscInternal::PrepareDriveForWrite(m_drive, subchannelMode, false, simulate);
+	if (setup == WriteDiscInternal::WriteSetup::Failed || m_drive.MonitoredReadStopped()) return Recording::Failed;
+	if (setup == WriteDiscInternal::WriteSetup::Ready) {
 		Console::Info("\nSending disc layout to drive...\n");
 		if (WriteDiscInternal::BuildAndSendCueSheet(
 				m_drive, tracks, totalSectors, subchannelMode, true, false, cdTextViaLeadIn)) {
@@ -467,6 +506,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	// SEND CUE SHEET (0x5D) path for CD-DA in *every* mode -- a firmware
 	// limitation, not a malformed cue sheet. When no raw layout is accepted,
 	// fall back to the Windows IMAPI2 Disc-At-Once writer.
+    if (m_drive.MonitoredReadStopped()) return Recording::Failed;
     if (!layoutAccepted && simulate) {
         Console::Error("Simulation is unavailable for this layout. No real-write fallback will be used.\n");
         return Recording::Failed;
@@ -497,23 +537,25 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 		fallbackWarning += "\n\nWrite a non-exact fallback disc anyway?";
 		if (!GuiInput::PromptYesNo("Non-exact IMAPI fallback",
 			fallbackWarning.c_str())) {
-			Console::Info("Write cancelled; the destination disc was not written\n");
+			g_interrupt.SetInterrupted(true);
+			Console::Info("Write cancelled. The destination disc was not written\n");
 			return Recording::Failed;
 		}
 		Console::Warning("User accepted a non-exact IMAPI2 fallback write\n");
-		return WriteDiscIMAPI(binFile, streams, totalSectors, speed) ? completed(WriteMethod::ImapiFallback) : Recording::Failed;
+		const auto result = WriteDiscIMAPI(binFile, streams, totalSectors, speed);
+		if (result == BurnFidelity::Result::FinalizationUnconfirmed) return Recording::FinalizationUnconfirmed;
+		return result == BurnFidelity::Result::Written ? completed(WriteMethod::ImapiFallback) : Recording::Failed;
 	}
 
 	// ── Write CD-Text into the lead-in (host method), the first phase of the
 	// continuous SAO write; WriteAudioSectors then continues from LBA -150 ──
 	if (cdTextViaLeadIn) {
-		bool touchedDisc = false;
-		if (WriteDiscInternal::SendCDTextLeadInToDevice(m_drive, cdTextPacks, &touchedDisc)) {
+		bool safeToRetry = false;
+		if (WriteDiscInternal::SendCDTextLeadInToDevice(m_drive, cdTextPacks, safeToRetry)) {
 			Console::Success("CD-Text written into the lead-in\n");
 		}
-		else if (touchedDisc) {
-			Console::Error("CD-Text lead-in failed after writing began - aborting\n");
-			Console::Info("The lead-in is partially written; not continuing the burn.\n");
+		else if (!safeToRetry || m_drive.MonitoredReadStopped()) {
+			Console::Error("CD-Text lead-in stopped. The disc may be partially written. No retry.\n");
 			return Recording::Failed;
 		}
 		else {
@@ -530,7 +572,8 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 				return Recording::Failed;
 			}
 			m_drive.SetSpeed(speed, speed);  // re-apply speed dropped with the handle
-			if (!WriteDiscInternal::PrepareDriveForWrite(m_drive, subchannelMode, false, simulate) ||
+			if (WriteDiscInternal::PrepareDriveForWrite(m_drive, subchannelMode, false, simulate) !=
+				WriteDiscInternal::WriteSetup::Ready ||
 				!WriteDiscInternal::BuildAndSendCueSheet(m_drive, tracks, totalSectors, subchannelMode)) {
 				Console::Error("Failed to restore normal write layout\n");
 				return Recording::Failed;
@@ -550,5 +593,6 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	// report the dry-run as a success instead of a spurious write failure.
     if (simulate) return Recording::Simulated;
 
-	return VerifyWriteCompletion(binFile) ? completed(WriteMethod::SAO) : Recording::Failed;
+	return VerifyWriteCompletion(binFile) && !media.mediumChanged
+        ? completed(WriteMethod::SAO) : Recording::FinalizationUnconfirmed;
 }

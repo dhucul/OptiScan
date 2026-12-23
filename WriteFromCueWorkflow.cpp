@@ -522,7 +522,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		sectors != totalSectors || tracks.size() != placements.size()) return;
 	WriteDiscInternal::SourceReview review;
 	if (!simulate) {
-		const auto plan = review.Check(binPath, cueOutPath, subPath, BurnMode::Playback, sectors, tracks);
+		const auto plan = review.Check(binPath, cueOutPath, subPath, BurnMode::Playback, sectors, tracks, catalog);
 		if (!plan) return;
 		if (!subPath.empty() && !MatchesCue(*plan, placements, sheet.catalog)) {
 			Console::Error("Cannot preserve the requested CUE positions, PRE or identifiers. Write cancelled.\n");

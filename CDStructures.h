@@ -116,7 +116,7 @@ struct DiscInfo {
 	bool driveSupportsAccurateStream = false;            // Drive guarantees jitter-free reads
 	int totalC2Errors = 0;                              // Cumulative C2 error count
 	LogOutput loggingOutput = LogOutput::Console;       // Where to send log messages
-	std::vector<std::tuple<DWORD, int, double>> readLog;// Per-sector read log: (LBA, errors, timeMs)
+	std::vector<std::tuple<DWORD, int, double>> readLog;// Per-sector read log: (LBA, track, timeMs)
 	uint32_t accurateRipCRC = 0;                        // AccurateRip CRC for verification
 	std::vector<AccurateRipPressing> accurateRipPressings;   // Downloaded records, grouped by pressing
 	bool accurateRipLookupAttempted = false;            // Distinguish not queried from no references

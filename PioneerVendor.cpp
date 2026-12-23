@@ -691,6 +691,7 @@ bool SavePioneerPureReadSummary(const std::wstring& filename,
     log << "\n# This is a Pioneer firmware diagnostic. It is not verified C2/CU data\n";
     log << "# and does not by itself prove that the extracted audio is incorrect.\n";
     log << "# Use secure rereads, physical comparison, or AccurateRip for integrity.\n";
+    log.close();
     return static_cast<bool>(log);
 }
 

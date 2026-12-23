@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
 #include "../MainMenu.h"
+#include "../CopyWorkflow.h"
+#include "../ArtifactTransaction.h"
 #include "../RecoveryRipWorkflow.h"
 #include "../CopyQRecovery.h"
 #include "../GuiSink.h"
@@ -128,6 +130,397 @@ std::string Capture(const std::function<void()>& run) {
     try { run(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return text.str();
+}
+
+int RunCopyChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"1: "<<label<<'\n';
+        if (!ok) ++failures;
+    };
+    constexpr DWORD A=AUDIO_SECTOR_SIZE;
+    DiscInfo disc;
+    SecureRipConfig cfg;
+    SecureRipResult result;
+    CopyQRecovery::Report q;
+    auto add=[&](DWORD first,DWORD last,bool audio) {
+        auto& t=disc.tracks.emplace_back();
+        t.trackNumber=static_cast<int>(disc.tracks.size());
+        t.startLBA=t.pregapLBA=t.index01LBA=first;
+        t.endLBA=last;
+        t.isAudio=audio;
+        t.session=1;
+        disc.leadOutLBA=last+1;
+    };
+    auto setup=[&](DWORD count=1,bool audio=true) {
+        Reset(Mode::Good);
+        disc={}; cfg={}; result={}; q={};
+        disc.mediaIdentity=surfaceMedia;
+        disc.includeSubchannel=false;
+        disc.loggingOutput=LogOutput::File;
+        cfg.useC2=false;
+        cfg.minPasses=cfg.maxPasses=cfg.requiredMatches=2;
+        add(0,count-1,audio);
+    };
+    auto read=[&](bool burst=false,std::function<void(int,int)> progress={}) {
+        bool ok=false;
+        Capture([&] {
+            ok=burst ? drive.ReadDiscBurst(disc,progress) : drive.ReadDiscSecure(disc,cfg,result,progress);
+        });
+        return ok;
+    };
+    auto contents=[](const fs::path& file) {
+        std::ifstream stream(file);
+        return std::string(std::istreambuf_iterator<char>(stream),{});
+    };
+    auto hash=[](const std::vector<BYTE>& sector) {
+        uint32_t value=2166136261u;
+        for (size_t i=0;i<A;++i) value=(value^sector[i])*16777619u;
+        return value;
+    };
+    auto stopped=[] { return g_interrupt.IsInterrupted(); };
+
+    setup(3);
+    cfg.minPasses=cfg.maxPasses=cfg.requiredMatches=1;
+    verifyRead=[](DWORD at,BYTE* bytes) {
+        std::memset(bytes,++attempts[at],AUDIO_SECTOR_SIZE);
+        return true;
+    };
+    disc.readLog.emplace_back(123,9,1.0);
+    check(read() && audioReads==3 && result.singlePassSectors==3 && !result.secureSectors &&
+        !result.log.entries.back().verified && disc.rawSectors[2][0]==1 && disc.readLog.size()==3 &&
+        std::get<0>(disc.readLog.front())==0 && std::get<1>(disc.readLog.back())==1,
+        "standard single pass retains the first clean audio without claiming independent matches");
+    verifyRead=[](DWORD at,BYTE* data) {
+        std::memset(data,0xcd,12);
+        return at!=1 || ++attempts[50]>1;
+    };
+    check(read() && audioReads==7 && !disc.errorCount && disc.readLog.size()==3,
+        "single pass retries just the failed transfer and resets the previous read log");
+
+    setup(30);
+    check(read(true) && disc.readLog.size()==30 && std::get<0>(disc.readLog.back())==29 &&
+        std::get<1>(disc.readLog[26])==1 && std::get<2>(disc.readLog[0])>=0,
+        "burst logs every sector including the last short batch");
+    for (bool burst:{false,true}) {
+        setup();
+        recoveryWindow=[](DWORD,DWORD,BYTE* bytes) {bytes[0]=0x56;return false;};
+        verifyRead=[](DWORD,BYTE* bytes) {std::memset(bytes,0x91,100);return false;};
+        check(read(burst) && disc.errorCount==1 && disc.badSectors==std::vector<DWORD>{0} &&
+            disc.rawSectors[0]==std::vector<BYTE>(A,0) && disc.readLog.size()==1 &&
+            DiscCopy::MustAbort(disc,1,false) && !DiscCopy::MustAbort(disc,2,false),
+            burst ? "burst clears short batch and single transfers" : "secure never publishes a short transfer prefix");
+
+        setup(3);
+        ++surfaceMedia->changeCount;
+        check(!read(burst) && !disc.mediaIdentity && !audioReads && !trayDepth,
+            burst ? "burst rejects a disc swapped during setup" : "secure rejects a disc swapped during setup");
+        setup(3);
+        check(!read(burst,[](int completed,int total){if(completed==total) ++surfaceMedia->changeCount;}) &&
+            !disc.mediaIdentity && !trayDepth,
+            burst ? "burst checks identity after its final batch" : "secure checks identity before a second pass");
+        setup(1,false);
+        disc.mediaIdentity.reset();
+        surfaceMedia.reset();
+        recoveryDataRead=[](DWORD,BYTE*,BYTE*,BalanceProbeEvidence* evidence) {
+            if (evidence) evidence->mediumChanged=true;
+            return false;
+        };
+        check(!read(burst) && !trayDepth,
+            burst ? "burst stops on unit attention without an insertion counter" :
+                "secure stops on unit attention without an insertion counter");
+    }
+
+    setup(12);
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned) {
+        auto packet=Position(at);
+        if (at==4) packet[11]^=1;
+        return packet;
+    };
+    bool ok=read(true);
+    scripted=[](DWORD at,unsigned) {++surfaceMedia->changeCount;return Position(at);};
+    {
+        RecoverySource source(drive.GetDriveRef(),disc);
+        Capture([&] {ok=ok && !CopyQRecovery::Run(drive.GetDriveRef(),disc,q,4,nullptr,
+            [&]{return !source.Current();});});
+    }
+    check(ok && !disc.mediaIdentity && q.reads==1 && q.recovered.empty(),
+        "changed media cannot supply a Q repair to a full-disc copy");
+
+    for (int preparation:{0,1,2}) {
+        setup(256);
+        cfg.mode=SecureRipMode::Fast;
+        disc.driveSupportsAccurateStream=true;
+        comparisonBufferKB=preparation ? 8 : 0;
+        onAudioBlock=[&](DWORD,DWORD,BYTE*,C2ReadTrace&) {return preparation==2;};
+        verifyRead=[](DWORD,BYTE* bytes) {std::memset(bytes,0x55,AUDIO_SECTOR_SIZE);return true;};
+        ok=read() && disc.badSectors.empty() && disc.rawSectors[0][0]==0x55;
+        if (preparation==2)
+            check(ok && audioBlocks>0 && result.secureSectors==256 && audioReads==512,
+                "successful disjoint eviction permits matching audio votes on Accurate Stream drives");
+        else
+            check(ok && !result.secureSectors && result.unsecureSectors==256 && !result.securityConfidence &&
+                audioReads==256 && (preparation==0 ? !audioBlocks : audioBlocks>0),
+                preparation ? "a failed eviction cannot certify cached audio" :
+                    "unknown cache size leaves Accurate Stream audio unconfirmed");
+    }
+    setup(256);
+    cfg.mode=SecureRipMode::Standard;
+    comparisonBufferKB=8;
+    verifyRead=[](DWORD at,BYTE* bytes) {
+        bytes[0]=(at==2 && ++attempts[at]==1) ? 1 : 2;
+        return true;
+    };
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&) {return attempts[2]<3;};
+    recoveryWindow=[](DWORD,DWORD n,BYTE* bytes) {std::memset(bytes,2,n*AUDIO_SECTOR_SIZE);return true;};
+    check(read() && result.secureSectors==255 && result.unsecureSectors==1 &&
+        result.problemSectors.front().lba==2 && !result.byteRecoveredSectors,
+        "failed cache preparation in final retry and byte rescue cannot earn quorum");
+
+    setup(16);
+    cfg.mode=SecureRipMode::Fast;
+    comparisonBufferKB=0;
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned)->std::optional<Packet> {
+        if(at==3) return {};
+        return Position(at);
+    };
+    recoveryWindow=[](DWORD,DWORD n,BYTE* bytes) {
+        std::memset(bytes,0x73,n*AUDIO_SECTOR_SIZE);
+        return true;
+    };
+    check(read() && result.partialSectors==1 && result.unconfirmedBytes==A && !result.secureSectors &&
+        !disc.errorCount && disc.missingSubchannelSectors==1 && disc.rawSectors[3][0]==0x73 &&
+        result.log.entries.back().hash==hash(disc.rawSectors[3]),
+        "unavailable cache leaves other sectors unconfirmed without suppressing a readable partial rescue");
+
+    setup(256);
+    cfg.mode=SecureRipMode::Standard;
+    cfg.minPasses=cfg.maxPasses=3;
+    comparisonBufferKB=8;
+    verifyRead=[](DWORD at,BYTE* bytes) {
+        if (at!=3) return true;
+        const auto pass=++attempts[at];
+        bytes[0]=pass<=2 ? 0x52 : 0x12;
+        return pass<=3;
+    };
+    recoveryWindow=[](DWORD,DWORD,BYTE*) {return false;};
+    check(read() && result.unsecureSectors==1 && !disc.errorCount &&
+        disc.rawSectors[3][0]==0x52 && result.problemSectors.front().matchingPasses==2 &&
+        result.log.entries.back().hash==hash(disc.rawSectors[3]),
+        "two matching earlier captures survive a later outlier followed by failed retries");
+
+    for (unsigned validAttempt:{0u,2u,3u}) {
+        setup(1,false);
+        recoveryDataRead=[&](DWORD at,BYTE* bytes,BYTE*,BalanceProbeEvidence*) {
+            const auto pass=++attempts[at];
+            auto data=RecoveryMode1Sector(at+(pass==1));
+            if (pass>1 && pass!=validAttempt) data[25]^=1;
+            std::copy(data.begin(),data.end(),bytes);
+            return true;
+        };
+        ok=read();
+        if (validAttempt)
+            check(ok && attempts[0]==validAttempt && result.secureSectors==1 && !disc.errorCount &&
+                ValidateRawDataSector(disc.rawSectors.front().data(),0).valid,
+                validAttempt==2 ? "a valid retry replaces wrong-address data" :
+                    "final per-sector retry rejects bad EDC and ECC before accepting valid MODE1");
+        else
+            check(ok && attempts[0]>=3 && !result.secureSectors && result.unsecureSectors==1 &&
+                disc.errorCount==1 && DiscCopy::MustAbort(disc,1,false),
+                "repeated corrupt MODE1 reads cannot be reported secure");
+    }
+    setup(1,false);
+    recoveryDataRead=[](DWORD at,BYTE* bytes,BYTE*,BalanceProbeEvidence*) {
+        auto data=RecoveryMode1Sector(at);
+        data[21]^=4;
+        std::copy(data.begin(),data.end(),bytes);
+        return true;
+    };
+    DataValidationSummary validation;
+    check(read(true) && ValidateDataTracks(disc,validation) && !validation.AllValid() &&
+        DiscCopy::MustAbort(disc,1,!validation.AllValid()) && !DiscCopy::MustAbort(disc,3,true),
+        "strict burst rejects a transport-successful invalid data sector while skip retains the report");
+
+    setup(256);
+    cfg.mode=SecureRipMode::Fast;
+    comparisonBufferKB=8;
+    verifyRead=[](DWORD at,BYTE* bytes) {
+        std::memset(bytes,0x44,AUDIO_SECTOR_SIZE);
+        return at!=3 || ++attempts[at]==1;
+    };
+    int windows=0;
+    recoveryWindow=[&](DWORD,DWORD n,BYTE* bytes) {
+        std::memset(bytes,0x99,n*A);
+        return ++windows==1;
+    };
+    check(read() && windows>1 && result.unsecureSectors==1 && !disc.errorCount && disc.badSectors.empty() &&
+        disc.rawSectors[3]==std::vector<BYTE>(A,0x44) && result.problemSectors.front().matchingPasses==1 &&
+        result.problemSectors.front().finalHash==hash(disc.rawSectors[3]),
+        "a clean baseline survives failed retries and a weaker unconfirmed rescue");
+    setup(256);
+    cfg.mode=SecureRipMode::Fast;
+    comparisonBufferKB=8;
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned)->std::optional<Packet> {
+        if(at==3) return {};
+        return Position(at);
+    };
+    recoveryWindow=[](DWORD,DWORD n,BYTE* bytes) {
+        std::memset(bytes,0x73,n*AUDIO_SECTOR_SIZE);
+        return true;
+    };
+    check(read() && result.byteRecoveredSectors==1 && !disc.errorCount && disc.missingSubchannelSectors==1 &&
+        DiscCopy::MustAbort(disc,1,false) && !DiscCopy::MustAbort(disc,2,false),
+        "strict mode still requires physical P-W after successful audio-only rescue");
+    check(!result.log.entries.empty() && result.log.entries.back().phase==3 &&
+        result.log.entries.back().bytesConfirmed==A && result.log.entries.back().rescuePasses>=2 &&
+        result.log.entries.back().hash==hash(disc.rawSectors[3]) && disc.rawSectors[3][0]==0x73,
+        "final secure log hash follows the selected rescue payload");
+
+    for (int offset:{-1,1}) {
+        setup(10);
+        add(20,21,true);
+        disc.tracks[1].pregapLBA=10;
+        disc.pregapMode=PregapMode::Skip;
+        disc.driveOffset=offset;
+        disc.rawSectors.assign(12,std::vector<BYTE>(RAW_SECTOR_SIZE,0x71));
+        std::fill_n(disc.rawSectors[10].begin(),A,BYTE{0x22});
+        Capture([&] {DiscCopy::CorrectOffset(drive,disc);});
+        check(disc.rawSectors[9][A-1]==(offset>0 ? 0 : 0x71) &&
+            disc.rawSectors[10][0]==(offset<0 ? 0 : 0x22) &&
+            disc.rawSectors[9][A]==0x71 && disc.rawSectors[10][A]==0x71,
+            "copy pads missing offset samples on the appropriate side of a skipped gap");
+    }
+    setup(2,false);
+    disc.rawSectors.assign(2,std::vector<BYTE>(RAW_SECTOR_SIZE,0x61));
+    check(!DiscCopy::MissingAudio(disc),"data-only selections do not trigger the silence guard");
+    add(6,6,true);
+    disc.tracks[1].pregapLBA=2;
+    disc.pregapMode=PregapMode::Skip;
+    disc.rawSectors.emplace_back(RAW_SECTOR_SIZE,BYTE{});
+    disc.rawSectors.back()[A]=0x81;
+    check(DiscCopy::MissingAudio(disc),"nonzero data sectors and P-W cannot mask a silent audio track");
+    disc.rawSectors.back()[A-1]=1;
+    check(!DiscCopy::MissingAudio(disc),"the final audio byte counts even in a packed mixed-mode image");
+
+    const auto plain=DiscCopy::SpaceRequired(disc,false,cfg);
+    const auto generated=DiscCopy::SpaceRequired(disc,true,cfg);
+    disc.includeSubchannel=true;
+    const auto raw=DiscCopy::SpaceRequired(disc,false,cfg);
+    disc.pregapMode=PregapMode::Separate;
+    const auto split=DiscCopy::SpaceRequired(disc,false,cfg);
+    cfg.mode=SecureRipMode::Paranoid;
+    cfg.maxPasses=8;
+    check(plain>3*A && generated>=plain+3*SUBCHANNEL_SIZE && raw>=generated &&
+        split>=raw+4*RAW_SECTOR_SIZE && DiscCopy::SpaceRequired(disc,false,cfg)>split,
+        "disk preflight includes generated and physical SUB, separate gaps, reports and secure passes");
+    disc.tracks[1].endLBA=MAXDWORD;
+    check(DiscCopy::SpaceRequired(disc,false,cfg)>uint64_t{MAXDWORD}*RAW_SECTOR_SIZE,
+        "space estimates widen sectors before addition and multiplication");
+
+    setup(8);
+    verifyRead=[](DWORD at,BYTE* data) {
+        data[0]=0x28;
+        return at!=1 && (at!=5 || ++attempts[at]==1);
+    };
+    recoveryWindow=[](DWORD,DWORD,BYTE*) {return false;};
+    const auto base=(folder/L"menu1").wstring();
+    const fs::path image=base+L".bin", manifest=base+L".manifest.json";
+    const fs::path log=base+L".log", secureLog=base+L"_secure.log";
+    ok=read();
+    {
+        ArtifactTransaction files(base,stopped);
+        PreservationManifestContext context;
+        context.workflow="Full-disc copy";
+        context.copyReadMode="Fast";
+        context.copyRead=&result;
+        std::vector<DWORD> mismatches;
+        Capture([&] {
+            ok=ok && drive.StageImage(disc,base,files) &&
+                drive.VerifyWrittenArtifacts(files.NamedPath(base).wstring(),disc,mismatches);
+            context.artifacts=CollectPreservationArtifacts(files.NamedPath(base).wstring(),disc);
+            ok=ok && DiscCopy::StageLogs(drive,disc,q,&result,files,base,context.artifacts) &&
+                PublishPreservationSet(files,disc,context,manifest.wstring());
+        });
+    }
+    const auto json=contents(manifest);
+    check(ok && json.find("\"unreadable_sectors\": 1")!=std::string::npos &&
+        json.find("\"unreadable_lbas\": [1]")!=std::string::npos &&
+        json.find("\"unconfirmed_sectors\": 1")!=std::string::npos &&
+        json.find("\"unconfirmed_lbas\": [5]")!=std::string::npos,
+        "manifest separates unreadable LBAs from usable but unconfirmed captures");
+    check(ok && contents(log).find("LBA,Track,ReadTimeMs\n0,1,")!=std::string::npos &&
+        contents(secureLog).find("RescuePasses,BytesConfirmed")!=std::string::npos &&
+        json.find("menu1.log")!=std::string::npos && json.find("menu1_secure.log")!=std::string::npos,
+        "copy publishes and hashes both required logs without a Q report");
+    for (bool secure:{false,true}) {
+        ArtifactTransaction files(base,stopped);
+        std::vector<std::wstring> artifacts;
+        fs::create_directories(files.NamedPath(secure ? secureLog : log));
+        check(!DiscCopy::StageLogs(drive,disc,q,&result,files,base,artifacts) &&
+            contents(manifest)==json,secure ? "secure log write failure blocks publication" :
+                "read log write failure blocks publication");
+    }
+    const auto original=contents(image);
+    {
+        bool asked=false;
+        ArtifactTransaction files(base,stopped,[&](const auto& paths) {
+            asked=paths==std::vector<fs::path>{image,log}; return false;
+        });
+        std::ofstream(files.StageNamed(image))<<"replacement";
+        std::ofstream(files.StageNamed(log))<<"replacement";
+        check(!files.Commit() && asked && contents(image)==original,
+            "declining replacement protects the full existing set including logs");
+    }
+    const fs::path late=base+L"_late.log";
+    {
+        ArtifactTransaction files(base,stopped,[&](const auto&) {
+            std::ofstream(late)<<"other writer";
+            return true;
+        });
+        std::ofstream(files.StageNamed(image))<<"replacement";
+        std::ofstream(files.StageNamed(late))<<"replacement";
+        check(!files.Commit() && contents(image)==original && contents(late)=="other writer",
+            "a destination created during confirmation is protected and earlier installs roll back");
+    }
+    {
+        std::vector<DWORD> mismatches;
+        ArtifactTransaction files(base,stopped);
+        std::ofstream(files.StageNamed(image))<<"replacement";
+        g_interrupt.SetInterrupted(true);
+        bool verified=true,staged=true;
+        Capture([&] {verified=drive.VerifyWrittenArtifacts(base,disc,mismatches);staged=drive.StageImage(disc,base,files);});
+        check(!verified && !staged && !files.Commit() && contents(image)==original,
+            "Stop after Q blocks staging, write-back verification and commit");
+        g_interrupt.SetInterrupted(false);
+    }
+    {
+        int polls=0;
+        ArtifactTransaction files(base,[&] {return ++polls>=3;});
+        PreservationManifestContext context;
+        const auto staged=files.StageNamed(image);
+        std::ofstream(staged,std::ios::binary)<<std::string(1100000,'x');
+        context.artifacts.push_back(staged.wstring());
+        check(!PublishPreservationSet(files,disc,context,manifest.wstring()) && polls==3 && contents(image)==original,
+            "Stop interrupts streaming artifact hashes before publication");
+    }
+    {
+        ArtifactTransaction files(base,[&] {return contents(image)=="replacement";},[](const auto&){return true;});
+        std::ofstream(files.StageNamed(image))<<"replacement";
+        check(!files.Commit() && contents(image)==original,"Stop after the final rename restores the old image");
+    }
+    {
+        ArtifactTransaction files(base,stopped,[](const auto&){return true;});
+        std::ofstream(files.StageNamed(image))<<"replacement";
+        check(files.Commit() && contents(image)=="replacement" && MenuOutcome::StepOutcome(1,0,true)==0 &&
+            MenuOutcome::StepOutcome(1,1,true)==2,
+            "approved replacement commits and a later Stop does not relabel the published copy");
+    }
+    Reset(Mode::Good);
+    return failures;
 }
 
 int RunRecoveryChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
@@ -2700,6 +3093,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         "14: a reused result becomes complete only after fully readable sampling");
     failures+=RunAudioChecks(drive,disc);
     failures+=RunC2ValidationChecks(drive,folder);
+    failures+=RunCopyChecks(drive,folder);
     failures+=RunRecoveryChecks(drive,folder);
     failures+=RunSpeedChecks(drive);
     {

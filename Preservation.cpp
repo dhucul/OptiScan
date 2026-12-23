@@ -3,6 +3,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "Preservation.h"
+#include "SecureRipTypes.h"
 #include "CopyQRecovery.h"
 #include "ArtifactTransaction.h"
 #include "AccurateRip.h"
@@ -216,7 +217,8 @@ uint32_t PreservationCRC32(const BYTE* data, size_t size, uint32_t seed) {
 	return crc ^ 0xFFFFFFFFu;
 }
 
-bool HashFileForPreservation(const std::wstring& path, FileHashSet& hashes) {
+static bool HashArtifact(const std::wstring& path, FileHashSet& hashes,
+	const ArtifactTransaction* publication) {
 	hashes = {};
 	std::ifstream input(std::filesystem::path(path), std::ios::binary);
 	if (!input) return false;
@@ -267,6 +269,10 @@ bool HashFileForPreservation(const std::wstring& path, FileHashSet& hashes) {
 	std::vector<BYTE> buffer(1024 * 1024);
 	uint32_t crcState = 0;
 	while (input) {
+		if (publication && publication->Stopped()) {
+			cleanup();
+			return false;
+		}
 		input.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
 		std::streamsize got = input.gcount();
 		if (got <= 0) break;
@@ -298,6 +304,10 @@ bool HashFileForPreservation(const std::wstring& path, FileHashSet& hashes) {
 	hashes.sha256 = Hex(algorithms[2].digest.data(), algorithms[2].digest.size());
 	cleanup();
 	return true;
+}
+
+bool HashFileForPreservation(const std::wstring& path, FileHashSet& hashes) {
+	return HashArtifact(path, hashes, nullptr);
 }
 
 RawSectorValidation ValidateRawDataSector(const BYTE* sector, DWORD expectedLBA) {
@@ -590,7 +600,8 @@ std::vector<std::wstring> CollectPreservationArtifacts(
 }
 
 bool WritePreservationManifest(const DiscInfo& disc,
-	const PreservationManifestContext& context, const std::wstring& filename) {
+	const PreservationManifestContext& context, const std::wstring& filename,
+	const ArtifactTransaction* publication) {
 	struct HashedArtifact {
 		std::wstring path;
 		FileHashSet hashes;
@@ -603,7 +614,7 @@ bool WritePreservationManifest(const DiscInfo& disc,
 			return false;
 		}
 		HashedArtifact item{ path, {} };
-		if (!HashFileForPreservation(path, item.hashes)) return false;
+		if (!HashArtifact(path, item.hashes, publication)) return false;
 		artifacts.push_back(std::move(item));
 	}
 
@@ -625,6 +636,34 @@ bool WritePreservationManifest(const DiscInfo& disc,
 		<< ", \"subchannel_failures\": " << disc.missingSubchannelSectors
 		<< ", \"selected_session\": " << disc.selectedSession
 		<< ", \"pregap_mode\": " << static_cast<int>(disc.pregapMode) << "},\n";
+
+	if (!context.copyReadMode.empty()) {
+		// Hard failures can also appear in the secure problem list. Count
+		// them once, separately from readable but unconfirmed sectors.
+		const auto* result = context.copyRead;
+		std::vector<DWORD> unconfirmed;
+		if (result) {
+			for (const auto& entry : result->problemSectors) {
+				if (!std::binary_search(disc.badSectors.begin(), disc.badSectors.end(), entry.lba))
+					unconfirmed.push_back(entry.lba);
+			}
+		}
+		auto addresses = [&](const std::vector<DWORD>& lbas) {
+			out << "[";
+			for (size_t i = 0; i < lbas.size(); ++i) {
+				if (i) out << ", ";
+				out << lbas[i];
+			}
+			out << "]";
+		};
+		out << "  \"copy_read\": {\"mode\": \"" << JsonEscape(context.copyReadMode)
+			<< "\", \"unreadable_sectors\": " << disc.errorCount << ", \"unreadable_lbas\": ";
+		addresses(disc.badSectors);
+		out << ", \"unconfirmed_sectors\": " << unconfirmed.size() << ", \"unconfirmed_lbas\": ";
+		addresses(unconfirmed);
+		out << ", \"partial_sectors\": " << (result ? result->partialSectors : 0)
+			<< ", \"unconfirmed_bytes\": " << (result ? result->unconfirmedBytes : 0) << "},\n";
+	}
 
 	if (context.drive) {
 		out << "  \"drive\": {\"vendor\": \"" << JsonEscape(context.drive->vendor)
@@ -788,7 +827,8 @@ bool WritePreservationManifest(const DiscInfo& disc,
 bool PublishPreservationSet(ArtifactTransaction& transaction, const DiscInfo& disc,
     const PreservationManifestContext& context, const std::wstring& manifestPath) {
     const auto staged = transaction.StageNamed(manifestPath);
-    if (staged.empty() || !WritePreservationManifest(disc, context, staged.wstring()) ||
+    if (staged.empty() || transaction.Stopped() ||
+        !WritePreservationManifest(disc, context, staged.wstring(), &transaction) ||
         !transaction.Commit()) return false;
     std::cout << "\n=== Files Created ===\n";
     const auto folder = std::filesystem::path(manifestPath).parent_path();

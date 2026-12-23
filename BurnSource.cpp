@@ -32,7 +32,8 @@ bool Declared(const fs::path& cue, const fs::path& expected, bool& declared, boo
         const auto first = line.find_first_not_of(" \t");
         if (first == std::string::npos) continue;
         line.erase(0, first);
-        if (line.starts_with("FILE ") || line.starts_with("FILE\t")) break;
+        if (line.size() > 4 && _strnicmp(line.c_str(), "FILE", 4) == 0 &&
+            (line[4] == ' ' || line[4] == '\t')) break;
         if (generated && line == GeneratedSubchannelCueMarker) *generated = true;
         if (!line.starts_with(prefix)) continue;
         if (declared) return false;
@@ -44,7 +45,7 @@ bool Declared(const fs::path& cue, const fs::path& expected, bool& declared, boo
 }
 
 struct RepairHistory {
-    bool generatedPW = false;
+    bool generatedPW = false, missingAudio = false;
     std::vector<bool> repaired, inferred, vetoed;
     std::vector<QTrackIndexes> confirmedGaps;
     std::vector<CopyQRecovery::ProgramEdge> programEdges;
@@ -164,7 +165,7 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
     const auto root = parser.Parse(winrt::to_hstring(data));
     if (root.GetNamedString(L"format") != L"OptiScan preservation manifest" ||
         root.GetNamedNumber(L"version") != 1 ||
-        !root.GetNamedObject(L"read_settings").GetNamedBoolean(L"subchannel")) return false;
+        (!paths[0].empty() && !root.GetNamedObject(L"read_settings").GetNamedBoolean(L"subchannel"))) return false;
     // The first option 4 images only identified generated P/Q in the workflow.
     const auto settings = root.GetNamedObject(L"read_settings");
     repairedSlots.generatedPW =
@@ -180,9 +181,18 @@ bool CheckArtifacts(const fs::path& manifest, const std::array<fs::path, 3>& pat
     if (root.HasKey(L"recovery") && root.GetNamedValue(L"recovery").ValueType() != JsonValueType::Null)
         incompletePW = incompletePW || missing(root.GetNamedObject(L"recovery"));
 
-    if (!ReadRepairHistory(root, repairedSlots)) return false;
+    // Placeholder PCM can coexist with complete P-W. Partial consensus alone
+    // does not mean the sector was unrecovered.
+    auto hasLoss = [&](const wchar_t* section, const wchar_t* count) {
+        return root.HasKey(section) && root.GetNamedValue(section).ValueType() != JsonValueType::Null &&
+            root.GetNamedObject(section).GetNamedNumber(count, 0) > 0;
+    };
+    repairedSlots.missingAudio = hasLoss(L"recovery", L"unrecovered") ||
+        hasLoss(L"copy_read", L"unreadable_sectors");
+    if (!paths[0].empty() && !ReadRepairHistory(root, repairedSlots)) return false;
     const auto entries = root.GetNamedArray(L"artifacts");
     for (const auto& path : paths) {
+        if (path.empty()) continue;
         const auto name = path.filename().wstring();
         JsonObject match{nullptr};
         for (const auto& entry : entries) {
@@ -233,6 +243,26 @@ BurnSource::~BurnSource() {
     for (auto handle : files) if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 }
 
+bool BurnSource::Lock(size_t i, const std::wstring& path) {
+    if (files[i] && files[i] != INVALID_HANDLE_VALUE) CloseHandle(files[i]);
+    files[i] = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return files[i] != INVALID_HANDLE_VALUE;
+}
+
+bool BurnSource::Pin(const std::wstring& bin, const std::wstring& cue) {
+    if (!pinnedBin.empty()) return bin == pinnedBin && cue == pinnedCue;
+    if (!Lock(0, cue) || !Lock(2, bin)) return false;
+    std::wstring referenced;
+    std::string error;
+    std::error_code ec;
+    if (!ResolveCueImage(cue, referenced, error) || !fs::equivalent(bin, referenced, ec) || ec)
+        return false;
+    pinnedBin = bin;
+    pinnedCue = cue;
+    return true;
+}
+
 BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring& cue,
     const std::wstring& sub, std::string& reason, std::vector<bool>* repairedSlots,
     std::vector<bool>* inferredSlots, std::vector<QTrackIndexes>* confirmedGaps,
@@ -244,37 +274,35 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
     if (confirmedGaps) confirmedGaps->clear();
     if (programEdges) programEdges->clear();
     if (vetoedSlots) vetoedSlots->clear();
-    auto lock = [&](size_t i, const fs::path& path) {
-        files[i] = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        return files[i] != INVALID_HANDLE_VALUE;
-    };
+    missingAudio = false;
     auto reject = [&](const char* message) {
         reason = message;
         return State::Rejected;
     };
     try {
         const auto expected = fs::path(bin).replace_extension(L".sub");
-        if (!lock(0, cue)) return reject("cannot check the CUE");
+        if (!Pin(bin, cue)) return reject("cannot lock the matching CUE and BIN");
         bool declared = false;
         if (!Declared(cue, expected, declared, &generatedPW)) return reject("invalid SUB declaration");
-        // An unreferenced file beside a new CUE is not part of this recording.
-        if (!declared) return State::CueOnly;
         std::error_code ec;
-        if (sub.empty() || !lock(1, sub) || !fs::equivalent(sub, expected, ec) || ec)
-            return reject("declared SUB missing or mismatched");
-        std::wstring referenced;
-        std::string error;
-        if (!lock(2, bin) || !ResolveCueImage(cue, referenced, error) ||
-            !fs::equivalent(bin, referenced, ec) || ec)
-            return reject("CUE and BIN do not match");
         const auto manifest = fs::path(bin).replace_extension(L".manifest.json");
         const bool present = fs::exists(manifest, ec);
         bool incompletePW = false;
         RepairHistory history;
-        if (ec || (present && (!lock(3, manifest) ||
-            !ManifestMatches(manifest, {sub, cue, bin}, incompletePW, history))))
+        if (!declared) {
+            // Ignore stale sidecars unless both image artifacts match.
+            if (present && Lock(3, manifest.wstring()) &&
+                ManifestMatches(manifest, {fs::path{}, cue, bin}, incompletePW, history))
+                missingAudio = history.missingAudio;
+            return State::CueOnly;
+        }
+        if (ec) return reject("cannot check the preservation manifest");
+        if (sub.empty() || !Lock(1, sub) || !fs::equivalent(sub, expected, ec) || ec)
+            return reject("declared SUB missing or mismatched");
+        if (present && (!Lock(3, manifest.wstring()) ||
+            !ManifestMatches(manifest, {sub, cue, bin}, incompletePW, history)))
             return reject("image files do not match the preservation manifest");
+        missingAudio = history.missingAudio;
         generatedPW = generatedPW || history.generatedPW;
         if (repairedSlots) *repairedSlots = std::move(history.repaired);
         if (inferredSlots) *inferredSlots = std::move(history.inferred);
@@ -303,6 +331,7 @@ BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const s
     RepairHistory history;
     const auto state = source.Check(bin, cue, sub, image.reason, &history.repaired, &history.inferred,
         &history.confirmedGaps, &history.programEdges, &history.vetoed);
+    image.missingAudio = source.HasMissingAudio();
     // Playback and as-saved still use the usual file checks and raw validation.
     // Never supply generated bytes as a captured archival reference.
     if (mode == BurnMode::Archival && source.HasGeneratedPW()) {

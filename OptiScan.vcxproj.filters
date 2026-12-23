@@ -191,6 +191,7 @@
     <ClCompile Include="OptiScanWorkflowHost.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="AudioFileSource.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CueSheetImport.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="WriteDiscWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="WriteFromCueWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CopyWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CopyQRecovery.cpp"><Filter>Source Files</Filter></ClCompile>

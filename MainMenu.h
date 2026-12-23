@@ -28,10 +28,10 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
     }
 }
 
-// A published scan or verified erase remains complete if Stop arrives late.
+// A published copy, recording, scan or verified erase remains complete if Stop arrives late.
 // A later stop still cancels queued batch steps.
 constexpr bool Published(int operation, int status) {
-    return ((IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
+    return ((operation == 1 || operation == 3 || IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
         status == EraseOnlyVerified;
 }
 
@@ -59,6 +59,7 @@ constexpr const wchar_t* BatchLabel(int status) {
     case EraseUnconfirmed: return L"ERASE UNCONFIRMED - DRIVE MAY STILL BE BUSY";
     case EraseCleanupFailed: return L"ERASE VERIFIED - DRIVE CLEANUP FAILED";
     case EraseOnlyVerified: return L"ERASE VERIFIED";
+    case RecordingUnconfirmed: return L"RECORDING SUBMITTED, FINALIZATION UNCONFIRMED";
     case 3: return L"RECORDED WITH DIFFERENCES";
     case 4: return L"RECORDED, VERIFICATION INCONCLUSIVE";
     case 5: return L"SAO LAYOUT AND COMPARED AUDIO MATCH, ARCHIVE UNVERIFIED";

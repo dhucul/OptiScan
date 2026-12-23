@@ -1,5 +1,8 @@
 ﻿#define NOMINMAX
 #include "OpticalDrive.h"
+#include "RecoveryRipWorkflow.h"
+#include "C2Sampling.h"
+#include "QualityScanPreparation.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
 #include <iostream>
@@ -19,12 +22,16 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	SecureRipResult& result, std::function<void(int, int)> progress) {
 
 	// Lock the tray for the duration of the secure rip (auto-unlocked on return).
-	BalanceProbeEvidence ripEvidence;
-	ScopedBalanceReads monitor(m_drive, &ripEvidence, true);
+	disc.readLog.clear();
+	RecoverySource source(m_drive, disc);
 	DriveDoorLockGuard doorLock(m_drive);
+	auto stopped = [&] { return source.Stopped() || g_interrupt.CheckEscapeKey(); };
+	if (!source.Current()) return false;
 
 	SecureRipConfig effectiveConfig = config;
-	effectiveConfig.cacheDefeat = disc.enableCacheDefeat;
+	const bool singlePass = config.mode == SecureRipMode::Disabled &&
+		config.maxPasses == 1 && config.requiredMatches == 1;
+	effectiveConfig.cacheDefeat = config.mode > SecureRipMode::Disabled || disc.enableCacheDefeat;
 	if (!disc.enableC2Detection) effectiveConfig.useC2 = false;
 
 	// Apply the configured speed cap — higher speeds degrade read accuracy
@@ -79,6 +86,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		}
 		total64 += count;
 	}
+	if (!total64 || total64 > INT_MAX) return false;
 	DWORD total = static_cast<DWORD>(total64);
 	long long verifiedPassTotal = 0;
 	int verifiedPassCount = 0;
@@ -112,12 +120,16 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	log.totalSectors = static_cast<int>(total);
 
 	bool logToFile = (disc.loggingOutput == LogOutput::File || disc.loggingOutput == LogOutput::Both);
-	if (logToFile) log.entries.reserve(total);
+	if (logToFile) {
+		disc.readLog.reserve(total);
+		log.entries.reserve(total);
+	}
 
-	std::cout << "  Secure rip: " << effectiveConfig.minPasses << "-" << effectiveConfig.maxPasses
+	if (singlePass) std::cout << "  Single pass with retry on error\n";
+	else std::cout << "  Secure rip: " << effectiveConfig.minPasses << "-" << effectiveConfig.maxPasses
 		<< " passes, require " << effectiveConfig.requiredMatches << " matches\n";
 	std::cout << "  Cache defeat: " << (effectiveConfig.cacheDefeat ? "ENABLED" : "DISABLED") << "\n";
-	std::cout << "  C2-guided: " << (effectiveConfig.useC2 ? "YES (audio still requires matching reads)" : "NO") << "\n";
+	std::cout << "  C2-guided: " << (effectiveConfig.useC2 ? "YES" : "NO") << "\n";
 	std::cout << "  (Press ESC or Ctrl+C to cancel)\n" << std::flush;
 
 	if (progress) progress(0, total);
@@ -134,8 +146,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		int matchCount;
 		bool isAudio;
 		int track;
-		bool hadC2Errors;
-		bool hasValidHash;
+		bool captured; // complete transport, including P-W if requested
 	};
 
 	std::vector<DWORD> rereadLBAs;
@@ -153,7 +164,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		int sectorSize = disc.includeSubchannel ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE;
 
 		for (DWORD lba = start;; lba++) {
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (stopped() || (cur % 256 == 0 && !source.Current())) {
 				return false;
 			}
 
@@ -182,21 +193,23 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 
 			double readTimeMs = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - sectorStart).count();
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
+			if (source.Stopped()) return false;
+			if (!ok) std::fill(sec.begin(), sec.end(), BYTE{});
 			phase1TotalReadTime += readTimeMs;
 
 			size_t idx = disc.rawSectors.size();
 			uint32_t hash = ok ? HashSector(sec.data(), AUDIO_SECTOR_SIZE) : 0;
 			disc.rawSectors.push_back(std::move(sec));
 
-			bool phase1Trusted = ok && (c2Errors == 0);
+			const bool phase1Trusted = ok && !c2Errors &&
+				(t.isAudio || ValidateRawDataSector(disc.rawSectors[idx].data(), lba).valid);
 			sectorStates[lba] = { idx, sectorSize, hash, phase1Trusted ? 1 : 0,
-				t.isAudio, t.trackNumber, (c2Errors > 0), ok };
+				t.isAudio, t.trackNumber, ok };
 
 			phase1Stats.sectorsProcessed++;
 
 			bool verified = false;
-			if (!ok || c2Errors > 0) {
+			if (!phase1Trusted) {
 				rereadLBAs.push_back(lba);
 				log.totalC2Errors += c2Errors;
 			}
@@ -208,11 +221,15 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				verifiedPassTotal++;
 				verifiedPassCount++;
 			}
+			else if (singlePass) {
+				++result.singlePassSectors; // accepted without independent verification
+			}
 			else {
 				rereadLBAs.push_back(lba);
 			}
 
 			if (logToFile) {
+				disc.readLog.emplace_back(lba, t.trackNumber, readTimeMs);
 				log.entries.push_back({ lba, t.trackNumber, 1, 1, phase1Trusted ? 1 : 0,
 					c2Errors, readTimeMs, verified, hash });
 			}
@@ -230,21 +247,32 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	phase1Stats.sectorsFailed = static_cast<int>(rereadLBAs.size());
 	log.phaseStats.push_back(phase1Stats);
 
+	if (!source.Current()) return false;
 	if (rereadLBAs.empty()) {
 		log.totalVerified = result.secureSectors;
 		log.totalDurationSeconds = phase1Stats.durationSeconds;
-		result.securityConfidence = 100.0;
-		result.qualityAssessment = "Excellent";
-		std::cout << "\n  All sectors verified - no re-reads needed\n";
-		std::cout << "\n  Secure: " << result.secureSectors << "/" << result.totalSectors
-			<< " (" << std::fixed << std::setprecision(1) << result.securityConfidence << "%)\n";
+		result.securityConfidence = 100.0 * result.secureSectors / total;
+		result.qualityAssessment = singlePass ? "Single pass" : "Excellent";
+		std::cout << (singlePass ? "\n  Single pass complete.\n" : "\n  All sectors verified.\n");
 		return true;
 	}
 
 	std::sort(rereadLBAs.begin(), rereadLBAs.end());
 
-	// ========================================================================
-	// PHASE 2: Sequential sweep re-reads (no per-sector cache defeat)
+	// PHASE 2: prepare disjoint audio outside each batch before counting
+	// another vote. Accurate Stream describes positioning, not caching.
+	DiscRot::AudioRanges programs;
+	const bool needCache = effectiveConfig.cacheDefeat && std::any_of(rereadLBAs.begin(),
+		rereadLBAs.end(), [&](DWORD at) { return sectorStates.at(at).isAudio; });
+	const int bufferKB = needCache ? Diagnostics::QualityScanBufferKB(m_drive) : 0;
+	const bool canPrepare = bufferKB > 0 && C2Sampling::Programs(disc, programs) && !programs.empty();
+	auto readBlock = [&](DWORD at, DWORD count, BYTE* bytes) {
+		C2ReadTrace trace;
+		return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, bytes, &trace) &&
+			(!trace.attempts || trace.Usable(0)) && !stopped();
+	};
+	if (needCache && !canPrepare)
+		std::cout << "  Cache preparation unavailable. Audio cannot be independently confirmed.\n";
 	// ========================================================================
 	std::vector<DWORD> stillUnverified;
 	int maxSweeps = effectiveConfig.maxPasses - 1;
@@ -252,6 +280,27 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	auto phase2Start = std::chrono::steady_clock::now();
 	double phase2TotalReadTime = 0.0;
 	int phase2TotalProcessed = 0;
+	int unprepared = 0;
+
+	// A later disagreement starts a new streak, but a single outlier
+	// must not replace multiple earlier matches if recovery then fails.
+	// Allocate a second sector only for actual disagreements.
+	struct EarlierRead {
+		int matches = 0;
+		std::vector<BYTE> bytes;
+	};
+	std::map<DWORD, EarlierRead> earlier;
+	auto restoreStronger = [&](DWORD lba, SectorState& state) {
+		auto prior = earlier.find(lba);
+		if (prior == earlier.end()) return;
+		if (prior->second.matches > state.matchCount) {
+			auto& bytes = disc.rawSectors[state.index];
+			bytes.swap(prior->second.bytes);
+			state.matchCount = prior->second.matches;
+			state.hash = HashSector(bytes.data(), AUDIO_SECTOR_SIZE);
+		}
+		earlier.erase(prior);
+	};
 
 	// Track consecutive C2 failures per sector to fast-track unrecoverable ones
 	std::unordered_map<DWORD, int> consecutiveC2Failures;
@@ -272,18 +321,43 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		// Reusable read buffer — avoids per-sector heap allocation
 		std::vector<BYTE> buf;
 
-		// Defeat cache at the start of every sweep so re-reads are genuine
-		if (!rereadLBAs.empty()) {
-			DefeatDriveCache(rereadLBAs.front(), disc.leadOutLBA);
-		}
-
-		for (DWORD lba : rereadLBAs) {
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+		size_t batchEnd = 0;
+		bool ready = false;
+		for (size_t pos = 0; pos < rereadLBAs.size(); ++pos) {
+			const DWORD lba = rereadLBAs[pos];
+			if (stopped() || (pos % 256 == 0 && !source.Current())) {
 				sweepProgress.Finish(false, sweepTotal);
 				return false;
 			}
 
 			auto& state = sectorStates[lba];
+			if (state.isAudio && needCache) {
+				if (pos >= batchEnd) {
+					DiscRot::RereadBatch batch(rereadLBAs, pos, programs, bufferKB, 16384);
+					batchEnd = pos + batch.count;
+					ready = canPrepare && batch.Prepare(readBlock, stopped);
+					if (!source.Current()) return false;
+				}
+				if (!ready) {
+					// Do not flood per-sector rescue with clean audio that just
+					// lacks independent evidence. Still retry damaged transfers.
+					if (!state.matchCount) {
+						phase3Pending.push_back(lba);
+					} else {
+						restoreStronger(lba, state);
+						SecureSectorResult pending{};
+						pending.lba = lba;
+						pending.matchingPasses = state.matchCount;
+						pending.totalPasses = sweep + 1;
+						pending.finalHash = state.hash;
+						result.problemSectors.push_back(pending);
+						++result.unsecureSectors;
+						++unprepared;
+					}
+					sweepProgress.Update(++sweepCur, sweepTotal);
+					continue;
+				}
+			}
 			buf.assign(state.sectorSize, 0);
 
 			bool ok = false;
@@ -313,19 +387,10 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			phase2TotalReadTime += readTimeMs;
 			phase2TotalProcessed++;
 
-			// Only C2-clean reads can build a "secure" consensus.  A read that
-			// still carries C2 errors is kept only as best-effort fill (when no
-			// cleaner data has been captured yet) and never counts toward the
-			// match requirement — otherwise a flickering C2 sector could be
-			// declared secure on bytes the drive flagged as bad, or a dirty read
-			// could overwrite already-clean data.  state.hadC2Errors stays true
-			// until the first clean read lands, so it doubles as a "no clean
-			// baseline yet" flag.
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
-			bool cleanRead = ok && (c2Errors == 0);
-
-			// Track consecutive C2 failures — skip to Phase 3 early
-			if (!ok || c2Errors > 0) {
+			if (source.Stopped()) return false;
+			const bool cleanRead = ok && !c2Errors && (state.isAudio ||
+				ValidateRawDataSector(buf.data(), lba).valid);
+			if (!cleanRead) {
 				consecutiveC2Failures[lba]++;
 			}
 			else {
@@ -337,24 +402,29 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			bool verified = false;
 			if (cleanRead) {
 				uint32_t sweepHash = HashSector(buf.data(), AUDIO_SECTOR_SIZE);
-				if (sweepHash == state.hash && state.hasValidHash && !state.hadC2Errors &&
+				if (sweepHash == state.hash && state.matchCount &&
 					std::memcmp(buf.data(), disc.rawSectors[state.index].data(), AUDIO_SECTOR_SIZE) == 0) {
 					state.matchCount++;
 				}
 				else {
+					if (state.matchCount > 1) {
+						auto& prior = earlier[lba];
+						if (state.matchCount > prior.matches)
+							prior = {state.matchCount, disc.rawSectors[state.index]};
+					}
 					// First clean read (or a changed value) becomes the baseline.
 					state.hash = sweepHash;
-					state.hasValidHash = true;
+					state.captured = true;
 					state.matchCount = 1;
 					memcpy(disc.rawSectors[state.index].data(), buf.data(), state.sectorSize);
 				}
-				state.hadC2Errors = false;
 
 				int totalPasses = sweep + 2;
-				if (state.matchCount >= effectiveConfig.requiredMatches &&
-					totalPasses >= effectiveConfig.minPasses) {
+				if (!state.isAudio || (state.matchCount >= std::max(2, effectiveConfig.requiredMatches) &&
+					totalPasses >= effectiveConfig.minPasses)) {
 					result.secureSectors++;
 					result.multiPassSectors++;
+					earlier.erase(lba);
 					totalPhase2Verified++;
 					verified = true;
 					verifiedPassTotal += totalPasses;
@@ -367,14 +437,11 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				}
 			}
 			else {
-				// Failed or C2-dirty read.  If no clean data has been captured
-				// for this sector yet, keep these bytes as best-effort fill so a
-				// later all-fail Phase 3 still has the freshest read; this never
-				// counts toward verification and never overwrites clean data.
-				if (ok && (state.hadC2Errors || !state.hasValidHash)) {
+				// Retain only complete transfers. A dirty read never contributes a vote.
+				if (ok && !state.captured) {
 					memcpy(disc.rawSectors[state.index].data(), buf.data(), state.sectorSize);
 					state.hash = HashSector(buf.data(), AUDIO_SECTOR_SIZE);
-					state.hasValidHash = true;
+					state.captured = true;
 				}
 				stillUnverified.push_back(lba);
 			}
@@ -388,6 +455,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		}
 
 		sweepProgress.Finish(true, sweepTotal);
+		if (!source.Current()) return false;
 		rereadLBAs = std::move(stillUnverified);
 
 		// Remove sectors that have failed on every sweep so far —
@@ -413,9 +481,11 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 			if (rereadLBAs.empty()) break;
 		}
 	}
+	if (unprepared)
+		std::cout << "  " << unprepared << " sector(s) unconfirmed because cache preparation failed.\n";
 	SecureRipPhaseStats phase2Stats{ 2, phase2TotalProcessed,
 		totalPhase2Verified,
-		static_cast<int>(rereadLBAs.size() + phase3Pending.size()),
+		static_cast<int>(rereadLBAs.size() + phase3Pending.size()) + unprepared,
 		std::chrono::duration<double>(std::chrono::steady_clock::now() - phase2Start).count(),
 		phase2TotalProcessed > 0 ? phase2TotalReadTime / phase2TotalProcessed : 0.0 };
 	log.phaseStats.push_back(phase2Stats);
@@ -441,25 +511,22 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		recCfg.quorum           = std::max(2, effectiveConfig.requiredMatches);
 		recCfg.maxJitterSamples = 16;
 		recCfg.useC2TieBreak    = effectiveConfig.useC2 && effectiveConfig.c2Guided;
-		// Always defeat the cache during the rescue, even on Accurate Stream
-		// drives where the secure path skips it.  These are damaged sectors: the
-		// point is to force genuine physical re-reads, otherwise the drive can
-		// return the same cached erroneous bytes every pass and per-byte
-		// consensus would "confirm" that bad data.
-		recCfg.cacheDefeat      = true;
+		recCfg.cacheDefeat = effectiveConfig.cacheDefeat;
 		recCfg.maxSpeed         = effectiveConfig.maxSpeed;
 
 		// Skip the (expensive) windowed rescue when the stubborn set is so large
 		// that the cause is systemic — a rejected read form or a digitally-silent
 		// disc — rather than localized media damage, where re-reads cannot help.
-		bool escalateToConsensus = (rereadLBAs.size() * 2 < total);
-		if (!escalateToConsensus) {
+		bool escalateToConsensus = !singlePass && (rereadLBAs.size() * 2 < total);
+		if (!singlePass && !escalateToConsensus) {
 			std::cout << "  (Byte-level rescue skipped - too many stubborn sectors; "
 				"likely a read-form/silence issue, not media damage)\n";
 		}
 
 		bool c2TieBreak = false;
-		if (escalateToConsensus && recCfg.useC2TieBreak) {
+		if (escalateToConsensus && recCfg.useC2TieBreak &&
+			std::any_of(rereadLBAs.begin(), rereadLBAs.end(),
+				[&](DWORD at) { return sectorStates.at(at).isAudio; })) {
 			const auto check = ValidateC2Accuracy(disc, true);
 			if (check.status == C2Validation::Status::Aborted || g_interrupt.IsInterrupted()) return false;
 			c2TieBreak = check.advisory;
@@ -478,7 +545,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		int phase3Cur = 0;
 
 		for (DWORD lba : rereadLBAs) {
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (stopped() || (phase3Cur % 64 == 0 && !source.Current())) {
 				phase3Progress.Finish(false, phase3Total);
 				return false;
 			}
@@ -487,68 +554,64 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 
 			auto sectorStart = std::chrono::steady_clock::now();
 
-			SecureSectorResult secResult;
-			bool ok = ReadSectorSecure(lba, disc.rawSectors[state.index].data(),
-				state.sectorSize, state.isAudio, effectiveConfig, secResult,
-				disc.leadOutLBA);
-			if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
-			phase3Stats.sectorsProcessed++;
+			restoreStronger(lba, state);
+			auto& retained = disc.rawSectors[state.index];
+			auto prepare = [&] {
+				return canPrepare && DiscRot::EvictAudioCache(lba, programs, bufferKB, readBlock, stopped);
+			};
+			SecureSectorResult secResult{};
+			secResult.lba = lba;
+			// One clean earlier read is still usable when every retry fails.
+			// Keep its P-W even if audio-only consensus later wins.
+			{
+				std::vector<BYTE> candidate(state.sectorSize);
+				const bool captured = ReadSectorSecure(lba, candidate.data(), state.sectorSize,
+					state.isAudio, effectiveConfig, secResult, prepare);
+				if (source.Stopped()) return false;
+				if (captured && (secResult.isSecure || !state.captured ||
+					secResult.matchingPasses > state.matchCount)) {
+					retained.swap(candidate);
+					state.captured = true;
+					state.matchCount = secResult.matchingPasses;
+				}
+			}
+			secResult.matchingPasses = state.matchCount;
+			++phase3Stats.sectorsProcessed;
+			if (disc.includeSubchannel && !state.captured) ++disc.missingSubchannelSectors;
+			bool ok = state.captured && (state.isAudio || secResult.isSecure);
 
-			// hasValidHash means a whole sector was retained in phase 1 or 2,
-			// even if C2 prevented audio verification. Phase 3 can supply it
-			// too. Record missing P-W before audio-only rescue can change ok.
-			if (disc.includeSubchannel && !state.hasValidHash && !ok)
-				++disc.missingSubchannelSectors;
-
-			// Escalation: if whole-sector consensus could not secure an audio
-			// sector, rebuild its 2352-byte payload by aligned per-byte voting.
-			// Only the audio bytes are touched; any subchannel bytes are left as
-			// the best-effort data already in the buffer.
 			bool rescuedFull = false, rescuedPartial = false;
 			int rescuePasses = 0;
 			if (escalateToConsensus && state.isAudio && !secResult.isSecure) {
-				BYTE* audioPtr = disc.rawSectors[state.index].data();
-				std::vector<BYTE> preRescue(audioPtr, audioPtr + AUDIO_SECTOR_SIZE);
-
-				RecoverySectorResult rr;
+				std::array<BYTE, AUDIO_SECTOR_SIZE> candidate{};
+				RecoverySectorResult rr{};
 				rr.lba = lba;
 				rr.track = state.track;
-				rr.totalBytes = AUDIO_SECTOR_SIZE;
-				RescueSectorConsensus(lba, audioPtr, recCfg, disc.leadOutLBA,
-					c2TieBreak, rr);
-
-				if (ripEvidence.mediumChanged || g_interrupt.IsInterrupted()) return false;
+				RescueSectorConsensus(lba, candidate.data(), recCfg, disc.leadOutLBA,
+					c2TieBreak, rr, 0, prepare);
+				if (source.Stopped()) return false;
 				rescuePasses = rr.passesUsed;
 				secResult.bytesTotal = rr.totalBytes;
-				secResult.bytesConfirmed = rr.confirmedBytes;
-				secResult.c2DisputedBytes = rr.c2FlaggedBytes;
-				if (rr.c2FlaggedBytes > 0) {
-					result.c2DisputedBytes += rr.c2FlaggedBytes;
-					result.c2DisputedSectors++;
-				}
-				if (rr.passesUsed > result.maxPassesRequired)
-					result.maxPassesRequired = rr.passesUsed;
-
-				if (rr.status == RecoverySectorStatus::Recovered) {
-					// Every audio byte reached quorum — a stronger guarantee than
-					// a whole-sector hash match, so this counts as secure.
-					secResult.isSecure = true;
+				result.maxPassesRequired = std::max(result.maxPassesRequired, rescuePasses);
+				rescuedFull = rr.status == RecoverySectorStatus::Recovered;
+				rescuedPartial = rr.status == RecoverySectorStatus::Partial &&
+					(!ok || (rr.confirmedBytes > 0 && rr.passesUsed > state.matchCount));
+				if (rescuedFull || rescuedPartial) {
+					std::copy(candidate.begin(), candidate.end(), retained.begin());
 					ok = true;
-					rescuedFull = true;
-				}
-				else if (rr.status == RecoverySectorStatus::Partial) {
-					// Improved but not fully confirmed: keep the best-vote bytes
-					// (statistically better than a single best-effort read).
-					ok = true;
-					rescuedPartial = true;
-					result.unconfirmedBytes += (rr.totalBytes - rr.confirmedBytes);
-				}
-				else {
-					// Unrecovered: the rescue read nothing and zeroed the buffer —
-					// restore the secure pass's best-effort bytes.
-					memcpy(audioPtr, preRescue.data(), AUDIO_SECTOR_SIZE);
+					secResult.isSecure = rescuedFull;
+					secResult.bytesConfirmed = rr.confirmedBytes;
+					secResult.c2DisputedBytes = rr.c2FlaggedBytes;
+					if (rr.c2FlaggedBytes > 0) {
+						result.c2DisputedBytes += rr.c2FlaggedBytes;
+						++result.c2DisputedSectors;
+					}
+					if (rescuedPartial) result.unconfirmedBytes += rr.totalBytes - rr.confirmedBytes;
 				}
 			}
+			// Only whole-sector votes for the selected bytes count as matches.
+			if (rescuedFull || rescuedPartial) secResult.matchingPasses = 0;
+			secResult.finalHash = HashSector(retained.data(), AUDIO_SECTOR_SIZE);
 
 			double readTimeMs = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - sectorStart).count();
@@ -558,7 +621,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 				result.secureSectors++;
 				result.multiPassSectors++;
 				phase3Stats.sectorsVerified++;
-				verifiedPassTotal += secResult.totalPasses;
+				verifiedPassTotal += secResult.totalPasses + rescuePasses;
 				verifiedPassCount++;
 				if (rescuedFull) result.byteRecoveredSectors++;
 			}
@@ -610,12 +673,14 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		? static_cast<int>(std::round(static_cast<double>(verifiedPassTotal) / verifiedPassCount))
 		: 1;
 
-	result.qualityAssessment = result.securityConfidence >= 99.9 ? "Excellent" :
+	result.qualityAssessment = singlePass ? "Single pass" :
+		result.securityConfidence >= 99.9 ? "Excellent" :
 		result.securityConfidence >= 99.0 ? "Good" :
 		result.securityConfidence >= 95.0 ? "Acceptable" : "Poor";
 
-	std::cout << "\n  Secure: " << result.secureSectors << "/" << result.totalSectors
-		<< " (" << std::fixed << std::setprecision(1) << result.securityConfidence << "%)\n";
+	if (!singlePass)
+		std::cout << "\n  Secure: " << result.secureSectors << "/" << result.totalSectors
+			<< " (" << std::fixed << std::setprecision(1) << result.securityConfidence << "%)\n";
 
 	if (result.byteRecoveredSectors > 0 || result.partialSectors > 0) {
 		std::cout << "  Byte-level rescue: " << result.byteRecoveredSectors
@@ -625,5 +690,5 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		std::cout << "\n";
 	}
 
-	return true;
+	return source.Current();
 }

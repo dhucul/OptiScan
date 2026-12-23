@@ -21,7 +21,8 @@ static void LBAtoMSF(int lba, BYTE& m, BYTE& s, BYTE& f) {
 // ============================================================================
 // Helper: Set Write Parameters Mode Page 0x05
 // ============================================================================
-static bool SetWriteParametersPage(ScsiDrive& drive, int subchannelMode, bool quiet = false, bool simulate = false) {
+using WriteDiscInternal::WriteSetup;
+static WriteSetup SetWriteParametersPage(ScsiDrive& drive, int subchannelMode, bool quiet = false, bool simulate = false) {
 	BYTE modeData[60] = { 0 };
 
 	BYTE* page = modeData + 8;
@@ -93,41 +94,39 @@ static bool SetWriteParametersPage(ScsiDrive& drive, int subchannelMode, bool qu
 	selectCdb[8] = static_cast<BYTE>(totalLen & 0xFF);
 
 	BYTE senseKey = 0, asc = 0, ascq = 0;
+	DWORD transferred = 0;
 	if (!drive.SendSCSIWithSense(selectCdb, sizeof(selectCdb), modeData, totalLen,
-		&senseKey, &asc, &ascq, false)) {
-		if (!quiet) {
-			Console::Error("MODE SELECT for Write Parameters failed (");
-			std::cout << drive.GetSenseDescription(senseKey, asc, ascq) << ")\n";
-		}
-		return false;
+		&senseKey, &asc, &ascq, false, 60, &transferred)) {
+		if (!quiet) Console::Error("MODE SELECT for Write Parameters failed\n");
+		return senseKey == 5 ? WriteSetup::Unsupported : WriteSetup::Failed;
 	}
+	if (transferred != totalLen || drive.MonitoredReadStopped()) return WriteSetup::Failed;
 
-	BYTE senseCdb[10] = { 0x5A, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3C, 0x00 };
-	BYTE verifyBuf[60] = { 0 };
-	if (drive.SendSCSI(senseCdb, sizeof(senseCdb), verifyBuf, sizeof(verifyBuf), true)) {
-		WORD bdLen = (static_cast<WORD>(verifyBuf[6]) << 8) | verifyBuf[7];
-		if (static_cast<size_t>(8) + bdLen + 5 > sizeof(verifyBuf)) {
-			if (!quiet) Console::Warning("Drive returned an unusable Write Parameters page\n");
-			// MODE SELECT itself succeeded; an unusable optional readback is not
-			// proof that the drive rejected the requested write parameters.
-			return !simulate;
+	// MODE SENSE(10) may return block descriptors before the page. Validate
+	// both the actual transfer and the response's own lengths before reading it.
+	BYTE senseCdb[10] = { 0x5A, 0, 0x05, 0, 0, 0, 0, 1, 0, 0 };
+	BYTE verifyBuf[256]{};
+	if (drive.SendSCSIWithSense(senseCdb, sizeof(senseCdb), verifyBuf, sizeof(verifyBuf),
+		&senseKey, &asc, &ascq, true, 60, &transferred)) {
+		const DWORD length = 2 + (verifyBuf[0] << 8) + verifyBuf[1];
+		const DWORD offset = 8 + (verifyBuf[6] << 8) + verifyBuf[7];
+		if (transferred > sizeof(verifyBuf) || length > transferred || offset + 5 > length ||
+			(verifyBuf[offset] & 0x7f) != 0x05 || verifyBuf[offset+1] < 3 ||
+			offset + 2 + verifyBuf[offset+1] > length) {
+			Console::Error("Invalid Write Parameters page. Aborting.\n");
+			return WriteSetup::Failed;
 		}
-		BYTE* vPage = verifyBuf + 8 + bdLen;
-        if (simulate && !(vPage[2] & 0x10)) {
-            Console::Error("Drive did not confirm Test Write; aborting.\n");
-            return false;
-        }
+		const BYTE* vPage = verifyBuf + offset;
+		if (bool(vPage[2] & 0x10) != simulate) {
+			Console::Error("Test Write readback differs from the requested mode. Aborting.\n");
+			return WriteSetup::Failed;
+		}
 		BYTE writeType = vPage[2] & 0x0F;
 		BYTE blockType = vPage[4];
 		const char* modeName = (writeType == 0x03) ? "Raw" : "SAO";
 		const char* subName = (blockType == 0x03) ? "raw P-W" :
 			(blockType == 0x02) ? "packed P-W" : "none";
 		int blockSize = (blockType >= 0x02) ? 2448 : (blockType == 0x01) ? 2368 : 2352;
-
-		if (!quiet) {
-			Console::Success("Write parameters verified (");
-			std::cout << modeName << ", Audio, " << blockSize << "-byte blocks, sub: " << subName << ")\n";
-		}
 
 		if (writeType != expectedWriteType || blockType != expectedBlockType) {
 			if (!quiet) {
@@ -139,14 +138,18 @@ static bool SetWriteParametersPage(ScsiDrive& drive, int subchannelMode, bool qu
 					<< "/0x" << std::setw(2) << static_cast<int>(blockType)
 					<< std::dec << std::setfill(' ') << ")\n";
 			}
-			return false;
+			return WriteSetup::Failed;
 		}
-	} else if (simulate) {
+		if (!quiet) {
+			Console::Success("Write parameters verified (");
+			std::cout << modeName << ", Audio, " << blockSize << "-byte blocks, sub: " << subName << ")\n";
+		}
+	} else if (simulate || drive.MonitoredReadStopped()) {
         Console::Error("Cannot verify Test Write mode; aborting.\n");
-        return false;
+        return WriteSetup::Failed;
     }
 
-	return true;
+	return WriteSetup::Ready;
 }
 
 // ============================================================================
@@ -330,8 +333,10 @@ bool WriteDiscInternal::BuildAndSendCueSheet(ScsiDrive& drive,
 	cdb[8] = static_cast<BYTE>(size & 0xFF);
 
 	BYTE senseKey = 0, asc = 0, ascq = 0;
-	if (!drive.SendSCSIWithSense(cdb, sizeof(cdb), cueSheet.data(), size,
-		&senseKey, &asc, &ascq, false)) {
+	DWORD transferred = 0;
+	if (drive.MonitoredReadStopped() ||
+		!drive.SendSCSIWithSense(cdb, sizeof(cdb), cueSheet.data(), size,
+			&senseKey, &asc, &ascq, false, 60, &transferred) || transferred != size) {
 		if (!quiet) {
 			Console::Error("SEND CUE SHEET failed (");
 			std::cout << drive.GetSenseDescription(senseKey, asc, ascq) << ")\n";
@@ -349,19 +354,15 @@ bool WriteDiscInternal::BuildAndSendCueSheet(ScsiDrive& drive,
 // ============================================================================
 // Helper: Prepare drive for writing
 // ============================================================================
-bool WriteDiscInternal::PrepareDriveForWrite(ScsiDrive& drive, int subchannelMode, bool quiet, bool simulate) {
+WriteSetup WriteDiscInternal::PrepareDriveForWrite(ScsiDrive& drive, int subchannelMode, bool quiet, bool simulate) {
 	if (!quiet) Console::Info("Checking drive readiness...\n");
 	if (!WriteDiscInternal::WaitForDriveReady(drive, 15)) {
 		if (!quiet) Console::Error("Drive did not become ready\n");
-		return false;
+		return WriteSetup::Failed;
 	}
 	if (!quiet) Console::Success("Drive is ready\n");
 
 	if (!quiet) Console::Info("Configuring write parameters...\n");
-	if (!SetWriteParametersPage(drive, subchannelMode, quiet, simulate)) {
-		if (!quiet) Console::Error("Failed to configure write parameters\n");
-		return false;
-	}
-
-	return true;
+	if (drive.MonitoredReadStopped()) return WriteSetup::Failed;
+	return SetWriteParametersPage(drive, subchannelMode, quiet, simulate);
 }

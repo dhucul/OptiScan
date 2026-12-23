@@ -2100,6 +2100,15 @@ int main() {
             recovery.subchannelFailures = 0;
             Check(save() && inspect(BurnMode::Archival).ready,
                 "Partial audio consensus alone does not indicate missing subchannels");
+            Check(!inspect(BurnMode::Archival).missingAudio,
+                "Partial audio consensus is distinct from an unrecovered sector");
+            recovery.unrecovered = 1;
+            Check(save(), "Write recovery manifest with complete P-W but unrecovered audio");
+            const auto damaged = inspect(BurnMode::Archival);
+            Check(damaged.ready && damaged.missingAudio &&
+                BurnFidelity::ReadbackResult(damaged, true, same, same, same, same,
+                    BurnFidelity::Audio{same}) == Recording::Inconclusive,
+                "Matching placeholder PCM cannot certify an archival capture");
         }
 
 		// An output name can be reused for a new capture. Only the matching

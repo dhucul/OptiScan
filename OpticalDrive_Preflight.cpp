@@ -186,6 +186,8 @@ bool OpticalDrive::VerifyWrittenArtifacts(const std::wstring& basePath, const Di
 	std::vector<DWORD>& mismatchedSectors) {
 	std::cout << "\n=== Verifying Written Artifacts ===\n";
 	mismatchedSectors.clear();
+	auto stopped = [] { return g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey(); };
+	if (stopped()) return false;
 	std::unordered_set<DWORD> mismatchSet;
 
 	if (disc.rawSectors.empty()) {
@@ -203,6 +205,7 @@ bool OpticalDrive::VerifyWrittenArtifacts(const std::wstring& basePath, const Di
 
 	auto verifyArtifact = [&](const std::wstring& path, const std::vector<size_t>& sectorIndices,
 		size_t sourceOffset, size_t bytesPerSector) {
+		if (stopped()) return false;
 		std::ifstream input(std::filesystem::path(path), std::ios::binary | std::ios::ate);
 		const uint64_t expectedSize =
 			static_cast<uint64_t>(sectorIndices.size()) * static_cast<uint64_t>(bytesPerSector);
@@ -217,6 +220,7 @@ bool OpticalDrive::VerifyWrittenArtifacts(const std::wstring& basePath, const Di
 		std::vector<BYTE> actual(bytesPerSector);
 		bool matched = true;
 		for (const size_t sectorIndex : sectorIndices) {
+			if (sectorIndex % 256 == 0 && stopped()) return false;
 			if (sectorIndex >= disc.rawSectors.size() ||
 				sourceOffset + bytesPerSector > disc.rawSectors[sectorIndex].size()) {
 				recordMismatch(sectorIndex);
@@ -293,7 +297,7 @@ bool OpticalDrive::VerifyWrittenArtifacts(const std::wstring& basePath, const Di
 
 	std::cout << "Artifacts verified: " << (matched && mismatchedSectors.empty() ? "YES" : "NO") << "\n";
 	std::cout << "Mismatched sectors: " << mismatchedSectors.size() << "\n";
-	return matched && mismatchedSectors.empty();
+	return !stopped() && matched && mismatchedSectors.empty();
 }
 
 bool OpticalDrive::CheckDiskSpace(const std::wstring& path, DWORD sectorsNeeded) {

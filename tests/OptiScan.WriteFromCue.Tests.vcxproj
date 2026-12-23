@@ -31,10 +31,12 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="WriteFromCueTests.cpp" />
+    <ClCompile Include="..\WriteDiscWorkflow.cpp" />
     <ClCompile Include="..\WriteFromCueWorkflow.cpp" />
     <ClCompile Include="..\AudioFileSource.cpp" />
     <ClCompile Include="..\CueSheetImport.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteDisc.cpp" />
+    <ClCompile Include="..\OpticalDrive_WriteDisc_Helpers.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteDisc_CueSheet.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteDisc_Media.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteAudioSectors.cpp" />

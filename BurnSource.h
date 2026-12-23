@@ -11,7 +11,9 @@ namespace CopyQRecovery { struct ProgramEdge; }
 // This prevents a replacement between hashing and starting the IMAPI stream.
 class BurnSource {
     std::array<HANDLE, 4> files{};
-    bool generatedPW = false;
+    bool generatedPW = false, missingAudio = false;
+    std::wstring pinnedBin, pinnedCue;
+    bool Lock(size_t i, const std::wstring& path);
 public:
     BurnSource() = default;
     BurnSource(const BurnSource&) = delete;
@@ -22,6 +24,8 @@ public:
     static constexpr const char* GeneratedPWWarning =
         "This playback image contains generated P/Q. Archival preservation requires original "
         "subchannels. Choose Playback compatibility to write this image.";
+    bool HasMissingAudio() const { return missingAudio; }
+    bool Pin(const std::wstring& bin, const std::wstring& cue);
     bool HasGeneratedPW() const { return generatedPW; }
     enum class State { CueOnly, Associated, Incomplete, Rejected };
     static bool DeclaresSub(const std::wstring& cue, const std::wstring& sub);

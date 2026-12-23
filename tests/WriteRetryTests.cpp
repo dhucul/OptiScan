@@ -25,6 +25,7 @@ bool ScsiDrive::SendSCSIWithSense(void* rawCdb, BYTE, void* buffer, DWORD bytes,
     BYTE* sk, BYTE* asc, BYTE* ascq, bool, DWORD, DWORD* transferred) {
     if (sk) *sk = 0; if (asc) *asc = 0; if (ascq) *ascq = 0;
     const auto* cdb = static_cast<const BYTE*>(rawCdb);
+    if (transferred && (cdb[0] == 0x2A || cdb[0] == 0x5D || cdb[0] == 0x3B)) *transferred = bytes;
     if (cdb[0] == 0x3B && cdb[1] == 0 && cdb[2] == 8 && bytes >= 4) {
         const auto* data = static_cast<const BYTE*>(buffer);
         sentText.assign(data + 4, data + bytes); // Skip the WRITE BUFFER header.

@@ -35,7 +35,7 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
         std::istringstream row(line);
         std::string command, name, kind;
         row >> command;
-        if (command != "FILE") continue;
+        if (_stricmp(command.c_str(), "FILE") != 0) continue;
         // CUE filenames use literal Windows separators, including inside quotes.
         row >> std::ws;
         if (row.peek() == '"') {
@@ -43,7 +43,7 @@ inline bool ResolveCueImage(const std::wstring& cue, std::wstring& image, std::s
             std::getline(row, name, '"');
         } else row >> name;
         std::string extra;
-        if (++files != 1 || !(row >> kind) || kind != "BINARY" || (row >> extra) ||
+        if (++files != 1 || !(row >> kind) || _stricmp(kind.c_str(), "BINARY") != 0 || (row >> extra) ||
             name.empty() || name.find('\0') != std::string::npos) {
             error = "Select a single-image BINARY CUE; use Write from CUE for audio-file layouts.";
             return false;

@@ -105,7 +105,8 @@ bool OpticalDrive::WriteAudioSectors(const std::wstring& binFile,
 
 	Console::Info("Waiting for drive write readiness...\n");
 	if (!WriteDiscInternal::WaitForDriveReady(m_drive, 10)) {
-		Console::Warning("Drive not ready after CUE sheet (attempting write anyway)\n");
+		Console::Error("Drive not ready after CUE sheet\n");
+		return false;
 	}
 
 	// No-progress watchdog: if not a single sector commits for this long, the
@@ -145,8 +146,8 @@ bool OpticalDrive::WriteAudioSectors(const std::wstring& binFile,
 	std::sort(trackBoundaries.begin(), trackBoundaries.end());
 
 	while (sectorsWritten < writeTotalSectors) {
-		if (InterruptHandler::Instance().IsInterrupted()) {
-			Console::Error("\nWrite operation cancelled by user\n");
+		if (m_drive.MonitoredReadStopped()) {
+			Console::Error("\nWrite stopped by cancellation or media change\n");
 			progress.Finish(false);
 			binInput.close();
 			if (hasSubFile) subInput.close();
@@ -332,8 +333,15 @@ bool OpticalDrive::WriteAudioSectors(const std::wstring& binFile,
 		writeCmd[8] = static_cast<BYTE>(batchSize & 0xFF);
 
 		BYTE senseKey = 0, asc = 0, ascq = 0;
-		bool writeOk = m_drive.SendSCSIWithSense(writeCmd, sizeof(writeCmd),
-			writeBuffer.data(), transferBytes, &senseKey, &asc, &ascq, false);
+		DWORD transferred = 0;
+		if (m_drive.MonitoredReadStopped()) { progress.Finish(false); return false; }
+		const bool writeOk = m_drive.SendSCSIWithSense(writeCmd, sizeof(writeCmd),
+			writeBuffer.data(), transferBytes, &senseKey, &asc, &ascq, false, 60, &transferred);
+		if (writeOk && transferred != transferBytes) {
+			Console::Error("Incomplete sector transfer. Recording stopped without retry.\n");
+			progress.Finish(false);
+			return false;
+		}
 
 		if (!writeOk) {
 			// Watchdog: bound a silent stall. Forward progress (a committed batch)
@@ -405,21 +413,11 @@ bool OpticalDrive::WriteAudioSectors(const std::wstring& binFile,
 				return false;
 			}
 
-			consecutiveErrors++;
-			if (consecutiveErrors >= 5) {
-				Console::Error("Too many consecutive write errors - aborting\n");
-				progress.Finish(false);
-				binInput.close();
-				if (hasSubFile) subInput.close();
-				return false;
-			}
-
-			DWORD binSector = (sectorsWritten >= PREGAP_SECTORS) ? sectorsWritten - PREGAP_SECTORS : 0;
-			binInput.seekg(static_cast<long long>(binSector) * AUDIO_SECTOR_SIZE);
-			if (hasSubFile)
-				subInput.seekg(static_cast<long long>(binSector) * SUBCHANNEL_SIZE);
-			Sleep(1000);
-			continue;
+			// Only "becoming ready" above permits resubmission. A medium change
+			// invalidates the layout and a transport failure can hide a committed WRITE.
+			Console::Error("Stopping recording without resubmitting the failed command.\n");
+			progress.Finish(false);
+			return false;
 		}
 
 		consecutiveErrors = 0;

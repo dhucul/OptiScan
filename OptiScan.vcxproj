@@ -313,6 +313,7 @@
     <ClCompile Include="ScsiDrive.Recommendations.cpp" />
     <ClCompile Include="TrackRipWorkflow.cpp" />
     <ClCompile Include="UpdateChecker.cpp" />
+    <ClCompile Include="WriteDiscWorkflow.cpp" />
     <ClCompile Include="WriteFromCueWorkflow.cpp" />
     <ClCompile Include="WriteTracksWorkflow.cpp" />
   </ItemGroup>

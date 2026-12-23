@@ -12,7 +12,7 @@ namespace WriteDiscInternal {
 // Recording is irreversible. Readback status is separate from the decision
 // to attempt a write, and never causes a second attempt on the same disc.
 enum class Recording { Failed, Simulated, Verified, VerifiedWithOffset, ReferenceMismatch, Differences,
-    Inconclusive, SaoLayoutMatch, EraseCancelled, ErasePending, EraseCleanupFailed };
+    Inconclusive, SaoLayoutMatch, FinalizationUnconfirmed, EraseCancelled, ErasePending, EraseCleanupFailed };
 
 enum class EraseResult { Failed, Cancelled, Unconfirmed, Verified, AlreadyBlank, CleanupFailed };
 
@@ -20,6 +20,7 @@ enum class EraseResult { Failed, Cancelled, Unconfirmed, Verified, AlreadyBlank,
 inline constexpr int EraseUnconfirmed = 7;
 inline constexpr int EraseCleanupFailed = 8;
 inline constexpr int EraseOnlyVerified = 9;
+inline constexpr int RecordingUnconfirmed = 10;
 
 constexpr int EraseOutcome(EraseResult result) {
     switch (result) {
@@ -61,6 +62,7 @@ constexpr int RecordingOutcome(Recording result) {
     case Recording::Differences: return 3;
     case Recording::Inconclusive: return 4;
     case Recording::SaoLayoutMatch: return 5;
+    case Recording::FinalizationUnconfirmed: return RecordingUnconfirmed;
     case Recording::EraseCancelled: return 2;
     case Recording::ErasePending: return EraseUnconfirmed;
     case Recording::EraseCleanupFailed: return EraseCleanupFailed;
@@ -78,7 +80,7 @@ constexpr bool EraseStoppedWork(int outcome) {
     return outcome == EraseUnconfirmed || outcome == EraseCleanupFailed;
 }
 constexpr int CompletionOutcome(int outcome, bool interrupted) {
-    return interrupted && !HasRecordedDisc(outcome) && !EraseStoppedWork(outcome) &&
+    return interrupted && outcome != RecordingUnconfirmed && !HasRecordedDisc(outcome) && !EraseStoppedWork(outcome) &&
         outcome != EraseOnlyVerified ? 2 : outcome;
 }
 

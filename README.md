@@ -1161,11 +1161,15 @@ If OptiScan reports **Erase unconfirmed**, leave the disc in place until the dri
 
 ### Write Workflow
 
-1. Validate the CUE and BIN, check for a companion SUB and choose playback or archival timing when offered.
-2. Check the selected drive, disc state and capacity. Confirm any required CD-RW erasure.
+1. Choose the image CUE. OptiScan locks the CUE and BIN through recording and readback. Track numbers must run consecutively from 01 and index times must advance across tracks. Review the SUB mode when offered. A matching manifest that reports unreadable audio requires confirmation. Matching the saved samples cannot certify an archival capture with missing audio.
+2. Check the selected drive and disc. **Write directly** requires blank media. An appendable or complete CD-RW requires erasure. Choose calibration before approving the erase. OptiScan checks the image against the reported capacity before erasing for a write. **Erase only** ends the operation without recording.
 3. Set the requested speed and perform optional power calibration.
 4. Select raw P–W or SAO and report expected timing differences. If the native SAO layout is rejected, the separate non-exact Windows fallback still requires confirmation. Both Windows methods include the first-track prefix in track 1 and append each inter-track pregap to the preceding track. Windows may add two seconds of silence between tracks and shift track starts. OptiScan checks that the entire audio image and those possible pauses fit before offering the fallback.
 5. Record and finalize the disc, then read it back.
+
+OptiScan asks before SAO drops CUE pre-emphasis flags, catalog numbers or ISRCs. Test Write requires a blank disc and confirmation of simulation from the drive. It skips erasure, power calibration and real-write fallbacks.
+
+A short sector transfer, disc change or uncertain lead-in write stops recording. If you see **Finalization unconfirmed**, the drive received the recording but session closure or release could not be confirmed. Check the disc before attempting another write. If OptiScan cannot confirm the same disc throughout readback, verification is inconclusive.
 
 ### Post-Write Verification
 

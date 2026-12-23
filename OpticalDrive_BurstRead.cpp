@@ -1,6 +1,9 @@
 ﻿#define NOMINMAX
 #include "OpticalDrive.h"
 #include "InterruptHandler.h"
+#include "RecoveryRipWorkflow.h"
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <limits>
 
@@ -11,7 +14,11 @@
 bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> progress, int speedOverride, int errorMode) {
 	// Lock the tray for the duration of the read (auto-unlocked on return, before
 	// any caller-level eject such as the disc swap in Compare Disc CRCs).
+	disc.readLog.clear();
+	RecoverySource source(m_drive, disc);
 	DriveDoorLockGuard doorLock(m_drive);
+	if (!source.Current()) return false;
+	const bool logToFile = disc.loggingOutput == LogOutput::File || disc.loggingOutput == LogOutput::Both;
 	disc.errorCount = 0;
 	disc.badSectors.clear();
 	disc.missingSubchannelSectors = 0;
@@ -36,6 +43,7 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 	try {
 		disc.rawSectors.clear();
 		disc.rawSectors.reserve(total);
+		if (logToFile) disc.readLog.reserve(total);
 	}
 	catch (const std::bad_alloc&) {
 		std::cerr << "Error: Not enough memory\n";
@@ -54,6 +62,7 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 
 	DWORD cur = 0;
 	DWORD lastCacheDefeatAt = 0;
+	DWORD checkedAt = 0;
 	for (size_t i = 0; i < disc.tracks.size(); i++) {
 		auto& t = disc.tracks[i];
 		if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
@@ -62,15 +71,23 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 		bool canBatch = t.isAudio && !disc.includeSubchannel;
 
 		for (DWORD offset = 0; offset < trackSectors; ) {
-			if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
+			if (source.Stopped() || g_interrupt.CheckEscapeKey()) {
 				return false;
 			}
 
+			if (cur - checkedAt >= 256 || offset == 0) {
+				if (!source.Current()) return false;
+				checkedAt = cur;
+			}
 			if (disc.enableCacheDefeat && cur - lastCacheDefeatAt >= CACHE_DEFEAT_INTERVAL) {
 				DefeatDriveCache(start + offset, disc.leadOutLBA);
 				lastCacheDefeatAt = cur;
 			}
 
+			const auto began = std::chrono::steady_clock::now();
+			auto elapsed = [&] {
+				return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+			};
 			// Batch read: audio-only tracks without subchannel
 			if (canBatch) {
 				DWORD remaining = trackSectors - offset;
@@ -79,10 +96,13 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 				std::vector<BYTE> batchBuf(AUDIO_SECTOR_SIZE * chunk);
 				bool ok = m_drive.ReadSectorsAudioOnly(start + offset, chunk, batchBuf.data());
 
+				if (source.Stopped()) return false;
 				if (ok) {
+					const double averageMs = elapsed() / chunk;
 					for (DWORD s = 0; s < chunk; s++) {
 						std::vector<BYTE> sec(AUDIO_SECTOR_SIZE);
 						memcpy(sec.data(), batchBuf.data() + s * AUDIO_SECTOR_SIZE, AUDIO_SECTOR_SIZE);
+						if (logToFile) disc.readLog.emplace_back(start + offset + s, t.trackNumber, averageMs);
 						disc.rawSectors.push_back(std::move(sec));
 					}
 					offset += chunk;
@@ -116,7 +136,11 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 					: m_drive.ReadDataSector(lba, sec.data());
 			}
 
+			if (source.Stopped()) return false;
+			if (logToFile) disc.readLog.emplace_back(lba, t.trackNumber, elapsed());
 			if (!ok) {
+				// A short transfer can scribble a prefix of either channel.
+				std::fill(sec.begin(), sec.end(), BYTE{});
 				disc.errorCount++;
 				disc.badSectors.push_back(lba);
 				if (disc.includeSubchannel) ++disc.missingSubchannelSectors;
@@ -141,5 +165,5 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 	// Ensure progress bar reaches 100%
 	if (progress) progress(total, total);
 
-	return true;
+	return source.Current();
 }

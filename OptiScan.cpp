@@ -967,6 +967,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             completed.outcome == EraseUnconfirmed ? L"Erase unconfirmed. The drive may still be busy. See the output." :
             completed.outcome == EraseCleanupFailed ? L"Erase verified. Drive cleanup failed. See the output." :
             completed.outcome == EraseOnlyVerified ? L"CD-RW erase verified." :
+            completed.outcome == RecordingUnconfirmed ? L"Recording submitted. Finalization unconfirmed. Check the disc before retrying." :
             completed.outcome == 3 ? L"Disc recorded with verification differences." :
             completed.outcome == 4 ? L"Disc recorded. Verification inconclusive." :
             completed.outcome == 5 ? L"Disc recorded. CUE layout and compared audio match. SAO regenerated subchannels." :

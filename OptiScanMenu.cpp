@@ -318,6 +318,8 @@ void RunMenuBatch(HWND owner, const std::string& raw) {
             Console::Warning(("Batch stopped. Erase unconfirmed, drive may still be busy. " + msg).c_str());
         else if (batchStatus == EraseCleanupFailed)
             Console::Warning(("Batch stopped. Erase verified, drive cleanup failed. " + msg).c_str());
+        else if (batchStatus == RecordingUnconfirmed)
+            Console::Warning(("Batch stopped. Recording submitted, finalization unconfirmed. " + msg).c_str());
         else if (HasRecordedDisc(batchStatus))
             Console::Warning(("Batch stopped after disc readback. " + msg).c_str());
         else

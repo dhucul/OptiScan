@@ -2,7 +2,8 @@
 #include "OpticalDrive.h"
 #include "InterruptHandler.h"
 #include <iostream>
-#include <map>
+#include "Preservation.h"
+#include <algorithm>
 #include <cstring>
 
 // ============================================================================
@@ -63,35 +64,24 @@ bool OpticalDrive::ReadSectorWithRetry(DWORD lba, BYTE* data, int sectorSize,
 }
 
 bool OpticalDrive::ReadSectorSecure(DWORD lba, BYTE* data, int sectorSize, bool isAudio,
-	const SecureRipConfig& config, SecureSectorResult& result, DWORD maxLBA) {
+	const SecureRipConfig& config, SecureSectorResult& result,
+	const std::function<bool()>& prepareReread) {
+	result = {};
 	result.lba = lba;
-	result.totalPasses = 0;
-	result.matchingPasses = 0;
-	result.c2ErrorPasses = 0;
-	result.isSecure = false;
-
-	std::map<uint32_t, std::pair<int, std::vector<BYTE>>> hashCounts;
-
-	int consecutiveReadFailures = 0;
-	int consecutiveUnusableReads = 0;
-	constexpr int MAX_CONSECUTIVE_READ_FAILURES = 3;
-	constexpr int MAX_CONSECUTIVE_UNUSABLE = 5;
-
-	// First-half passes accept only C2-clean reads.  Key the window off the
-	// pass index, not the running C2-error count: the latter is incremented
-	// before the check below and, at small maxPasses, shrinks the threshold to
-	// the point where the very first errored read is accepted (e.g. maxPasses=3
-	// gave maxPasses/2 == 1, so pass 0's error already met it).
-	const int cleanOnlyPasses = config.maxPasses / 2;
-
-	for (int pass = 0; pass < config.maxPasses; pass++) {
-		if (g_interrupt.IsInterrupted()) return false;
-		result.totalPasses++;
-
-		if (config.cacheDefeat && pass > 0) {
-			DefeatDriveCache(lba, maxLBA);
+	struct Vote {
+		std::vector<BYTE> bytes;
+		int count;
+	};
+	std::vector<Vote> votes;
+	bool captured = false;
+	int failures = 0;
+	for (int pass = 0; pass < config.maxPasses; ++pass) {
+		if (m_drive.MonitoredReadStopped() || g_interrupt.CheckEscapeKey()) return false;
+		if (isAudio && config.cacheDefeat && pass > 0) {
+			if (!prepareReread()) break;
 			result.usedCacheDefeat = true;
 		}
+		++result.totalPasses;
 
 		std::vector<BYTE> buf(sectorSize);
 		int c2Errors = 0;
@@ -117,66 +107,41 @@ bool OpticalDrive::ReadSectorSecure(DWORD lba, BYTE* data, int sectorSize, bool 
 				: m_drive.ReadDataSector(lba, buf.data());
 		}
 
+		if (m_drive.MonitoredReadStopped()) return false;
 		if (!ok) {
-			consecutiveReadFailures++;
-			consecutiveUnusableReads++;
-			if (consecutiveReadFailures >= MAX_CONSECUTIVE_READ_FAILURES)
-				break;
+			if (++failures >= 3) break;
 			continue;
 		}
-		consecutiveReadFailures = 0;
-
-		// First half of passes: only accept C2-clean reads
-		// Second half: accept C2-error reads for best-effort recovery
-		if (c2Errors > 0 && pass < cleanOnlyPasses) {
-			consecutiveUnusableReads++;
-			// Every read is either failing or C2-polluted — give up early
-			if (consecutiveUnusableReads >= MAX_CONSECUTIVE_UNUSABLE)
-				break;
-			continue;
+		failures = 0;
+		// Keep a complete capture (including P-W) even when it cannot vote.
+		if (!captured) std::memcpy(data, buf.data(), sectorSize);
+		captured = true;
+		if (!isAudio) {
+			if (!ValidateRawDataSector(buf.data(), lba).valid) continue;
+			std::memcpy(data, buf.data(), sectorSize);
+			result.matchingPasses = 1;
+			result.isSecure = true;
+			break;
 		}
-		consecutiveUnusableReads = 0;
-
-		uint32_t hash = HashSector(buf.data(), AUDIO_SECTOR_SIZE);
-
-		if (hashCounts.find(hash) == hashCounts.end()) {
-			hashCounts[hash] = { 1, std::move(buf) };
+		if (c2Errors) continue;
+		auto match = std::find_if(votes.begin(), votes.end(), [&](const Vote& v) {
+			return !std::memcmp(v.bytes.data(), buf.data(), AUDIO_SECTOR_SIZE);
+		});
+		if (match == votes.end()) {
+			votes.push_back({ std::move(buf), 0 });
+			match = votes.end() - 1;
 		}
-		else {
-			hashCounts[hash].first++;
+		if (++match->count > result.matchingPasses) {
+			result.matchingPasses = match->count;
+			std::memcpy(data, match->bytes.data(), sectorSize);
 		}
-
-		// Check if ANY hash has enough matches
-		for (const auto& hc : hashCounts) {
-			if (hc.second.first >= config.requiredMatches &&
-				pass + 1 >= config.minPasses) {
-				memcpy(data, hc.second.second.data(), sectorSize);
-				result.finalHash = hc.first;
-				result.matchingPasses = hc.second.first;
-				result.passesRequired = pass + 1;
-				result.isSecure = (result.c2ErrorPasses == 0);
-				return true;
-			}
+		if (result.matchingPasses >= std::max(2, config.requiredMatches) &&
+			result.totalPasses >= config.minPasses) {
+			result.isSecure = true;
+			break;
 		}
 	}
-
-	// Fallback: use best available result
-	int bestCount = 0;
-	uint32_t bestHash = 0;
-	for (const auto& hc : hashCounts) {
-		if (hc.second.first > bestCount) {
-			bestCount = hc.second.first;
-			bestHash = hc.first;
-		}
-	}
-
-	if (bestCount > 0) {
-		memcpy(data, hashCounts[bestHash].second.data(), sectorSize);
-		result.finalHash = bestHash;
-		result.matchingPasses = bestCount;
-		result.passesRequired = result.totalPasses;
-		result.isSecure = (bestCount >= config.requiredMatches && result.c2ErrorPasses == 0);
-	}
-
-	return bestCount > 0;
+	result.passesRequired = result.totalPasses;
+	if (captured) result.finalHash = HashSector(data, AUDIO_SECTOR_SIZE);
+	return captured;
 }

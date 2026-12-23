@@ -87,6 +87,7 @@
     <ClCompile Include="..\OpticalDrive_Utilities.cpp" />
     <ClCompile Include="..\OpticalDrive_Preflight.cpp" />
     <ClCompile Include="..\OpticalDrive_SecureRead.cpp" />
+    <ClCompile Include="..\OpticalDrive_BurstRead.cpp" />
     <ClCompile Include="..\OpticalDrive_BasicReading.cpp" />
     <ClCompile Include="..\OpticalDrive_AudioAnalysis.cpp" />
     <ClCompile Include="..\OpticalDrive_Surface.cpp" />

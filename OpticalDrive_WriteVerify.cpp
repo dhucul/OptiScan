@@ -5,50 +5,11 @@
 #include "WriteDiscInternal.h"
 #include "BurnVerification.h"
 #include "FileUtils.h"
-#include "WorkflowChecks.h"
 #include "InterruptHandler.h"
 #include <iostream>
 #include <algorithm>
 #include <fstream>
 #include <windows.h>
-
-// ============================================================================
-// VerifyWriteCompletion - Flush cache and close session
-// ============================================================================
-bool OpticalDrive::VerifyWriteCompletion(const std::wstring& /*binFile*/) {
-    Console::Info("Flushing write cache...\n");
-    const bool flushed = WriteDiscInternal::SynchronizeCache(m_drive);
-    if (!flushed) Console::Warning("Cache flush failed; checking final session state.\n");
-    if (!WriteDiscInternal::WaitForDriveReady(m_drive, 60)) {
-        Console::Error("Drive did not become ready for session finalization.\n");
-        return false;
-    }
-    BYTE closeCmd[10] = {0x5B, 0, 2};
-    BYTE sk = 0, asc = 0, ascq = 0;
-    const bool closed = m_drive.SendSCSIWithSense(closeCmd, sizeof(closeCmd),
-        nullptr, 0, &sk, &asc, &ascq, false);
-    // SAO may have finalized already, and asynchronous close may be busy.
-    // Neither case proves success until READ DISC INFORMATION confirms it.
-    if (!closed && sk != 0x05 && !(sk == 0x02 && asc == 0x04)) {
-        Console::Error("Session close failed.\n");
-        return false;
-    }
-    for (int attempt = 0; attempt < 120; ++attempt) {
-        if (g_interrupt.IsInterrupted()) return false;
-        if (m_drive.TestUnitReady()) {
-            BYTE command[10] = {0x51, 0, 0, 0, 0, 0, 0, 0, 34, 0};
-            BYTE data[34]{};
-            if (m_drive.SendSCSI(command, sizeof(command), data, sizeof(data)) &&
-                WorkflowChecks::DiscSessionComplete(data, sizeof(data))) {
-                Console::Success("Disc and last session finalized.\n");
-                return true;
-            }
-        }
-        Sleep(1000);
-    }
-    Console::Error("Could not confirm a complete disc/session.\n");
-    return false;
-}
 
 // ============================================================================
 // VerifyWrittenDisc - Read back and verify written sectors
@@ -199,6 +160,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         << (image.ready ? "validated" : image.playbackPlanned ? "playback timing only" :
             image.partial ? "partial" : "CUE reference only")
         << " | Q repairs " << image.repaired << '\n';
+    if (image.missingAudio) log << "Source manifest reports unrecovered audio. Readback compares the saved image only.\n";
     if (!image.reason.empty()) log << "SUB warning: " << image.reason << '\n';
     if (archival && !rawWritten) log << "Captured P-W preservation cannot be confirmed.\n";
     if (archival && method == WriteMethod::SAO)
@@ -217,23 +179,35 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         log << "Recorder reopen failed after recording. Readback unavailable.\n";
         return finish(Recording::Inconclusive);
     }
+    if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) {
+        log << "Verification stopped before reading the disc.\n";
+        return finish(Recording::Inconclusive);
+    }
+    ReadbackMedia medium(drive);
+    auto changed = [&] {
+        Console::Warning("Cannot confirm the same disc throughout readback. Verification inconclusive.\n");
+        log << "Media identity unavailable or changed. Discarding readback evidence.\n";
+        return finish(Recording::Inconclusive);
+    };
+    if (!medium.Unchanged()) return changed();
     Match toc = Match::Unknown;
     Match audioStatus = Match::Unknown;
     std::vector<TrackReadback> checks;
     auto incomplete = [&] {
+        if (!medium.Unchanged()) return changed();
         reader.Log(log);
         log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
         return finish(IncompleteReadback(image, method, toc, checks, audioStatus));
     };
-    if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) return incomplete();
     toc = CheckLayout(drive, image, rawWritten);
+    if (!medium.Unchanged()) return changed();
     auto label = [](Match match) {
         return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
     };
     log << "Recorded TOC " << label(toc) << "\nTrack boundaries in LBAs (pregaps in frames)\n";
     auto checkBoundaries = [&](bool recheck) {
         for (size_t i = 0; i < image.tracks.size(); ++i) {
-            if (g_interrupt.IsInterrupted()) return false;
+            if (drive.MonitoredReadStopped()) return false;
             const auto current = CheckTrackQ(image, i, toc, std::ref(reader), rawWritten);
             if (recheck) {
                 const auto previous = checks[i];
@@ -264,21 +238,24 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
             if (compareSource) log << " | Source Q timing/metadata " << label(result.captured);
             log << '\n';
         }
-        return !g_interrupt.IsInterrupted();
+        return !drive.MonitoredReadStopped();
     };
     if (!checkBoundaries(false)) return incomplete();
+    if (!medium.Unchanged()) return changed();
     BurnAccurateRip ar(log);
     const auto observe = ar.Prepare(image, toc);
-    if (g_interrupt.IsInterrupted()) return incomplete();
+    if (drive.MonitoredReadStopped()) return incomplete();
+    if (!medium.Unchanged()) return changed();
     std::ifstream source(bin, std::ios::binary);
     ProgressIndicator progress(35);
     progress.SetLabel("Audio readback");
     progress.Start();
     const auto readBlock = [&](DWORD first, DWORD count, BYTE* dest) {
-        if (g_interrupt.IsInterrupted()) return false;
-        if (drive.ReadSectorsAudioOnly(first, count, dest)) return true;
+        if (drive.MonitoredReadStopped()) return false;
+        if (drive.ReadSectorsAudioOnly(first, count, dest)) return !medium.Changed();
+        if (!medium.Unchanged()) return false;
         for (DWORD i = 0; i < count; ++i) {
-            if (g_interrupt.IsInterrupted()) return false;
+            if (drive.MonitoredReadStopped()) return false;
             if (!drive.ReadSectorAudioOnly(first + i, dest + i * AUDIO_SECTOR_SIZE)) {
                 log << "Disc read failed at LBA " << first + i << ".\n";
                 return false;
@@ -287,12 +264,12 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         return true;
     };
     const auto confirm = [&](DWORD first, DWORD count, DWORD different, BYTE* block) {
-        if (g_interrupt.IsInterrupted()) return false;
+        if (drive.MonitoredReadStopped()) return false;
         ScopedDriveSpeed restore(drive);
         unsigned previous = 2;
         return retries.Confirm(image.sectors, first, count, different, block,
             [&](unsigned pass, DWORD at, DWORD length, BYTE* data) {
-                if (g_interrupt.IsInterrupted()) return false;
+                if (drive.MonitoredReadStopped()) return false;
                 if (previous != pass) {
                     previous = pass;
                     const int speed = pass ? 2 : 4;
@@ -301,7 +278,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
                     // Read outside the suspect region before each retry.
                     // A drive may cache reads even across a seek.
                     const DWORD distance = pass ? 1500 : 750;
-                    if (image.sectors > distance * 2 && !g_interrupt.IsInterrupted()) {
+                    if (image.sectors > distance * 2 && !drive.MonitoredReadStopped()) {
                         const DWORD farLba = first >= distance ? first - distance : first + distance;
                         std::array<BYTE, AUDIO_SECTOR_SIZE> discard{};
                         if (!drive.ReadSectorAudioOnly(farLba, discard.data()))
@@ -313,7 +290,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     };
     const auto audio = CompareAudio(image.sectors,
         [&](DWORD first, DWORD count, BYTE* dest) {
-            if (g_interrupt.IsInterrupted()) return false;
+            if (drive.MonitoredReadStopped()) return false;
             source.seekg(std::streamoff(first) * AUDIO_SECTOR_SIZE);
             if (source.read(reinterpret_cast<char*>(dest), std::streamsize(count) * AUDIO_SECTOR_SIZE))
                 return true;
@@ -321,7 +298,7 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
             return false;
         },
         [&](DWORD first, DWORD count, BYTE* dest) {
-            if (g_interrupt.IsInterrupted()) return false;
+            if (drive.MonitoredReadStopped()) return false;
             if (!readBlock(first, count, dest)) return false;
             if (count == 24 || first + count == image.sectors)
                 progress.Update(first + count, image.sectors);
@@ -334,13 +311,14 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
     log << Describe(audio) << '\n';
     if (audio.match == Match::Same) log << "Stereo samples compared: "
         << image.sectors * (AUDIO_SECTOR_SIZE / 4) - std::abs(audio.shift) << '\n';
-    if (g_interrupt.IsInterrupted()) return incomplete();
+    if (drive.MonitoredReadStopped()) return incomplete();
+    if (!medium.Unchanged()) return changed();
     // The sequential audio pass moves the head away from the first set of
     // Q requests. Only revisit missing samples, with the same disc layout.
     if (toc == Match::Same && retries.CanRecheck()) {
         toc = CheckLayout(drive, image, rawWritten);
         log << "Post-audio Q recheck | TOC " << label(toc) << '\n';
-        if (g_interrupt.IsInterrupted()) return incomplete();
+        if (drive.MonitoredReadStopped()) return incomplete();
         if (toc == Match::Same) {
             log << "Requesting 4x for missing Q frames.\n";
             if (reader.RecheckMissing()) {
@@ -349,7 +327,8 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
             }
         }
     }
-    if (g_interrupt.IsInterrupted()) return incomplete();
+    if (drive.MonitoredReadStopped()) return incomplete();
+    if (!medium.Unchanged()) return changed();
     reader.Log(log);
     Findings gaps, indexes, timing, capturedTiming;
     for (size_t i = 0; i < checks.size(); ++i) {

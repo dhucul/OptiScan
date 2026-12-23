@@ -98,6 +98,7 @@ struct Image {
     std::vector<PW> sub;
     std::vector<BYTE> cdText;
     unsigned repaired = 0;
+    bool missingAudio = false; // Known unrecovered sectors in a matching source manifest
     bool ready = false; // validated raw stream
     // A user-approved copy of the saved bytes is never a validated source.
     bool CanWriteRaw() const { return mode == BurnMode::RawAsSaved ? approved : ready; }
@@ -134,11 +135,16 @@ bool Valid(const Q& q);
 // can independently force fallback after a successful source check.
 using ConfirmFallback = std::function<bool(const std::string&)>;
 bool AllowSAO(const Image& image, bool rawUnavailable, const ConfirmFallback& confirm);
-enum class Result { Unavailable, Written, Failed };
+enum class Result { Unavailable, Written, FinalizationUnconfirmed, Failed };
+
+constexpr Result AfterMediaRelease(Result submitted, bool released) {
+    if (released) return submitted;
+    return submitted == Result::Written ? Result::FinalizationUnconfirmed : Result::Failed;
+}
 // A disconnected recorder prevents verification or fallback, but it cannot
 // change a completed WriteMedia + ReleaseMedia into a failed submission.
 constexpr Result AfterRecorderReopen(Result submitted, bool reopened, bool interrupted) {
-    if (submitted == Result::Written) return submitted;
+    if (submitted == Result::Written || submitted == Result::FinalizationUnconfirmed) return submitted;
     return reopened && !interrupted ? submitted : Result::Failed;
 }
 struct Capability {
@@ -207,7 +213,7 @@ inline Recording ReadbackResult(const Image& image, bool rawWritten, Match toc, 
     if (image.mode == BurnMode::RawAsSaved)
         return Verdict(toc, gaps, indexes, audio, false, referenceTiming);
     bool complete = image.reason.empty();
-    if (archival) complete = complete && rawWritten && image.ready;
+    if (archival) complete = complete && rawWritten && image.ready && !image.missingAudio;
     else if (image.playbackPlanned) {
         complete = true;
         for (const auto& track : image.tracks)

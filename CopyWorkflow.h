@@ -24,6 +24,16 @@ PlaybackCopyWarnings ReviewPlaybackCopy(const DiscInfo& disc, bool generateSubch
 // The caller supplies a disposable image after audio verification.
 bool PreparePlaybackCopy(DiscInfo& image, bool generateSubchannel);
 
+namespace DiscCopy {
+uint64_t SpaceRequired(const DiscInfo& disc, bool generateSub, const SecureRipConfig& config);
+bool MissingAudio(const DiscInfo& disc);
+bool MustAbort(const DiscInfo& disc, int errorMode, bool invalidData);
+void CorrectOffset(OpticalDrive& drive, DiscInfo& disc);
+bool StageLogs(OpticalDrive& drive, const DiscInfo& disc, const CopyQRecovery::Report& q,
+	const SecureRipResult* secure, ArtifactTransaction& publication, const std::wstring& base,
+	std::vector<std::wstring>& artifacts);
+}
+
 bool RunCopyWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& workDir,
 	CopyVerificationStatus* outVerificationStatus = nullptr);

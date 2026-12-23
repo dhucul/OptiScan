@@ -68,6 +68,8 @@ struct FileHashSet {
 
 namespace CopyQRecovery { struct Report; }
 
+struct SecureRipResult;
+class ArtifactTransaction;
 struct PreservationManifestContext {
 	std::string workflow;
 	std::vector<std::wstring> artifacts;
@@ -80,6 +82,9 @@ struct PreservationManifestContext {
 	const DataValidationSummary* dataValidation = nullptr;
 	const PreservationOffsetResult* writeOffset = nullptr;
     const CopyQRecovery::Report* qRecovery = nullptr;
+	// Full-disc copies only. Burst has a read log but no secure result.
+	std::string copyReadMode;
+	const SecureRipResult* copyRead = nullptr;
 };
 
 uint32_t PreservationCRC32(const BYTE* data, size_t size, uint32_t seed = 0);
@@ -94,7 +99,7 @@ bool WriteDataValidationReport(const DataValidationSummary& summary,
 std::vector<std::wstring> CollectPreservationArtifacts(
 	const std::wstring& basePath, const DiscInfo& disc);
 bool WritePreservationManifest(const DiscInfo& disc,
-	const PreservationManifestContext& context, const std::wstring& filename);
-class ArtifactTransaction;
+	const PreservationManifestContext& context, const std::wstring& filename,
+	const ArtifactTransaction* publication = nullptr);
 bool PublishPreservationSet(ArtifactTransaction& transaction, const DiscInfo& disc,
     const PreservationManifestContext& context, const std::wstring& manifestPath);

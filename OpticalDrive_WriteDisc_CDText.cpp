@@ -303,9 +303,11 @@ bool WriteDiscInternal::SendCDTextToDevice(ScsiDrive& drive, const std::vector<B
 		cdb[8] = static_cast<BYTE>(payloadLen & 0xFF);
 
 		BYTE senseKey = 0, asc = 0, ascq = 0;
+		DWORD transferred = 0;
+		if (drive.MonitoredReadStopped()) return false;
 		if (drive.SendSCSIWithSense(cdb, sizeof(cdb), payload, payloadLen,
-			&senseKey, &asc, &ascq, false)) {
-			return true;  // success -- caller reports it
+			&senseKey, &asc, &ascq, false, 60, &transferred)) {
+			return transferred == payloadLen;
 		}
 
 		// "Invalid field in CDB" / "invalid parameter list" just means this
@@ -326,8 +328,8 @@ bool WriteDiscInternal::SendCDTextToDevice(ScsiDrive& drive, const std::vector<B
 // Helper: Send CD-Text as raw R-W subchannel frames in the lead-in.
 // ============================================================================
 bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::vector<BYTE>& packs,
-	bool* wroteAnyLeadInFrame) {
-	if (wroteAnyLeadInFrame) *wroteAnyLeadInFrame = false;
+	bool& safeToRetry) {
+	safeToRetry = false;
 
 	std::vector<BYTE> subchannels = BuildCDTextLeadInSubchannels(packs);
 	if (subchannels.empty()) return false;
@@ -342,7 +344,7 @@ bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::ve
 	// The first burn write of a session can return "not ready, becoming ready"
 	// (KEY=02 ASC=04) for several seconds while the drive spins up and performs
 	// automatic power calibration. Give it a head start before the first WRITE.
-	WaitForDriveReady(drive, 15);
+	if (!WaitForDriveReady(drive, 15) || drive.MonitoredReadStopped()) return false;
 
 	constexpr DWORD FRAMES_PER_WRITE = 64;
 	constexpr DWORD LEADIN_WRITE_TIMEOUT_SEC = 15;
@@ -357,7 +359,7 @@ bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::ve
 	DWORD framesWritten = 0;
 
 	while (remaining > 0) {
-		if (InterruptHandler::Instance().IsInterrupted()) {
+		if (drive.MonitoredReadStopped()) {
 			Console::Error("\nCD-Text lead-in write cancelled by user\n");
 			progress.Finish(false);
 			return false;
@@ -392,9 +394,16 @@ bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::ve
 		constexpr long long READY_BUDGET_MS = 30000;
 		auto batchStart = std::chrono::steady_clock::now();
 		for (int attempt = 0; !wrote; attempt++) {
+			if (drive.MonitoredReadStopped()) { progress.Finish(false); return false; }
+			DWORD transferred = 0;
 			BYTE sk = 0, asc = 0, ascq = 0;
 			if (drive.SendSCSIWithSense(cdb, sizeof(cdb), buffer.data(), transferBytes,
-				&sk, &asc, &ascq, false, LEADIN_WRITE_TIMEOUT_SEC)) {
+				&sk, &asc, &ascq, false, LEADIN_WRITE_TIMEOUT_SEC, &transferred)) {
+				if (transferred != transferBytes) {
+					Console::Error("Short CD-Text lead-in transfer. Recording stopped.\n");
+					progress.Finish(false);
+					return false;
+				}
 				wrote = true;
 				break;
 			}
@@ -413,12 +422,18 @@ bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::ve
 				long long elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
 					std::chrono::steady_clock::now() - batchStart).count();
 				if (elapsedMs > READY_BUDGET_MS) break;  // genuine stall -- give up
-				WaitForDriveReady(drive, 5);
+				if (drive.MonitoredReadStopped() || !WaitForDriveReady(drive, 5) ||
+					drive.MonitoredReadStopped()) {
+					progress.Finish(false);
+					return false;
+				}
 				Sleep(200);
 				continue;
 			}
 
 			progress.Finish(false);
+			// A definite rejection of the first command is the only safe fallback.
+			safeToRetry = !framesWritten && sk == 5 && (asc == 0x20 || asc == 0x24 || asc == 0x26);
 			Console::Warning("CD-Text lead-in WRITE failed at LBA ");
 			std::cout << currentLba << " (" << drive.GetSenseDescription(sk, asc, ascq)
 				<< " [KEY=" << std::hex << std::uppercase << std::setfill('0')
@@ -438,7 +453,6 @@ bool WriteDiscInternal::SendCDTextLeadInToDevice(ScsiDrive& drive, const std::ve
 		currentLba += static_cast<int32_t>(batchFrames);
 		remaining -= batchFrames;
 		framesWritten += batchFrames;
-		if (wroteAnyLeadInFrame) *wroteAnyLeadInFrame = true;
 		progress.Update(static_cast<int>(framesWritten), static_cast<int>(leadInLen));
 	}
 

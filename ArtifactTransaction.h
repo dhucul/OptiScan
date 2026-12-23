@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <vector>
 
@@ -13,12 +14,21 @@ class ArtifactTransaction {
         std::filesystem::path target, staged, backup;
         bool backedUp = false, installed = false;
         BackupCheck checkBackup = nullptr;
+        bool existed = false;
     };
     std::filesystem::path directory;
     std::vector<Entry> entries;
     bool retainRecovery = false;
 public:
-    explicit ArtifactTransaction(const std::filesystem::path& base) {
+    using ConfirmReplacement = std::function<bool(const std::vector<std::filesystem::path>&)>;
+private:
+    std::function<bool()> cancelled;
+    ConfirmReplacement confirm;
+public:
+    bool Stopped() const { return cancelled && cancelled(); }
+    explicit ArtifactTransaction(const std::filesystem::path& base,
+        std::function<bool()> stop = {}, ConfirmReplacement replace = {})
+        : cancelled(std::move(stop)), confirm(std::move(replace)) {
         static std::atomic<unsigned long> sequence{0};
         for (int attempt = 0; attempt < 100; ++attempt) {
             auto candidate = base.parent_path() / (L".optiscan-stage-" +
@@ -83,17 +93,24 @@ public:
         return directory / (L"scratch-" + name);
     }
     bool Commit() {
-        if (directory.empty() || entries.empty()) return false;
-        for (const auto& entry : entries) {
+        if (directory.empty() || entries.empty() || Stopped()) return false;
+        std::vector<std::filesystem::path> existing;
+        for (auto& entry : entries) {
             std::error_code ec;
             if (!entry.staged.empty() && (!std::filesystem::is_regular_file(entry.staged, ec) || ec)) return false;
             const bool exists = std::filesystem::exists(entry.target, ec);
             if (ec || (exists && !std::filesystem::is_regular_file(entry.target, ec)) || ec)
                 return false;
+            entry.existed = exists;
+            if (confirm && exists) existing.push_back(entry.target);
         }
+        if (Stopped() || (!existing.empty() && !confirm(existing))) return false;
         for (auto& entry : entries) {
+            if (Stopped()) return Rollback();
             const DWORD attributes = GetFileAttributesW(entry.target.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES) {
+                // A newly appeared target was never presented for approval.
+                if (confirm && (!entry.existed || (attributes & FILE_ATTRIBUTE_DIRECTORY))) return Rollback();
                 if (!MoveFileExW(entry.target.c_str(), entry.backup.c_str(), MOVEFILE_WRITE_THROUGH))
                     return Rollback();
                 entry.backedUp = true;
@@ -103,10 +120,12 @@ public:
                 if (!entry.backedUp) return Rollback();
                 continue;
             }
+            if (Stopped()) return Rollback();
             if (!MoveFileExW(entry.staged.c_str(), entry.target.c_str(), MOVEFILE_WRITE_THROUGH))
                 return Rollback();
             entry.installed = true;
         }
+        if (Stopped()) return Rollback();
         return true;
     }
 private:

@@ -473,11 +473,9 @@ static BurnFidelity::Result WriteRawImage(wchar_t letter, const std::wstring& bi
         }
         return SUCCEEDED(hr);
     });
-    if (FAILED(media.Release())) {
-        Console::Error("Could not release the raw recording session.\n");
-        return Result::Failed;
-    }
-    return result;
+    const bool released = SUCCEEDED(media.Release());
+    if (!released) Console::Error("Could not release the raw recording session.\n");
+    return AfterMediaRelease(result, released);
 }
 
 BurnFidelity::Result WriteDiscInternal::TryRawPW(ScsiDrive& drive, const std::wstring& bin,
@@ -494,7 +492,7 @@ BurnFidelity::Result WriteDiscInternal::TryRawPW(ScsiDrive& drive, const std::ws
     const auto status = WriteRawImage(letter, bin, image, speed);
     // All recorder references and the exclusive IMAPI session have gone out of scope.
     const bool reopened = drive.Open(letter);
-    if (!reopened && status != Result::Written)
+    if (!reopened && status != Result::Written && status != Result::FinalizationUnconfirmed)
         Console::Error("Cannot reopen selected recorder after raw mode check.\n");
     return AfterRecorderReopen(status, reopened, g_interrupt.IsInterrupted());
 }
@@ -516,13 +514,14 @@ static HRESULT CreateStreamFromFileRange(const std::wstring& filePath,
 // ============================================================================
 // WriteDiscIMAPI - IMAPI2 fallback when raw SCSI CUE SHEET is rejected
 // ============================================================================
-bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
+BurnFidelity::Result OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	const std::vector<TrackWriteInfo>& tracks,
 	DWORD totalSectors, int speed) {
+    using BurnFidelity::Result;
 
     if (g_interrupt.IsInterrupted() || WorkflowChecks::SimulationRequested()) {
         Console::Warning("IMAPI write not started: cancelled or simulation requested.\n");
-        return false;
+        return Result::Failed;
     }
 	Console::BoxHeading("IMAPI2 Fallback Write");
 	Console::Info("Using Microsoft IMAPI2 API (drive rejected raw SCSI layout)\n");
@@ -533,11 +532,11 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
         if (!track.isAudio || track.startLBA != next || track.endLBA < next ||
             track.endLBA >= totalSectors) {
             Console::Error("Incomplete or overlapping IMAPI audio ranges.\n");
-            return false;
+            return Result::Failed;
         }
         next = track.endLBA + 1;
     }
-    if (!next || next != totalSectors) return false;
+    if (!next || next != totalSectors) return Result::Failed;
 
 	// ── Resolve drive letter from m_drive before closing it ─────────
 	// The selected letter is remembered by ScsiDrive::Open. Re-discovering it
@@ -547,7 +546,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 
 	if (driveLetter == L'\0') {
 		Console::Error("Cannot identify drive letter for IMAPI2\n");
-		return false;
+		return Result::Failed;
 	}
 
 	PrintDriveIdentity(driveLetter);
@@ -563,7 +562,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	if (FAILED(hr)) {
 		Console::Error("COM initialization failed\n");
 		m_drive.Open(driveLetter);
-		return false;
+		return Result::Failed;
 	}
 
     struct ComApartment {
@@ -583,7 +582,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	if (!FindRecorderForDrive(driveLetter, recorder)) {
 		Console::Error("IMAPI2 cannot find disc recorder for drive ");
 		std::wcout << driveLetter << L":\n";
-		return false;
+		return Result::Failed;
 	}
 
 	// ── Attempt 1: True DAO via IRawCDImageCreator (proper multi-track TOC) ─
@@ -710,7 +709,11 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 							std::cout << "\n";
 
                             const HRESULT releaseResult = media.Release();
-                            if (SUCCEEDED(hr) && FAILED(releaseResult)) hr = releaseResult;
+                            if (FAILED(releaseResult)) {
+                                Console::Warning("Could not release the DAO recording session.\n");
+                                return BurnFidelity::AfterMediaRelease(
+                                    SUCCEEDED(hr) ? Result::Written : Result::Failed, false);
+                            }
 
 							if (SUCCEEDED(hr)) {
 								Console::Success("IMAPI2 DAO write completed\n");
@@ -718,13 +721,13 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 									Console::Warning("Inter-track pregaps normalized to 2 seconds (drive limitation)\n");
 								}
                                 // RestoreHandle reopens only after COM releases its recorder.
-                                return true;
+                                return Result::Written;
 							}
 							Console::Warning("IMAPI2 DAO WriteMedia failed (HRESULT: ");
 							std::cout << std::hex << hr << std::dec << ")\n";
                             // A failed write may have modified the disc; do not
                             // start another recording strategy on that medium.
-                            return false;
+                            return Result::Failed;
 						}
 					}
 				}
@@ -733,7 +736,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 		Console::Info("DAO image path unavailable - trying TAO...\n");
 	}
 
-    if (g_interrupt.IsInterrupted()) return false;
+    if (g_interrupt.IsInterrupted()) return Result::Failed;
 	// ── Attempt 2: TAO fallback (functional but adds 2-sec gaps) ────
 	Console::Warning("Track-At-Once mode: inter-track gaps will be 2 seconds\n");
 	Console::Warning("This will NOT produce a 1:1 copy of the original disc\n");
@@ -744,21 +747,21 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	if (FAILED(hr)) {
 		Console::Error("Cannot create IMAPI2 TAO writer (HRESULT: ");
 		std::cout << std::hex << hr << std::dec << ")\n";
-		return false;
+		return Result::Failed;
 	}
 
 	VARIANT_BOOL supported = VARIANT_FALSE;
 	hr = tao->IsCurrentMediaSupported(recorder.Get(), &supported);
 	if (FAILED(hr) || supported == VARIANT_FALSE) {
 		Console::Error("Current media not supported by IMAPI2\n");
-		return false;
+		return Result::Failed;
 	}
 
 	hr = tao->put_Recorder(recorder.Get());
 	if (FAILED(hr)) {
 		Console::Error("Cannot assign recorder (HRESULT: ");
 		std::cout << std::hex << hr << std::dec << ")\n";
-		return false;
+		return Result::Failed;
 	}
 
 	// TAO writer also requires a client name before PrepareMedia, else it
@@ -774,7 +777,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	if (FAILED(hr)) {
 		Console::Error("IMAPI2 TAO PrepareMedia failed (HRESULT: ");
 		std::cout << std::hex << hr << std::dec << ")\n";
-		return false;
+		return Result::Failed;
 	}
 
     ImapiMediaSession<IDiscFormat2TrackAtOnce> media(tao.Get());
@@ -783,13 +786,13 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 
     for (size_t i = 0; i < tracks.size(); i++) {
         if (g_interrupt.IsInterrupted()) {
-            media.Release(); return false;
+            media.Release(); return Result::Failed;
         }
 		const auto& t = tracks[i];
 		if (t.endLBA < t.startLBA) {
 			Console::Error("Invalid track range supplied to IMAPI2\n");
 			media.Release();
-			return false;
+			return Result::Failed;
 		}
 		DWORD trackSectors = t.endLBA - t.startLBA + 1;
 		const unsigned long long trackByteCount =
@@ -797,7 +800,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 		if (trackByteCount > (std::numeric_limits<DWORD>::max)()) {
 			Console::Error("Track is too large for the IMAPI stream interface\n");
 			media.Release();
-			return false;
+			return Result::Failed;
 		}
 		DWORD trackBytes = static_cast<DWORD>(trackByteCount);
 		long long fileOffset = static_cast<long long>(t.startLBA) * AUDIO_SECTOR_SIZE;
@@ -812,7 +815,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 			Console::Error("Cannot create stream for track ");
 			std::cout << t.trackNumber << "\n";
 			media.Release();
-			return false;
+			return Result::Failed;
 		}
 
         {
@@ -826,7 +829,7 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 			std::cout << t.trackNumber << " (HRESULT: "
 				<< std::hex << hr << std::dec << ")\n";
 			media.Release();
-			return false;
+			return Result::Failed;
 		}
 
 		Console::Success("  Track ");
@@ -837,9 +840,9 @@ bool OpticalDrive::WriteDiscIMAPI(const std::wstring& binFile,
 	if (FAILED(hr)) {
 		Console::Warning("IMAPI2 ReleaseMedia warning (HRESULT: ");
 		std::cout << std::hex << hr << std::dec << ")\n";
-        return false;
+        return BurnFidelity::AfterMediaRelease(Result::Written, false);
 	}
 	Console::Success("IMAPI2 TAO write completed successfully\n");
 	Console::Warning("Note: inter-track gaps are 2 seconds (not original layout)\n");
-    return true; // RestoreHandle runs after the recorder has been released.
+    return Result::Written; // RestoreHandle runs after the recorder has been released.
 }

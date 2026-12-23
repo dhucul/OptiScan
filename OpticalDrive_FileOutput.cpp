@@ -172,6 +172,7 @@ bool OpticalDrive::SaveToFile(const DiscInfo& disc, const std::wstring& base) {
 
 bool OpticalDrive::StageImage(const DiscInfo& disc, const std::wstring& base,
     ArtifactTransaction& transaction) {
+	if (transaction.Stopped()) return false;
 	// Calculate and display original disc IDs for verification
 	uint32_t originalDiscID1 = AccurateRip::CalculateDiscID1(disc);
 	uint32_t originalDiscID2 = AccurateRip::CalculateDiscID2(disc);
@@ -225,7 +226,7 @@ bool OpticalDrive::StageImage(const DiscInfo& disc, const std::wstring& base,
 
 			DWORD pregapCount = t.startLBA - t.pregapLBA;
 			for (DWORD j = 0; j < pregapCount; j++) {
-				if (sectorIdx >= disc.rawSectors.size()) return false;
+				if (sectorIdx >= disc.rawSectors.size() || (sectorIdx % 256 == 0 && transaction.Stopped())) return false;
 				const auto& s = disc.rawSectors[sectorIdx++];
 				if (s.size() < AUDIO_SECTOR_SIZE) return false;
 				pregapFile.write(reinterpret_cast<const char*>(s.data()), AUDIO_SECTOR_SIZE);
@@ -249,7 +250,7 @@ bool OpticalDrive::StageImage(const DiscInfo& disc, const std::wstring& base,
 		}
 
 		for (DWORD j = 0; j < count; j++) {
-			if (sectorIdx >= disc.rawSectors.size()) return false;
+			if (sectorIdx >= disc.rawSectors.size() || (sectorIdx % 256 == 0 && transaction.Stopped())) return false;
 			const auto& s = disc.rawSectors[sectorIdx++];
 			if (s.size() < AUDIO_SECTOR_SIZE) return false;
 			img.write(reinterpret_cast<const char*>(s.data()), AUDIO_SECTOR_SIZE);
@@ -338,12 +339,13 @@ bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filenam
 	log << "LBA,Track,ReadTimeMs\n";
 
 	for (const auto& entry : disc.readLog) {
+		if (g_interrupt.IsInterrupted()) return false;
 		log << std::get<0>(entry) << ","
 			<< std::get<1>(entry) << ","
 			<< std::fixed << std::setprecision(2) << std::get<2>(entry) << "\n";
 	}
 
-	log.flush();
+	log.close();
 	return log.good();
 }
 
@@ -433,6 +435,7 @@ bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::ws
 		<< "RescuePasses,BytesConfirmed,C2DisputedBytes\n";
 
 	for (const auto& e : log.entries) {
+		if (g_interrupt.IsInterrupted()) return false;
 		out << e.lba << ","
 			<< e.track << ","
 			<< e.phase << ","
@@ -448,6 +451,6 @@ bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::ws
 			<< e.c2DisputedBytes << "\n";
 	}
 
-	out.flush();
+	out.close();
 	return out.good();
 }
