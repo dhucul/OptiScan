@@ -33,16 +33,16 @@ struct RecoveryRipConfig {
 	int maxPasses = 16;          // Max re-read passes per problem sector
 	int quorum = 3;              // Agreeing reads needed to *confirm* a byte
 	int maxJitterSamples = 16;   // ± alignment search window, in stereo samples
-	bool useC2TieBreak = true;   // Use drive C2 as a per-byte vote filter…
-	bool cacheDefeat = true;     // …seek away between passes so re-reads are real
+	bool useC2TieBreak = true;   // Use a validated C2 bitmap only for tied votes
+	bool cacheDefeat = true;     // Require cache preparation between votes
 	int maxSpeed = 4;            // Speed cap during recovery (0 = drive maximum)
 };
 
 // ── Per-sector outcome ──────────────────────────────────────────────────────
 enum class RecoverySectorStatus {
 	CleanFirstPass,   // Read clean on the baseline sweep — no rescue needed
-	Recovered,        // Every audio byte reached quorum during rescue
-	Partial,          // Some bytes never reached quorum (best-vote value kept)
+	Recovered,        // Audio reached quorum or raw data passed validation
+	Partial,          // Unconfirmed audio, invalid data or missing P-W
 	Unrecovered       // The sector never produced a single successful read
 };
 
@@ -67,10 +67,10 @@ struct RecoveryRipResult {
 	bool resumedFromCheckpoint = false; // matching sidecar state was loaded
 	int resumedSectors = 0;             // sectors reused from an earlier run
 	std::string checkpointSourceDrive;  // drive identity recorded by prior run
-	int cleanFirstPass = 0;        // data sectors captured on the baseline sweep
+	int cleanFirstPass = 0;        // data sectors validated on the baseline sweep
 	int verifiedAudio = 0;         // audio confirmed by matching whole-sector reads
-	int recovered = 0;             // fully rebuilt by consensus
-	int partial = 0;               // partially rebuilt (some bytes unconfirmed)
+	int recovered = 0;             // rescued audio or validated data
+	int partial = 0;               // incomplete main channel or P-W
 	int unrecovered = 0;           // never read successfully
 	int problemSectors = 0;        // sectors that entered the rescue phase
 	int subchannelFailures = 0;    // requested P-W sectors that could not be read

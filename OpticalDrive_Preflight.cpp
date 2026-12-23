@@ -15,8 +15,14 @@
 #include <unordered_set>
 
 bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
-    RecoveryCheckpoint* checkpoint) {
-    const auto stopped = [] { return g_interrupt.IsInterrupted(); };
+    RecoveryCheckpoint* checkpoint, const Stop& sourceChanged) {
+    bool changed = false;
+    const auto stopped = [&] { return changed || drive.MonitoredReadStopped(); };
+    auto checkSource = [&] {
+        if (!stopped() && sourceChanged) changed = sourceChanged();
+        return !stopped();
+    };
+    if (!checkSource()) return false;
     if (!disc.includeSubchannel) {
         report = {};
         return !stopped();
@@ -32,11 +38,16 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         if (report.reads && report.reads % 256 == 0)
             std::cout << "Q CRC | " << report.reads << " rereads | " << report.recovered.size()
                 << " recovered | checking LBA " << t.lba << '\n';
-        return ReadRaw(drive, t, pass);
+        if (!checkSource()) return {};
+        auto packet = ReadRaw(drive, t, pass);
+        if (!checkSource()) return {};
+        return packet;
     };
     const auto leadOut = [&]() -> std::optional<DWORD> {
-        if (stopped()) return {};
-        return ReadDiscEnd(drive, disc.tracks.back().trackNumber);
+        if (!checkSource()) return {};
+        auto end = ReadDiscEnd(drive, disc.tracks.back().trackNumber);
+        if (!checkSource()) return {};
+        return end;
     };
     const auto status = Check(disc, report, read, stopped, checkpoint, leadOut);
     if (status == Status::CheckpointError) {
@@ -47,7 +58,7 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         Console::Error("Cannot map the captured subchannels to the selected disc sectors.\n");
         return false;
     }
-    if (status == Status::Cancelled || stopped()) return false;
+    if (status == Status::Cancelled || !checkSource()) return false;
     if (!report.unresolved.empty()) {
         Console::Warning("Q CRC errors remain in ");
         std::cout << report.unresolved.size()

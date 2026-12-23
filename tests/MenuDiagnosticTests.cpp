@@ -1,7 +1,8 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
 #include "../MainMenu.h"
-#include "../RecoveryCheckpoint.h"
+#include "../RecoveryRipWorkflow.h"
+#include "../CopyQRecovery.h"
 #include "../GuiSink.h"
 #include "../SurfaceMapPlot.h"
 #include "../SurfaceMapView.h"
@@ -23,6 +24,8 @@
 #include <cmath>
 #include <set>
 #include <stdexcept>
+
+std::array<BYTE, AUDIO_SECTOR_SIZE> RecoveryMode1Sector(DWORD lba);
 
 // Link-time drive double for the actual diagnostic .cpp files. No device is
 // opened. Keep transport failures distinct from readable zero-filled data.
@@ -49,6 +52,7 @@ bool verificationFixture=false;
 std::function<bool(DWORD,BYTE*)> verifyRead;
 std::function<void(DWORD,BYTE*,BYTE*,C2ReadTrace::Command&)> validationRead;
 std::function<bool(DWORD,DWORD,BYTE*)> recoveryWindow;
+std::function<bool(DWORD,BYTE*,BYTE*,BalanceProbeEvidence*)> recoveryDataRead;
 std::function<bool(DWORD,DWORD,BYTE*,C2ReadTrace&)> onAudioBlock;
 int audioBlocks=0;
 int comparisonBufferKB=2048;
@@ -103,7 +107,7 @@ void SingleSessionToc() {
 int trayDepth=0, lockCalls=0, unlockCalls=0, identityQueries=0;
 void Reset(Mode next) {
     seekFixture={};
-    validationRead={}; recoveryWindow={};
+    validationRead={}; recoveryWindow={}; recoveryDataRead={}; verifyRead={};
     comparisonBufferKB=2048; rejectMax=false; speedRequests.clear();
     onAudioBlock={}; audioBlocks=0;
     fullToc.clear();aaAddress=0;fullTocReads=aaReads=0;cancelFullToc=failFullToc=shortPlain=false;
@@ -124,6 +128,333 @@ std::string Capture(const std::function<void()>& run) {
     try { run(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return text.str();
+}
+
+int RunRecoveryChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
+    int failures=0;
+    auto check=[&](bool ok,const char* label) {
+        std::cout<<(ok ? "[PASS] " : "[FAIL] ")<<"6: "<<label<<'\n';
+        if (!ok) ++failures;
+    };
+    constexpr DWORD A=AUDIO_SECTOR_SIZE;
+    DiscInfo disc;
+    RecoveryRipConfig cfg;
+    RecoveryRipResult result;
+    RecoveryCheckpoint state;
+    RecoveryCheckpointEntry saved;
+    std::vector<BYTE> payload;
+    std::wstring path;
+    auto add=[&](DWORD start,DWORD end,bool audio) {
+        TrackInfo track;
+        track.trackNumber=static_cast<int>(disc.tracks.size())+1;
+        track.startLBA=track.pregapLBA=track.index01LBA=start;
+        track.endLBA=end;
+        track.isAudio=audio;
+        disc.tracks.push_back(track);
+        disc.leadOutLBA=end+1;
+    };
+    auto setup=[&](const wchar_t* name=L"",bool mixed=false) {
+        if (!path.empty()) state.RemoveFiles();
+        Reset(Mode::Good);
+        disc={}; cfg={};
+        cfg.cacheDefeat=cfg.useC2TieBreak=false;
+        disc.includeSubchannel=false;
+        disc.mediaIdentity=surfaceMedia;
+        disc.pregapMode=PregapMode::Include;
+        add(0,mixed ? 31 : 63,!mixed);
+        if (mixed) add(32,63,true);
+        path=*name ? (folder/name).wstring() : L"";
+    };
+    auto run=[&](std::function<void(int,int)> progress={}) {
+        state.Close();
+        result={};
+        bool ok=false;
+        Capture([&]{ok=drive.ReadDiscRecovery(disc,cfg,result,progress,path,&state);});
+        return ok;
+    };
+    // A reproducible byte pattern with enough variation to identify frame shifts.
+    auto fill=[](DWORD at,DWORD count,BYTE* dest,int shift=0) {
+        for (DWORD j=0;j<count*A;++j) {
+            unsigned v=at*A+j+shift;
+            v^=v>>16; v*=0x7feb352du; v^=v>>15;
+            dest[j]=BYTE(v>>8);
+        }
+    };
+    auto matches=[&](DWORD lba,int shift=0) {
+        std::array<BYTE,A> expected{};
+        fill(lba,1,expected.data(),shift);
+        return disc.rawSectors.size()>lba && disc.rawSectors[lba].size()>=A &&
+            std::equal(expected.begin(),expected.end(),disc.rawSectors[lba].begin());
+    };
+    auto misses=[](DWORD first,DWORD count,DWORD bad) {
+        return first<=bad && bad<first+count;
+    };
+
+    setup(L"recover-empty");
+    int readShift=0;
+    recoveryWindow=[&](DWORD at,DWORD count,BYTE* bytes){fill(at,count,bytes,readShift);return true;};
+    verifyRead=[&](DWORD at,BYTE* bytes){fill(at,1,bytes,readShift);return true;};
+    onAudioBlock=[&](DWORD at,DWORD count,BYTE* bytes,C2ReadTrace&){fill(at,count,bytes,readShift);return true;};
+    bool empty=!run([](int n,int){if (!n) g_interrupt.SetInterrupted(true);}) &&
+        state.IsOpen() && !state.LoadedSectorCount();
+    g_interrupt.SetInterrupted(false);
+    disc.driveOffset=1;
+    readShift=-4;
+    check(empty && run() && state.ReferenceDriveOffset()==1 && !result.resumedSectors,
+        "a header-only checkpoint adopts the next drive's coordinate before accepting sectors");
+    disc.driveOffset=0;
+    readShift=0;
+    const bool reopened=run() && result.resumedSectors==64 && disc.driveOffset==1 && result.verifiedAudio==64;
+    if (reopened) Capture([&]{drive.ApplyOffsetCorrection(disc,true);});
+    check(reopened && matches(10),
+        "the new reference survives reopening the checkpoint on the original drive");
+
+    setup(L"recover-pw");
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned)->std::optional<Packet>{
+        if (at==10) return {};
+        return Position(at);
+    };
+    recoveryWindow=[&](DWORD first,DWORD count,BYTE* bytes) {
+        fill(first,count,bytes); return true;
+    };
+    bool ready=run() && result.subchannelFailures==1 && state.ReadSector(10,payload,saved) &&
+        !saved.subchannelValid && saved.confirmedBytes==A && matches(10);
+    int pcmAttempts=0;
+    recoveryWindow=[&](DWORD first,DWORD count,BYTE* bytes) {
+        if (misses(first,count,10)) {fill(first,count,bytes,4);return !pcmAttempts++;}
+        fill(first,count,bytes);return true;
+    };
+    scripted=[](DWORD at,unsigned){return Position(at);};
+    check(ready && run() && !pcmAttempts && !result.partial && !result.subchannelFailures &&
+        state.ReadSector(10,payload,saved) && saved.confirmedBytes==A && saved.subchannelValid && matches(10),
+        "a P-W retry preserves all confirmed PCM and replaces only the missing subchannel");
+    saved.status=CheckpointSectorStatus::Partial;
+    saved.confirmedBytes=A-2;
+    ready=state.WriteSector(10,payload,saved) && state.Flush();
+    check(ready && run() && result.partial==1 && matches(10) && state.ReadSector(10,payload,saved) &&
+        saved.confirmedBytes==A-2, "a worse partial audio attempt cannot degrade saved audio evidence");
+
+    for (int shift : {-4,4}) {
+        setup();
+        verifyRead=[](DWORD at,BYTE* dest){std::memset(dest,0,A);return at!=10;};
+        int windows=0;
+        recoveryWindow=[&](DWORD first,DWORD count,BYTE* dest) {
+            fill(first,count,dest,windows++ ? 0 : shift);return true;
+        };
+        check(run() && windows==3 && result.recovered==1 && matches(10) && !result.sectorResults.empty() &&
+            result.sectorResults.front().maxJitterSamples==1,
+            "the nominal majority anchors a first read displaced by one stereo frame");
+    }
+
+    setup();
+    cfg.cacheDefeat=true;
+    comparisonBufferKB=1;
+    disc.tracks.front().endLBA=255; disc.leadOutLBA=256;
+    verifyRead=[](DWORD at,BYTE* bytes){std::memset(bytes,0,A);return at!=10;};
+    onAudioBlock=[](DWORD,DWORD,BYTE*,C2ReadTrace&){return false;};
+    check(run() && audioBlocks>0 && !result.recovered && !result.verifiedAudio && result.partial==256 &&
+        result.confidence==0 && !result.sectorResults.empty() && result.sectorResults.front().passesUsed==1,
+        "failed eviction cannot turn cached copies into independent votes");
+    onAudioBlock={};
+    check(run() && result.recovered==1 && result.verifiedAudio==255 && result.confidence==100,
+        "sufficient independent eviction traffic permits normal rescue");
+    comparisonBufferKB=0;
+    check(run() && result.partial==256 && result.confidence==0,
+        "unknown cache size leaves reads unconfirmed");
+
+    for (int offset : {-1,1}) {
+        setup();
+        disc.pregapMode=PregapMode::Skip;
+        disc.driveOffset=offset;
+        disc.tracks[0].endLBA=9;
+        add(20,63,true);
+        disc.tracks[1].pregapLBA=10;
+        for (const auto& t:disc.tracks) {
+            for (DWORD at=t.startLBA;at<=t.endLBA;++at) {
+                auto& row=disc.rawSectors.emplace_back(RAW_SECTOR_SIZE,BYTE{42});
+                std::fill_n(row.begin(),A,BYTE(t.trackNumber));
+            }
+        }
+        Capture([&]{drive.ApplyOffsetCorrection(disc,true);});
+        const auto& before=disc.rawSectors[9];
+        const auto& after=disc.rawSectors[10];
+        check(before[A-1]==(offset>0 ? 0 : 1) && after[0]==(offset<0 ? 0 : 2) &&
+            before[A-5]==1 && after[4]==2 && before[A]==42 && after[A]==42,
+            "offset padding never borrows samples across an omitted pregap or shifts P-W");
+    }
+
+    setup(L"recover-last-pw");
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned attempt)->std::optional<Packet> {
+        if (at==63 && attempt==1) return {};
+        if (at==63) surfaceMedia=MediaIdentity{1,8};
+        return Position(at);
+    };
+    check(!run() && !disc.mediaIdentity && state.ReadSector(63,payload,saved) &&
+        !saved.subchannelValid && saved.status==CheckpointSectorStatus::Baseline,
+        "the last audio P-W retry checks insertion identity before saving");
+
+    setup(L"recover-media");
+    surfaceMedia=MediaIdentity{1,8};
+    check(!run() && !state.IsOpen() && !disc.mediaIdentity && !audioReads,
+        "a swapped disc after prescan cannot open recovery files");
+    setup();
+    check(!run([](int n,int total){if (n==total) surfaceMedia=MediaIdentity{1,8};}) &&
+        !disc.mediaIdentity,"a changed generation at the end of baseline aborts the sweep");
+    setup(L"recover-attention",true);
+    recoveryDataRead=[](DWORD at,BYTE*,BYTE*,BalanceProbeEvidence* evidence) {
+        if (at==31 && ++attempts[at]>1 && evidence) evidence->mediumChanged=true;
+        return false;
+    };
+    // All earlier data retries must finish first. The last read signals unit attention.
+    check(!run() && attempts[31]==2 && !disc.mediaIdentity && state.ReadSector(31,payload,saved) &&
+        saved.status==CheckpointSectorStatus::Baseline,
+        "the final data retry cannot commit a sector after a medium change");
+
+    setup(L"recover-q-change");
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned) {
+        auto q=Position(at);
+        if (at==10) q[11]^=1;
+        return q;
+    };
+    ready=run() && state.ReadSector(10,payload,saved);
+    const auto beforeQ=payload;
+    scripted=[](DWORD at,unsigned) {
+        surfaceMedia=MediaIdentity{1,8};
+        return Position(at);
+    };
+    bool qOk=false;
+    CopyQRecovery::Report q;
+    {
+        RecoverySource source(drive.GetDriveRef(),disc);
+        Capture([&]{qOk=CopyQRecovery::Run(drive.GetDriveRef(),disc,q,4,&state,
+            [&]{return !source.Current();});});
+    }
+    check(ready && !qOk && !disc.mediaIdentity && q.reads==1 && state.ReadSector(10,payload,saved) &&
+        payload==beforeQ && saved.qVotes.empty() && saved.qRepair==CheckpointQRepair::None,
+        "a swapped disc during a Q reread supplies neither votes nor a saved repair");
+
+    setup(L"recover-probes");
+    recoveryWindow=[&](DWORD first,DWORD count,BYTE* bytes) {
+        if (misses(first,count,31)) return false;
+        std::memset(bytes,0,count*A);
+        return true;
+    };
+    ready=run() && result.verifiedAudio==64;
+    recoveryWindow={};
+    check(ready && run() && result.resumedSectors==64 && !state.PreservedInvalidFiles(),
+        "alternate stable probe positions remain reusable when the midpoint is readable again");
+    recoveryWindow=[](DWORD,DWORD,BYTE*){return false;};
+    check(!run() && !state.IsOpen() && std::filesystem::exists(path+L".recovery.state"),
+        "no stable content sample means no automatic reuse or checkpoint removal");
+
+    setup(L"recover-small");
+    disc.tracks[0].endLBA=4;
+    disc.leadOutLBA=5;
+    recoveryWindow=[&](DWORD first,DWORD count,BYTE* bytes) {
+        if (misses(first,count,2)) return false;
+        std::memset(bytes,0,count*A);
+        return true;
+    };
+    check(run() && state.IsOpen(),"a bad neighbour does not prevent a stable probe on a short track");
+
+    for (int offset : {-1,1}) {
+        setup(offset>0 ? L"recover-right" : L"recover-left");
+        verifyRead=[](DWORD at,BYTE* bytes){std::memset(bytes,0,A);return at!=10;};
+        recoveryWindow=[&](DWORD first,DWORD count,BYTE* dest) {
+            if (misses(first,count,10)) return false;
+            fill(first,count,dest);return true;
+        };
+        ready=run() && result.unrecovered==1;
+        disc.driveOffset=offset;
+        recoveryWindow=[&](DWORD first,DWORD count,BYTE* dest) {
+            if (misses(first,count,offset>0 ? 9 : 11)) return false;
+            fill(first,count,dest,-4*offset);return true;
+        };
+        check(ready && run() && result.resumedSectors==64 && result.recovered==1 && matches(10) &&
+            !result.unrecovered && !disc.driveOffset,
+            "cross-drive window shrink retains translated samples despite a bad opposite neighbour");
+    }
+
+    auto data=[](DWORD at,BYTE* bytes,BYTE* pw,BalanceProbeEvidence*) {
+        auto sector=RecoveryMode1Sector(at);
+        std::copy(sector.begin(),sector.end(),bytes);
+        if (pw) std::memset(pw,42,SUBCHANNEL_SIZE);
+        return true;
+    };
+    setup(L"recover-corrupt",true);
+    recoveryDataRead=[&](DWORD at,BYTE* bytes,BYTE* pw,BalanceProbeEvidence* evidence) {
+        data(at,bytes,pw,evidence);
+        if (at==10) bytes[130]^=1;
+        return true;
+    };
+    DataValidationSummary validation;
+    ready=run() && ValidateDataTracks(disc,validation);
+    check(ready && validation.invalidEdc==1 && result.partial==1 && result.cleanFirstPass==31 &&
+        !RecoveryComplete(result,validation,false) && !RecoveryComplete({},validation,false),
+        "an invalid Mode 1 sector prevents success and checkpoint cleanup even if transport succeeds");
+    ready=state.ReadSector(10,payload,saved) && saved.status==CheckpointSectorStatus::Partial;
+    saved.status=CheckpointSectorStatus::Clean;
+    ready=ready && state.WriteSector(10,payload,saved) && state.Flush();
+    recoveryDataRead=data;
+    check(ready && run() && result.recovered==1 && !result.partial &&
+        ValidateDataTracks(disc,validation) && validation.AllValid() && RecoveryComplete(result,validation,false),
+        "legacy clean data is revalidated and a later valid sector can complete the rip");
+
+    setup(L"recover-valid",true);
+    recoveryDataRead=[&](DWORD at,BYTE* bytes,BYTE* pw,BalanceProbeEvidence* evidence) {
+        if (at==10 && !attempts[at]++) return false;
+        return data(at,bytes,pw,evidence);
+    };
+    ready=run() && !result.partial && result.recovered==1 && attempts[10]==2;
+    check(ready && run() && result.recovered==1 && !result.partial && attempts[10]==2 &&
+        state.ReadSector(10,payload,saved) && saved.status==CheckpointSectorStatus::Recovered,
+        "validated data after a transient error remains recovered on resume");
+
+    setup(L"recover-data-sub",true);
+    disc.includeSubchannel=true;
+    recoveryDataRead=[&](DWORD at,BYTE* bytes,BYTE* pw,BalanceProbeEvidence* evidence) {
+        return !(pw && at==10) && data(at,bytes,pw,evidence);
+    };
+    scripted=[](DWORD at,unsigned){return Position(at);};
+    check(run() && result.partial==1 && !result.unrecovered && result.subchannelFailures==1 &&
+        disc.missingSubchannelSectors==1 && ValidateRawDataSector(disc.rawSectors[10].data(),10).valid &&
+        state.ReadSector(10,payload,saved) && !saved.subchannelValid,
+        "missing data P-W is reported while a successful main-channel read is preserved");
+    recoveryDataRead=data;
+    check(run() && !result.partial && !result.subchannelFailures && !disc.missingSubchannelSectors &&
+        state.ReadSector(10,payload,saved) && saved.subchannelValid && payload[A]==42,
+        "a later P-W read completes the independently validated data sector");
+
+    setup(L"",true);
+    disc.includeSubchannel=true;
+    scripted=[](DWORD at,unsigned){return Position(at);};
+    recoveryDataRead=[&](DWORD at,BYTE* bytes,BYTE* pw,BalanceProbeEvidence* evidence) {
+        return at!=10 && data(at,bytes,pw,evidence);
+    };
+    check(run() && result.unrecovered==1 && result.subchannelFailures==1 && disc.missingSubchannelSectors==1,
+        "a completely unreadable data sector reports both missing channels");
+
+    setup(L"",true);
+    recoveryDataRead=data;
+    verifyRead=[](DWORD,BYTE*){return false;};
+    recoveryWindow=[](DWORD,DWORD,BYTE*){return false;};
+    check(run() && result.unrecovered==32 && result.cleanFirstPass==32 && result.confidence==0,
+        "data cannot inflate audio confidence when all audio is unreadable");
+    setup(L"",true);
+    recoveryDataRead=[](DWORD,BYTE*,BYTE*,BalanceProbeEvidence*){return false;};
+    check(run() && result.unrecovered==32 && result.verifiedAudio==32 && result.confidence==100,
+        "missing data cannot lower independently confirmed audio confidence");
+    constexpr uint64_t sectors=360000;
+    const auto main=RecoverySpaceRequired(DWORD(sectors),false);
+    const auto sub=RecoverySpaceRequired(DWORD(sectors),true);
+    check(main>sectors*(A+RAW_SECTOR_SIZE+36) && sub>=main+sectors*SUBCHANNEL_SIZE &&
+        RecoverySpaceRequired(1000000,true)>MAXDWORD,
+        "free-space estimate includes raw checkpoints, staged BIN/SUB and metadata using 64-bit sizes");
+    Reset(Mode::Good);
+    return failures;
 }
 
 int RunC2ValidationChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
@@ -362,7 +693,7 @@ int RunC2ValidationChecks(OpticalDrive& drive, const std::filesystem::path& fold
         };
         recover();
         check(ok && rip.c2TieBreakActive && rip.partial==1 && windows==2 && rip.confidence<100.0 &&
-            text.find("Byte confidence: 100.000%")==std::string::npos &&
+            text.find("Audio byte confidence: 100.000%")==std::string::npos &&
             disc.rawSectors[7][0]==(mismatch ? 0x11 : 0x22),
             mismatch ? "a differing C2 payload has no vote" : "matching mapped pointers can break a tie without creating quorum");
     }
@@ -1322,7 +1653,6 @@ bool ScsiDrive::SeekToLBA(DWORD at) {
     if (mode == Mode::PartialSeeks) return seekCalls != 3;
     return true;
 }
-bool OpticalDrive::DefeatDriveCache(DWORD, DWORD) { return true; }
 void OpticalDrive::EnsureCapabilitiesDetected() { throw std::runtime_error("Unexpected multi-pass workflow in menu diagnostic tests"); }
 bool ScsiDrive::SendSCSI(void*, BYTE, void*, DWORD, bool, DWORD) {
     throw std::runtime_error("Unexpected raw SCSI command in menu diagnostic tests");
@@ -1349,8 +1679,12 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     return surfaceMedia;
 }
 bool ScsiDrive::TestUnitReady() {return trayReady;}
-bool ScsiDrive::ReadDataSector(DWORD, BYTE*) { return false; }
-bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD, BYTE*, BYTE*) { return false; }
+bool ScsiDrive::ReadDataSector(DWORD at, BYTE* bytes) {
+    return recoveryDataRead && recoveryDataRead(at,bytes,nullptr,m_balanceReads);
+}
+bool ScsiDrive::ReadDataSectorWithSubchannel(DWORD at, BYTE* bytes, BYTE* pw) {
+    return recoveryDataRead && recoveryDataRead(at,bytes,pw,m_balanceReads);
+}
 bool ScsiDrive::CheckC2SupportAt(DWORD at,bool measured,BalanceProbeEvidence* evidence) {
     if (!measured || !evidence || m_balanceReads!=evidence || trayDepth<1)
         throw std::runtime_error("Expected monitored C2 capability probe");
@@ -1384,9 +1718,6 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& pointers,BYT
 }
 ReadErrorRecoveryGuard::ReadErrorRecoveryGuard(ScsiDrive& drive, int, bool) : m_drive(drive) {}
 ReadErrorRecoveryGuard::~ReadErrorRecoveryGuard() = default;
-uint32_t OpticalDrive::HashSector(const BYTE* data, int size) {
-    return PreservationCRC32(data, size);
-}
 bool RunSecureCapture(OpticalDrive& drive, DiscInfo& disc, int successfulAttempt) {
     Reset(Mode::SecureCapture);
     targetReads = 0;
@@ -2369,6 +2700,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         "14: a reused result becomes complete only after fully readable sampling");
     failures+=RunAudioChecks(drive,disc);
     failures+=RunC2ValidationChecks(drive,folder);
+    failures+=RunRecoveryChecks(drive,folder);
     failures+=RunSpeedChecks(drive);
     {
         auto sample=disc;

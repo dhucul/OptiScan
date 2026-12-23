@@ -19,6 +19,7 @@
 #include "OpticalDrive.h"
 #include "CopyQRecovery.h"
 #include "C2Sampling.h"
+#include "RecoveryRipWorkflow.h"
 #include "QualityScanPreparation.h"
 #include "RecoveryCheckpoint.h"
 #include "InterruptHandler.h"
@@ -80,120 +81,100 @@ int BestAlignDelta(const BYTE* window, int centerOffset, const BYTE* reference,
 	return bestDelta;
 }
 
+// One translated audio sector occupies one or two physical sectors. Keep
+// only the required extent for fingerprint probes, then add optional margins
+// when reading jitter windows. A large offset may move the whole extent.
+struct AudioExtent {
+	DWORD first;
+	DWORD count;
+	int within;
+};
+
+std::optional<AudioExtent> TranslatedSector(DWORD lba, int samples, DWORD start, DWORD end) {
+	constexpr int A = AUDIO_SECTOR_SIZE;
+	const int64_t byte = int64_t{lba} * A + int64_t{samples} * kFrameBytes;
+	if (byte < int64_t{start} * A || byte + A > (int64_t{end} + 1) * A) return {};
+	const int within = static_cast<int>(byte % A);
+	return AudioExtent{static_cast<DWORD>(byte / A), within ? 2u : 1u, within};
+}
+
 bool ReadCanonicalAudioFingerprintSample(ScsiDrive& drive,
 	const TrackInfo& track, int driveOffsetSamples,
-	DWORD& probeLba, std::vector<BYTE>& sample) {
-	const int64_t coordinateBytes =
-		static_cast<int64_t>(driveOffsetSamples) * kFrameBytes;
-	const int64_t sectorBytes = AUDIO_SECTOR_SIZE;
-	const int before = 1 + static_cast<int>(
-		coordinateBytes < 0
-		? (-coordinateBytes + sectorBytes - 1) / sectorBytes : 0);
-	const int after = 1 + static_cast<int>(
-		coordinateBytes > 0
-		? (coordinateBytes + sectorBytes - 1) / sectorBytes : 0);
-
-	const uint64_t firstProbe = static_cast<uint64_t>(track.startLBA) + before;
-	if (track.endLBA < static_cast<DWORD>(after)) return false;
-	const uint64_t lastProbe = static_cast<uint64_t>(track.endLBA) - after;
-	if (firstProbe > lastProbe ||
-		probeLba < firstProbe || probeLba > lastProbe) return false;
-
-	const DWORD startLba = probeLba - static_cast<DWORD>(before);
-	const DWORD sectorCount = static_cast<DWORD>(before + 1 + after);
-	const int64_t canonicalOffset =
-		static_cast<int64_t>(before) * sectorBytes + coordinateBytes;
-	const size_t windowBytes = static_cast<size_t>(sectorCount) * AUDIO_SECTOR_SIZE;
-	if (canonicalOffset < 0 ||
-		static_cast<uint64_t>(canonicalOffset + AUDIO_SECTOR_SIZE) > windowBytes) {
-		return false;
-	}
-
-	auto readSample = [&](std::vector<BYTE>& output) {
-		std::vector<BYTE> window(windowBytes);
-		if (!drive.ReadSectorsAudioOnly(
-			startLba, sectorCount, window.data())) return false;
-		const auto begin = window.begin() + static_cast<size_t>(canonicalOffset);
-		output.assign(begin, begin + AUDIO_SECTOR_SIZE);
-		return true;
+	DWORD probeLba, std::vector<BYTE>& sample) {
+	const auto extent = TranslatedSector(probeLba, driveOffsetSamples, track.startLBA, track.endLBA);
+	if (!extent) return false;
+	std::array<BYTE, AUDIO_SECTOR_SIZE * 2> window{};
+	auto read = [&] {
+		return !drive.MonitoredReadStopped() &&
+			drive.ReadSectorsAudioOnly(extent->first, extent->count, window.data()) &&
+			!drive.MonitoredReadStopped();
 	};
-
-	std::vector<BYTE> first;
-	std::vector<BYTE> second;
-	if (!readSample(first) || !readSample(second) || first != second) return false;
-	sample = std::move(first);
-	return true;
+	if (!read()) return false;
+	const auto begin = window.begin() + extent->within;
+	sample.assign(begin, begin + AUDIO_SECTOR_SIZE);
+	return read() && std::equal(sample.begin(), sample.end(), begin);
 }
 
 bool CalculateRecoveryContentFingerprint(ScsiDrive& drive,
-	const DiscInfo& disc, uint64_t& fingerprint) {
-	uint64_t hash = 1469598103934665603ull;
-	auto mixByte = [&](BYTE value) {
-		hash ^= value;
-		hash *= 1099511628211ull;
-	};
-	auto mixValue = [&](uint64_t value) {
-		for (int i = 0; i < 8; ++i)
-			mixByte(static_cast<BYTE>((value >> (i * 8)) & 0xFF));
-	};
+	const DiscInfo& disc, uint64_t expected, uint64_t& fingerprint) {
+	// Keep the original midpoint scheme first. Try reproducible alternate
+	// positions when a sample is damaged. Revisit those same plans on resume
+	// even when a different drive can now read the original midpoint.
+	int best = 0;
+	for (unsigned quarter : {2u, 1u, 3u}) {
+		uint64_t hash = 1469598103934665603ull;
+		auto mixByte = [&](BYTE value) {
+			hash ^= value;
+			hash *= 1099511628211ull;
+		};
+		auto mixValue = [&](uint64_t value) {
+			for (int i = 0; i < 8; ++i)
+				mixByte(static_cast<BYTE>((value >> (i * 8)) & 0xFF));
+		};
 
-	int sampled = 0;
-	for (const auto& track : disc.tracks) {
-		if (disc.selectedSession > 0 &&
-			track.session != disc.selectedSession) continue;
-		if (sampled >= 3) break;
+		bool missed = false;
+		int sampled = 0;
+		for (const auto& track : disc.tracks) {
+			if (disc.selectedSession > 0 &&
+				track.session != disc.selectedSession) continue;
+			if (sampled >= 3) break;
 
-		DWORD probeLba = 0;
-		std::vector<BYTE> sample;
-		if (track.isAudio) {
-			const int64_t coordinateBytes =
-				static_cast<int64_t>(disc.driveOffset) * kFrameBytes;
-			const int before = 1 + static_cast<int>(
-				coordinateBytes < 0
-				? (-coordinateBytes + AUDIO_SECTOR_SIZE - 1) /
-					AUDIO_SECTOR_SIZE : 0);
-			const int after = 1 + static_cast<int>(
-				coordinateBytes > 0
-				? (coordinateBytes + AUDIO_SECTOR_SIZE - 1) /
-					AUDIO_SECTOR_SIZE : 0);
-			const uint64_t trackSectors =
-				track.endLBA >= track.startLBA
-				? static_cast<uint64_t>(track.endLBA) - track.startLBA + 1 : 0;
-			if (trackSectors < static_cast<uint64_t>(before + 1 + after))
-				continue;
-			// Keep the sampled logical sector independent of drive offset so
-			// different drives hash the same canonical audio position.
-			probeLba = track.startLBA +
-				(track.endLBA - track.startLBA) / 2;
-			if (!ReadCanonicalAudioFingerprintSample(
-				drive, track, disc.driveOffset, probeLba, sample)) {
-				return false;
-			}
-		}
-		else {
+			if (drive.MonitoredReadStopped()) return false;
 			if (track.endLBA < track.startLBA) continue;
-			probeLba = track.startLBA +
-				(track.endLBA - track.startLBA) / 2;
-			std::vector<BYTE> first(AUDIO_SECTOR_SIZE);
-			std::vector<BYTE> second(AUDIO_SECTOR_SIZE);
-			if (!drive.ReadDataSector(probeLba, first.data()) ||
-				!drive.ReadDataSector(probeLba, second.data()) ||
-				first != second) {
-				return false;
+			const DWORD probeLba = track.startLBA + static_cast<DWORD>(
+				uint64_t{track.endLBA - track.startLBA} * quarter / 4);
+			std::vector<BYTE> sample;
+			if (track.isAudio) {
+				if (!ReadCanonicalAudioFingerprintSample(
+					drive, track, disc.driveOffset, probeLba, sample)) {
+					missed = true;
+					continue;
+				}
+			} else {
+				sample.resize(AUDIO_SECTOR_SIZE);
+				std::vector<BYTE> other(AUDIO_SECTOR_SIZE);
+				if (!drive.ReadDataSector(probeLba, sample.data()) || drive.MonitoredReadStopped() ||
+					!drive.ReadDataSector(probeLba, other.data()) || sample != other) {
+					missed = true;
+					continue;
+				}
 			}
-			sample = std::move(first);
+
+			mixValue(static_cast<uint64_t>(track.trackNumber));
+			mixValue(probeLba);
+			for (BYTE value : sample) mixByte(value);
+			sampled++;
 		}
 
-		mixValue(static_cast<uint64_t>(track.trackNumber));
-		mixValue(probeLba);
-		for (BYTE value : sample) mixByte(value);
-		sampled++;
+		if (!sampled) continue;
+		mixValue(static_cast<uint64_t>(sampled));
+		if (sampled > best || hash == expected) {
+			fingerprint = hash;
+			best = sampled;
+		}
+		if (hash == expected || (!expected && (!missed || sampled == 3))) break;
 	}
-
-	if (sampled == 0) return false;
-	mixValue(static_cast<uint64_t>(sampled));
-	fingerprint = hash;
-	return true;
+	return best > 0 && !drive.MonitoredReadStopped();
 }
 
 }  // namespace
@@ -201,114 +182,45 @@ bool CalculateRecoveryContentFingerprint(ScsiDrive& drive,
 // ── Per-sector consensus rescue ─────────────────────────────────────────────
 bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 	const RecoveryRipConfig& cfg, DWORD maxLBA, bool c2TieBreak,
-	RecoverySectorResult& sr, int coordinateOffsetSamples) {
+	RecoverySectorResult& sr, int coordinateOffsetSamples, const std::function<bool()>& prepareReread) {
 
 	const int A = AUDIO_SECTOR_SIZE;
-	const int maxShift = cfg.maxJitterSamples * kFrameBytes;
+	const int maxShift = std::clamp(cfg.maxJitterSamples, 0, 2 * A / kFrameBytes) * kFrameBytes;
 
-	// Desired overlapping window: up to two sectors of margin on each side so a
-	// jitter-shifted center can still be extracted with in-bounds indices. The
-	// extents are clamped to the disc start and to the last readable sector
-	// (maxLBA is the lead-out, an exclusive upper bound); the per-pass read then
-	// shrinks the window further if the drive rejects it (e.g. the window would
-	// span into the lead-out or an adjacent data track).
-	const int coordinateBytes = coordinateOffsetSamples * kFrameBytes;
-	const int coordinateSectors =
-		(std::abs(coordinateBytes) + A - 1) / A;
-	const int wantBefore = 2 + (coordinateBytes < 0 ? coordinateSectors : 0);
-	const int wantAfter = 2 + (coordinateBytes > 0 ? coordinateSectors : 0);
-	int desiredBefore = (lba >= static_cast<DWORD>(wantBefore)) ? wantBefore : static_cast<int>(lba);
-	int desiredAfter = wantAfter;
-	if (maxLBA > 0 && lba + static_cast<DWORD>(desiredAfter) >= maxLBA)
-		desiredAfter = (maxLBA > lba + 1) ? static_cast<int>(maxLBA - 1 - lba) : 0;
-
-	std::vector<BYTE> window(static_cast<size_t>(desiredBefore + 1 + desiredAfter) * A);
-
-	// Each accepted pass contributes an aligned 2352-byte view plus an optional
-	// per-byte "C2 clean" mask. c2Opinion records whether this pass actually
-	// carries a C2 verdict (so c2Clean can be read as good/bad rather than
-	// "no opinion") — needed to annotate bytes where consensus overrode C2.
+	// Translate the target before adding optional jitter margins. Never trim
+	// a sector containing required samples when an unrelated neighbour fails.
+	const auto extent = TranslatedSector(lba, coordinateOffsetSamples, 0, maxLBA ? maxLBA - 1 : MAXDWORD);
+	if (!extent) {
+		sr.status = RecoverySectorStatus::Unrecovered;
+		return false;
+	}
+	const auto [first, required, within] = *extent;
+	const DWORD before = std::min<DWORD>(first, 2);
+	const DWORD after = maxLBA ? std::min<DWORD>(maxLBA - first - required, 2) : 2;
+	std::vector<BYTE> window((before + required + after) * A);
 	struct Pass {
-		std::vector<BYTE> audio;
-		std::vector<bool> c2Clean;   // meaningful only when c2Opinion is true
-		bool c2Opinion = false;      // this pass fetched a usable C2 bitmap
+		std::vector<BYTE> bytes;
+		int left, right;
+		const BYTE* Center() const { return bytes.data() + left; }
+		std::array<BYTE, C2_ERROR_SIZE> flags{};
+		bool c2Opinion = false;
 	};
-    struct Votes {
-        std::map<BYTE, int> tally, cleanTally;
-        int c2Opinions = 0, c2Bad = 0;
-    };
-    std::vector<Votes> votes(A);
-	std::vector<BYTE> reference;     // frame anchor = first successful center
-
+	struct Votes {
+		std::map<BYTE, int> tally, cleanTally;
+		int c2Opinions = 0, c2Bad = 0;
+	};
+	std::vector<Votes> votes(A);
+	std::vector<BYTE> reference;
+	std::vector<Pass> initial;
 	int passesUsed = 0;
 	int maxJit = 0;
-	bool anySuccess = false;
-
-	for (int pass = 0; pass < cfg.maxPasses; pass++) {
-		if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey())
-			break;
-		if (cfg.cacheDefeat && pass > 0)
-			DefeatDriveCache(lba, maxLBA);
-
-		// Read the widest window the drive will accept, shrinking on failure so
-		// boundary sectors (near lead-out, across track edges, or with an
-		// unreadable neighbour) still rescue — down to a single-sector read.
-		int useBefore = desiredBefore, useAfter = desiredAfter;
-		int actualWindowBytes = 0;
-		bool readOk = false;
-		while (true) {
-			DWORD useStart = lba - static_cast<DWORD>(useBefore);
-			DWORD useCount = static_cast<DWORD>(useBefore + 1 + useAfter);
-			if (m_drive.ReadSectorsAudioOnly(useStart, useCount, window.data())) {
-				actualWindowBytes = static_cast<int>(useCount) * A;
-				readOk = true;
-				break;
-			}
-			if (useAfter > 0) { useAfter--; continue; }
-			if (useBefore > 0) { useBefore--; continue; }
-			break;   // even a lone read of `lba` failed
-		}
-		if (!readOk) continue;   // this pass produced nothing
-		// Geometry for THIS pass (it may have shrunk from the desired window).
-		int centerOffset = useBefore * A + coordinateBytes;
-		if (centerOffset < 0 || centerOffset + A > actualWindowBytes)
-			continue;
-		passesUsed++;
-		anySuccess = true;
-		int shiftNeg = std::min(maxShift, centerOffset);
-		int shiftPos = std::min(maxShift, actualWindowBytes - centerOffset - A);
-
-		int delta = 0;
-		if (reference.empty()) {
-			// First good read defines the frame; the rest of the disc was read
-			// against this same drive position, so it is a consistent anchor.
-			reference.assign(window.begin() + centerOffset,
-				window.begin() + centerOffset + A);
-		} else {
-			delta = BestAlignDelta(window.data(), centerOffset, reference.data(),
-				A, shiftNeg, shiftPos);
-			maxJit = std::max(maxJit, std::abs(delta));
-		}
-
-		Pass p;
-		p.audio.assign(window.begin() + centerOffset + delta,
-			window.begin() + centerOffset + delta + A);
-		p.c2Clean.assign(A, true);
-
-		// A separate C2 transfer can contain different bytes even with zero
-		// measured jitter. Its entire PCM payload must match the voted window.
-		if (c2TieBreak && !delta && !coordinateOffsetSamples && !g_interrupt.IsInterrupted()) {
-			std::array<BYTE, AUDIO_SECTOR_SIZE> tmp{};
-			BYTE c2Raw[C2_ERROR_SIZE] = {};
-			int c2Errors = 0;
-			if (m_drive.ReadCheckedC2(lba, tmp.data(), nullptr, c2Errors, c2Raw) &&
-				std::equal(tmp.begin(), tmp.end(), p.audio.begin())) {
-				p.c2Opinion = true;
-				for (int i = 0; i < A; ++i)
-					p.c2Clean[i] = !C2Sampling::Flagged(c2Raw, i);
-			}
-		}
-
+	auto align = [&](const Pass& p, const BYTE* target) {
+		return BestAlignDelta(p.bytes.data(), p.left, target, A, p.left, p.right);
+	};
+	auto vote = [&](const Pass& p) {
+		const int delta = align(p, reference.data());
+		maxJit = std::max(maxJit, std::abs(delta));
+		const BYTE* aligned = p.Center() + delta;
 		// Vote each byte. Consensus is PRIMARY: the value with the most agreeing
 		// reads across ALL passes wins. C2 only breaks a tie between values that
 		// are equally agreed — among those it prefers the one more reads
@@ -317,16 +229,16 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 		int confirmed = 0;
 		int c2Flagged = 0;
 		for (int i = 0; i < A; i++) {
-            auto& v = votes[i];
-            auto& tally = v.tally;
-            auto& cleanTally = v.cleanTally;
-            ++tally[p.audio[i]];
-            if (p.c2Opinion) {
-                ++v.c2Opinions;
-                if (p.c2Clean[i]) ++cleanTally[p.audio[i]];
-                else ++v.c2Bad;
-            }
-            const int c2Opinions = v.c2Opinions, c2Bad = v.c2Bad;
+			auto& v = votes[i];
+			auto& tally = v.tally;
+			auto& cleanTally = v.cleanTally;
+			++tally[aligned[i]];
+			if (!delta && p.c2Opinion) {
+				++v.c2Opinions;
+				if (!C2Sampling::Flagged(p.flags.data(), i)) ++cleanTally[aligned[i]];
+				else ++v.c2Bad;
+			}
+			const int c2Opinions = v.c2Opinions, c2Bad = v.c2Bad;
 
 			int topCount = 0;
 			for (const auto& kv : tally)
@@ -354,15 +266,74 @@ bool OpticalDrive::RescueSectorConsensus(DWORD lba, BYTE* audioOut,
 
 		sr.confirmedBytes = confirmed;
 		sr.c2FlaggedBytes = c2Flagged;
-		if (confirmed == A) break;   // fully recovered — no need for more passes
+	};
+
+	auto startVoting = [&] {
+		// The most central of the first three observations is robust to a
+		// single mis-seek. Score nominal centers before shifting any votes.
+		int best = INT_MAX;
+		for (const auto& candidate : initial) {
+			int distance = 0;
+			for (const auto& p : initial)
+				distance += std::abs(align(p, candidate.Center()));
+			if (distance < best) {
+				best = distance;
+				reference.assign(candidate.Center(), candidate.Center() + A);
+			}
+		}
+		for (const auto& p : initial) vote(p);
+		initial.clear();
+	};
+
+	for (int pass = 0; pass < cfg.maxPasses; ++pass) {
+		if (m_drive.MonitoredReadStopped() || g_interrupt.CheckEscapeKey()) break;
+		if (cfg.cacheDefeat && passesUsed &&
+			!(prepareReread ? prepareReread() : DefeatDriveCache(lba, maxLBA))) break;
+
+		// Retain whichever side still supplies a usable margin. The final
+		// attempt is exactly the physical extent of the translated sector.
+		bool read = false;
+		Pass p{};
+		for (DWORD trim = 0; trim <= before + after && !read; ++trim) {
+			for (DWORD leftTrim = 0; leftTrim <= std::min(trim, before); ++leftTrim) {
+				if (trim - leftTrim > after) continue;
+				if (m_drive.MonitoredReadStopped()) return false;
+				const DWORD left = before - leftTrim;
+				const DWORD count = before + required + after - trim;
+				if (!m_drive.ReadSectorsAudioOnly(first - left, count, window.data())) continue;
+				const int center = static_cast<int>(left) * A + within;
+				p.left = std::min(maxShift, center);
+				p.right = std::min(maxShift, static_cast<int>(count) * A - center - A);
+				p.bytes.assign(window.begin() + center - p.left, window.begin() + center + A + p.right);
+				read = true;
+				break;
+			}
+		}
+		if (!read) continue;
+		++passesUsed;
+		// Only an identical nominal transfer may provide a C2 opinion.
+		// The vote above discards that opinion if alignment shifts the bytes.
+		if (c2TieBreak && !coordinateOffsetSamples && !m_drive.MonitoredReadStopped()) {
+			std::array<BYTE, AUDIO_SECTOR_SIZE> tmp{};
+			int errors = 0;
+			p.c2Opinion = m_drive.ReadCheckedC2(lba, tmp.data(), nullptr, errors, p.flags.data()) &&
+				std::equal(tmp.begin(), tmp.end(), p.Center());
+		}
+		if (reference.empty()) {
+			initial.push_back(std::move(p));
+			if (initial.size() < 3) continue;
+			startVoting();
+		} else vote(p);
+		if (sr.confirmedBytes == A) break;
 	}
+	if (!initial.empty()) startVoting();
 
 	sr.lba = lba;
 	sr.passesUsed = passesUsed;
 	sr.totalBytes = A;
 	sr.maxJitterSamples = maxJit / kFrameBytes;
 
-	if (!anySuccess) {
+	if (!passesUsed) {
 		sr.confirmedBytes = 0;
 		sr.status = RecoverySectorStatus::Unrecovered;
 		std::memset(audioOut, 0, A);   // nothing readable — leave silence
@@ -380,15 +351,16 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	const std::wstring& checkpointBasePath, RecoveryCheckpoint* retainedCheckpoint) {
 
 	// Lock the tray for the duration of the recovery rip (auto-unlocked on return).
-	BalanceProbeEvidence ripEvidence;
-	ScopedBalanceReads monitor(m_drive, &ripEvidence, true);
+	RecoverySource source(m_drive, disc);
 	DriveDoorLockGuard doorLock(m_drive);
-	auto stopped = [&] { return g_interrupt.IsInterrupted() || ripEvidence.mediumChanged; };
+	auto stopped = [&] { return source.Stopped(); };
+	if (!source.Current()) return false;
 	ScopedDriveSpeed restoreSpeed(m_drive);
 
 	if (config.maxSpeed > 0) m_drive.SetSpeed(config.maxSpeed);
 
 	uint64_t total64 = 0;
+	uint64_t audioSectors = 0;
 	for (const auto& t : disc.tracks) {
 		if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
 		DWORD start = (disc.pregapMode == PregapMode::Skip) ? t.startLBA : t.pregapLBA;
@@ -403,6 +375,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 			return false;
 		}
 		total64 += count;
+		if (t.isAudio) audioSectors += count;
 	}
     if (total64 == 0 || total64 > INT_MAX) {
         std::cerr << "Error: No representable recovery range selected\n";
@@ -433,8 +406,9 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		uint64_t contentFingerprint = 0;
 		std::cout << "  Establishing content identity for safe resume... "
 			<< std::flush;
-		if (!CalculateRecoveryContentFingerprint(
-			m_drive, disc, contentFingerprint)) {
+		const auto expected = RecoveryCheckpoint::ExpectedFingerprint(checkpointBasePath, disc, total);
+		if (!CalculateRecoveryContentFingerprint(m_drive, disc, expected, contentFingerprint) ||
+			!source.Current()) {
 			std::cout << "failed\n";
 			std::cerr << "Error: Could not read a stable content sample; "
 				"automatic checkpoint resume is unsafe\n";
@@ -447,7 +421,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		std::string currentDrive = vendor;
 		if (!currentDrive.empty() && !model.empty()) currentDrive += " ";
 		currentDrive += model;
-		if (!checkpoint.Open(checkpointBasePath, disc, total,
+		if (!source.Current() || !checkpoint.Open(checkpointBasePath, disc, total,
 			currentDrive, disc.driveOffset, contentFingerprint)) {
 			std::cerr << "Error: Could not create recovery checkpoint sidecars\n";
 			return false;
@@ -484,7 +458,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	// only permits a matching bitmap to break a tie during rescue.
 	bool c2TieBreak = false;
 	bool c2Baseline = false;
-	if (stopped()) return false;
+	if (!source.Current()) return false;
 	if (config.useC2TieBreak && disc.enableC2Detection && !coordinateOffsetSamples) {
 		const auto check = ValidateC2Accuracy(disc, true);
 		if (check.status == C2Validation::Status::Aborted || stopped()) return false;
@@ -508,6 +482,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		int track;
 		bool isAudio;
 		bool subchannelValid;
+		bool dataRead = false;
 	};
 	std::vector<Problem> problems, pending;
 	long long confirmedTotal = 0;
@@ -527,7 +502,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		}
 
 		for (DWORD lba = start;; lba++) {
-			if (stopped()) return false;
+			if (stopped() || (cur % 256 == 0 && !source.Current())) return false;
 
 			std::vector<BYTE> sec(sectorSize, 0);
 			const size_t idx = cur;
@@ -542,19 +517,19 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 				disc.rawSectors[idx] = std::move(sec);
 				const bool subchannelComplete =
 					!disc.includeSubchannel || checkpointEntry.subchannelValid;
-				// Older Clean audio entries were only a C2 opinion. Require
-				// explicit full-byte confirmation and a sufficient pass count.
-				const bool verified = checkpointEntry.confirmedBytes == AUDIO_SECTOR_SIZE &&
-					checkpointEntry.passesUsed >= quorum;
-				if (checkpointEntry.status == CheckpointSectorStatus::Clean && subchannelComplete &&
-					(!t.isAudio || verified)) {
+				// Revalidate even a legacy "clean" data sector. A completed
+				// transport command alone says nothing about the sector integrity.
+				const bool verified = t.isAudio
+					? checkpointEntry.confirmedBytes == AUDIO_SECTOR_SIZE && checkpointEntry.passesUsed >= quorum
+					: ValidateRawDataSector(disc.rawSectors[idx].data(), lba).valid;
+				if (checkpointEntry.status == CheckpointSectorStatus::Clean && subchannelComplete && verified) {
 					if (t.isAudio) ++result.verifiedAudio;
 					else ++result.cleanFirstPass;
 				}
 				else if (checkpointEntry.status == CheckpointSectorStatus::Recovered &&
 					subchannelComplete && verified) {
 					result.recovered++;
-					confirmedTotal += AUDIO_SECTOR_SIZE;
+					if (t.isAudio) confirmedTotal += AUDIO_SECTOR_SIZE;
 					RecoverySectorResult resumed;
 					resumed.lba = lba;
 					resumed.track = t.trackNumber;
@@ -576,7 +551,9 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 				}
 				else {
 					problems.push_back({ idx, lba, t.trackNumber, t.isAudio,
-						checkpointEntry.subchannelValid });
+						checkpointEntry.subchannelValid, !t.isAudio &&
+						checkpointEntry.status != CheckpointSectorStatus::Unrecovered &&
+						checkpointEntry.status != CheckpointSectorStatus::Baseline });
 				}
 				cur++;
 				if (progress) progress(cur, total);
@@ -611,13 +588,16 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 
 			disc.rawSectors[idx] = std::move(sec);
 
-			if (stopped()) return false;
+			// A data transfer can be marked clean immediately. Check the
+			// insertion again before persisting that decision.
+			if (stopped() || (!t.isAudio && !source.Current())) return false;
+			const bool validData = !t.isAudio && ok && ValidateRawDataSector(disc.rawSectors[idx].data(), lba).valid;
 			if (t.isAudio) {
 				auto& queue = ok && !c2Errors ? pending : problems;
 				queue.push_back({idx, lba, t.trackNumber, true, !disc.includeSubchannel || ok});
 			}
-			else if (!ok) {
-				problems.push_back({ idx, lba, t.trackNumber, false, false });
+			else if (!validData) {
+				problems.push_back({idx, lba, t.trackNumber, false, ok, ok});
 			}
 			else {
 				result.cleanFirstPass++;
@@ -629,9 +609,9 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 				entry.track = t.trackNumber;
 				entry.isAudio = t.isAudio;
 				entry.subchannelValid = !disc.includeSubchannel || ok;
-				entry.status = (ok && !t.isAudio)
-					? CheckpointSectorStatus::Clean
-					: CheckpointSectorStatus::Baseline;
+				entry.status = CheckpointSectorStatus::Baseline;
+				if (!t.isAudio && ok)
+					entry.status = validData ? CheckpointSectorStatus::Clean : CheckpointSectorStatus::Partial;
 				if (!checkpoint.WriteSector(idx, disc.rawSectors[idx], entry))
 					return false;
 				if ((cur % 75) == 0 && !checkpoint.Flush()) return false;
@@ -647,21 +627,21 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	// the configured quorum is the unanimous special case of byte voting.
 	// Any disagreement, missing block or unavailable preparation falls back
 	// to the aligned rescue below. Never overwrite P-W with audio-only data.
-	if (stopped()) return false;
+	if (!source.Current()) return false;
+	DiscRot::AudioRanges programs;
+	const int bufferKB = config.cacheDefeat && audioSectors ? Diagnostics::QualityScanBufferKB(m_drive) : 0;
+	const bool canPrepare = !config.cacheDefeat ||
+		(bufferKB && C2Sampling::Programs(disc, programs) && !programs.empty());
+	auto readBlock = [&](DWORD at, DWORD count, BYTE* data) {
+		C2ReadTrace trace;
+		return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, data, &trace) &&
+			(!trace.attempts || trace.Usable(0)) && !stopped();
+	};
 	if (!pending.empty()) {
-		DiscRot::AudioRanges programs;
-		const int bufferKB = config.cacheDefeat ? Diagnostics::QualityScanBufferKB(m_drive) : 0;
-		const bool canPrepare = !config.cacheDefeat ||
-			(bufferKB && C2Sampling::Programs(disc, programs) && !programs.empty());
 		std::vector<DWORD> sites;
 		sites.reserve(pending.size());
 		for (const auto& p : pending) sites.push_back(p.lba);
 		std::array<BYTE, 24 * AUDIO_SECTOR_SIZE> block{};
-		auto readBlock = [&](DWORD at, DWORD count, BYTE* data) {
-			C2ReadTrace trace;
-			return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, data, &trace) &&
-				(!trace.attempts || trace.Usable(0)) && !stopped();
-		};
 		ProgressIndicator verify;
 		verify.SetLabel("  Verify audio");
 		verify.Start();
@@ -695,6 +675,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 					}
 				}
 			}
+			if (!source.Current()) return false;
 			for (size_t i = begin; i < end; ++i) {
 				if (stopped()) return false;
 				const auto& p = pending[i];
@@ -711,12 +692,12 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		}
 		verify.Finish(true);
 	}
-	if (stopped()) return false;
+	if (!source.Current()) return false;
 	result.problemSectors = static_cast<int>(problems.size()) + result.recovered;
 
 	if (problems.empty()) {
 		if (checkpoint.IsOpen() && !checkpoint.Flush()) return false;
-		result.confidence = 100.0;
+		result.confidence = audioSectors ? 100.0 : 0.0;
 		result.assessment = result.resumedFromCheckpoint
 			? "Complete - resumed sectors verified"
 			: "Complete - all audio verified by matching reads";
@@ -743,70 +724,96 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	int rescueTotal = static_cast<int>(problems.size());
 
 	for (const auto& pr : problems) {
-		if (stopped()) {
+		if (!source.Current()) {
 			rescueProgress.Finish(false, rescueTotal);
 			return false;
 		}
 
-		BYTE* audio = disc.rawSectors[pr.index].data();   // overwrite audio in place
+		BYTE* audio = disc.rawSectors[pr.index].data();
 		RecoverySectorResult sr;
 		sr.lba = pr.lba;
 		sr.track = pr.track;
 		sr.totalBytes = AUDIO_SECTOR_SIZE;
 		bool subchannelValid = !disc.includeSubchannel || pr.subchannelValid;
 
+		const auto* prior = checkpoint.EntryAt(pr.index);
 		if (pr.isAudio) {
-			// Audio sectors are rebuilt by aligned per-byte consensus.
-			std::vector<BYTE> preRescue(audio, audio + AUDIO_SECTOR_SIZE);
-			RescueSectorConsensus(pr.lba, audio, config, disc.leadOutLBA,
-				c2TieBreak, sr, coordinateOffsetSamples);
-			if (stopped()) return false;
-			if (sr.status == RecoverySectorStatus::Unrecovered)
-				std::memcpy(audio, preRescue.data(), AUDIO_SECTOR_SIZE);
-		}
-		else {
-			// Data sectors (mixed-mode discs) have no audio consensus path —
-			// give them a handful of plain re-reads and capture what we can.
-			std::vector<BYTE> dataBuf(
-				disc.includeSubchannel ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE, 0);
-			bool got = false;
-			for (int retry = 0; retry < 4 && !got; retry++) {
-				if (config.cacheDefeat && retry > 0) DefeatDriveCache(pr.lba, disc.leadOutLBA);
-				got = disc.includeSubchannel
-					? m_drive.ReadDataSectorWithSubchannel(
-						pr.lba, dataBuf.data(), dataBuf.data() + AUDIO_SECTOR_SIZE)
-					: m_drive.ReadDataSector(pr.lba, dataBuf.data());
-				sr.passesUsed = retry + 1;
+			// A partial sector may lack only P-W. Keep its independent PCM
+			// evidence and never replace it with a weaker rescue attempt.
+			const bool confirmed = prior && prior->status != CheckpointSectorStatus::Unrecovered &&
+				prior->status != CheckpointSectorStatus::Baseline && prior->confirmedBytes == AUDIO_SECTOR_SIZE &&
+				prior->passesUsed >= quorum;
+			std::array<BYTE, AUDIO_SECTOR_SIZE> candidate{};
+			if (!confirmed) {
+				auto prepare = [&] {
+					return canPrepare && DiscRot::EvictAudioCache(pr.lba, programs, bufferKB, readBlock, stopped);
+				};
+				RescueSectorConsensus(pr.lba, candidate.data(), config, disc.leadOutLBA,
+					c2TieBreak, sr, coordinateOffsetSamples, prepare);
+				if (!source.Current()) return false;
 			}
-			if (got) {
-                std::memcpy(audio, dataBuf.data(), AUDIO_SECTOR_SIZE);
-                if (disc.includeSubchannel)
-                    CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE,
-                        dataBuf.data() + AUDIO_SECTOR_SIZE);
-				sr.status = RecoverySectorStatus::Partial;   // captured, not consensus-verified
-				if (disc.includeSubchannel) subchannelValid = true;
+			if (confirmed || (prior && prior->status == CheckpointSectorStatus::Partial &&
+				prior->confirmedBytes < AUDIO_SECTOR_SIZE && prior->confirmedBytes >= sr.confirmedBytes)) {
+				sr.passesUsed = prior->passesUsed;
+				sr.confirmedBytes = prior->confirmedBytes;
+				sr.maxJitterSamples = prior->maxJitterSamples;
+				sr.c2FlaggedBytes = prior->c2FlaggedBytes;
+				sr.status = confirmed ? RecoverySectorStatus::Recovered : RecoverySectorStatus::Partial;
+			} else if (sr.status != RecoverySectorStatus::Unrecovered) {
+				std::copy(candidate.begin(), candidate.end(), audio);
 			}
-			else {
-				sr.status = RecoverySectorStatus::Unrecovered;
+		} else {
+			// Validate each raw sector against its physical address and mode.
+			// Main-channel and P-W reads can succeed independently.
+			bool captured = pr.dataRead;
+			bool valid = captured && ValidateRawDataSector(audio, pr.lba).valid;
+			std::array<BYTE, RAW_SECTOR_SIZE> data{};
+			for (int retry = 0; retry < 4 && (!valid || !subchannelValid); ++retry) {
+				if (config.cacheDefeat && retry) DefeatDriveCache(pr.lba, disc.leadOutLBA);
+				if (stopped()) return false;
+				++sr.passesUsed;
+				bool got = false;
+				if (!subchannelValid) {
+					got = m_drive.ReadDataSectorWithSubchannel(pr.lba, data.data(),
+						data.data() + AUDIO_SECTOR_SIZE);
+					if (!source.Current()) return false;
+					if (got) {
+						CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE,
+							data.data() + AUDIO_SECTOR_SIZE);
+						subchannelValid = true;
+					}
+				}
+				if (!valid && !got) {
+					got = m_drive.ReadDataSector(pr.lba, data.data());
+					if (!source.Current()) return false;
+				}
+				if (got && !valid) {
+					valid = ValidateRawDataSector(data.data(), pr.lba).valid;
+					if (valid || !captured) std::copy_n(data.begin(), AUDIO_SECTOR_SIZE, audio);
+					captured = true;
+				}
 			}
+			sr.confirmedBytes = valid ? AUDIO_SECTOR_SIZE : 0;
+			sr.status = valid ? RecoverySectorStatus::Recovered :
+				captured ? RecoverySectorStatus::Partial : RecoverySectorStatus::Unrecovered;
 		}
 
-		if (pr.isAudio && disc.includeSubchannel && !subchannelValid) {
+		if (pr.isAudio && !subchannelValid) {
 			std::array<BYTE, AUDIO_SECTOR_SIZE> ignoredAudio{};
-            std::array<BYTE, SUBCHANNEL_SIZE> fresh{};
+			std::array<BYTE, SUBCHANNEL_SIZE> fresh{};
 			for (int retry = 0; retry < 3 && !subchannelValid; ++retry) {
-				if (config.cacheDefeat && retry > 0)
-					DefeatDriveCache(pr.lba, disc.leadOutLBA);
-                subchannelValid = m_drive.ReadSector(pr.lba, ignoredAudio.data(), fresh.data());
-                if (subchannelValid)
-                    CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE, fresh.data());
+				if (config.cacheDefeat && retry) DefeatDriveCache(pr.lba, disc.leadOutLBA);
+				if (stopped()) return false;
+				subchannelValid = m_drive.ReadSector(pr.lba, ignoredAudio.data(), fresh.data());
+				if (!source.Current()) return false;
+				if (subchannelValid)
+					CopyQRecovery::MergeSubchannel(pr.lba, audio + AUDIO_SECTOR_SIZE, fresh.data());
 			}
-			if (!subchannelValid) {
-				++disc.missingSubchannelSectors;
-				result.subchannelFailures++;
-				if (sr.status == RecoverySectorStatus::Recovered)
-					sr.status = RecoverySectorStatus::Partial;
-			}
+		}
+		if (!subchannelValid) {
+			++disc.missingSubchannelSectors;
+			++result.subchannelFailures;
+			if (sr.status == RecoverySectorStatus::Recovered) sr.status = RecoverySectorStatus::Partial;
 		}
 
 		switch (sr.status) {
@@ -819,7 +826,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 			break;
 		}
 
-		confirmedTotal += sr.confirmedBytes;
+		if (pr.isAudio) confirmedTotal += sr.confirmedBytes;
 		if (sr.c2FlaggedBytes > 0) {
 			result.c2DisputedBytes += sr.c2FlaggedBytes;
 			result.c2DisputedSectors++;
@@ -827,16 +834,8 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		result.sectorResults.push_back(sr);
 
 		if (checkpoint.IsOpen()) {
-			RecoveryCheckpointEntry entry;
-            if (const auto* prior = checkpoint.QEvidenceAt(pr.index); prior && prior->lba == pr.lba) {
-                entry.qVotes = prior->qVotes;
-                entry.qOverflow = prior->qOverflow;
-            }
-            // MergeSubchannel keeps an already confirmed Q during P/R-W or PCM rescue.
-            if (const auto* prior = checkpoint.QRepairAt(pr.index); prior && prior->lba == pr.lba) {
-                entry.qRepair = prior->qRepair;
-                entry.originalQ = prior->originalQ;
-            }
+			// Preserve Q evidence and repairs across either kind of retry.
+			RecoveryCheckpointEntry entry = prior ? *prior : RecoveryCheckpointEntry{};
 			entry.lba = pr.lba;
 			entry.track = pr.track;
 			entry.isAudio = pr.isAudio;
@@ -861,12 +860,12 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		rescueProgress.Update(++rescueCur, rescueTotal);
 	}
 	rescueProgress.Finish(true, rescueTotal);
-	if (checkpoint.IsOpen() && !checkpoint.Flush()) return false;
+	if (!source.Current() || (checkpoint.IsOpen() && !checkpoint.Flush())) return false;
 
 	// ── Summary ─────────────────────────────────────────────────────────────
 	// Count audio confirmed by whole-sector matches or per-byte quorum.
-	long long cleanBytes = static_cast<long long>(result.cleanFirstPass + result.verifiedAudio) * AUDIO_SECTOR_SIZE;
-	long long totalBytes = static_cast<long long>(result.totalSectors) * AUDIO_SECTOR_SIZE;
+	long long cleanBytes = static_cast<long long>(result.verifiedAudio) * AUDIO_SECTOR_SIZE;
+	long long totalBytes = static_cast<long long>(audioSectors) * AUDIO_SECTOR_SIZE;
 	result.confidence = (totalBytes > 0)
 		? 100.0 * static_cast<double>(cleanBytes + confirmedTotal) / static_cast<double>(totalBytes)
 		: 0.0;
@@ -874,8 +873,8 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 	result.assessment =
 		(result.unrecovered > 0) ? "Incomplete — some sectors were never readable" :
 		(result.subchannelFailures > 0) ? "Partial — some requested subchannel sectors were unreadable" :
-		(result.partial > 0) ? "Partial — some bytes could not reach consensus" :
-		"Recovered — all problem sectors rebuilt by consensus";
+		(result.partial > 0) ? "Partial - audio consensus or data integrity checks failed" :
+		"Recovered - audio confirmed and data validated";
 
 	result.durationSeconds = std::chrono::duration<double>(
 		std::chrono::steady_clock::now() - overallStart).count();
@@ -885,7 +884,7 @@ bool OpticalDrive::ReadDiscRecovery(DiscInfo& disc, const RecoveryRipConfig& con
 		<< result.recovered << " recovered, "
 		<< result.partial << " partial, "
 		<< result.unrecovered << " unrecovered\n";
-	std::cout << "  Byte confidence: " << std::fixed << std::setprecision(3)
+	std::cout << "  Audio byte confidence: " << std::fixed << std::setprecision(3)
 		<< (result.confidence < 100.0 && result.confidence >= 99.9995 ? "<" : "") << result.confidence << "%\n";
 	if (result.c2DisputedBytes > 0) {
 		std::cout << "  Note: " << result.c2DisputedBytes << " byte(s) in "
@@ -925,7 +924,7 @@ bool OpticalDrive::SaveRecoveryReport(const RecoveryRipResult& result,
 	out << "#   Partial:         " << result.partial << "\n";
 	out << "#   Unrecovered:     " << result.unrecovered << "\n";
 	out << "# Subchannel failed: " << result.subchannelFailures << "\n";
-	out << "# Byte confidence:   " << std::fixed << std::setprecision(3)
+	out << "# Audio byte confidence: " << std::fixed << std::setprecision(3)
 		<< (result.confidence < 100.0 && result.confidence >= 99.9995 ? "<" : "") << result.confidence << "%\n";
 	out << "# C2-disputed bytes: " << result.c2DisputedBytes
 		<< " (in " << result.c2DisputedSectors << " sector(s))\n";

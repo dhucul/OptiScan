@@ -62,7 +62,7 @@ Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Repor
     const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept);
 inline constexpr unsigned PassCount = 4;
 bool Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
-    RecoveryCheckpoint* checkpoint = nullptr);
+    RecoveryCheckpoint* checkpoint = nullptr, const Stop& sourceChanged = {});
 // A later rescue of the main channel or P/R-W must retain a valid Q at this LBA.
 void MergeSubchannel(DWORD lba, BYTE* saved, const BYTE* fresh);
 }

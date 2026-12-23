@@ -45,6 +45,13 @@ public:
 	RecoveryCheckpoint() = default;
 	~RecoveryCheckpoint();
 
+	// A matching layout can supply a fingerprint to look for, never proof of identity.
+	static uint64_t ExpectedFingerprint(const std::wstring& basePath, const DiscInfo& disc, DWORD total);
+	static uint64_t RequiredBytes(DWORD sectors, bool subchannel);
+	const RecoveryCheckpointEntry* EntryAt(size_t index) const {
+		return HasSector(index) ? &m_entries[index] : nullptr;
+	}
+
 	bool Open(const std::wstring& basePath, const DiscInfo& disc, DWORD totalSectors,
 		const std::string& currentDrive, int currentDriveOffset,
 		uint64_t contentFingerprint);

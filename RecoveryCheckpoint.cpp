@@ -119,6 +119,16 @@ uint32_t EntryCrc(const DiskEntry& disk, const RecoveryCheckpointEntry& entry) {
     return crc;
 }
 
+bool MatchesLayout(const DiskHeader& header, const DiscInfo& disc, DWORD total) {
+	return std::memcmp(header.magic, kMagic, sizeof(kMagic)) == 0 &&
+		header.version == kVersion && header.headerCrc32 == HeaderCrc(header) &&
+		header.totalSectors == total &&
+		header.discSignature == CalculateDiscSignature(disc, header.contentFingerprint) &&
+		header.includeSubchannel == (disc.includeSubchannel ? 1 : 0) &&
+		header.selectedSession == disc.selectedSession &&
+		header.pregapMode == static_cast<uint8_t>(disc.pregapMode);
+}
+
 bool EntryFieldsValid(const DiskEntry& entry) {
 	return entry.isAudio <= 1 &&
 		entry.subchannelValid <= 1 &&
@@ -135,6 +145,23 @@ bool EntryFieldsValid(const DiskEntry& entry) {
 
 RecoveryCheckpoint::~RecoveryCheckpoint() {
 	Close();
+}
+
+uint64_t RecoveryCheckpoint::ExpectedFingerprint(const std::wstring& basePath,
+	const DiscInfo& disc, DWORD total) {
+	std::ifstream state(std::filesystem::path(basePath + L".recovery.state"), std::ios::binary);
+	DiskHeader header{};
+	if (!state.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
+		!MatchesLayout(header, disc, total)) return 0;
+	return header.contentFingerprint;
+}
+
+uint64_t RecoveryCheckpoint::RequiredBytes(DWORD sectors, bool subchannel) {
+	// Both files coexist with the staged image. The partial file always uses
+	// fixed-width raw sectors. Reserve the optional original-Q and vote tables.
+	constexpr uint64_t qBytes = 12 * (1 + RecoveryCheckpointEntry::MaxQVotes);
+	return sizeof(DiskHeader) + uint64_t{sectors} *
+		(RAW_SECTOR_SIZE + sizeof(DiskEntry) + (subchannel ? qBytes : 0));
 }
 
 bool RecoveryCheckpoint::Open(const std::wstring& basePath, const DiscInfo& disc,
@@ -161,6 +188,16 @@ bool RecoveryCheckpoint::Open(const std::wstring& basePath, const DiscInfo& disc
 			std::filesystem::is_regular_file(std::filesystem::path(m_partialPath), partialTypeError) &&
 			!stateTypeError && !partialTypeError &&
 			LoadExisting(disc, totalSectors, contentFingerprint)) {
+			// With no usable payload there is no coordinate system to preserve.
+			// Commit the new drive's offset before accepting even the first sector.
+			if (!LoadedSectorCount()) {
+				m_referenceDrive = currentDrive;
+				m_referenceDriveOffset = currentDriveOffset;
+				if (!WriteHeader() || !m_state.flush()) {
+					Close();
+					return false;
+				}
+			}
 			m_resumed = true;
 			m_open = true;
 			return true;
@@ -214,17 +251,8 @@ bool RecoveryCheckpoint::LoadExisting(const DiscInfo& disc, DWORD totalSectors,
 
 	DiskHeader header{};
 	m_state.read(reinterpret_cast<char*>(&header), sizeof(header));
-	if (!m_state || std::memcmp(header.magic, kMagic, sizeof(kMagic)) != 0 ||
-		header.version != kVersion ||
-		header.headerCrc32 != HeaderCrc(header) ||
-		header.contentFingerprint != contentFingerprint ||
-		header.discSignature != CalculateDiscSignature(disc, contentFingerprint) ||
-		header.totalSectors != totalSectors ||
-		header.includeSubchannel != (disc.includeSubchannel ? 1 : 0) ||
-		header.selectedSession != static_cast<uint8_t>(disc.selectedSession) ||
-		header.pregapMode != static_cast<uint8_t>(disc.pregapMode)) {
-		return false;
-	}
+	if (!m_state || !MatchesLayout(header, disc, totalSectors) ||
+		header.contentFingerprint != contentFingerprint) return false;
 
 	m_discSignature = header.discSignature;
 	m_contentFingerprint = header.contentFingerprint;

@@ -14,6 +14,11 @@
 
 bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 	const std::wstring& /*workDir*/) {
+	RecoverySource source(copier.GetDriveRef(), disc);
+	if (!source.Current()) {
+		Console::Error("Cannot confirm the scanned disc. Rescan before recovery.\n");
+		return false;
+	}
 	struct RawSectorRelease {
 		DiscInfo& value;
 		~RawSectorRelease() { value.rawSectors.clear(); value.rawSectors.shrink_to_fit(); }
@@ -121,11 +126,14 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			DWORD start = (disc.pregapMode == PregapMode::Skip) ? t.startLBA : t.pregapLBA;
 			if (t.endLBA >= start) estSectors += (t.endLBA - start + 1);
 		}
-		if (estSectors > 0 && !copier.CheckDiskSpace(outputDir, estSectors)) {
+		const auto required = RecoverySpaceRequired(estSectors, disc.includeSubchannel);
+		ULARGE_INTEGER available{};
+		if (estSectors && GetDiskFreeSpaceExW(outputDir.c_str(), &available, nullptr, nullptr) &&
+			available.QuadPart < required) {
 			char buf[160];
 			std::snprintf(buf, sizeof(buf),
-				"Insufficient free space at output path (need ~%llu MB). Continue anyway?",
-				static_cast<unsigned long long>(estSectors) * AUDIO_SECTOR_SIZE / (1024 * 1024));
+				"Insufficient free space at output path (image, checkpoint and reports need ~%llu MiB). Continue anyway?",
+				(required + 1048575) / 1048576);
 			if (!GuiInput::PromptYesNo("Low disk space", buf)) {
 				Console::Info("Recovery rip cancelled.\n");
 				return false;
@@ -133,14 +141,17 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		}
 	}
 
+	std::optional<DriveDoorLockGuard> captureLock(std::in_place, copier.GetDriveRef());
+	if (!source.Current()) {
+		Console::Error("Source disc changed or became unavailable. Rescan before recovery.\n");
+		return false;
+	}
+
 	Console::Info("\nReading disc (recovery engine)...\n");
 	ProgressIndicator prog;
 	prog.SetLabel("Recover");
 	prog.Start();
-
-    std::optional<DriveDoorLockGuard> captureLock;
-    if (disc.includeSubchannel) captureLock.emplace(copier.GetDriveRef());
-    RecoveryCheckpoint checkpoint;
+	RecoveryCheckpoint checkpoint;
 	RecoveryRipResult result;
 	bool ok = copier.ReadDiscRecovery(disc, config, result,
 		MakeProgressCallback(&prog), path, &checkpoint);
@@ -150,21 +161,31 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		return false;
 	}
 
-    CopyQRecovery::Report qReport;
-    if (!CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, config.maxSpeed, &checkpoint)) {
-        Console::Warning("Q verification stopped. Recovery sidecars retained.\n");
-        return false;
-    }
-    checkpoint.Close();
-    captureLock.reset();
-    if (!qReport.unresolved.empty())
-        result.assessment += ". Unresolved Q CRC errors remain in the SUB.";
+	CopyQRecovery::Report qReport;
+	if (!CopyQRecovery::Run(copier.GetDriveRef(), disc, qReport, config.maxSpeed,
+		&checkpoint, [&] { return !source.Current(); })) {
+		Console::Warning("Q verification stopped. Recovery sidecars retained.\n");
+		return false;
+	}
+	checkpoint.Close();
+	captureLock.reset();
+	if (!source.Current()) {
+		Console::Warning("Source changed or recovery cancelled. Checkpoints retained.\n");
+		return false;
+	}
+	if (!qReport.unresolved.empty())
+		result.assessment += ". Unresolved Q CRC errors remain in the SUB.";
 
-	if (disc.driveOffset != 0)
-		copier.ApplyOffsetCorrection(disc);
+	if (disc.driveOffset != 0) {
+		const bool skip = disc.pregapMode == PregapMode::Skip;
+		copier.ApplyOffsetCorrection(disc, skip);
+		if (skip) result.assessment += ". Offset samples unavailable at skipped gaps are zero-padded.";
+	}
 
 	DataValidationSummary dataValidation;
 	const bool hasDataTracks = ValidateDataTracks(disc, dataValidation);
+	if (hasDataTracks && !dataValidation.AllValid())
+		result.assessment += ". Some raw data sectors failed integrity checks.";
 	PreservationOffsetResult preservationOffset =
 		AnalyzePreservationWriteOffset(disc);
 
@@ -221,10 +242,9 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 			<< preservationOffset.confidencePercent << "% confidence (not applied).\n";
 	}
 
-	const bool recoveryComplete =
-		result.partial == 0 &&
-		result.unrecovered == 0 &&
-		result.subchannelFailures == 0 && qReport.unresolved.empty();
+	const bool recoveryComplete = RecoveryComplete(result, dataValidation, !qReport.unresolved.empty());
+	if (hasDataTracks && !dataValidation.AllValid())
+		Console::Warning("Data sectors failed validation. See the data validation report.\n");
 	if (recoveryComplete) {
 		if (!RemoveRecoveryCheckpointFiles(path))
 			Console::Warning("Output is complete, but recovery sidecars could not be removed.\n");
@@ -238,14 +258,14 @@ bool RunRecoveryRipWorkflow(OpticalDrive& copier, DiscInfo& disc,
 		Console::Warning("Some sectors were never readable — see the recovery report.\n");
 	}
 	if (result.partial > 0) {
-		Console::Warning("Some bytes could not reach consensus — see the recovery report.\n");
+		Console::Warning("Some sectors remain incomplete — see the recovery report.\n");
 	}
 	if (result.subchannelFailures > 0) {
 		Console::Warning("Some requested subchannel sectors were unreadable — "
 			"see the recovery report.\n");
 	}
 	if (recoveryComplete) {
-		Console::Success("All problem sectors rebuilt by consensus.\n");
+		Console::Success("Audio confirmed and requested data sectors validated.\n");
 	}
 
 	if (result.c2DisputedBytes > 0) {

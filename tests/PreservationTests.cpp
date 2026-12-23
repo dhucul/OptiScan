@@ -266,6 +266,10 @@ DiscInfo MakeDisc() {
 
 } // namespace
 
+std::array<BYTE, AUDIO_SECTOR_SIZE> RecoveryMode1Sector(DWORD lba) {
+	return MakeMode1Sector(lba);
+}
+
 // This linear integration harness deliberately keeps several small sector
 // fixtures alive together.  Its ~25 KB stack frame is bounded and nonrecursive.
 #pragma warning(suppress: 6262)

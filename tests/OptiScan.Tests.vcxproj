@@ -84,6 +84,8 @@
     <ClCompile Include="ScanConsistencyTests.cpp" />
     <ClCompile Include="ScanPreparationTests.cpp" />
     <ClCompile Include="..\OpticalDrive_RecoveryRead.cpp" />
+    <ClCompile Include="..\OpticalDrive_Utilities.cpp" />
+    <ClCompile Include="..\OpticalDrive_Preflight.cpp" />
     <ClCompile Include="..\OpticalDrive_SecureRead.cpp" />
     <ClCompile Include="..\OpticalDrive_BasicReading.cpp" />
     <ClCompile Include="..\OpticalDrive_AudioAnalysis.cpp" />

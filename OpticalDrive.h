@@ -154,7 +154,7 @@ public:
 	// Offset handling
 	int DetectDriveOffset();
 	bool DetectDriveOffset(OffsetDetectionResult& result);
-	void ApplyOffsetCorrection(DiscInfo& disc);
+	void ApplyOffsetCorrection(DiscInfo& disc, bool splitAtSkippedPregaps = false);
 
 	// Media control
 	bool Eject() { return m_drive.Eject(); }
@@ -368,7 +368,7 @@ private:
 	// payload of one hard sector into audioOut by aligned per-byte voting.
 	bool RescueSectorConsensus(DWORD lba, BYTE* audioOut, const RecoveryRipConfig& cfg,
 		DWORD maxLBA, bool c2TieBreak, RecoverySectorResult& sr,
-		int coordinateOffsetSamples = 0);
+		int coordinateOffsetSamples = 0, const std::function<bool()>& prepareReread = {});
 	bool DefeatDriveCache(DWORD currentLBA, DWORD maxLBA = 0);
 	bool FlushDriveCache();
 	uint32_t HashSector(const BYTE* data, int size);
