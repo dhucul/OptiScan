@@ -38,7 +38,7 @@ constexpr uint64_t kUnburnableSectors = CueValidation::maxProgram;
 
 struct CueFileRef {
     std::wstring path;          // absolute, resolved against the CUE's directory
-    std::wstring typeKeyword;   // WAVE / BINARY / MP3 / AIFF, as written
+    std::wstring typeKeyword;   // WAVE / FLAC / BINARY, normalized to uppercase
 };
 
 struct CueImportTrack {
@@ -54,6 +54,11 @@ struct CueImportTrack {
     uint32_t index00Frames = 0;
     size_t   index01File = kCueNoFile;
     uint32_t index01Frames = 0;
+
+    // Higher indexes are omitted on output. They must be ordered in the
+    // INDEX 01 file, so only the last one is needed to validate the extent.
+    int lastSubIndex = 0;
+    uint32_t lastSubFrame = 0;
 
     uint32_t pregapFrames = 0;          // PREGAP  -> silence we generate
     uint32_t postgapFrames = 0;         // POSTGAP -> silence we generate
@@ -92,6 +97,8 @@ struct TrackPlacement {
     bool  hasIndex00 = false;
     uint32_t binIndex00 = 0, binIndex01 = 0;
     std::string title, performer, isrc;
+    bool preEmphasis = false;
+    uint32_t FirstSector() const { return hasIndex00 ? binIndex00 : binIndex01; }
 };
 
 const char* CueEncodingName(CueSourceEncoding e);
@@ -117,7 +124,8 @@ bool BuildBinLayout(const CueImportSheet& sheet,
 // strictly increasing disc-absolute INDEX values.
 bool WriteImportedCue(const std::wstring& cuePath, const std::wstring& binFileName,
                       const CueImportSheet& sheet,
-                      const std::vector<TrackPlacement>& placements);
+                      const std::vector<TrackPlacement>& placements,
+                      const std::wstring& subFileName = {});
 
 // Classify the sheet's gap style for the on-screen summary.
 CueGapMode ClassifyGapMode(const CueImportSheet& sheet);

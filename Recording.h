@@ -3,6 +3,9 @@
 enum class BurnMode { Playback, Archival, RawAsSaved };
 
 namespace WriteDiscInternal {
+    // A workflow that has already handled erase consent must never trigger
+    // another erase if the medium changes on the way to the writer.
+    enum class ErasePolicy { PromptIfNeeded, RequireBlank };
     enum class WriteMethod { RawPW, SAO, ImapiFallback };
 }
 

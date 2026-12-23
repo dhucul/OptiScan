@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include "CueSheetImport.h"
 #include "ConsoleColors.h"
+#include "ImageSource.h"
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
@@ -207,36 +208,31 @@ bool AllDigits(const std::string& s, size_t count) {
 }
 
 bool LooksLikeIsrc(const std::string& s) {
-	if (s.size() != 12) return false;
-	for (unsigned char c : s)
-		if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-			  (c >= 'a' && c <= 'z'))) return false;
-	return true;
+    if (s.size() != 12) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i < 5 && s[i] >= 'A' && s[i] <= 'Z') continue;
+        if (i >= 2 && s[i] >= '0' && s[i] <= '9') continue;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
 
 bool WriteImportedCue(const std::wstring& cuePath, const std::wstring& binFileName,
 	const CueImportSheet& sheet,
-	const std::vector<TrackPlacement>& placements) {
+	const std::vector<TrackPlacement>& placements,
+	const std::wstring& subFileName) {
 
 	std::ofstream cue(cuePath, std::ios::binary | std::ios::trunc);
 	if (!cue) return false;
 
+	if (!subFileName.empty())
+		cue << GeneratedSubchannelCueMarker << "\nREM Subchannel in " << WideToUtf8(subFileName) << '\n';
+
 	// The consumer only accepts CATALOG and disc-level TITLE/PERFORMER while it
 	// is outside a TRACK, so these have to lead.
-	if (!sheet.catalog.empty()) {
-		if (AllDigits(sheet.catalog, 13)) {
-			cue << "CATALOG " << sheet.catalog << "\n";
-		}
-		else {
-			// A malformed MCN is encoded into the Q channel verbatim, which
-			// produces a disc players can misread. Dropping it is the safe half.
-			Console::Warning("CATALOG \"");
-			std::cout << sheet.catalog
-				<< "\" is not a 13-digit media catalogue number -- not written\n";
-		}
-	}
+	if (AllDigits(sheet.catalog, 13)) cue << "CATALOG " << sheet.catalog << "\n";
 	if (!sheet.title.empty())     cue << "TITLE \"" << sheet.title << "\"\n";
 	if (!sheet.performer.empty()) cue << "PERFORMER \"" << sheet.performer << "\"\n";
 
@@ -247,14 +243,7 @@ bool WriteImportedCue(const std::wstring& cuePath, const std::wstring& binFileNa
 			<< " AUDIO\n" << std::setfill(' ');
 		if (!p.title.empty())     cue << "    TITLE \"" << p.title << "\"\n";
 		if (!p.performer.empty()) cue << "    PERFORMER \"" << p.performer << "\"\n";
-		if (!p.isrc.empty()) {
-			if (LooksLikeIsrc(p.isrc)) cue << "    ISRC " << p.isrc << "\n";
-			else {
-				Console::Warning("Track ");
-				std::cout << p.trackNumber << ": ISRC \"" << p.isrc
-					<< "\" is not 12 alphanumeric characters -- not written\n";
-			}
-		}
+		if (LooksLikeIsrc(p.isrc)) cue << "    ISRC " << p.isrc << "\n";
 		// PREGAP/POSTGAP are deliberately not re-emitted: the silence they
 		// asked for is already in the image, and INDEX 00 now marks it.
 		if (p.hasIndex00) cue << "    INDEX 00 " << MsfString(p.binIndex00) << "\n";
@@ -440,11 +429,15 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             }
             else {
                 if (track().index01File == kCueNoFile) return fail("sub-index before INDEX 01");
-                // Sub-indices have no representation in SEND CUE SHEET, which
-                // carries INDEX 00 and INDEX 01 only.
+                if (currentFile != track().index01File ||
+                    indexNumber <= track().lastSubIndex ||
+                    frames <= (track().lastSubIndex ? track().lastSubFrame : track().index01Frames))
+                    return fail("duplicate, inverted or misplaced sub-index");
+                track().lastSubIndex = indexNumber;
+                track().lastSubFrame = frames;
                 Console::Warning("Track ");
                 std::cout << track().number << ": INDEX " << indexNumber
-                          << " ignored (sub-indices cannot be written)\n";
+                          << " omitted from the imported layout\n";
             }
             continue;
         }
@@ -473,6 +466,7 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
             if (!inTrack) return fail("ISRC appears before any TRACK");
             std::wstring remainder;
             track().isrc = SanitizeCueText(WideToUtf8(TakeArgument(rest, remainder)));
+            for (auto& c : track().isrc) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
             continue;
         }
         if (StartsWithKeyword(line, L"CATALOG", rest)) {
@@ -496,14 +490,17 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
         }
         if (StartsWithKeyword(line, L"FLAGS", rest)) {
             if (!inTrack) continue;
-            Console::Warning("The writer cannot reproduce CUE FLAGS on track ");
-            std::cout << track().number << ": " << WideToUtf8(rest) << "\n";
             std::wstring flags = rest;
             std::transform(flags.begin(), flags.end(), flags.begin(), ::towupper);
             std::wistringstream fs(flags);
             std::wstring flag;
             while (fs >> flag) {
-                if (flag == L"PRE")  track().flagPre = true;
+                if (flag == L"PRE") {
+                    track().flagPre = true;
+                    continue;
+                }
+                Console::Warning("Unsupported CUE flag on track ");
+                std::cout << track().number << ": " << WideToUtf8(flag) << "\n";
                 if (flag == L"DCP")  track().flagDcp = true;
                 if (flag == L"4CH")  track().flag4ch = true;
                 if (flag == L"SCMS") track().flagScms = true;
@@ -529,6 +526,13 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
     }
 
     for (size_t i = 1; i < out.tracks.size(); i++) {
+        const auto& prev = out.tracks[i - 1];
+        const auto& next = out.tracks[i];
+        if (prev.lastSubIndex && prev.index01File == (next.hasIndex00() ? next.index00File : next.index01File)
+            && prev.lastSubFrame >= (next.hasIndex00() ? next.index00Frames : next.index01Frames)) {
+            err = "sub-index overlaps the next track";
+            return false;
+        }
         if (out.tracks[i].number <= out.tracks[i - 1].number) {
             err = "track numbers are not strictly increasing (track " +
                   std::to_string(out.tracks[i].number) + " follows track " +
@@ -537,6 +541,18 @@ bool ParseCueSheetForImport(const std::wstring& cuePath, CueImportSheet& out,
         }
     }
 
+    // Validate once so the temporary CUE and generated P/Q agree exactly.
+    if (!out.catalog.empty() && !AllDigits(out.catalog, 13)) {
+        Console::Warning("CATALOG is not a 13-digit number and will be omitted.\n");
+        out.catalog.clear();
+    }
+    for (auto& t : out.tracks) {
+        if (!t.isrc.empty() && !LooksLikeIsrc(t.isrc)) {
+            Console::Warning("Invalid ISRC omitted on track ");
+            std::cout << t.number << "\n";
+            t.isrc.clear();
+        }
+    }
     out.singleFileLayout = (out.files.size() == 1 && out.tracks.size() > 1);
     return true;
 }
@@ -567,6 +583,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
     std::vector<CueImportTrack> tracks = sheet.tracks;
     for (const auto& t : tracks) {
         if (t.index01File >= fileSectorCounts.size() || t.index01Frames >= fileSectorCounts[t.index01File] ||
+            (t.lastSubIndex && t.lastSubFrame >= fileSectorCounts[t.index01File]) ||
             (t.hasIndex00() && (t.index00File >= fileSectorCounts.size() ||
                 t.index00Frames >= fileSectorCounts[t.index00File]))) {
             err = "track " + std::to_string(t.number) + " has an index at or past EOF. The audio file is shorter than the CUE says";
@@ -594,7 +611,6 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         }
     }
 
-    std::vector<uint32_t> fileStart(sheet.files.size(), 0);
     std::vector<uint32_t> fileEnd = fileSectorCounts;
     size_t lastFile = sheet.files.size() - 1;
 
@@ -611,76 +627,39 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         std::cout << (tracks.size() - firstData)
                   << " data track(s) -- this is an audio-only write\n";
         lastFile = cutFile;
-        fileEnd[cutFile] = cutFrame;
+        // No part of a separate data-only BIN is a WAV payload, including
+        // sectors before its first declared index. A shared WAV is cut at
+        // the first data-owned sector as before.
+        fileEnd[cutFile] = sheet.files[cutFile].typeKeyword == L"BINARY" ? 0 : cutFrame;
         tracks.erase(tracks.begin() + firstData, tracks.end());
         if (tracks.empty()) { err = "the CUE contains no audio tracks"; return false; }
     }
 
-    // ── Track 1 lead-in ─────────────────────────────────────────────────
-    // WriteAudioSectors synthesizes the mandatory 150-sector pregap itself
-    // (it starts writing at LBA -150), and both the SEND CUE SHEET builder and
-    // the sector writer gate INDEX 00 on "not the first track". So neither a
-    // PREGAP nor an INDEX 00 on track 1 is representable here.
-    {
-        CueImportTrack& t1 = tracks.front();
-        if (t1.pregapFrames != 0) {
-            if (t1.pregapFrames != 150) {
-                Console::Warning("Track 1 declares a ");
-                std::cout << t1.pregapFrames
-                          << "-frame PREGAP; the writer always emits the standard "
-                             "150-frame lead-in instead\n";
-            }
-            t1.pregapFrames = 0;
-        }
-        if (t1.hasIndex00()) {
-            Console::Info("Track 1 INDEX 00 dropped -- the lead-in is generated by "
-                          "the writer, not taken from the audio files.\n");
-            t1.index00File = kCueNoFile;
-            t1.index00Frames = 0;
-        }
-    }
-
-    const size_t firstFile = tracks.front().index01File;
-    if (firstFile > lastFile) {
-        err = "track 1 starts in a file that the layout does not reach";
-        return false;
-    }
-    if (firstFile >= fileStart.size()) {
-        err = "internal error: track 1 names an unknown file";
-        return false;
-    }
-    // Audio before track 1's INDEX 01 is hidden-track audio (HTOA). A written
-    // disc has no addressable space for it, so it is trimmed off the front.
-    fileStart[firstFile] = tracks.front().index01Frames;
-    if (tracks.front().index01Frames > 0 || firstFile > 0) {
-        uint64_t skipped = tracks.front().index01Frames;
-        for (size_t i = 0; i < firstFile; i++) skipped += fileSectorCounts[i];
-        Console::Warning("Skipping ");
-        std::cout << skipped << " sector(s) of audio before track 1 -- hidden "
-                     "pre-track-1 audio cannot be reproduced by this writer\n";
-    }
-
-    for (size_t i = firstFile; i <= lastFile; i++) {
-        if (fileEnd[i] < fileStart[i]) {
-            err = "the CUE trims a file to a negative length";
-            return false;
-        }
+    // The drive creates the mandatory pause at negative LBAs. A file-backed
+    // prefix is extra audio at LBA 0 and later, including split-file HTOA.
+    auto& first = tracks.front();
+    if (first.pregapFrames && first.pregapFrames != 150)
+        Console::Warning("Track 1 uses the standard 150-frame lead-in.\n");
+    first.pregapFrames = 0;
+    if (first.index01File != 0 || first.index01Frames != 0) {
+        first.index00File = 0;
+        first.index00Frames = 0;
     }
 
     // ── Validate every index against the files that were measured ───────
     auto checkIndex = [&](const CueImportTrack& t, size_t file, uint32_t frame,
                           const char* which) -> bool {
-        if (file < firstFile || file > lastFile) {
+        if (file > lastFile) {
             err = "track " + std::to_string(t.number) + " " + which +
                   " points at a file outside the writable range";
             return false;
         }
-        if (frame < fileStart[file] || frame >= fileEnd[file]) {
+        if (frame >= fileEnd[file]) {
             std::ostringstream m;
             m << "track " << t.number << " " << which << " is at ";
             FramesToMsf(frame, m);
             m << " but \"" << WideToUtf8(sheet.files[file].path)
-              << "\" only holds " << (fileEnd[file] - fileStart[file])
+              << "\" only holds " << fileEnd[file]
               << " sector(s) -- the audio file is shorter than the CUE says";
             err = m.str();
             return false;
@@ -719,7 +698,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
     for (const auto& kv : silenceAt) {
         const size_t f = kv.first.first;
         const uint32_t frame = kv.first.second;
-        if (f < firstFile || f > lastFile || frame < fileStart[f] || frame > fileEnd[f]) {
+        if (f > lastFile || frame > fileEnd[f]) {
             err = "a PREGAP or POSTGAP falls outside the audio files the CUE names";
             return false;
         }
@@ -731,9 +710,13 @@ bool BuildBinLayout(const CueImportSheet& sheet,
     // concatenation plus every silence inserted at or before it.
     std::vector<uint64_t> rawBase(sheet.files.size(), 0);
     uint64_t running = 0;
-    for (size_t i = firstFile; i <= lastFile; i++) {
+    for (size_t i = 0; i <= lastFile; i++) {
         rawBase[i] = running;
-        running += (fileEnd[i] - fileStart[i]);
+        if (fileEnd[i] && sheet.files[i].typeKeyword == L"BINARY") {
+            err = "binary data cannot contribute audio sectors";
+            return false;
+        }
+        running += fileEnd[i];
     }
     for (const auto& [cut, amount] : silenceAt) running += amount;
     if (running + trailingSilence > kUnburnableSectors) {
@@ -748,7 +731,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
             if (f > file || (f == file && cf > frame)) break;   // map is ordered
             silence += kv.second;
         }
-        return rawBase[file] + (frame - fileStart[file]) + silence;
+        return rawBase[file] + frame + silence;
     };
 
     // ── Emit segments ───────────────────────────────────────────────────
@@ -773,8 +756,8 @@ bool BuildBinLayout(const CueImportSheet& sheet,
     };
 
     auto cutPoint = silenceAt.begin();
-    for (size_t i = firstFile; i <= lastFile; i++) {
-        uint32_t prev = fileStart[i];
+    for (size_t i = 0; i <= lastFile; i++) {
+        uint32_t prev = 0;
         while (cutPoint != silenceAt.end() && cutPoint->first.first == i) {
             const auto& kv = *cutPoint++;
             const uint32_t cut = kv.first.second;
@@ -804,6 +787,7 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         p.title = t.title;
         p.performer = t.performer;
         p.isrc = t.isrc;
+        p.preEmphasis = t.flagPre;
 
         const uint64_t index01 = absOf(t.index01File, t.index01Frames);
         if (index01 >= totalSectors || index01 > UINT32_MAX) {
@@ -835,14 +819,13 @@ bool BuildBinLayout(const CueImportSheet& sheet,
         placements.push_back(p);
     }
 
-    if (placements.front().binIndex01 != 0) {
+    if (placements.front().FirstSector() != 0) {
         err = "internal error: track 1 did not land at the start of the image";
         return false;
     }
     for (size_t k = 1; k < placements.size(); k++) {
         const uint32_t prevStart = placements[k - 1].binIndex01;
-        const uint32_t thisStart = placements[k].hasIndex00 ? placements[k].binIndex00
-                                                            : placements[k].binIndex01;
+        const uint32_t thisStart = placements[k].FirstSector();
         if (thisStart <= prevStart) {
             err = "track " + std::to_string(placements[k].trackNumber) +
                   " does not start after the track before it";

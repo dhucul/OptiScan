@@ -138,6 +138,16 @@ bool ScsiDrive::SendSCSIWithDetails(void* raw, BYTE len, void* buffer, DWORD siz
         return false;
     };
     switch (c[0]) {
+    case 0x43:
+        Require(len == 10 && in && c[2] == 4 && size == 28 && !dev.confirmations && !dev.modes,
+            "read ATIP before offering erase");
+        if (dev.Is("atip-failed")) return false;
+        if (dev.Is("atip-swap")) ++dev.generation;
+        p[1] = dev.Is("atip-length") ? 4 : 26;
+        p[8] = dev.Is("atip-bcd") || dev.Is("atip-bad-bcd") ? 0x97 : 97;
+        p[12] = dev.Is("atip-bcd") ? 0x74 : dev.Is("atip-bad-bcd") ? 0x7a : 74;
+        p[13] = dev.Is("atip-time") ? 60 : 0;
+        return ok(dev.Is("atip-short") ? 14 : dev.Is("atip-truncated") ? 16 : 28);
     case 0x46:
         Require(len == 10 && in && size == 8, "GET CONFIGURATION");
         ++dev.probes;
@@ -582,6 +592,28 @@ void Tests() {
     Reset();
     OpticalDrive drive;
     drive.Open(L'D');
+    constexpr DWORD capacity = 74 * 60 * 75 - 150;
+    auto prepare = [&](DWORD sectors) {
+        return CdRwErase::PrepareForWrite(drive.GetDriveRef(), sectors, {Now, Advance});
+    };
+    for (const auto* fault : {"atip-short", "atip-truncated", "atip-length", "atip-time", "atip-failed",
+                              "atip-swap", "atip-bad-bcd", "damaged"}) {
+        Reset(fault);
+        Check(prepare(1000) == EraseResult::Failed && !dev.confirmations && !dev.modes &&
+              dev.commands.empty(), fault);
+    }
+    for (const auto* encoding : {"atip-bcd", "atip-binary"}) {
+        Reset(encoding);
+        Check(prepare(capacity + 1) == EraseResult::Failed && !dev.confirmations && !dev.modes &&
+              dev.commands.empty(), "one sector too large stops before erase selection");
+        Reset(encoding);
+        dev.status = 0x11; // recorded, appendable
+        Check(prepare(capacity) == EraseResult::Verified && dev.modes == 1 && dev.confirmations == 1 &&
+              dev.commands.size() == 1, "exact fit on a recorded CD-RW still requires explicit erase");
+    }
+    Reset("swap-mode");
+    Check(prepare(1000) == EraseResult::Failed && dev.commands.empty(), "capacity bound to chosen medium");
+    Reset();
     bool full = true, rw = true, blank = false;
     dev.profile = 9; dev.status = 0;
     Check(drive.CheckRewritableDisk(full, rw, true, &blank) && blank && !full && !rw, "blank CD-R still writable");

@@ -267,7 +267,34 @@ bool SimulationBlocked() {
     return true;
 }
 
-EraseResult Erase(ScsiDrive& drive, wchar_t letter, std::optional<bool> requestedQuick, Clock clock) {
+// READ TRACK INFORMATION reports remaining space, which cannot tell us
+// whether the image will fit after erasing a recorded CD-RW. ATIP provides
+// the absolute start of lead-out. Use the lead-in minute to distinguish
+// binary from BCD timestamps (as in the CD-Text lead-in reader).
+std::optional<DWORD> ProgramCapacity(ScsiDrive& drive) {
+    BYTE cmd[10] = {0x43, 0, 4, 0, 0, 0, 0, 0, 28, 0};
+    BYTE data[28]{};
+    DWORD bytes = 0;
+    ScsiCommandSense sense;
+    if (!Command(drive, cmd, data, sizeof(data), sense, bytes, 10) || bytes < 16) return {};
+    const DWORD declared = 2u + (data[0] << 8) + data[1];
+    if (declared < 16 || bytes < (std::min)(declared, DWORD(sizeof(data)))) return {};
+    const bool bcd = data[8] >= 0x90 && data[8] <= 0x99;
+    if (bcd) {
+        for (int i : {8, 9, 10, 12, 13, 14}) {
+            if ((data[i] >> 4) > 9 || (data[i] & 15) > 9) return {};
+            data[i] = BcdToBin(data[i]);
+        }
+    }
+    if (data[8] < 90 || data[8] > 99 || data[9] >= 60 || data[10] >= 75 ||
+        data[12] >= 100 || data[13] >= 60 || data[14] >= 75) return {};
+    const DWORD leadOut = (data[12] * 60u + data[13]) * 75 + data[14];
+    if (leadOut <= 150) return {};
+    return leadOut - 150;
+}
+
+EraseResult Erase(ScsiDrive& drive, wchar_t letter, std::optional<bool> requestedQuick,
+                  Clock clock, DWORD requiredSectors = 0) {
     if (g_interrupt.IsInterrupted()) return Cancel();
     if (SimulationBlocked()) return EraseResult::Failed;
     if (!drive.IsOpen() || !letter || drive.GetDriveLetter() != letter) {
@@ -297,6 +324,22 @@ EraseResult Erase(ScsiDrive& drive, wchar_t letter, std::optional<bool> requeste
     }
     const bool damaged = before.state == State::Damaged;
     const bool empty = before.state == State::Empty;
+    if (requiredSectors) {
+        if (damaged || empty) {
+            Console::Error("Expected a recorded CD-RW. Check the medium and try again.\n");
+            return EraseResult::Failed;
+        }
+        const auto capacity = ProgramCapacity(drive);
+        if (!capacity || !unchanged()) {
+            Console::Error("Cannot confirm capacity on this CD-RW. No erase command sent.\n");
+            return EraseResult::Failed;
+        }
+        if (requiredSectors > *capacity) {
+            Console::Error("Image too large for this CD-RW. No erase command sent.\n");
+            std::cout << "Need " << requiredSectors << " sectors, capacity " << *capacity << ".\n";
+            return EraseResult::Failed;
+        }
+    }
     const std::string description = std::string("[") + char(letter) + ":] " + vendor + " " + model +
         "\nCD-RW - " + (damaged ? "recording status unreadable" : empty ? "already logically blank" :
             before.state == State::Complete ? "recorded, complete" : "recorded, appendable");
@@ -329,7 +372,9 @@ EraseResult Erase(ScsiDrive& drive, wchar_t letter, std::optional<bool> requeste
         quick = mode == 1;
     }
 
-    const std::string message = description + (quick ?
+    const std::string warning = requiredSectors ?
+        "\nThe image fits the reported capacity. The burn can still fail after erasure." : "";
+    const std::string message = description + warning + (quick ?
         "\n\nQuick erase will remove access to the recordings. Old data may remain on the disc." :
         "\n\nFull erase will erase the recorded area. Secure disposal cannot be guaranteed.") +
         "\n\nThis cannot be undone. After erasure starts, Cancel only stops monitoring."
@@ -397,6 +442,11 @@ bool OpticalDrive::CheckRewritableDisk(bool& full, bool& rewritable, bool quiet,
 
 EraseResult OpticalDrive::BlankRewritableDisk(bool quickBlank) {
     return Erase(m_drive, m_drive.GetDriveLetter(), quickBlank, {});
+}
+
+EraseResult CdRwErase::PrepareForWrite(ScsiDrive& drive, DWORD sectors, Clock clock) {
+    if (!sectors) return EraseResult::Failed;
+    return Erase(drive, drive.GetDriveLetter(), std::nullopt, clock, sectors);
 }
 
 int CdRwErase::RunMenu(OpticalDrive& copier, DiscInfo& disc, wchar_t& letter, bool& hasTOC, Clock clock) {

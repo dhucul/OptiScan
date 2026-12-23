@@ -185,7 +185,7 @@ bool OpticalDrive::CheckRewritableDisk(bool& full, bool& rewritable, bool, bool*
 }
 EraseResult OpticalDrive::BlankRewritableDisk(bool) { throw std::runtime_error("unexpected erase"); }
 Recording OpticalDrive::WriteDisc(const std::wstring& bin, const std::wstring& cue, const std::wstring& sub,
-    int, bool, bool, BurnMode mode, bool, WriteDiscInternal::SourceReview*) {
+    int, bool, bool, BurnMode mode, bool, WriteDiscInternal::SourceReview*, WriteDiscInternal::ErasePolicy) {
     ++dev.writes;
     dev.image = ReadFileBytes(bin);
     DWORD sectors = 0;

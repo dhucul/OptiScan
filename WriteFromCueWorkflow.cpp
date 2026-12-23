@@ -10,8 +10,8 @@
 //   3. Resolve the sheet into an absolute BIN layout - a segment list of file
 //      ranges and generated silence - and show the user the resulting track
 //      table before anything touches a disc.
-//   4. Pick the burner and, if its offset is known, the write compensation.
-//   5. Materialize the temp .bin/.cue, then reuse WriteDisc() for the burn.
+//   4. Materialize the validated inputs before switching media.
+//   5. Apply any selected offset, review the image, then prepare the target.
 //
 // Nothing here reads a source disc. The ordering above is deliberate: every
 // way this can fail on bad input happens before the drive is asked to blank
@@ -22,6 +22,7 @@
 #include "AudioFileSource.h"
 #include "ArtifactTransaction.h"
 #include "ConsoleColors.h"
+#include "CdRwErase.h"
 #include "Constants.h"
 #include "CueSheetImport.h"
 #include "Drive.h"
@@ -31,6 +32,8 @@
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
 #include "Progress.h"
+#include "PlaybackSubchannel.h"
+#include "WriteDiscInternal.h"
 #include "WorkflowChecks.h"
 #include "WriteFeatureGuard.h"
 #include <algorithm>
@@ -73,7 +76,7 @@ std::string MsfText(uint64_t frames) {
 // ============================================================================
 bool WriteSegmentsToBin(const std::wstring& binPath,
 	const std::vector<BinSegment>& segments,
-	const std::vector<WavPayload>& files,
+	const std::vector<WavPayload>& files, std::vector<std::ifstream>& inputs,
 	uint64_t totalSectors) {
 
 	std::ofstream bin(binPath, std::ios::binary | std::ios::trunc);
@@ -97,10 +100,6 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		progress.Update(static_cast<int>(written), static_cast<int>(totalSectors));
 	};
 
-	// Segments are in file order. Release the previous handle on each switch.
-	size_t openFile = kCueNoFile;
-	std::ifstream in;
-
 	for (const auto& segment : segments) {
 		if (Cancelled()) { progress.Finish(false); return false; }
 
@@ -120,19 +119,12 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		}
 
 		const size_t fileIndex = segment.fileIndex;
-		if (fileIndex >= files.size()) { progress.Finish(false); return false; }
+		if (fileIndex >= files.size() || fileIndex >= inputs.size()) { progress.Finish(false); return false; }
 		const WavPayload& payload = files[fileIndex];
 
-		if (openFile != fileIndex) {
-			if (in.is_open()) in.close();
-			in.open(payload.wavPath, std::ios::binary);
-			openFile = fileIndex;
-			if (!in) {
-				progress.Finish(false);
-				Console::Error("Cannot reopen an audio file the CUE names.\n");
-				return false;
-			}
-		}
+		// Use the exact stream whose RIFF header was checked. No path
+		// lookup or window for a header rewrite after the layout preview.
+		auto& in = inputs[fileIndex];
 		in.clear();
 		in.seekg(static_cast<std::streamoff>(payload.dataOffset) +
 			static_cast<std::streamoff>(segment.startSector) * AUDIO_SECTOR_SIZE);
@@ -153,7 +145,7 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 			const uint64_t want = static_cast<uint64_t>(batch) * AUDIO_SECTOR_SIZE;
 			const uint64_t request = (std::min)(want, available);
 
-			std::fill(buffer.begin(), buffer.begin() + static_cast<size_t>(want), 0);
+			std::fill(buffer.begin(), buffer.begin() + static_cast<size_t>(want), char{});
 			if (request > 0) {
 				in.read(buffer.data(), static_cast<std::streamsize>(request));
 				if (static_cast<uint64_t>(in.gcount()) != request) {
@@ -182,7 +174,6 @@ bool WriteSegmentsToBin(const std::wstring& binPath,
 		}
 	}
 
-	if (in.is_open()) in.close();
 	bin.close();
 	const bool ok = bin.good() && written == totalSectors;
 	progress.Finish(ok, static_cast<int>(totalSectors));
@@ -198,8 +189,7 @@ void PrintTrackTable(const std::vector<TrackPlacement>& placements,
 	for (size_t i = 0; i < placements.size(); i++) {
 		const auto& p = placements[i];
 		const uint64_t end = (i + 1 < placements.size())
-			? (placements[i + 1].hasIndex00 ? placements[i + 1].binIndex00
-			                                : placements[i + 1].binIndex01)
+			? placements[i + 1].FirstSector()
 			: totalSectors;
 		std::cout << "  Track " << std::setw(2) << p.trackNumber
 			<< "  start " << MsfText(p.binIndex01)
@@ -211,12 +201,63 @@ void PrintTrackTable(const std::vector<TrackPlacement>& placements,
 		else {
 			std::cout << "          ";
 		}
+		if (p.preEmphasis) std::cout << "  PRE";
+		if (!p.isrc.empty()) std::cout << "  ISRC " << p.isrc;
 		if (!p.title.empty()) std::cout << "  \"" << p.title << "\"";
 		std::cout << "\n";
 	}
 	Console::Info("  Total: ");
 	std::cout << placements.size() << " tracks, " << MsfText(totalSectors)
 		<< " (" << totalSectors << " sectors)\n";
+}
+
+// Generate only playback P/Q. The ordinary BIN/CUE path remains sufficient
+// for discs with no identifiers and no pre-emphasis.
+bool WriteCueSubchannel(const std::wstring& path, const std::vector<TrackPlacement>& placements,
+    const std::string& catalog, DWORD sectors) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    for (size_t i = 0; i < placements.size(); ++i) {
+        const auto& p = placements[i];
+        TrackInfo track;
+        track.trackNumber = p.trackNumber;
+        track.startLBA = p.binIndex01;
+        track.endLBA = (i + 1 == placements.size() ? sectors : placements[i + 1].FirstSector()) - 1;
+        track.hasPreemphasis = p.preEmphasis;
+        track.isrc = p.isrc;
+        for (DWORD at = p.FirstSector(); at <= track.endLBA; ++at) {
+            if (at % 1024 == 0 && Cancelled()) return false;
+            BYTE raw[SUBCHANNEL_SIZE];
+            BuildPlaybackSubchannel(raw, track, at, catalog);
+            if (!out.write(reinterpret_cast<const char*>(raw), sizeof(raw))) return false;
+        }
+    }
+    out.close();
+    return out.good();
+}
+
+// Check the actual playback plan, including metadata that may have no
+// eligible packet positions on an unusually short track.
+bool MatchesCue(const BurnFidelity::Image& plan, const std::vector<TrackPlacement>& placements,
+    const std::string& catalog) {
+    if (!plan.CanWriteRaw() || plan.repaired || plan.tracks.size() != placements.size() ||
+        plan.sub.size() != plan.sectors) return false;
+    bool haveCatalog = catalog.empty();
+    for (size_t i = 0; i < placements.size(); ++i) {
+        const auto& p = placements[i];
+        const auto t = plan.Expected(plan.tracks[i]);
+        if (t.index01 != p.binIndex01 || t.edge != p.FirstSector() ||
+            bool(t.control & 1) != p.preEmphasis) return false;
+        bool haveIsrc = p.isrc.empty();
+        const DWORD end = i + 1 == placements.size() ? plan.sectors : plan.tracks[i + 1].cueEdge;
+        for (DWORD at = t.index01; at < end && (!haveCatalog || !haveIsrc); ++at) {
+            const auto q = BurnFidelity::Extract(plan.sub[at]);
+            if ((q[0] & 15) == 2 && PregapCrc::DecodeQMetadata(q) == catalog) haveCatalog = true;
+            if ((q[0] & 15) == 3 && PregapCrc::DecodeQMetadata(q) == p.isrc) haveIsrc = true;
+        }
+        if (!haveIsrc) return false;
+    }
+    return haveCatalog;
 }
 
 }  // namespace
@@ -286,7 +327,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 	// ── 2. Probe every referenced file ──────────────────────────────────
 	bool needsFlac = false;
 	for (const auto& f : sheet.files)
-		if (EndsWithLower(f.path, L".flac")) needsFlac = true;
+		if (f.typeKeyword != L"BINARY" && EndsWithLower(f.path, L".flac")) needsFlac = true;
 	if (needsFlac && !FlacDecoderAvailable()) {
 		Console::Error("This CUE references FLAC files but flac.exe was not found.\n");
 		Console::Info("Install FLAC (and put flac.exe on PATH), or supply WAV files.\n");
@@ -314,6 +355,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 
 	Console::Info("\nReading the audio files the CUE names...\n");
 	std::vector<WavPayload> payloads(sheet.files.size());
+	std::vector<std::ifstream> inputs(sheet.files.size());
 	std::vector<uint32_t> sectorCounts(sheet.files.size(), 0);
 	for (size_t i = 0; i < sheet.files.size(); i++) {
 		if (Cancelled()) { Console::Warning("Cancelled.\n"); return; }
@@ -340,7 +382,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
             sectorCounts[i] = static_cast<uint32_t>(bytes / AUDIO_SECTOR_SIZE);
             continue;
         }
-		if (!PrepareAudioFile(sheet.files[i].path, tempWav, payloads[i], fileErr, scratch)) {
+		if (!PrepareAudioFile(sheet.files[i].path, tempWav, payloads[i], fileErr, scratch, &inputs[i])) {
 			Console::Error("Cannot use an audio file the CUE names:\n");
 			std::wcout << L"  " << sheet.files[i].path << L"\n";
 			Console::Info("  ");
@@ -393,6 +435,14 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		return;
 	}
 
+	// 4. Capture the reviewed audio while every input is still held open.
+	if (!WriteSegmentsToBin(binPath, segments, payloads, inputs, totalSectors)) {
+		if (Cancelled()) Console::Warning("Cancelled.\n");
+		return;
+	}
+	inputs.clear();
+	CleanupTempWavs(payloads);
+
 	if (!PrepareFileWriter(copier, audioDrive) || g_interrupt.IsInterrupted()) return;
 
 	DriveCapabilities caps;
@@ -420,96 +470,102 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		return;
 	}
 
-	// ── 6. Materialize the temp image and cue ───────────────────────────
-	if (!WriteSegmentsToBin(binPath, segments, payloads, totalSectors)) {
-		if (Cancelled()) Console::Warning("Cancelled.\n");
-		return;
-	}
 	if (writeOffset != 0 &&
 		!ApplyFileSampleOffset(binPath, writeOffset,
 			totalSectors * AUDIO_SECTOR_SIZE)) {
 		Console::Error("Failed to apply the write-offset compensation.\n");
 		return;
 	}
-	if (!WriteImportedCue(cueOutPath, FileNameOf(binPath), sheet, placements)) {
-		Console::Error("Failed to write the temporary CUE sheet.\n");
-		return;
-	}
 
-	// The decoded WAVs are dead weight now that the image exists, and for a
-	// single-FILE FLAC that is ~700 MB sitting idle through the whole burn.
-    if (!copier.ValidatePreparedImage(binPath, cueOutPath)) return;
-	CleanupTempWavs(payloads);
-
-	// ── 7. Media state and blanking ─────────────────────────────────────
-	bool plxTestWrite = false;
-	bool plxVariRecOn = false;
-	int  plxVariRecOff = 0;
-	if (copier.SelectPlextorWriteOptions(plxTestWrite, plxVariRecOn, plxVariRecOff) == -1)
-		return;
-
-    bool restoreTest = false, restoreVariRec = false;
-    WriteFeatureGuard featureGuard{copier.GetDriveRef(), restoreTest, restoreVariRec};
-    if (plxTestWrite || WorkflowChecks::SimulationRequested()) {
-        bool full = false, rewritable = false, blank = false;
-        if (!copier.CheckRewritableDisk(full, rewritable, true, &blank) || !blank) {
-            Console::Error("Simulation requires a blank disc; existing media will not be erased.\n");
-            return;
-        }
-    }
-	bool isFull = false, isRewritable = false;
-	if (!copier.CheckRewritableDisk(isFull, isRewritable, /*quiet=*/true)) {
-		Console::Error("Cannot determine disc type\n");
-		return;
-	}
-	if (isFull && !isRewritable) {
-		Console::Error("Disc is full and not rewritable - cannot write\n");
-		return;
-	}
-
-	bool wasBlanked = false;
-	if (isRewritable && isFull) {
-		Console::Warning("CD-RW disc is full. Erase it first?\n");
-		bool ok = false;
-		const int choice = GetMenuChoice("Erase full CD-RW before writing?",
-			"1. Quick erase (fast, recommended)\n"
-			"2. Full erase (thorough, slower)\n"
-			"3. Cancel",
-			1, 3, 1, &ok);
-		if (!ok || choice == 3) { Console::Info("Write cancelled\n"); return; }
-		if (!ContinueAfterErase(copier.BlankRewritableDisk(choice == 1), outStatus) ||
-			g_interrupt.IsInterrupted()) return;
-		wasBlanked = true;
-	}
-	else if (isRewritable && !isFull && !plxTestWrite && !WorkflowChecks::SimulationRequested()) {
-		Console::Info("CD-RW disc detected with available space.\n");
-		bool ok = false;
-		const int choice = GetMenuChoice("CD-RW with free space - what now?",
-			"1. Write directly\n"
-			"2. Quick erase first\n"
-			"3. Full erase first",
-			1, 3, 1, &ok);
-		if (!ok) { Console::Info("Write cancelled\n"); return; }
-		if (choice == 2 || choice == 3) {
-			if (!ContinueAfterErase(copier.BlankRewritableDisk(choice == 2), outStatus) ||
-				g_interrupt.IsInterrupted()) return;
-			wasBlanked = true;
+	// Collect the write settings and validate every generated artifact before
+	// allowing any erase. Keep a single simulation decision through handoff.
+	bool plxTestWrite = false, plxVariRecOn = false;
+	int plxVariRecOff = 0;
+	if (copier.SelectPlextorWriteOptions(plxTestWrite, plxVariRecOn, plxVariRecOff) == -1 ||
+		Cancelled()) return;
+	const bool simulate = plxTestWrite || WorkflowChecks::SimulationRequested();
+	const bool identifiers = !sheet.catalog.empty() || std::any_of(placements.begin(), placements.end(),
+		[](const auto& p) { return !p.isrc.empty(); });
+	bool preservePre = std::any_of(placements.begin(), placements.end(),
+		[](const auto& p) { return p.preEmphasis; });
+	if (simulate && (preservePre || identifiers)) {
+		Console::Warning("SAO simulation omits PRE, catalog and ISRC subchannels.\n");
+	} else if (preservePre) {
+		const int choice = GuiInput::PromptYesNoCancel("Preserve pre-emphasis",
+			"The CUE declares FLAGS PRE. Without PRE, unprocessed audio may sound too bright.\n\n"
+			"Yes = preserve PRE with Raw P-W on a compatible burner.\n"
+			"No = omit PRE if the files have been de-emphasized.\nCancel = stop.");
+		if (choice < 0 || Cancelled()) return;
+		preservePre = choice == 1;
+		if (!preservePre) {
+			for (auto& p : placements) p.preEmphasis = false;
 		}
 	}
 
-	// ── 8. Speed, calibration, Plextor options ──────────────────────────
-	int speed = copier.SelectWriteSpeed();
+	std::wstring subPath;
+	if (!simulate && (preservePre || identifiers)) {
+		Console::Info("Preparing Raw P-W to preserve the CUE playback information.\n");
+		subPath = scratch.ScratchFile(L"image.sub").wstring();
+		if (!WriteCueSubchannel(subPath, placements, sheet.catalog, static_cast<DWORD>(totalSectors))) {
+			Console::Error("Could not prepare the playback subchannels.\n");
+			return;
+		}
+	}
+	if (!WriteImportedCue(cueOutPath, FileNameOf(binPath), sheet, placements, FileNameOf(subPath))) {
+		Console::Error("Failed to write the temporary CUE sheet.\n");
+		return;
+	}
+	std::vector<OpticalDrive::TrackWriteInfo> tracks;
+	DWORD sectors = 0;
+	std::string title, artist, catalog;
+	if (!copier.LoadWriteSource(binPath, cueOutPath, subPath, tracks, sectors, title, artist, catalog) ||
+		sectors != totalSectors || tracks.size() != placements.size()) return;
+	WriteDiscInternal::SourceReview review;
+	if (!simulate) {
+		const auto plan = review.Check(binPath, cueOutPath, subPath, BurnMode::Playback, sectors, tracks);
+		if (!plan) return;
+		if (!subPath.empty() && !MatchesCue(*plan, placements, sheet.catalog)) {
+			Console::Error("Cannot preserve the requested CUE positions, PRE or identifiers. Write cancelled.\n");
+			return;
+		}
+	}
 
-	bool calibrationOk = false;
-	const int calibChoice = GetMenuChoice("Use power calibration?",
-		"Optical Power Calibration tunes laser power to the loaded disc.\n\n"
-		"1. Yes (recommended)\n"
-		"2. No",
-		1, 2, 1, &calibrationOk);
-	if (!calibrationOk) { Console::Info("Write cancelled.\n"); return; }
-	const bool useCal = (calibChoice == 1);
+	const int speed = copier.SelectWriteSpeed();
+	bool useCal = false;
+	if (!simulate) {
+		bool ok = false;
+		useCal = GetMenuChoice("Use power calibration?",
+			"Optical Power Calibration tunes laser power to the loaded disc.\n\n"
+			"1. Yes (recommended)\n2. No", 1, 2, 1, &ok) == 1;
+		if (!ok) return;
+	}
 
-    // Apply write features after media preparation, immediately before burning.
+	bool full = false, rewritable = false, blank = false;
+	if (Cancelled()) return;
+	if (!copier.CheckRewritableDisk(full, rewritable, true, &blank)) {
+		Console::Error("Cannot confirm writable CD status.\n");
+		return;
+	}
+	bool wasBlanked = false;
+	if (!blank) {
+		if (simulate) {
+			Console::Error("Simulation requires a blank disc. No erase will be attempted.\n");
+			return;
+		}
+		if (!rewritable) {
+			Console::Error("A recorded CD-R cannot be reused. Insert a blank disc.\n");
+			return;
+		}
+		Console::Info(full ? "Complete CD-RW. Writing requires erasure.\n" :
+			"Appendable CD-RW. This writer requires a blank disc and cannot append.\n");
+		if (!ContinueAfterErase(CdRwErase::PrepareForWrite(copier.GetDriveRef(), sectors), outStatus))
+			return;
+		wasBlanked = true;
+	}
+	if (Cancelled()) return;
+
+	bool restoreTest = false, restoreVariRec = false;
+	WriteFeatureGuard featureGuard{copier.GetDriveRef(), restoreTest, restoreVariRec};
 	if (plxTestWrite) {
         restoreTest = true;
 		if (copier.GetDriveRef().SetPlextorTestWrite(true)) {
@@ -534,6 +590,7 @@ void RunWriteFromCueWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 		}
 	}
 
-	// ── 9. Burn ─────────────────────────────────────────────────────────
-	ReportRecording(copier.WriteDisc(binPath, cueOutPath, L"", speed, useCal, wasBlanked, BurnMode::Playback, plxTestWrite), outStatus);
+	// The shared writer rechecks the medium. A swap must never open another erase path.
+	ReportRecording(copier.WriteDisc(binPath, cueOutPath, subPath, speed, useCal, wasBlanked,
+		BurnMode::Playback, simulate, &review, WriteDiscInternal::ErasePolicy::RequireBlank), outStatus);
 }

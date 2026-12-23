@@ -89,6 +89,8 @@ void PrintHelpMenu() {
 		"Burns an audio CD from a CUE sheet and the WAV/FLAC files it references.\n"
 		"   No source disc is read at any point - the track layout, gap durations,\n"
 		"   CD-Text and ISRCs all come from the CUE itself.\n"
+		"   A compatible Raw P-W writer preserves ISRC, catalog and selected PRE\n"
+		"   flags. Decline SAO fallback to keep them.\n"
 		"\n"
 		"   Both CUE layouts are accepted:\n"
 		"     - one audio file per track (EAC/XLD style), where each INDEX time is\n"
@@ -106,8 +108,8 @@ void PrintHelpMenu() {
 		"   AccurateRip; the burner's offset comes from the AccurateRip database, so\n"
 		"   no disc read is needed to suggest it.\n"
 		"\n"
-		"   The resolved track table is shown before any disc is touched, so a CUE\n"
-		"   that disagrees with its audio files can never cost you a blank.",
+		"   The preview includes hidden audio before track 1. Recorded CD-RWs\n"
+		"   require a capacity check and explicit erase confirmation.",
 		"Burning a CD from a downloaded or archived rip without the original disc." });
 
 	PrintEntry({ "6. Recovery Rip (Drive-Independent)",

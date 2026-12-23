@@ -11,6 +11,7 @@
 #pragma once
 
 #include <climits>
+#include <fstream>
 #include <cstdint>
 #include <sstream>
 #include <string>
@@ -64,9 +65,11 @@ bool DecodeFlacToWav(const std::wstring& flacPath, const std::wstring& outWavPat
 bool FlacDecoderAvailable();
 
 // Extension-dispatching wrapper: .flac decodes to `tempWavPath` first, .wav is
-// probed in place. Fills every WavPayload field including sectorCount.
+// probed in place. If requested, keep the same read-only, write-denying
+// stream open for image construction. Release it before deleting temp WAVs.
 bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
-                      WavPayload& out, std::string& err, ArtifactTransaction& scratch);
+                      WavPayload& out, std::string& err, ArtifactTransaction& scratch,
+                      std::ifstream* retainedInput = nullptr);
 
 // Delete any temp WAVs the payloads created and clear their tempWavPath.
 void CleanupTempWavs(std::vector<WavPayload>& payloads);

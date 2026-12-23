@@ -190,7 +190,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 ### Disc Writing
 - **Write audio CDs** from `.bin` / `.cue` / `.sub` file sets
 - **Write tracks with source-disc pregaps** — burn a new disc from individual ripped `.wav` / `.flac` files while preserving the track-to-track gap durations of the disc currently in the drive
-- **Write from a CUE sheet + audio files** — burn a CD from a CUE sheet and the `.wav`/`.flac` files it references, with no source disc involved. Accepts both one-file-per-track sheets (all three EAC gap styles) and single-image sheets split by `INDEX` offsets; `PREGAP` commands generate real silence, and CD-Text, ISRCs and the catalogue number carry through
+- **Write from a CUE sheet + audio files** — burn a CD from the referenced WAV or FLAC files. Supports all three EAC gap styles, single images, hidden audio before track 1 and CD-Text. Compatible Raw P-W recorders can also write the catalogue number, ISRCs and pre-emphasis flags.
 - **Audio CD writing** automatically selects [raw P–W or SAO](#write-mode-negotiation) for the selected recorder and blank disc.
 - **[Playback compatibility and archival preservation](#subchannel-writing)** let you keep validated pregap lengths at the single CUE’s track starts or preserve the captured Q positions on a raw-capable recorder.
 - **CD-Text writing** — builds and sends CD-Text packs (Title, Performer) from CUE sheet metadata
@@ -1210,6 +1210,16 @@ The temporary CUE uses UTF-8 and accepts legacy Latin-1 titles and performers. T
 
 ---
 
+## Write disc from a CUE sheet and audio files
+
+Menu item 5 keeps each WAV open from validation through image creation. Close any application editing these files first. Review the track table, including any hidden audio before track 1. OptiScan checks the positions of higher indexes but writes only `INDEX 00` and `INDEX 01`. A separate trailing data BIN contributes no audio.
+
+OptiScan generates playback P/Q for a valid `CATALOG` or `ISRC`. For `FLAGS PRE`, choose **Yes** to preserve pre-emphasis or **No** if the files have already been de-emphasized. Decline the SAO fallback if you need to keep these identifiers or PRE flags. Simulation uses SAO on a blank disc and skips erasure and power calibration.
+
+A recorded CD-RW, including an appendable one, requires an explicit erase. OptiScan checks the reported capacity before offering erasure and checks free space again afterward. If it cannot confirm the capacity, it stops. Erasure is irreversible even if the recorder later rejects the write.
+
+---
+
 ## Copy-Protection Detection
 
 Menu 19 looks for unusual patterns on audio CDs. It checks the whole table of contents (TOC) and samples verified audio ranges in the selected session or all sessions. Damage, mastering choices and drive behavior can produce similar results. The check never inspects software or files on a data track.
@@ -1438,7 +1448,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and fifteen test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and sixteen test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1456,6 +1466,7 @@ The Release build writes `OptiScan.exe` and fifteen test executables to `x64\Rel
 .\x64\Release\OptiScan.Erase.Tests.exe
 .\x64\Release\OptiScan.Batch.Tests.exe
 .\x64\Release\OptiScan.WriteTracks.Tests.exe
+.\x64\Release\OptiScan.WriteFromCue.Tests.exe
 ```
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.

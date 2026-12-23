@@ -78,7 +78,8 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
 Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	const std::wstring& cueFile, const std::wstring& subFile,
 	int speed, bool usePowerCalibration, bool discAlreadyBlanked,
-	BurnMode mode, bool simulate, WriteDiscInternal::SourceReview* review) {
+	BurnMode mode, bool simulate, WriteDiscInternal::SourceReview* review,
+    WriteDiscInternal::ErasePolicy erasePolicy) {
 
 	if (g_interrupt.IsInterrupted()) return Recording::Failed;
 	Console::BoxHeading("Write Disc from Files");
@@ -102,6 +103,8 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
         return Recording::Failed;
     }
     const bool captured = image->CanWriteRaw() || !image->reason.empty();
+    const bool hasIdentifiers = !discMCN.empty() || std::any_of(tracks.begin(), tracks.end(),
+        [](const TrackWriteInfo& t) { return !t.isrcCode.empty(); });
     const auto cueTracks = tracks; // Preserve the original input for the non-exact Windows fallback.
     WriteDiscInternal::ApplyPlaybackPregaps(*image, tracks);
     using WriteDiscInternal::WriteMethod;
@@ -234,7 +237,9 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	};
 
 	Console::Info("Checking disc media status...\n");
-	if (!ensureBlankWritableMedia(!discAlreadyBlanked && !simulate, true) ||
+	const bool allowErase = erasePolicy == WriteDiscInternal::ErasePolicy::PromptIfNeeded &&
+        !discAlreadyBlanked && !simulate;
+	if (!ensureBlankWritableMedia(allowErase, true) ||
 		!verifyCapacity()) {
 		return preparationFailure;
 	}
@@ -348,7 +353,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
 	}
 
 	// Power calibration
-	if (usePowerCalibration) {
+	if (usePowerCalibration && !simulate) {
 		if (!PerformPowerCalibration()) {
 			return Recording::Failed;
 		}
@@ -376,7 +381,10 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             const auto raw = WriteDiscInternal::TryRawPW(m_drive, binFile, image, speed, simulate);
             if (raw == BurnFidelity::Result::Written) return completed(WriteMethod::RawPW);
             if (raw == BurnFidelity::Result::Failed || g_interrupt.IsInterrupted()) return Recording::Failed;
-            if (!BurnFidelity::AllowSAO(*image, true, ConfirmSAO)) return Recording::Failed;
+            if (!BurnFidelity::AllowSAO(*image, true, [&](const std::string& message) {
+                if (!hasIdentifiers) return ConfirmSAO(message);
+                return ConfirmSAO("SAO will omit the catalog number and ISRC metadata.\n\n" + message);
+            })) return Recording::Failed;
             // Recorder ownership changed. Re-check without allowing a second erase.
             if (!ensureBlankWritableMedia(false, false) || !verifyCapacity()) return Recording::Failed;
             m_drive.SetSpeed(speed, speed);
@@ -481,9 +489,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
             "tracks, change track starts and use Track-At-Once.";
 		const bool hasMetadata =
 			WriteDiscInternal::HasCDTextContent(discTitle, discPerformer, tracks) ||
-			!discMCN.empty() ||
-			std::any_of(tracks.begin(), tracks.end(),
-				[](const TrackWriteInfo& track) { return !track.isrcCode.empty(); });
+			hasIdentifiers;
 		if (hasMetadata) {
 			fallbackWarning +=
 				"\nCD-Text, catalog number, and ISRC metadata will not be preserved.";

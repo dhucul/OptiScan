@@ -260,7 +260,8 @@ public:
 		const std::wstring& cueFile, const std::wstring& subFile,
 		int speed, bool usePowerCalibration, bool discAlreadyBlanked = false,
 		BurnMode mode = BurnMode::Playback, bool simulate = false,
-        WriteDiscInternal::SourceReview* review = nullptr);
+        WriteDiscInternal::SourceReview* review = nullptr,
+        WriteDiscInternal::ErasePolicy erasePolicy = WriteDiscInternal::ErasePolicy::PromptIfNeeded);
 
 	// Report only validated CD-R/CD-RW status. Unknown or inconsistent data fails closed.
 	bool CheckRewritableDisk(bool& isFull, bool& isRewritable, bool quiet = false,

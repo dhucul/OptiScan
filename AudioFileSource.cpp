@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <share.h>
 
 bool Utf8ToWide(const std::string& input, std::wstring& output) {
     int wlen = MultiByteToWideChar(CP_UTF8, 0, input.c_str(), -1, nullptr, 0);
@@ -50,8 +51,7 @@ void FormatMSF(DWORD lba, std::ostringstream& out) {
 
 // Read RIFF/WAVE header and locate the "data" chunk. Accepts files with extra
 // chunks before "data" (LIST/INFO/bext/etc.).
-bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
+static bool ProbeWavStream(std::ifstream& f, WavPayload& ts, std::string& err) {
     if (!f) { err = "cannot open file"; return false; }
 
     char riff[12] = {};
@@ -70,7 +70,7 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
     }
     f.seekg(12);
     uint64_t cursor = 12;
-    bool fmtSeen = false;
+    bool fmtSeen = false, dataSeen = false;
     while (f && riffEnd - cursor >= 8) {
         char chunkId[4];
         uint32_t chunkSize = 0;
@@ -87,6 +87,7 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
         cursor += padded;
 
         if (memcmp(chunkId, "fmt ", 4) == 0) {
+            if (fmtSeen) { err = "multiple fmt chunks are unsupported"; return false; }
 			if (chunkSize < 16 || chunkSize > 1024 * 1024) {
 				err = chunkSize < 16 ? "fmt chunk too small" : "fmt chunk is unreasonably large";
 				return false;
@@ -123,6 +124,7 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
         }
         else if (memcmp(chunkId, "data", 4) == 0) {
             if (!fmtSeen) { err = "data chunk before fmt chunk"; return false; }
+            if (dataSeen) { err = "multiple data chunks are unsupported"; return false; }
 			const std::streamoff dataOffset = f.tellg();
 			if (dataOffset < 0 || static_cast<unsigned long long>(dataOffset) > MAXDWORD) {
 				err = "data chunk offset is out of range";
@@ -133,15 +135,23 @@ bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
                 err = "data chunk must contain whole stereo frames"; return false;
             }
             ts.dataBytes = chunkSize;
-            return true;
+            dataSeen = true;
+            // Validate the rest of the declared RIFF without reading the PCM.
+            f.seekg(static_cast<std::streamoff>(padded), std::ios::cur);
         }
         else {
             // Skip unknown chunk (and pad byte for odd sizes)
             f.seekg(static_cast<std::streamoff>(padded), std::ios::cur);
         }
     }
-    err = "data chunk not found";
-    return false;
+    if (!f || cursor != riffEnd) { err = "incomplete RIFF chunk"; return false; }
+    if (!dataSeen) { err = "data chunk not found"; return false; }
+    return true;
+}
+
+bool ProbeWavFile(const std::wstring& path, WavPayload& ts, std::string& err) {
+    std::ifstream input(path, std::ios::binary);
+    return ProbeWavStream(input, ts, err);
 }
 
 // Decode a FLAC file to a temp WAV using flac.exe. Returns false if flac.exe
@@ -374,7 +384,8 @@ bool FlacDecoderAvailable() {
 // PrepareAudioFile - decode if needed, probe, and size in sectors
 // ============================================================================
 bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
-    WavPayload& out, std::string& err, ArtifactTransaction& scratch) {
+    WavPayload& out, std::string& err, ArtifactTransaction& scratch,
+    std::ifstream* retainedInput) {
     err.clear();
     out = WavPayload{};
     out.originalPath = path;
@@ -400,7 +411,10 @@ bool PrepareAudioFile(const std::wstring& path, const std::wstring& tempWavPath,
         return false;
     }
 
-    if (!ProbeWavFile(out.wavPath, out, err)) return false;
+    if (retainedInput) {
+        retainedInput->open(out.wavPath, std::ios::binary, _SH_DENYWR);
+        if (!ProbeWavStream(*retainedInput, out, err)) return false;
+    } else if (!ProbeWavFile(out.wavPath, out, err)) return false;
 
     out.sectorCount = out.dataBytes / AUDIO_SECTOR_SIZE +
         (out.dataBytes % AUDIO_SECTOR_SIZE != 0);
