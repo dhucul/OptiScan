@@ -197,7 +197,7 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
 
     bool fresh = false;
     const bool audio = ButtonNeedsAudioDisc(index);
-    if (!EnsureDriveOpen(owner, &fresh, audio, audio, InspectionForOperation(op)) ||
+    if (!EnsureDriveOpen(owner, &fresh, audio, audio, op) ||
         g_interrupt.IsInterrupted()) return false;
 
     if (ButtonNeedsPrescan(index)) {

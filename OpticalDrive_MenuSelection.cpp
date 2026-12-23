@@ -132,6 +132,7 @@ int OpticalDrive::SelectOffset(bool* outOk) {
 	if (!choiceOk || c == 0) return 0;
 	if (c == 1) {
 		int off = DetectDriveOffset();
+		if (m_drive.MonitoredReadStopped()) return 0;
 		std::cout << "Using offset: " << off << "\n";
 		if (outOk) *outOk = true;
 		return off;
@@ -461,6 +462,7 @@ int OpticalDrive::DetectDriveOffset() {
 		return result.offset;
 	}
 
+	if (m_drive.MonitoredReadStopped()) return 0;
 	std::cout << "Could not auto-detect offset from disc.\n";
 	std::cout << "Recommendation: Use a known test disc or enter offset manually.\n";
 	return 0;

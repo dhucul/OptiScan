@@ -286,6 +286,7 @@
     <ClCompile Include="Theme.cpp" />
     <ClCompile Include="GuiWorker.cpp" />
     <ClCompile Include="MainMenu.cpp" />
+    <ClCompile Include="DiscCheckWorkflow.cpp" />
     <ClCompile Include="MenuUI.cpp" />
     <ClCompile Include="OffsetCalibration.cpp" />
     <ClCompile Include="PioneerVendor.cpp" />

@@ -32,7 +32,8 @@ DiscInfo insertedDisc;
 void AppendInfoText(HWND, LPCWSTR text) { boundaries += text; }
 void PrintDriveIdentity(wchar_t, const char*) {}
 std::string DriveIdentityLine(wchar_t, const char*) { return {}; }
-bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, DriveInspection inspection) {
+bool EnsureDriveOpen(HWND, bool* freshlyScanned, bool audio, bool toc, int operation) {
+    const auto inspection = InspectionForOperation(operation);
     ++genericOpens;
     if (inspection!=DriveInspection::None) {
         selectedHardware = !audio && !toc;

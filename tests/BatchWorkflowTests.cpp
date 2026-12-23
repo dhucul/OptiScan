@@ -182,6 +182,7 @@ wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
                        wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     sim.operations.push_back(op);
+    if (op == 34 && sim.Is("stop-check-cleanup")) Stop();
     if (op == 27 || op == 26) return 0;
     if (op == 3 || op == 33) {
         const bool direct = folder == L"simulated" && !sim.picks && !sim.scans && !sim.opens;
@@ -265,6 +266,13 @@ void Tests() {
     Check(Run("29,28") == 0 && !sim.scans && !sim.opens, "Drive-free batch needs no hardware");
     Check(Run("15,17,15,34") == 0 && sim.operations == std::vector<int>{13,15,34} && sim.reads == 1,
           "AccurateRip and earlier checks share one verified source scan");
+    Check(Run("34", "stop-lookup") == 0 && sim.operations == std::vector<int>{34},
+          "Fresh item 34 defers the reference lookup to the guarded check");
+    Check(Run("34", "stop-check-cleanup") == 0 && sim.markers.find(L"COMPLETED") != std::wstring::npos,
+          "Stop during disc check cleanup keeps the final verified step complete");
+    Check(Run("34 15", "stop-check-cleanup") == 2 && sim.operations == std::vector<int>{34} &&
+          sim.markers.find(L"COMPLETED") != std::wstring::npos,
+          "Stop during disc check cleanup leaves the completed marker and skips the next step");
     Check(Run("15 34","swap") == 0 && sim.reads == 2, "AccurateRip refreshes for a changed disc");
     Check(Run("17 15","swap-announcement") == 0 && sim.reads == 2 &&
           sim.operations == std::vector<int>{15,13} && g_disc.leadOutLBA == 20000,

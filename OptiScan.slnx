@@ -20,4 +20,5 @@
   <Project Path="tests/OptiScan.WriteTracks.Tests.vcxproj" Id="b60ad965-59e2-480b-b7ba-f73fe8a80e83" />
   <Project Path="tests/OptiScan.WriteFromCue.Tests.vcxproj" Id="8dd4bfe1-bec7-440d-a901-eba7766bdf5d" />
   <Project Path="tests/OptiScan.TrackRip.Tests.vcxproj" Id="60518bc8-8d75-4250-b5b0-42e2964da2ef" />
+  <Project Path="tests/OptiScan.DiscCheck.Tests.vcxproj" Id="83808402-37ef-4c44-9e33-c63033dbcc38" />
 </Solution>

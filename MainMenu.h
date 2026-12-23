@@ -28,10 +28,11 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
     }
 }
 
-// A published copy, recording, scan or verified erase remains complete if Stop arrives late.
+// A completed copy, recording, scan, verification or verified erase survives a late Stop.
 // A later stop still cancels queued batch steps.
 constexpr bool Published(int operation, int status) {
-    return ((operation == 1 || operation == 2 || operation == 3 || IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
+    return ((operation == 1 || operation == 2 || operation == 3 || IsLiteOnMeasurement(operation) ||
+        operation == 31 || operation == 34) && status == 0) ||
         status == EraseOnlyVerified;
 }
 
@@ -73,6 +74,8 @@ constexpr int AfterStep(int previous, int step) {
     return step == 0 || step == EraseOnlyVerified ? previous : step;
 }
 }
+
+int DispatchDiscCheck(OpticalDrive& copier, DiscInfo& disc, bool& hasTOC);
 
 // The GUI maps displayed button numbers onto stable operation IDs.
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,

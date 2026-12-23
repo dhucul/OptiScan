@@ -76,8 +76,14 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 		}
 		if (sites.size() != total || !source.Current()) return false;
 	}
-	m_drive.SetSpeed(speedOverride);   // 0 = max (original behaviour)
-	std::cout << "  BURST MODE - " << (speedOverride == 0 ? "Maximum speed" : (std::to_string(speedOverride) + "x")) << (verificationLayout ? ", independent re-read\n" : ", no verification\n");
+	if (speedOverride == KeepDriveSpeed) {
+		std::cout << "  BURST MODE - using current drive settings\n";
+	} else {
+		m_drive.SetSpeed(speedOverride);
+		std::cout << "  BURST MODE - " << (speedOverride == 0 ? "Maximum speed" :
+			(std::to_string(speedOverride) + "x")) << (verificationLayout ?
+			", independent re-read\n" : ", no verification\n");
+	}
 	if (disc.enableCacheDefeat) {
 		std::cout << "  Cache defeat: ENABLED (will reduce speed)\n";
 	}

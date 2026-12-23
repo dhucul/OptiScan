@@ -150,6 +150,12 @@ bool ScsiDrive::SetCdSpeedPioneer(int, BYTE mode, bool persist, int) {
 bool ScsiDrive::SendSCSIWithDetails(void*, BYTE, void*, DWORD, ScsiCommandSense&, bool, DWORD, DWORD*) {
     throw std::runtime_error("unexpected diagnostic");
 }
+bool ScsiDrive::SendSCSIWithSense(void* cmd, BYTE length, void* buffer, DWORD size,
+    BYTE*, BYTE*, BYTE*, bool in, DWORD timeout, DWORD* transferred) {
+    const bool ok = SendSCSI(cmd, length, buffer, size, in, timeout);
+    if (transferred) *transferred = ok ? size : 0;
+    return ok;
+}
 bool ScsiDrive::SendSCSI(void* command, BYTE, void* buffer, DWORD size, bool in, DWORD) {
     auto cdb = static_cast<BYTE*>(command);
     auto bytes = static_cast<BYTE*>(buffer);

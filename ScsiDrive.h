@@ -86,6 +86,7 @@ private:
 	int m_retryDelayMs = 100;
 	bool m_c2Functional = true;        // C2 pointer data is actually populated
 	int m_doorLockCount = 0;           // Ref-count for PreventMediumRemoval (tray lock)
+	bool m_doorLockConfirmed = false;   // Only valid while the count is positive
 
 	// Current Pioneer SET CD SPEED byte-10 mode (bits 0-5 of speed-mode value).
 	// Sticky for the lifetime of the open handle so that SetSpeed/Quiet/Perf
@@ -652,14 +653,14 @@ public:
 
 // TOC, pregap and hidden-track discovery use SetSpeed, which mirrors the
 // read request to the writer. Keep this policy across drive selection and
-// reopen. Both scans use a separate verified speed request.
+// reopen. These workflows use separate requests that preserve the write setting.
 class ScopedMeasurementPrescan {
     ScsiDrive& drive;
     const bool previous;
 public:
     ScopedMeasurementPrescan(ScsiDrive& d, int operation)
         : drive(d), previous(d.m_holdPrescanSpeed) {
-        if (IsLiteOnMeasurement(operation)) drive.m_holdPrescanSpeed=true;
+        if (IsLiteOnMeasurement(operation) || operation == 34) drive.m_holdPrescanSpeed=true;
     }
     ~ScopedMeasurementPrescan() { drive.m_holdPrescanSpeed=previous; }
     ScopedMeasurementPrescan(const ScopedMeasurementPrescan&)=delete;
@@ -700,9 +701,9 @@ public:
     // always releases (decrements it), so the count stays balanced even when the
     // physical lock CDB is rejected by the drive — otherwise a rejected first
     // lock would leak the count and silently disable locking for the session.
-    explicit DriveDoorLockGuard(ScsiDrive& drive) : m_drive(drive) {
-        m_drive.PreventMediumRemoval(true);
-    }
+    explicit DriveDoorLockGuard(ScsiDrive& drive) : m_drive(drive),
+        m_locked(m_drive.PreventMediumRemoval(true)) {}
+    bool Locked() const { return m_locked; }
     ~DriveDoorLockGuard() {
         m_drive.PreventMediumRemoval(false);
     }
@@ -710,6 +711,7 @@ public:
     DriveDoorLockGuard& operator=(const DriveDoorLockGuard&) = delete;
 private:
     ScsiDrive& m_drive;
+    bool m_locked;
 };
 
 // ── RAII: temporarily override the drive's Read Error Recovery retry count ───

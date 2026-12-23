@@ -9,8 +9,11 @@
 
 bool ScsiDrive::DetectDriveOffset(OffsetDetectionResult& result) {
 	result = {};
+	if (MonitoredReadStopped()) return false;
 	DriveOffsetInfo dbInfo;
-	if (LookupAccurateRipOffset(dbInfo)) {
+	const bool found = LookupAccurateRipOffset(dbInfo);
+	if (MonitoredReadStopped()) return false;
+	if (found) {
 		result.offset = dbInfo.readOffset;
 		result.confidence = 95;
 		result.method = OffsetDetectionMethod::Database;
@@ -20,6 +23,7 @@ bool ScsiDrive::DetectDriveOffset(OffsetDetectionResult& result) {
 
 	DriveCapabilities caps{};
 	bool hasCaps = DetectCapabilities(caps);
+	if (MonitoredReadStopped()) return false;
 	if (hasCaps && caps.supportsAccurateStream) {
 		result.details = "Drive supports Accurate Stream. ";
 	}
@@ -27,6 +31,7 @@ bool ScsiDrive::DetectDriveOffset(OffsetDetectionResult& result) {
 	if (hasCaps && caps.mediaPresent) {
 		OffsetCalibration calibration(*this);
 		CalibrationResult calResult = calibration.QuickCalibrate(nullptr);
+		if (MonitoredReadStopped()) return false;
 
 		if (calResult.success && calResult.confidence >= 70) {
 			result.offset = calResult.detectedOffset;
@@ -43,7 +48,7 @@ bool ScsiDrive::DetectDriveOffset(OffsetDetectionResult& result) {
 		int track2Session = 0, track2Mode = 0;
 		int pregapOffset = 0;
 		if (ReadTrackInfo(2, track2Start, track2Length, track2Audio,
-			track2Session, track2Mode) && track2Audio && track2Start > 20 &&
+			track2Session, track2Mode) && !MonitoredReadStopped() && track2Audio && track2Start > 20 &&
 			DetectOffsetFromPregap(static_cast<int>(track2Start), pregapOffset)) {
 			result.offset = pregapOffset;
 			result.confidence = 50;
@@ -62,13 +67,14 @@ bool ScsiDrive::DetectDriveOffset(OffsetDetectionResult& result) {
 
 bool ScsiDrive::LookupAccurateRipOffset(DriveOffsetInfo& info) {
 	std::string vendor, model;
-	if (!GetDriveInfo(vendor, model)) return false;
+	if (!GetDriveInfo(vendor, model) || MonitoredReadStopped()) return false;
 
 	// Single lookup path through the runtime database.
 	// Load() falls back to built-in knownOffsets[] if download/cache unavailable,
 	// so Lookup() always has data to search.
 	auto& db = DriveOffsetDatabase::Instance();
 	db.Load();
+	if (MonitoredReadStopped()) return false;
 	return db.Lookup(vendor, model, info);
 }
 
@@ -82,6 +88,7 @@ bool ScsiDrive::DetectOffsetFromPregap(int trackStartLBA, int& estimatedOffset) 
 	bool foundAudio = false;
 
 	for (int i = -SCAN_RANGE; i < SCAN_RANGE; i++) {
+		if (MonitoredReadStopped()) return false;
 		BYTE sector[AUDIO_SECTOR_SIZE];
 		const int scanLBA = trackStartLBA + i;
 		if (scanLBA < 0) continue;
@@ -105,6 +112,7 @@ bool ScsiDrive::DetectOffsetFromPregap(int trackStartLBA, int& estimatedOffset) 
 		}
 	}
 
+	if (MonitoredReadStopped()) return false;
 	if (foundSilence && foundAudio && std::abs(transitionPoint) <= MAX_REASONABLE_OFFSET) {
 		estimatedOffset = transitionPoint;
 		return true;

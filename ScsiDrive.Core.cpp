@@ -400,8 +400,8 @@ bool ScsiDrive::TrySetSpeedAndVerify(int multiplier, int writeMultiplier,
 // PREVENT ALLOW MEDIUM REMOVAL (0x1E). Reference-counted: the physical lock CDB
 // is sent only when the count transitions 0->1, and the unlock CDB only when it
 // returns 1->0, so nested DriveDoorLockGuard scopes compose. Prevent=1 sets the
-// door-locked bit. A drive that doesn't support it answers CHECK CONDITION,
-// which we swallow — locking is best-effort convenience, never a hard gate.
+// door-locked bit. Nested guards must see the actual outer lock result.
+// Callers that require a confirmed lock can check DriveDoorLockGuard::Locked().
 bool ScsiDrive::PreventMediumRemoval(bool prevent) {
 	if (m_handle == INVALID_HANDLE_VALUE) return false;
 
@@ -416,12 +416,13 @@ bool ScsiDrive::PreventMediumRemoval(bool prevent) {
 		issue = (--m_doorLockCount == 0);   // send unlock only on the last release
 		preventBit = 0x00;
 	}
-	if (!issue) return true;
+	if (!issue) return !prevent || m_doorLockConfirmed;
 
 	BYTE cdb[6] = { 0x1E, 0x00, 0x00, 0x00, preventBit, 0x00 };
 	BYTE sk = 0, asc = 0, ascq = 0;
-	SendSCSIWithSense(cdb, 6, nullptr, 0, &sk, &asc, &ascq, /*dataIn=*/false);
-	return (sk == 0);
+	const bool ok = SendSCSIWithSense(cdb, 6, nullptr, 0, &sk, &asc, &ascq, /*dataIn=*/false) && sk == 0;
+	m_doorLockConfirmed = prevent && ok;
+	return ok;
 }
 
 bool ScsiDrive::Eject() {

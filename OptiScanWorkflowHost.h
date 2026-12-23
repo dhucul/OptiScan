@@ -22,7 +22,7 @@ constexpr DriveInspection InspectionForOperation(int operation) {
 }
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned = nullptr,
                      bool needAudioDisc = true, bool readToc = true,
-                     DriveInspection inspection = DriveInspection::None);
+                     int operation = 0);
 bool ButtonNeedsAudioDisc(int btnIndex);
 bool ButtonNeedsDrive(int btnIndex);
 bool ButtonDisablesMenu(int btnIndex);

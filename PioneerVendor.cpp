@@ -55,6 +55,13 @@ bool PioneerVendor::ReadBuffer(BYTE bufId, uint32_t offset, BYTE* dst,
     cdb[2] = bufId;
     StoreBE24(&cdb[3], offset);
     StoreBE24(&cdb[6], length);
+    if (bufId == PioneerBufId::Capabilities) {
+        // Bytes through 56 are consumed by ReadCapabilities. A GOOD response
+        // alone cannot distinguish omitted mode bits from a confirmed Off.
+        DWORD transferred = 0;
+        return m_drive.SendSCSIWithSense(cdb, 10, dst, length, nullptr, nullptr, nullptr,
+            true, 60, &transferred) && transferred >= 57 && transferred <= length;
+    }
     return m_drive.SendSCSI(cdb, 10, dst, length, /*dataIn=*/true);
 }
 
@@ -338,12 +345,11 @@ PioneerPureReadOffGuard::PioneerPureReadOffGuard(ScsiDrive& drive, bool active)
         return;
     }
 
-    // Force both error-hiding features off for the scan. Only arm the restore
-    // if the write actually took, so a failed Set doesn't leave us "restoring"
-    // to a state we never left.
+    // A lost acknowledgement can follow a successful firmware write.
+    // Arm rollback before sending it, even when the check cannot start.
+    m_restore = true;
     if (m_pioneer.SetPureReadMode(PureReadMode::Off, /*realTimeEnabled=*/false,
                                   /*eepSave=*/false)) {
-        m_restore = true;
         PureReadMode currentMode = PureReadMode::Master;
         bool currentRealTime = true;
         if (m_pioneer.GetPureReadMode(currentMode, currentRealTime) &&
@@ -357,10 +363,8 @@ bool PioneerPureReadOffGuard::Restore() {
     m_engaged = false;
     if (!m_restore) return true;
 
-    if (!m_pioneer.SetPureReadMode(m_previousMode, m_previousRealTime,
-        /*eepSave=*/false)) {
-        return false;
-    }
+    // Readback is authoritative even if a restore acknowledgement was lost.
+    m_pioneer.SetPureReadMode(m_previousMode, m_previousRealTime, /*eepSave=*/false);
 
     PureReadMode restoredMode = PureReadMode::Off;
     bool restoredRealTime = false;

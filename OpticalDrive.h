@@ -85,6 +85,8 @@ public:
 	bool ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 		SecureRipResult& result, std::function<void(int, int)> progress = nullptr,
 		const DiscInfo* cacheLayout = nullptr);
+	// Caller already manages a reversible speed request and its readback.
+	static constexpr int KeepDriveSpeed = -1;
 	bool ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> progress = nullptr,
 		int speedOverride = 0, int errorMode = 2, const DiscInfo* verificationLayout = nullptr);
 

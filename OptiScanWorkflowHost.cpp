@@ -68,7 +68,8 @@ static bool WaitForRefresh(DWORD ms) {
 // CD-RW that don't need disc contents (and where scanning pre-gaps on a disc
 // that's about to be wiped is pointless and slow).
 bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
-                     bool needAudioDisc, bool readToc, DriveInspection inspection) {
+                     bool needAudioDisc, bool readToc, int operation) {
+    const auto inspection = InspectionForOperation(operation);
     if (outFreshlyScanned) *outFreshlyScanned = false;
     if (g_interrupt.IsInterrupted()) return false;
     const bool selectHardware = inspection != DriveInspection::None;
@@ -147,7 +148,9 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     if (g_interrupt.IsInterrupted()) return false;
 
     g_disc = {};
-    g_hasTOC = readToc && ReadSource(g_disc, true) == SourceScanResult::Ready;
+    // The standalone disc check validates the session map and locks the
+    // source before its own reference lookup, even on the first open.
+    g_hasTOC = readToc && ReadSource(g_disc, operation != 34) == SourceScanResult::Ready;
     if (g_interrupt.IsInterrupted()) return false;
     if (outFreshlyScanned) *outFreshlyScanned = (!readToc || g_hasTOC);
     return true;

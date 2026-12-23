@@ -388,6 +388,31 @@ void verifySector(Test format, RawSectorLayout expected){
 }
 }
 
+void testDiscCheckSpeeds() {
+    ScsiDrive drive;
+    drive.Open(L'X');
+    dev = Fake(Test::Writer);
+    dev.speed = 4234;
+    {
+        ScopedMeasurementPrescan hold(drive, 34);
+        drive.SetSpeed(4);
+        drive.SetSpeed(0);
+        check(!dev.sets && dev.speed == 4234 && dev.writeRate == 3520,
+            "disc check prescan skips legacy speed changes");
+        DriveCapabilities caps;
+        const bool identified = drive.ReadDriveMetadata(caps);
+        const auto saved = drive.CaptureInspectionSpeeds(caps);
+        check(identified && saved.CanRestore() && saved.read == 4234 && saved.write == 3520 &&
+            drive.RequestInspectionSpeed(saved, CD_SPEED_1X) && dev.speed == CD_SPEED_1X &&
+            dev.writeRate == 3520 && !dev.maxWrite, "disc check 1x command preserves exact writer speed");
+        g_interrupt.SetInterrupted(true);
+        check(drive.RequestInspectionSpeed(saved, saved.read) && drive.VerifyInspectionSpeeds(saved, caps) &&
+            dev.speed == 4234 && dev.writeRate == 3520 && !dev.maxWrite,
+            "disc check restores and confirms both original speeds on cancellation");
+        g_interrupt.SetInterrupted(false);
+    }
+}
+
 void testQPasses() {
     ScsiDrive drive;
     drive.Open(L'X');
@@ -551,6 +576,7 @@ int main(){
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
     constexpr auto normal=RawSectorLayout::DataC2Sub, reversed=RawSectorLayout::DataSubC2;
+    testDiscCheckSpeeds();
     testQPasses();
     auto r=run(Test::Control);
     check(!r.status && r.saved && r.profile.compactLayout==normal,"full 294-byte layout verified on two or more positions");

@@ -212,6 +212,7 @@
     <ClCompile Include="SurfaceMapView.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="Theme.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="MainMenu.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="DiscCheckWorkflow.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="MenuUI.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OffsetCalibration.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="PioneerVendor.cpp"><Filter>Source Files</Filter></ClCompile>

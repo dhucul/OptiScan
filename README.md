@@ -201,7 +201,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Configurable write speed** with drive speed selection
 
 ### Disc Quality
-- **Check CD against AccurateRip** — standalone full-track verification without saving rip files; uses the lowest drive-supported read speed and temporarily disables Pioneer PureRead and Real-Time PureRead
+- **Check CD against AccurateRip** — standalone full-track verification without saving rip files. Temporarily disables Pioneer PureRead and Real-Time PureRead when supported.
 - **Hardware quality scan** — Plextor Q-Check, Pioneer, or LiteOn/MediaTek scanning with backend-accurate graphs (Pioneer reports C1/BLER plus diagnostic E22, not verified C2/CU)
 - **C2 error scan** — checks audio readability and C2 pointers in one pass, with separate sample reads to validate drive reporting when needed
 - **BLER scan** — detailed observed error rates with shared C1 rating bands
@@ -297,7 +297,9 @@ Audio checks share a pre-scan while OptiScan can confirm the same source disc. I
 
 **ISRC scanning** is disabled by default. To read track ISRCs from a source disc, clear **Disable scanning of ISRC codes** under **Global Options**. OptiScan remembers this setting for your Windows user account. CD-Text and media catalogue number (MCN) reads remain enabled.
 
-**Check CD against AccurateRip** reads the audio session on enhanced CDs while retaining the complete TOC for the database lookup. Item 34 follows the same batch pre-scan rules as other audio checks. It can reuse a confirmed source scan, including an explicit rescan from item 27. Cancellation during checksum calculation takes effect when the existing verifier returns.
+**Check CD against AccurateRip** uses the full TOC for database lookup and reads only session 1 audio, including pregaps. On enhanced CDs, item 34 requires a confirmed session map and session 1 lead-out. In a batch it can reuse a confirmed source scan, including an explicit rescan from item 27. Drives without a media change counter must lock the tray and pass a fresh TOC comparison.
+
+Item 34 requests 1x only when the original speeds can be restored. It preserves the write speed and reports the read speed the drive returns. Cancellation during checksum calculation takes effect when the verifier returns. A stop during cleanup leaves a completed check intact and prevents the next batch step. OptiScan reports success only after it confirms the drive settings were restored.
 
 ---
 
@@ -1463,7 +1465,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and seventeen test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and eighteen test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1481,6 +1483,7 @@ The Release build writes `OptiScan.exe` and seventeen test executables to `x64\R
 .\x64\Release\OptiScan.Erase.Tests.exe
 .\x64\Release\OptiScan.Batch.Tests.exe
 .\x64\Release\OptiScan.TrackRip.Tests.exe
+.\x64\Release\OptiScan.DiscCheck.Tests.exe
 .\x64\Release\OptiScan.WriteTracks.Tests.exe
 .\x64\Release\OptiScan.WriteFromCue.Tests.exe
 ```
