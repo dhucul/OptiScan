@@ -3,6 +3,9 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <fstream>
+#include <memory>
+#include <share.h>
 #include <iostream>
 #include <vector>
 
@@ -15,6 +18,7 @@ class ArtifactTransaction {
         bool backedUp = false, installed = false;
         BackupCheck checkBackup = nullptr;
         bool existed = false;
+        std::unique_ptr<std::ifstream> hold;
     };
     std::filesystem::path directory;
     std::vector<Entry> entries;
@@ -46,6 +50,7 @@ public:
     ArtifactTransaction(const ArtifactTransaction&) = delete;
     ArtifactTransaction& operator=(const ArtifactTransaction&) = delete;
     ~ArtifactTransaction() {
+        entries.clear(); // release any read locks before cleaning up staging
         if (!directory.empty() && !retainRecovery) {
             std::error_code ec;
             std::filesystem::remove_all(directory, ec);
@@ -58,8 +63,8 @@ public:
         const auto index = std::to_wstring(entries.size());
         Entry entry{target, directory / (L"new-" + index), directory / (L"old-" + index)};
         entry.checkBackup = check;
-        entries.push_back(entry);
-        return entry.staged;
+        entries.push_back(std::move(entry));
+        return entries.back().staged;
     }
     // Keep the final filenames together in a private directory so image
     // verification, relative CUE references and manifest hashes agree.
@@ -76,6 +81,27 @@ public:
         const auto index = std::to_wstring(entries.size());
         entries.push_back({target, staged, directory / (L"old-" + index)});
         return staged;
+    }
+    // Validate the actual staged file and deny writes and renames through
+    // hashing and confirmation. A rejected candidate (e.g. a broken encode)
+    // stays private and is excluded from the commit.
+    template<class Validate>
+    std::filesystem::path StageChecked(const std::filesystem::path& target,
+        const std::filesystem::path& candidate, Validate validate) {
+        if (Stopped()) return {};
+        const auto staged = StageNamed(target);
+        if (staged.empty()) return {};
+        if (MoveFileExW(candidate.c_str(), staged.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            auto& hold = entries.back().hold;
+            hold = std::make_unique<std::ifstream>(staged.c_str(),
+                std::ios::binary | std::ios::ate, _SH_DENYWR);
+            if (*hold && hold->tellg() > 0 && !Stopped() && validate(staged)) return staged;
+            hold.reset();
+            // Let the per-track scratch directory reclaim rejected encodes.
+            MoveFileExW(staged.c_str(), candidate.c_str(), MOVEFILE_WRITE_THROUGH);
+        }
+        entries.pop_back();
+        return {};
     }
     // A retired artifact stays in the backup set until the entire commit
     // succeeds. Recheck the moved file before allowing it to be discarded.
@@ -121,6 +147,7 @@ public:
                 continue;
             }
             if (Stopped()) return Rollback();
+            entry.hold.reset();
             if (!MoveFileExW(entry.staged.c_str(), entry.target.c_str(), MOVEFILE_WRITE_THROUGH))
                 return Rollback();
             entry.installed = true;

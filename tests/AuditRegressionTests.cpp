@@ -301,26 +301,52 @@ int RunAuditRegressionTests() {
         auto write = [&](const std::wstring& path) { Put(path, "new-pcm"); return true; };
         auto encode = [&](const std::wstring&, const std::wstring& path) { Put(path, "new-flac"); return true; };
         auto failWrite = [&](const std::wstring& path) { Put(path, "partial"); return false; };
-        Check(!SaveTrackArtifact(base, false, failWrite, encode, stop, actual, fallback),
+        auto publish = [&](bool compress, auto writer, auto encoder) {
+            ArtifactTransaction album{std::filesystem::path(base), stop};
+            std::wstring staged;
+            actual.clear();
+            if (!StageTrackArtifact(album, base, compress, writer,
+                [&](const auto& input, const auto& output, auto&) { return encoder(input, output); },
+                [&](const auto& path, bool compressed, auto&) {
+                    return Get(path) == (compressed ? "new-flac" : "new-pcm");
+                }, staged, fallback) || !album.Commit()) return false;
+            actual = (temp / std::filesystem::path(staged).filename()).wstring();
+            return true;
+        };
+        Check(!publish(false, failWrite, encode),
             "Failed track write cannot publish partial WAV output");
         Check(Get(wav) == "previous-wav" && Get(flac) == "previous-flac" && actual.empty(),
             "Track write failure preserves previous WAV and FLAC");
         auto failEncode = [&](const std::wstring&, const std::wstring& path) { Put(path, "partial-flac"); return false; };
-        Check(SaveTrackArtifact(base, true, write, failEncode, stop, actual, fallback) && fallback && actual == wav.wstring(),
+        Check(publish(true, write, failEncode) && fallback && actual == wav.wstring(),
             "Failed FLAC conversion publishes its complete WAV fallback");
         Check(Get(wav) == "new-pcm" && Get(flac) == "previous-flac",
             "FLAC fallback does not overwrite a previous FLAC with partial encoded data");
-        Check(SaveTrackArtifact(base, true, write, encode, stop, actual, fallback) && !fallback && actual == flac.wstring(),
+        Check(publish(true, write, encode) && !fallback && actual == flac.wstring(),
             "Successful FLAC conversion publishes the encoded file");
         Check(Get(wav) == "new-pcm" && Get(flac) == "new-flac",
             "Successful FLAC publication preserves the unrelated existing WAV");
         auto cancelEncode = [&](const std::wstring&, const std::wstring& path) {
             Put(path, "cancelled-output"); cancelled = true; return true;
         };
-        Check(!SaveTrackArtifact(base, true, write, cancelEncode, stop, actual, fallback),
+        Check(!publish(true, write, cancelEncode),
             "Cancellation after encoding prevents publication");
         Check(Get(wav) == "new-pcm" && Get(flac) == "new-flac" && actual.empty(),
             "Cancelled encoding preserves both previous output files");
+        cancelled = false;
+        for (const char* invalid : {"", "corrupt"}) {
+            auto broken = [&](const std::wstring&, const std::wstring& path) {
+                Put(path, invalid); return true;
+            };
+            Check(publish(true, write, broken) && fallback && actual == wav.wstring() &&
+                Get(flac) == "new-flac", "Invalid FLAC with successful exit preserves WAV and prior FLAC");
+        }
+        auto missing = [](const auto&, const auto&) { return true; };
+        Check(publish(true, write, missing) && fallback && actual == wav.wstring(),
+            "Missing FLAC after successful exit uses verified WAV fallback");
+        auto corruptWav = [&](const std::wstring& path) { Put(path, "changed"); return true; };
+        Check(!publish(false, corruptWav, encode) && Get(wav) == "new-pcm",
+            "Wrong saved PCM cannot be published as the selected rip");
     }
     {
         int commands = 0;

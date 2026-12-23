@@ -19,7 +19,7 @@
 // ============================================================================
 
 bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
-	SecureRipResult& result, std::function<void(int, int)> progress) {
+	SecureRipResult& result, std::function<void(int, int)> progress, const DiscInfo* cacheLayout) {
 
 	// Lock the tray for the duration of the secure rip (auto-unlocked on return).
 	disc.readLog.clear();
@@ -265,7 +265,7 @@ bool OpticalDrive::ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
 	const bool needCache = effectiveConfig.cacheDefeat && std::any_of(rereadLBAs.begin(),
 		rereadLBAs.end(), [&](DWORD at) { return sectorStates.at(at).isAudio; });
 	const int bufferKB = needCache ? Diagnostics::QualityScanBufferKB(m_drive) : 0;
-	const bool canPrepare = bufferKB > 0 && C2Sampling::Programs(disc, programs) && !programs.empty();
+	const bool canPrepare = bufferKB > 0 && C2Sampling::Programs(cacheLayout ? *cacheLayout : disc, programs) && !programs.empty();
 	auto readBlock = [&](DWORD at, DWORD count, BYTE* bytes) {
 		C2ReadTrace trace;
 		return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, bytes, &trace) &&

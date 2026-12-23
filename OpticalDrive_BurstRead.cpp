@@ -1,5 +1,7 @@
 ﻿#define NOMINMAX
 #include "OpticalDrive.h"
+#include "C2Sampling.h"
+#include "QualityScanPreparation.h"
 #include "InterruptHandler.h"
 #include "RecoveryRipWorkflow.h"
 #include <algorithm>
@@ -11,7 +13,8 @@
 // Burst Mode Reading (Maximum Speed, No Verification)
 // ============================================================================
 
-bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> progress, int speedOverride, int errorMode) {
+bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> progress, int speedOverride, int errorMode,
+	const DiscInfo* verificationLayout) {
 	// Lock the tray for the duration of the read (auto-unlocked on return, before
 	// any caller-level eject such as the disc swap in Compare Disc CRCs).
 	disc.readLog.clear();
@@ -50,8 +53,31 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 		return false;
 	}
 
+	// Test & Copy needs evidence for every batch, including the very first.
+	// Prepare against the full session even when the requested slice is short.
+	DiscRot::AudioRanges programs;
+	std::vector<DWORD> sites;
+	size_t preparedThrough = 0;
+	int bufferKB = 0;
+	auto stopped = [&] { return source.Stopped() || g_interrupt.CheckEscapeKey(); };
+	if (verificationLayout) {
+		bufferKB = Diagnostics::QualityScanBufferKB(m_drive);
+		if (!bufferKB || !C2Sampling::Programs(*verificationLayout, programs) || programs.empty()) {
+			std::cerr << "Cannot establish independent burst reads without known cache size and audio ranges.\n";
+			return false;
+		}
+		sites.reserve(total);
+		for (const auto& track : disc.tracks) {
+			if (disc.selectedSession && track.session != disc.selectedSession) continue;
+			if (!track.isAudio || disc.includeSubchannel || disc.pregapMode != PregapMode::Skip ||
+				(!sites.empty() && track.startLBA <= sites.back()) || track.endLBA >= verificationLayout->leadOutLBA)
+				return false;
+			for (DWORD at = track.startLBA; at <= track.endLBA; ++at) sites.push_back(at);
+		}
+		if (sites.size() != total || !source.Current()) return false;
+	}
 	m_drive.SetSpeed(speedOverride);   // 0 = max (original behaviour)
-	std::cout << "  BURST MODE - " << (speedOverride == 0 ? "Maximum speed" : (std::to_string(speedOverride) + "x")) << ", no verification\n";
+	std::cout << "  BURST MODE - " << (speedOverride == 0 ? "Maximum speed" : (std::to_string(speedOverride) + "x")) << (verificationLayout ? ", independent re-read\n" : ", no verification\n");
 	if (disc.enableCacheDefeat) {
 		std::cout << "  Cache defeat: ENABLED (will reduce speed)\n";
 	}
@@ -79,7 +105,20 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 				if (!source.Current()) return false;
 				checkedAt = cur;
 			}
-			if (disc.enableCacheDefeat && cur - lastCacheDefeatAt >= CACHE_DEFEAT_INTERVAL) {
+			if (verificationLayout && cur == preparedThrough) {
+				DiscRot::RereadBatch batch(sites, cur, programs, bufferKB, 16384);
+				auto readBlock = [&](DWORD at, DWORD count, BYTE* bytes) {
+					C2ReadTrace trace;
+					return !stopped() && m_drive.ReadSectorsAudioOnly(at, count, bytes, &trace) &&
+						(!trace.attempts || trace.Usable(0)) && !stopped();
+				};
+				if (!batch.Prepare(readBlock, stopped) || !source.Current()) {
+					if (!stopped()) std::cerr << "Cache preparation failed. Cannot confirm an independent read.\n";
+					return false;
+				}
+				preparedThrough += batch.count;
+			}
+			if (!verificationLayout && disc.enableCacheDefeat && cur - lastCacheDefeatAt >= CACHE_DEFEAT_INTERVAL) {
 				DefeatDriveCache(start + offset, disc.leadOutLBA);
 				lastCacheDefeatAt = cur;
 			}
@@ -92,6 +131,7 @@ bool OpticalDrive::ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> p
 			if (canBatch) {
 				DWORD remaining = trackSectors - offset;
 				DWORD chunk = (remaining < BATCH_SIZE) ? remaining : BATCH_SIZE;
+				if (verificationLayout) chunk = std::min(chunk, static_cast<DWORD>(preparedThrough - cur));
 
 				std::vector<BYTE> batchBuf(AUDIO_SECTOR_SIZE * chunk);
 				bool ok = m_drive.ReadSectorsAudioOnly(start + offset, chunk, batchBuf.data());

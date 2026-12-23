@@ -120,6 +120,7 @@
     <ClInclude Include="ScsiTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SecureRipTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="targetver.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="TrackRipPlan.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="TrackRipWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="UpdateChecker.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="BurnSource.h"><Filter>Header Files</Filter></ClInclude>

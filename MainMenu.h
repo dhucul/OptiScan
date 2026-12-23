@@ -31,7 +31,7 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
 // A published copy, recording, scan or verified erase remains complete if Stop arrives late.
 // A later stop still cancels queued batch steps.
 constexpr bool Published(int operation, int status) {
-    return ((operation == 1 || operation == 3 || IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
+    return ((operation == 1 || operation == 2 || operation == 3 || IsLiteOnMeasurement(operation) || operation == 31) && status == 0) ||
         status == EraseOnlyVerified;
 }
 

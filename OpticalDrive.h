@@ -83,9 +83,10 @@ public:
 	bool ReadDisc(DiscInfo& disc, int errorMode,
 		std::function<void(int, int)> progress = nullptr);
 	bool ReadDiscSecure(DiscInfo& disc, const SecureRipConfig& config,
-		SecureRipResult& result, std::function<void(int, int)> progress = nullptr);
+		SecureRipResult& result, std::function<void(int, int)> progress = nullptr,
+		const DiscInfo* cacheLayout = nullptr);
 	bool ReadDiscBurst(DiscInfo& disc, std::function<void(int, int)> progress = nullptr,
-		int speedOverride = 0, int errorMode = 2);
+		int speedOverride = 0, int errorMode = 2, const DiscInfo* verificationLayout = nullptr);
 
 	// Drive-independent recovery rip: rebuilds hard sectors from cross-read
 	// consensus (per-byte majority voting + jitter alignment) rather than

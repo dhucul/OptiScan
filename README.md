@@ -349,6 +349,12 @@ Secure modes require matching audio reads even when the drive reports zero C2 po
 
 Full-disc copy reports extraction completion separately from verification as **VERIFIED**, **NOT VERIFIED** (a checksum mismatch), or **UNVERIFIED** (no conclusive AccurateRip decision). A saved mismatch or inconclusive result is still a completed extraction, not a workflow failure. A later quality scan describes the disc/drive measurement only; it never retroactively validates a previously mismatched copy. In selected-track **Test & Copy**, a track is verified only after the saved rip and an independent physical re-read are byte-identical. If an earlier verification pass mismatched or had read errors before a retry matched, the rip remains verified but is prominently marked **VERIFIED WITH CAUTION — intermittent read instability**. Preservation manifests record the verification status, method, explanatory note, and affected track numbers so the warning survives beyond console output.
 
+**Rip Tracks (option 2)** accepts session 1 audio tracks only. Enter space-separated track numbers. An invalid entry cancels the entire selection. Offset correction reads the physical samples needed at each boundary, including adjacent pregap samples. Unavailable samples at the edges of an audio region are padded with silence.
+
+Test & Copy requires successful cache preparation for independent reads. Unknown cache size or insufficient disjoint audio can prevent confirmation. Safe mode also requires confirmation of all contributing sectors. A retry checks every selected track again. The manifest records unreadable and unconfirmed sector addresses, partial recovery and affected track numbers.
+
+OptiScan checks the saved PCM and asks once before replacing existing outputs. Tracks, the optional Pioneer report and the manifest are published together. Cancelling before publication or declining replacement leaves the prior files in place. A completed extraction with unsuccessful verification keeps the files with a **NOT VERIFIED** result.
+
 For discs that fail even Secure Paranoid — or when the drive's C2 reporting can't be trusted — use the separate **[Recovery Rip](#recovery-rip-drive-independent)** engine (option 6), which rebuilds hard sectors from cross-read consensus instead of relying on the drive's C2.
 
 ### Pioneer Real-Time PureRead diagnostics
@@ -1457,7 +1463,7 @@ Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuratio
 msbuild OptiScan.slnx -p:Configuration=Release -p:Platform=x64 -m
 ```
 
-The Release build writes `OptiScan.exe` and sixteen test executables to `x64\Release`. Run the test suites from the repository root after building.
+The Release build writes `OptiScan.exe` and seventeen test executables to `x64\Release`. Run the test suites from the repository root after building.
 
 ```powershell
 .\x64\Release\OptiScan.Tests.exe
@@ -1474,6 +1480,7 @@ The Release build writes `OptiScan.exe` and sixteen test executables to `x64\Rel
 .\x64\Release\OptiScan.Chipset.Tests.exe
 .\x64\Release\OptiScan.Erase.Tests.exe
 .\x64\Release\OptiScan.Batch.Tests.exe
+.\x64\Release\OptiScan.TrackRip.Tests.exe
 .\x64\Release\OptiScan.WriteTracks.Tests.exe
 .\x64\Release\OptiScan.WriteFromCue.Tests.exe
 ```
@@ -1498,7 +1505,7 @@ Before producing a release, keep the version synchronized in `installer\OptiScan
 
 FLAC input and output require `flac.exe` on `PATH`. Install the command-line tools from the [FLAC project](https://xiph.org/flac/).
 
-- **Rip tracks (option 2)** first rips each track to a temporary WAV and then encodes it to FLAC. If encoding is unavailable or fails, OptiScan keeps the WAV for that track.
+- **Rip tracks (option 2)** first rips each track to a temporary WAV and then encodes it to FLAC. OptiScan decodes the FLAC and compares its PCM with the extracted samples. If encoding or validation fails, it checks and saves the WAV for that track instead.
 - **Write tracks (option 4)** and **Write disc from CUE sheet + audio files (option 5)** decode FLAC inputs to temporary WAV files before burning. If the decoder is unavailable, supply WAV files or install `flac.exe` before burning.
 
 ---

@@ -82,7 +82,7 @@ struct PreservationManifestContext {
 	const DataValidationSummary* dataValidation = nullptr;
 	const PreservationOffsetResult* writeOffset = nullptr;
     const CopyQRecovery::Report* qRecovery = nullptr;
-	// Full-disc copies only. Burst has a read log but no secure result.
+	// Disc and selected-track extraction. Burst has no secure result.
 	std::string copyReadMode;
 	const SecureRipResult* copyRead = nullptr;
 };
