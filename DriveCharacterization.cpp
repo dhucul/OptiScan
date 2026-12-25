@@ -248,7 +248,7 @@ bool ScsiDrive::Characterize(const std::vector<std::pair<DWORD,DWORD>>& audio, D
             break;
         }
     }
-    // The ripper prefers 296 bytes, while the scanner tries 294 first.
+    // Both the ripper and scanner prefer 294 bytes.
     // Confirm the other form independently without changing the active mode.
     auto probeLayout = [&](bool compact) -> bool {
         const DWORD bytes = compact ? C2_POINTER_BYTES : C2_ERROR_SIZE;

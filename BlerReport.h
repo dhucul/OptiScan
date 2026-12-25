@@ -19,6 +19,9 @@ inline void Tracks(std::ostream& out,const BlerResult& result,const char* prefix
         const char* status=t.mediaFailures ? "READ FAILURE" : t.otherFailures ? "INCOMPLETE" :
             t.warning ? "WARNING" : t.flagged ? "FLAGGED" : "READABLE";
         out<<"   "<<status<<'\n';
+        if (t.unconfirmed)
+            out<<prefix<<"       "<<t.unconfirmed<<" unconfirmed C2 "
+               <<(t.unconfirmed==1 ? "pointer" : "pointers")<<" excluded from this track's count.\n";
         if (t.readable!=t.requested)
             out<<prefix<<"       Read "<<t.readable<<" of "<<t.requested<<" sectors. Medium failures "
                <<t.mediaFailures<<", other failures "<<t.otherFailures<<".\n";
@@ -45,7 +48,7 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* prefi
     out<<prefix<<'\n'<<prefix<<"C1 reporting: "<<result.C1MeasurementLabel()<<'\n';
     PrintMethodC1Summary(out,result,prefix);
     out<<prefix<<'\n'<<prefix<<"C2 observations\n";
-    if (scan.readable && !result.totalC2Errors)
+    if (scan.readable && !result.totalC2Errors && !scan.unconfirmedPointers)
         out<<prefix<<"Average: 0.00 pointers/sec of readable audio\n";
     QuickC2::Details(out,result,prefix);
     if (!result.observedC2Band.empty())

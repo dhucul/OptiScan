@@ -4,6 +4,7 @@
 #include "../InterruptHandler.h"
 #include "../ComprehensiveQuality.h"
 #include "../ScanMeasurementReporting.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -18,7 +19,9 @@ namespace {
 enum class Reply {
     Zero, Tail, Summary, Pad, FullByte, Recovered, BlocksOnly, Hardware, Medium, Short,
     Retry, Fallback, Change, Swap, UnlockSwap, Cancel, Split, Run, TailRate, Gap, Cluster,
-    BadProbe, Confirm, Miss, Vendor, NoData
+    BadProbe, Confirm, Miss, Vendor, NoData,
+    LastBit, Contradiction, RepeatBit, PartialMatch, NewPosition, RefusedCheck,
+    ShortCheck, ChangedAudio, CheckSwap, CheckRecovery, MissingBitmap
 };
 enum class Recovery { None, AudioProbe, C2Probe, CacheRead, Comparison, Sweep };
 struct Device {
@@ -165,6 +168,30 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
         case Reply::Summary: field[0]=1;field[4]=1;break;
         case Reply::Pad: field[1]=0x40;break;
         case Reply::FullByte: bits[0]=0xff;break;
+        case Reply::LastBit:
+            if (extended) field[0]=0x20;
+            bits[293]=0x20;
+            break;
+        case Reply::Contradiction: case Reply::RepeatBit: case Reply::PartialMatch:
+        case Reply::NewPosition: case Reply::RefusedCheck: case Reply::ShortCheck:
+        case Reply::ChangedAudio: case Reply::CheckSwap: case Reply::CheckRecovery:
+        case Reply::MissingBitmap:
+            if (extended) {
+                if (dev.reply==Reply::MissingBitmap) field[0]=0x80;
+                else bits[293]=0x20;
+                if (dev.reply==Reply::PartialMatch) bits[0]=1;
+            } else {
+                if (n!=AUDIO_SECTOR_SIZE+C2_POINTER_BYTES || cmd[10]!=0) UnexpectedDriveCall();
+                if (dev.reply==Reply::RefusedCheck) return fail(5,0x24);
+                if (dev.reply==Reply::CheckSwap) return fail(6,0x28);
+                if (dev.reply==Reply::ShortCheck) {*transferred=n-1;bits[293]=0x20;}
+                if (dev.reply==Reply::RepeatBit || dev.reply==Reply::CheckRecovery) bits[293]=0x20;
+                if (dev.reply==Reply::CheckRecovery) {*key=1;*asc=0x17;}
+                if (dev.reply==Reply::ChangedAudio) {b[0]=42;bits[1]=2;}
+                if (dev.reply==Reply::PartialMatch || dev.reply==Reply::MissingBitmap) bits[0]=1;
+                if (dev.reply==Reply::NewPosition) bits[293]=0x10;
+            }
+            break;
         default: break;
         }
     }
@@ -202,12 +229,12 @@ int main() {
         disc=Audio(reply==Reply::TailRate?1501:1500);
         g_interrupt.SetInterrupted(false);
     };
-    auto run=[&](int requested=10) {
+    auto run=[&](int requested=10, bool quick=false) {
         OpticalDrive drive;
         drive.Open(L'X');
         std::ostringstream out;
         auto* previous=std::cout.rdbuf(out.rdbuf());
-        const bool success=drive.RunBlerScan(disc,r,requested);
+        const bool success=quick ? drive.RunC2Scan(disc,r,requested) : drive.RunBlerScan(disc,r,requested);
         std::cout.rdbuf(previous);
         screen=out.str();csv.clear();
         if (!success) return false;
@@ -229,6 +256,55 @@ int main() {
             r.c1Samples.empty() && r.qualityRating!="EXCELLENT" &&
             (!expected || (both("Drive C2 reporting  ACTIVE") && contains(screen,"C2 Pointer Distribution"))),
             "MMC summary and padding are separate from all 294 bitmap bytes, including FF and the tail");
+    }
+    for (bool quick : {false,true}) {
+        auto evidence=[&]() -> const QuickC2::Evidence& {return quick ? *r.quickC2 : *r.blerScan;};
+        for (bool extended : {false,true}) {
+            setup(Reply::LastBit,false,extended);
+            check(run(10,quick) && r.totalC2Errors==1 && r.totalC2Sectors==1 &&
+                !evidence().conflicts && !evidence().unconfirmedPointers && dev.sweep.size()==1500 &&
+                r.worstSectorLBA==751,"valid final-byte 0x20 survives either MMC format without a recheck");
+        }
+        setup(Reply::Contradiction,false,true);
+        check(run(10,quick) && evidence().conflicts==1 && evidence().rechecked==1 &&
+            evidence().unconfirmedPointers==1 && evidence().unconfirmedSectors==1 &&
+            !evidence().changedFormat && !r.totalC2Errors && !r.totalC2Sectors && !r.avgC2PerSecond &&
+            std::all_of(r.perSecondC2.begin(),r.perSecondC2.end(),[](auto v){return v.second==0;}) &&
+            !r.maxC2PerSecond && !r.consecutiveErrorSectors && r.errorClusters.empty() &&
+            !r.CanAssessC2() && r.qualityRating=="NOT RATED" && both("Unconfirmed C2") &&
+            both("Compact rechecks") && contains(csv,"BitmapOr,UnconfirmedBits") &&
+            contains(csv,"Sector,00:10.013,2,751,1,0,,MMC conflict - compact recheck,,,,,,,1") &&
+            contains(csv,"Command,00:10.013,2,751,1,1,,Read,1,") && contains(csv,",0,32,") &&
+            contains(csv,"Command,00:10.013,2,751,1,0,,Read,2,") &&
+            (quick || (r.tracks[1].unconfirmed==1 && !r.tracks[1].flagged && r.topWorstC2Sectors.empty())),
+            "CL9P tail with zero summary and clear compact recheck remains in evidence only");
+        std::ostringstream summary;
+        PrintUnverifiedC2Summary(summary,r);
+        check(contains(summary.str(),"1 unconfirmed C2 pointer in 1 sector excluded from totals."),
+            "the comprehensive report keeps unconfirmed C2 evidence visible");
+        for (auto response : {Reply::RepeatBit,Reply::PartialMatch,Reply::NewPosition,
+                              Reply::CheckRecovery,Reply::MissingBitmap}) {
+            setup(response,false,true);
+            const int uncertain=response==Reply::PartialMatch || response==Reply::NewPosition;
+            check(run(10,quick) && r.totalC2Errors==1 && r.totalC2Sectors==1 && r.worstSectorLBA==751 &&
+                evidence().unconfirmedPointers==uncertain && evidence().conflicts==1 &&
+                evidence().rechecked==1 && !r.CanAssessC2() && dev.sweep.size()==1501 &&
+                r.recoveredC2Errors==int(response==Reply::CheckRecovery),
+                "compact bits count once by position, including new bits and a repeated final bit");
+        }
+        for (auto response : {Reply::RefusedCheck,Reply::ShortCheck,Reply::ChangedAudio}) {
+            setup(response,false,true);
+            const bool changed=response==Reply::ChangedAudio;
+            check(run(10,quick) && !r.totalC2Errors && !r.totalReadFailures && !r.CanAssessC2() &&
+                evidence().unconfirmedPointers==1+int(changed) && evidence().unavailable==int(!changed) &&
+                evidence().differentAudio==int(changed) && evidence().conflicts==1 &&
+                both(changed ? "Audio changed on reread" : "recheck unavailable") &&
+                contains(csv,changed ? "audio changed" : response==Reply::ShortCheck ? "Short transfer" : "05/24/00"),
+                "failed, short or changed-audio checks cannot erase evidence or certify the sector");
+        }
+        setup(Reply::CheckSwap,false,true);
+        check(!run(10,quick) && r.aborted && r.mediumChanged && dev.sweep.back()==751,
+            "disc change during compact verification stops the sweep before the next LBA");
     }
     setup(Reply::Fallback,false,true);
     check(run() && r.blerScan->changedFormat && !r.c1.measuredSectors && !r.CanAssessC2() &&

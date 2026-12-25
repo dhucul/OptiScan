@@ -85,12 +85,23 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
     if (scan.speed.Stable()) out<<", ~"<<scan.speed.ActualSpeed()<<"x reported\n";
     else out<<", actual speed unverified\n";
     label("Read failures")<<result.totalReadFailures<<'\n';
-    label("C2 pointers");
+    label(scan.unconfirmedPointers ? "C2 pointers counted" : "C2 pointers");
     if (!scan.readable) out<<"No readings available\n";
-    else if (quiet) out<<"0\n";
+    else if (quiet || (scan.unconfirmedPointers && !result.totalC2Errors)) out<<"0\n";
     else if (!result.totalC2Errors) out<<"0 reported in the sweep\n";
     else out<<result.totalC2Errors<<" in "<<result.totalC2Sectors
             <<(result.totalC2Sectors==1?" sector":" sectors")<<'\n';
+    if (scan.unconfirmedPointers) {
+        label("Unconfirmed C2")<<scan.unconfirmedPointers<<" in "<<scan.unconfirmedSectors
+            <<(scan.unconfirmedSectors==1?" sector":" sectors")<<'\n';
+        out<<indent<<"Unconfirmed pointers are excluded from totals, rates and clusters.\n";
+    }
+    if (scan.rechecked || scan.differentAudio || scan.unavailable) {
+        label("Compact rechecks")<<scan.rechecked<<" matching audio, "<<scan.differentAudio
+            <<" changed audio, "<<scan.unavailable<<" unavailable\n";
+        if (scan.differentAudio)
+            out<<indent<<"Audio changed on reread. Verify the affected sectors independently.\n";
+    }
     out<<indent<<'\n';
     label("Drive C2 reporting")<<Name(reporting)<<'\n';
     if (reporting==Reporting::Confirmed) {
@@ -130,7 +141,8 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
             out<<indent<<"Counters disagree. The pointer total is uncertain.\n";
         if (result.totalC2Errors)
             out<<indent<<"A C2 pointer marks a suspect audio byte. It does not prove data loss.\n";
-        if (scan.ProbeWarning() || scan.ValidationRecovered() || scan.retries || scan.recoveredReads || result.totalC2Errors)
+        if (scan.ProbeWarning() || scan.ValidationRecovered() || scan.retries || scan.recoveredReads ||
+            result.totalC2Errors || scan.unconfirmedPointers)
             out<<indent<<"Use secure extraction and verify the affected audio.\n";
     }
     out.flags(flags);
@@ -230,6 +242,7 @@ inline void Preview(std::ostream& out,const Evidence& scan) {
         const auto& e=*rows[i];
         out<<std::setw(7)<<e.track<<"  "<<Position(e.lba)<<std::setw(9)<<e.lba
            <<std::setw(10)<<(e.readable ? std::to_string(e.pointers) : "--")<<"  "<<e.Status();
+        if (e.trace.unconfirmed) out<<" ["<<e.trace.unconfirmed<<" unconfirmed]";
         for (int j=0;j<e.trace.attempts;++j) {
             const auto& cmd=e.trace.commands[j];
             if (!cmd.ok || cmd.key) out<<" ["<<CommandStatus(cmd)<<" "<<Sense(cmd)<<"]";
@@ -244,7 +257,8 @@ inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence&
         out<<"# ValidationCommand rows show independent retries, recoveries and faults outside sweep totals.\n";
     out<<"# Intervals cover readable audio only. Sector rows list pointers, warnings and failures once per LBA.\n"
        <<"# Command rows retain individual attempts. Do not add them to the sector totals.\n"
-       <<"Record,DiscTime,Track,LBA,Sectors,PointerBits,PointersPerSecond,Status,Attempt,Flags,Sense,Blocks,MmcSummary,BitmapOr\n";
+       <<"# Sector PointerBits excludes UnconfirmedBits. Command rows show the raw result of each read.\n"
+       <<"Record,DiscTime,Track,LBA,Sectors,PointerBits,PointersPerSecond,Status,Attempt,Flags,Sense,Blocks,MmcSummary,BitmapOr,UnconfirmedBits\n";
     out<<std::fixed<<std::setprecision(5);
     size_t track=0;
     for (const auto& w : scan.intervals) {
@@ -253,7 +267,7 @@ inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence&
         out<<"Interval,"<<Position(w.lba)<<',';
         if (track<result.tracks.size()) out<<result.tracks[track].number;
         out<<','<<w.lba<<','<<w.sectors<<','<<w.errors<<','
-           <<w.errors*75.0/w.sectors<<(result.blerScan && w.sectors<75 ? ",Partial" : ",Measured")<<",,,,,,\n";
+           <<w.errors*75.0/w.sectors<<(result.blerScan && w.sectors<75 ? ",Partial" : ",Measured")<<",,,,,,,\n";
     }
     auto commands=[&](const Event& e,const std::string& pos,bool validation) {
         for (int i=0;i<e.trace.attempts;++i) {
@@ -268,7 +282,7 @@ inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence&
             out<<',';
             if (cmd.mmc.reported>=0) out<<cmd.mmc.reported<<','<<cmd.mmc.bitmapOr;
             else out<<',';
-            out<<'\n';
+            out<<",\n";
         }
     };
     for (const auto& e : scan.events) {
@@ -276,7 +290,9 @@ inline bool WriteRows(std::ostream& out,const BlerResult& result,const Evidence&
         const auto pos=Position(e.lba);
         out<<"Sector,"<<pos<<','<<e.track<<','<<e.lba<<",1,";
         if (e.readable) out<<e.pointers;
-        out<<",,"<<e.Status()<<",,,,,,\n";
+        out<<",,"<<e.Status()<<",,,,,,,";
+        if (e.readable) out<<e.trace.unconfirmed;
+        out<<'\n';
         commands(e,pos,false);
     }
     for (const auto& e : scan.validationEvents) {

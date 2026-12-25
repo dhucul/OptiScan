@@ -187,9 +187,8 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
 	EnsureCddaReadForm(audioLBA);
 	if (stopped()) return false;
 
-    // Balance needs only C2 pointers. Prefer 01b (294 bytes) to avoid
-    // vendor differences in the extended form. Both callers require the
-    // exact negotiated transfer, including on recovered status.
+    // Both MMC forms carry all 2,352 bits. Prefer 01b everywhere to avoid
+    // inconsistent summaries on drives that support both formats.
     std::vector<BYTE> buffer(SECTOR_WITH_C2_SIZE);
     auto tryMmc = [&](BYTE bits) {
         const DWORD size = bits == 0x02 ? AUDIO_SECTOR_SIZE + C2_POINTER_BYTES : SECTOR_WITH_C2_SIZE;
@@ -211,7 +210,7 @@ bool ScsiDrive::CheckC2SupportAt(DWORD audioLBA, bool balance, BalanceProbeEvide
         m_c1BlockErrorsAvailable = false;
         return true;
     };
-    if (balance ? (tryMmc(0x02) || tryMmc(0x04)) : (tryMmc(0x04) || tryMmc(0x02))) return true;
+    if (tryMmc(0x02) || tryMmc(0x04)) return true;
 
     if (stopped()) return false;
 	m_c2Mode = C2Mode::NotSupported;

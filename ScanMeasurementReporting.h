@@ -23,6 +23,12 @@ inline void PrintUnverifiedC2Summary(std::ostream& out, const BlerResult& result
     if (scan) {
         out << indent << "Drive C2 reporting: " << QuickC2::Name(result.DriveC2Reporting()) << '\n'
             << indent << "C2 coverage: " << scan->readable << " of " << result.totalSectors << " sectors\n";
+        if (scan->unconfirmedPointers)
+            out << indent << scan->unconfirmedPointers << " unconfirmed C2 "
+                << (scan->unconfirmedPointers==1 ? "pointer" : "pointers") << " in " << scan->unconfirmedSectors
+                << (scan->unconfirmedSectors==1 ? " sector" : " sectors") << " excluded from totals.\n";
+        if (scan->differentAudio)
+            out << indent << "Audio changed during a compact C2 recheck. Verify by rereading.\n";
     }
     if (result.c2PointerDataRecorded) {
         out << indent << "C2 activity reported: " << result.totalC2Errors << "\n";

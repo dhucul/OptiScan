@@ -33,8 +33,8 @@ struct OffsetDetectionResult {
 
 enum class C2Mode {
 	NotSupported,
-	ErrorBlock,      // Standard C2 error block
-	ErrorPointers,   // C2 error pointers (more accurate)
+	ErrorBlock,      // MMC 01b, 294-byte bitmap
+	ErrorPointers,   // MMC 10b, summary and pad followed by the same bitmap
 	PlextorD8       // Plextor vendor command
 };
 
@@ -99,6 +99,11 @@ struct BalanceProbeEvidence {
 // Optional per-read evidence for diagnostics. A successful retry must not
 // conceal a failed command or supply a single-command timing.
 struct C2ReadTrace {
+    // A compact cross-check is evidence about a contradictory MMC response.
+    // It never replaces the original PCM or the bitmap used for secure reads.
+    enum class Recheck { None, SameAudio, DifferentAudio, Unavailable };
+    Recheck recheck = Recheck::None;
+    int counted = 0, unconfirmed = 0; // distinct bit positions after a recheck
     struct Command {
         unsigned char flags;
         bool ok;
@@ -140,7 +145,8 @@ struct C2ReadTrace {
         return false;
     }
     bool ChangedFormat() const {
-        return attempts > 1 && commands.front().ErrorBlock() != commands[attempts-1].ErrorBlock();
+        const int primary = attempts - (recheck != Recheck::None);
+        return primary > 1 && commands.front().ErrorBlock() != commands[primary-1].ErrorBlock();
     }
 };
 
@@ -151,4 +157,5 @@ struct C2ReadOptions {
 	bool defeatCache = false;
 	bool countBytes = false;  // true = PlexTools-style byte counting
     C2ReadTrace* trace = nullptr;  // single-pass diagnostics only
+    bool recheckMmc = false;      // bit-counting sweeps only, preserve raw extraction data
 };

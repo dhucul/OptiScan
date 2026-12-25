@@ -477,7 +477,12 @@ int main() {
         test.Open(L'X');
         plextor=probeCompact=extendedOnly=false;
         reply=Reply::Clean;
-        check(test.CheckC2Support() && !test.SupportsC1BlockErrors(),"extended MMC mode has no separate C1 counters");
+        check(test.CheckC2Support() && test.ActiveC2Mode()==C2Mode::ErrorBlock &&
+            !test.SupportsC1BlockErrors(),"ordinary MMC discovery prefers the 294-byte bitmap");
+        extendedOnly=true;
+        check(test.CheckC2Support() && test.ActiveC2Mode()==C2Mode::ErrorPointers &&
+            !test.SupportsC1BlockErrors(),"extended MMC fallback has no separate C1 counters");
+        extendedOnly=false; // Permit the compact retry after extended discovery.
         BYTE raw[C2_ERROR_SIZE]{};
         auto read=[&](Reply r) {
             reply=r;

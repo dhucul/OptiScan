@@ -700,6 +700,7 @@ struct BlerTrack {
     DWORD first = 0, requested = 0, readable = 0, c1Sectors = 0;
     int c1 = 0, pointers = 0, flagged = 0, mediaFailures = 0, otherFailures = 0;
     bool warning = false;
+    int unconfirmed = 0;
 };
 
 struct BlerResult {

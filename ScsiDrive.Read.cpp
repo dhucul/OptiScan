@@ -361,6 +361,12 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	bool useErrorBlock = false;
 	BYTE senseKey = 0, asc = 0, ascq = 0;
 
+    // A sweep may receive two successful main-channel forms on silent audio.
+    // Keep the bit positions from both until the final PCM has been selected.
+    const bool review = options.recheckMmc && options.trace && !options.countBytes &&
+        !subchannel && m_c2Mode == C2Mode::ErrorPointers;
+    bool mismatch = false;
+    std::array<BYTE,C2_POINTER_BYTES> disputed{}, supported{};
     auto readC2 = [&](BYTE* data, BYTE* key, BYTE* a, BYTE* aq) {
         if (BalanceReadStopped()) return false;
         bool shortTransfer=false;
@@ -377,6 +383,11 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
                     counters += SUBCHANNEL_SIZE;
                 const BYTE* bitmap = BalanceMmcBitmap(counters, !cmd.ErrorBlock(), cmd.mmc);
                 cmd.pointers = CountC2Pointers(bitmap, options.countBytes);
+                if (review && !cmd.ErrorBlock()) {
+                    mismatch |= cmd.mmc.Mismatch();
+                    auto& seen = cmd.mmc.Mismatch() ? disputed : supported;
+                    for (int i=0; i<C2_POINTER_BYTES; ++i) seen[i] |= bitmap[i];
+                }
             }
             options.trace->Record(cmd);
         }
@@ -522,6 +533,28 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
     const BYTE* bitmap = BalanceMmcBitmap(c2Data, !useErrorBlock, summary);
     c2Errors = CountC2Pointers(bitmap, options.countBytes);
     if (c2Raw) memcpy(c2Raw, bitmap, C2_POINTER_BYTES);
+
+    if (mismatch && !MonitoredReadStopped()) {
+        // One same-LBA READ CD, using the successful main-channel form.
+        // The 294-byte bitmap has no summary or pad. A short reply or a
+        // different PCM buffer cannot resolve the original observation.
+        auto& trace = *options.trace;
+        cdb[9] = BYTE((trace.commands[trace.lastSuccess].flags & ~6) | 2);
+        c2Bytes = C2_POINTER_BYTES;
+        bufferSize = AUDIO_SECTOR_SIZE + C2_POINTER_BYTES;
+        std::array<BYTE,AUDIO_SECTOR_SIZE+C2_POINTER_BYTES> check{};
+        BYTE key=0, a=0, aq=0;
+        const bool ok = readC2(check.data(),&key,&a,&aq);
+        const bool same = ok && !memcmp(audio,check.data(),AUDIO_SECTOR_SIZE);
+        trace.recheck = !ok ? C2ReadTrace::Recheck::Unavailable :
+            same ? C2ReadTrace::Recheck::SameAudio : C2ReadTrace::Recheck::DifferentAudio;
+        for (int i=0; i<C2_POINTER_BYTES; ++i) {
+            if (ok) (same ? supported : disputed)[i] |= check[AUDIO_SECTOR_SIZE+i];
+            disputed[i] &= BYTE(~supported[i]);
+        }
+        trace.counted = CountC2Pointers(supported.data());
+        trace.unconfirmed = CountC2Pointers(disputed.data());
+    }
 
 	if (outSenseKey) *outSenseKey = senseKey;
 	if (outASC) *outASC = asc;

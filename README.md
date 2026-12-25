@@ -467,7 +467,11 @@ The console and CSV show confirmed sectors and the first unverified range for ea
 
 ### C2 Error Scan (Quick)
 
-Option 8 reads the selected audio ranges once, including audio pregaps. It asks for a C2 pointer bitmap and counts each set bit as one flagged audio byte. A pointer marks suspect audio. Only a separate verification can establish whether a rip is accurate. Hardware Quality Scan uses separate C2 correction and CU counters.
+Option 8 scans the selected audio ranges, including audio pregaps. Each counted C2 bit flags one suspect audio byte. Only a separate verification can establish whether a rip is accurate. Hardware Quality Scan uses separate C2 correction and CU counters.
+
+**How options 8 and 9 handle conflicting MMC readings.** OptiScan prefers the compact 294-byte bitmap. If the drive supplies the 296-byte form, its summary should equal the bitwise OR of the bitmap bytes. A mismatch triggers one compact read of the same sector. If the audio matches byte for byte, the scan counts the compact pointers and lists any disputed positions that did not repeat as **Unconfirmed C2**. A rejected or short recheck leaves the disputed bits unconfirmed. When the audio changes, the report warns about the difference and keeps the disputed positions from both reads.
+
+Unconfirmed positions stay outside the totals, rates, graphs and clusters. A conflict prevents an overall grade. All 294 bitmap bytes remain eligible, including the last byte. In the CSV, `Sector` rows separate counted `PointerBits` from `UnconfirmedBits`. The associated `Command` rows preserve the original readings and the recheck. These per-command counts overlap and should not be added together.
 
 **Drive C2 reporting** describes how reliably the drive flags suspect audio. The pointer count covers only the current scan. The first line of the report shows the scan result separately.
 

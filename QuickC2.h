@@ -30,6 +30,8 @@ struct Event {
                 retryFault |= readable && !unsupported;
             }
         }
+        // A raw command count must never override the per-position review.
+        if (trace.recheck!=C2ReadTrace::Recheck::None) pointers=trace.counted;
     }
 
     bool Flagged() const {
@@ -37,6 +39,12 @@ struct Event {
     }
     const char* Status() const {
         if (!readable) return medium ? "Medium read failure" : "Read unavailable";
+        switch (trace.recheck) {
+        case C2ReadTrace::Recheck::SameAudio: return "MMC conflict - compact recheck";
+        case C2ReadTrace::Recheck::DifferentAudio: return "MMC conflict - audio changed";
+        case C2ReadTrace::Recheck::Unavailable: return "MMC conflict - recheck unavailable";
+        default: break;
+        }
         if (trace.conflictingCounters) return "Counters disagree";
         if (retryFault) return "Read after command fault";
         if (trace.ChangedFormat()) return "C2 format changed";
@@ -74,6 +82,8 @@ struct Evidence {
     Diagnostics::HardwareSpeedEvidence speed;
     BalanceProbeEvidence probe;
     int mediaFailures = 0, otherFailures = 0, conflicts = 0, retries = 0, recoveredReads = 0;
+    int unconfirmedPointers = 0, unconfirmedSectors = 0;
+    int rechecked = 0, differentAudio = 0, unavailable = 0;
     DWORD readable = 0;
     std::vector<Event> events;
     // Contiguous measured windows only, split at data tracks and failed

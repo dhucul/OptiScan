@@ -74,6 +74,16 @@ void RecordSector(BlerResult& result, QuickC2::Evidence& scan, const Event& even
         if (event.recovered) ++scan.recoveredReads;
         if (event.retryFault) ++scan.retries;
         if (event.trace.conflictingCounters) ++scan.conflicts;
+        if (event.trace.unconfirmed) {
+            scan.unconfirmedPointers+=event.trace.unconfirmed;
+            ++scan.unconfirmedSectors;
+        }
+        switch (event.trace.recheck) {
+        case C2ReadTrace::Recheck::SameAudio: ++scan.rechecked; break;
+        case C2ReadTrace::Recheck::DifferentAudio: ++scan.differentAudio; break;
+        case C2ReadTrace::Recheck::Unavailable: ++scan.unavailable; break;
+        default: break;
+        }
         if (event.pointers) {
             result.totalC2Errors+=event.pointers;
             ++result.totalC2Sectors;
@@ -109,6 +119,7 @@ void RecordTrack(BlerResult& result,const TrackInfo& t,const Event& event,DWORD 
 
     ++row.readable;
     row.pointers+=event.pointers;
+    row.unconfirmed+=event.trace.unconfirmed;
     row.flagged+=event.pointers>0;
     row.warning|=event.recovered || event.retryFault || event.trace.conflictingCounters || event.trace.ChangedFormat();
 
@@ -262,6 +273,7 @@ bool OpticalDrive::CollectC2Sectors(const DiscInfo& disc, BlerResult& result, in
                 int c1=0;
                 C2ReadOptions options;
                 options.trace=&event.trace; // bit counts, negotiated layout, every command
+                options.recheckMmc=true;
                 BYTE key=0,asc=0,ascq=0;
                 event.readable=m_drive.ReadSectorWithC2Ex(lba,audio.data(),nullptr,event.pointers,
                     nullptr,options,&key,&asc,&ascq,collectC1 ? &c1 : nullptr);
