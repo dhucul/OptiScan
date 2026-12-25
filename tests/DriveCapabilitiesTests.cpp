@@ -32,6 +32,8 @@ struct Fake {
     int dataReads=0, ready=0, hits=0;
     int ids=0, modeReads=0, maxWrite=0, gapAccess=0, trials=0, jitterTrials=0;
     int mark=-1;
+    BYTE markMask=1, compactSubError=0;
+    bool nonPosition=false, differentReference=false;
     DWORD servoAt=MAXDWORD, hardwareAt=0, hardwareEnd=0;
     WORD writeRate=3520;
     std::vector<WORD> qRequests;
@@ -306,12 +308,14 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         const DWORD wanted=2352+((c[9]&6)==2?294:296)+(c[10]?96:0);
         if(t==Test::Compact && !c[10])++dev.compact;
         const bool extended=(c[9]&6)==4;
+        if(!extended && c[10] && dev.compactSubError)
+            return dev.compactSubError==0x11 ? reject(3,0x11) : reject(5,dev.compactSubError);
         const bool subFirst=t==Test::LaterReversed || t==Test::LaterExtendedReversed ||
-            t==Test::ExtendedSub || t==Test::Compact;
+            t==Test::ExtendedSub || t==Test::Compact || (t==Test::Dual && extended);
         BYTE* field=b+2352+(c[10] && subFirst?96:0);
         if(dev.mark>=0){
-            if(extended){field[0]=1;field[1]=0x40;}
-            field[(extended?2:0)+dev.mark]=1;
+            if(extended){field[0]=dev.markMask;field[1]=0x40;}
+            field[(extended?2:0)+dev.mark]=dev.markMask;
         }
         if(c[10] && !extended && (t==Test::LaterCompact || t==Test::LaterReversed ||
            t==Test::Contradictory || t==Test::SingleQ)) field[10]=1;
@@ -326,8 +330,13 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         if(c[10] && t==Test::ShortCombined){qframe(b+2352,lba);return respond(2448);}
         if(c[10] && t==Test::Ambiguous)qframe(b+2352,lba);
         if(c[10] && (t==Test::ShortC2 || subFirst || t==Test::BadQ ||
-            (t==Test::Dual && (c[9]&6)==4) || (t==Test::Contradictory && lba==1)))qframe(b+2352,t==Test::BadQ?11111:lba);
+            (t==Test::Contradictory && lba==1)))qframe(b+2352,t==Test::BadQ?11111:lba);
         else if(c[10])qframe(b+wanted-96,lba);
+        if (dev.nonPosition && c[10]) {
+            b[0]=1;
+            BYTE* pw=subFirst ? b+2352 : b+wanted-96;
+            memset(pw,0x80,96);
+        }
         return respond(t==Test::ShortC2?2448:wanted);
     }
     ++dev.reads;
@@ -337,6 +346,10 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
     if(t==Test::Removed && dev.reads==2){dev.lost=true;return reject(6,0x28);}
     b[0]=t==Test::Drift?BYTE(dev.reads):1;
     if(c[10])qframe(b+2352,lba);
+    if(c[10] && dev.nonPosition) {
+        if (dev.differentReference) b[0]=2;
+        memset(b+2352,0x80,96);
+    }
     return respond(len);
 }
 
@@ -587,6 +600,63 @@ int main(){
     constexpr auto normal=RawSectorLayout::DataC2Sub, reversed=RawSectorLayout::DataSubC2;
     testDiscCheckSpeeds();
     testQPasses();
+    if(!SetEnvironmentVariableW(L"LOCALAPPDATA",root.c_str()))return 2;
+    // Before any profiles are saved, exercise opposite orders with each
+    // choice of first format. Standalone compact reads always succeed.
+    for (int error : {0,0x20,0x24,0x11}) {
+        dev=Fake(Test::Dual);
+        ScsiDrive d;
+        d.Open(L'X');
+        DriveCharacterization profile{};
+        profile.rawSectorLayout=reversed;
+        if (error) profile.compactLayout=normal;
+        d.ApplyCharacterization(profile);
+        dev.compactSubError=BYTE(error);
+        dev.mark=293;dev.markMask=0x20;
+        BYTE pcm[2352]{},pw[96]{},expected[96]{},bits[C2_ERROR_SIZE]{};
+        int n=0;
+        qframe(expected,123);
+        C2ReadTrace trace;
+        check(d.CheckC2Support() && d.ActiveC2Mode()==C2Mode::ErrorBlock,"standalone C2 prefers compact");
+        const bool ok=d.ReadCheckedC2(123,pcm,pw,n,bits,&trace);
+        if (error==0x11) {
+            check(!ok && trace.attempts==1 && trace.commands[0].key==3,
+                "a combined media error cannot be negotiated away");
+            continue;
+        }
+        check(ok && n==1 && bits[293]==0x20 && !memcmp(pw,expected,96) &&
+            trace.lastSuccess>=0 && !trace.commands[trace.lastSuccess].ErrorBlock() &&
+            (error ? trace.failures>0 && trace.ChangedFormat() : !trace.failures) &&
+            d.ActiveC2Mode()==C2Mode::ErrorBlock,
+            "verified extended order preserves P-W and the final bit when compact is unknown or rejected");
+        check(d.ReadCheckedC2(123,pcm,nullptr,n,bits,&trace) && n==1 && bits[293]==0x20 &&
+            trace.commands[0].ErrorBlock(),"combined fallback does not change standalone selection");
+    }
+    for (auto kind : {Test::Compact,Test::Control,Test::Ambiguous,Test::ShortCombined,Test::BadQ}) {
+        dev=Fake(kind);
+        ScsiDrive d;
+        d.Open(L'X');
+        BYTE pcm[2352]{},pw[96]{},expected[96]{};
+        int n=0;
+        qframe(expected,123);
+        check(d.CheckC2Support(),"unprofiled compact support");
+        const bool ok=d.ReadCheckedC2(123,pcm,pw,n);
+        check((kind==Test::Compact || kind==Test::Control) ? ok && !n && !memcmp(pw,expected,96) : !ok,
+            "a complete, unambiguous Q position resolves either order without a profile");
+    }
+    for (auto kind : {Test::Compact,Test::Control}) for (bool changed : {false,true}) {
+        dev=Fake(kind);
+        dev.nonPosition=true;dev.differentReference=changed;
+        dev.mark=293;dev.markMask=0x20;
+        ScsiDrive d;
+        d.Open(L'X');
+        BYTE pcm[2352]{},pw[96]{},bits[C2_ERROR_SIZE]{};
+        int n=0;
+        const bool ok=d.CheckC2Support() && d.ReadCheckedC2(123,pcm,pw,n,bits);
+        check(changed ? !ok : ok && n==1 && bits[293]==0x20 &&
+            std::all_of(pw,pw+96,[](BYTE v){return v==0x80;}),
+            "non-position Q needs a unique P-W reference with identical PCM when no profile exists");
+    }
     auto r=run(Test::Control);
     check(!r.status && r.saved && r.profile.compactLayout==normal,"full 294-byte layout verified on two or more positions");
     check(r.has("Drive C2 reporting     INCONCLUSIVE") && r.has("validated C2 +0") &&
@@ -611,7 +681,7 @@ int main(){
         r=run(test);
         check(r.profile.compactLayout==RawSectorLayout::Unknown && r.profile.rawSectorLayout==RawSectorLayout::Unknown,
             "truncated, stale, ambiguous or conflicting Q never creates a layout");
-        verifySector(Test::Control,normal);
+        verifySector(Test::Control,RawSectorLayout::Unknown);
     }
     r=run(Test::ShortC2);
     check(!dev.combined && r.has("C2 command             NOT CONFIRMED"),"short standalone transfer is rejected");
@@ -735,7 +805,7 @@ int main(){
     DriveCharacterization legacy;
     check(!LoadDriveCharacterizationProfile("FAKE","REVIEW","1.00",legacy),
         "legacy profiles cannot supply an unverified layout or cache claim");
-    verifySector(Test::Extended,normal);
+    verifySector(Test::Extended,RawSectorLayout::Unknown);
     r=run(Test::SingleQ);
     check(r.profile.compactLayout==RawSectorLayout::Unknown && r.profile.rawSectorLayout==RawSectorLayout::Unknown,
         "one plausible Q frame cannot determine either layout");

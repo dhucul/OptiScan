@@ -114,8 +114,8 @@ p {margin:6px 0 0}
         <h2>Sector inspector</h2>
         <div id="nav" class="actions">
           <span id="issue-count"></span>
-          <button id="prev" aria-label="Previous weak or bad sector" title="Previous issue"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
-          <button id="next" aria-label="Next weak or bad sector" title="Next issue"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+          <button id="prev" aria-label="Previous flagged sector" title="Previous issue"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+          <button id="next" aria-label="Next flagged sector" title="Next issue"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
         </div>
       </div>
       <div class="readout">
@@ -158,18 +158,20 @@ const $ = id => document.getElementById(id);
 const scan = JSON.parse($('scan').textContent);
 const lengthLBA = scan.runs.reduce((sum, [n]) => sum+n, 0);
 const readings = new Int32Array(lengthLBA);
-const names = ['Good','Weak','Bad','Unscanned'];
-const descriptions = ['No reported C2','C2 activity','Read failed','Data or gap'];
-const colors = ['#43d69e','#ffbd42','#ff515d','#576578'];
-const counts = [0,0,0,0], issues = [];
-const kind = v => v === -2 ? 3 : v === -1 ? 2 : v > 0 ? 1 : 0;
+const unconfirmed = new Uint16Array(lengthLBA);
+const names = ['Good','Weak','Bad','Unscanned','Review'];
+const descriptions = ['No reported C2','C2 activity','Read failed','Data or gap','Unresolved read'];
+const colors = ['#43d69e','#ffbd42','#ff515d','#576578','#b597ff'];
+const counts = [0,0,0,0,0], issues = [];
+const kind = v => v === -3 ? 4 : v === -2 ? 3 : v === -1 ? 2 : v > 0 ? 1 : 0;
 const fmt = n => n.toLocaleString('en-US');
 const two = n => String(n).padStart(2,'0');
 let offset = 0;
-for (const [n,v] of scan.runs) {
+for (const [n,v,pending=0] of scan.runs) {
   counts[kind(v)] += n;
   readings.fill(v,offset,offset+n);
-  if (v === -1 || v > 0) for (let j=offset;j<offset+n;j++) issues.push(j);
+  if (pending) unconfirmed.fill(pending,offset,offset+n);
+  if (v !== -2 && v !== 0) for (let j=offset;j<offset+n;j++) issues.push(j);
   offset += n;
 }
 const scanned = lengthLBA-counts[3];
@@ -177,6 +179,7 @@ $('total').textContent = fmt(scanned);
 $('meta').textContent = scan.tracks.length+' audio track'+(scan.tracks.length===1?'':'s')+
   '  ·  '+fmt(issues.length)+' problem sector'+(issues.length===1?'':'s');
 names.forEach((name,i) => {
+  if (i===4 && !counts[i]) return;
   const row = document.createElement('div');
   row.innerHTML = '<i></i><span>'+name+'</span><small>'+descriptions[i]+'</small><strong>'+fmt(counts[i])+'</strong>';
   row.style.setProperty('--swatch',colors[i]);
@@ -198,7 +201,7 @@ $('model').textContent = source+'  ·  '+v.toFixed(3)+' m/s  ·  '+pitch.toFixed
 // representative LBA in every bin, prioritizing a failure, then the most C2.
 const bands = 144, slices = 720, inner = 25, outer = 58, step = (outer-inner)/bands;
 const bins = new Int32Array(bands*slices).fill(-1);
-const weight = x => x === -1 ? Infinity : x;
+const weight = x => x === -1 ? Infinity : x === -3 ? 0.5 : x;
 for (let i=0;i<lengthLBA;i++) {
   if (readings[i] === -2) continue;
   const r = Math.min(bands-1,Math.floor((radius(i+.5)-inner)/step));
@@ -231,7 +234,8 @@ function paintReadings() {
   }
   // Give individual problem arcs a visible minimum width, painting failures
   // last. The exact counts above are independent of display resolution.
-  for (const type of [1,2]) {
+  for (const type of [4,1,2]) {
+    if (!counts[type]) continue;
     for (let r=0;r<bands;r++) {
       const hit = j => {
         const at=bins[r*slices+j];
@@ -368,7 +372,8 @@ function inspect(at) {
   $('track').textContent=t ? two(t[0])+(selected<t[2]?' · Pregap':' · Audio') : '—';
   const msf=selected+150;
   $('time').textContent=two(Math.floor(msf/4500))+':'+two(Math.floor(msf/75)%60)+':'+two(msf%75);
-  $('errors').textContent=val<0?'Unavailable':fmt(val);
+  $('errors').textContent=(status===4?'0 counted':val<0?'Unavailable':fmt(val))+
+    (unconfirmed[selected]?' · '+fmt(unconfirmed[selected])+' unconfirmed':'');
   $('radius').textContent=radius(selected+.5).toFixed(1)+' mm from center';
   $('clock').textContent=clock(phase(selected));
   $('rotation').textContent=rotation+'°';
@@ -417,7 +422,7 @@ map.onpointerdown=e => {
   for (const neighbor of [band-1,band+1]) {
     if (neighbor<0 || neighbor>=bands || Math.abs(mm-inner-(neighbor+.5)*step)*unit>3.5) continue;
     const alt=bins[neighbor*slices+bin];
-    if (alt>=0 && (readings[alt]===-1 || readings[alt]>0) &&
+    if (alt>=0 && weight(readings[alt])>0 &&
         (at<0 || weight(readings[alt])>weight(readings[at]))) at=alt;
   }
   inspect(at>=0 ? at : radialLBA);
@@ -481,7 +486,9 @@ $('export').onclick=() => {
   c.save(); c.translate(0,83); drawDisc(c,false); c.restore();
   c.font='600 31px Segoe UI';
   names.forEach((name,i) => {
-    const x=68+i*374;
+    if (i===4 && !counts[i]) return;
+    const x=68+i*(counts[4]?300:374);
+    c.font=counts[4]?'600 25px Segoe UI':'600 31px Segoe UI';
     c.fillStyle=colors[i]; c.fillRect(x,size+104,26,26);
     c.fillStyle='#eef4fa'; c.fillText(name+'  '+fmt(counts[i]),x+39,size+128);
   });

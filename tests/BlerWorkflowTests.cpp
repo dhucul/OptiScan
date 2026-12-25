@@ -21,7 +21,7 @@ enum class Reply {
     Retry, Fallback, Change, Swap, UnlockSwap, Cancel, Split, Run, TailRate, Gap, Cluster,
     BadProbe, Confirm, Miss, Vendor, NoData,
     LastBit, Contradiction, RepeatBit, PartialMatch, NewPosition, RefusedCheck,
-    ShortCheck, ChangedAudio, CheckSwap, CheckRecovery, MissingBitmap
+    ShortCheck, ChangedAudio, CheckSwap, CheckRecovery, MissingBitmap, ReplacedAudio
 };
 enum class Recovery { None, AudioProbe, C2Probe, CacheRead, Comparison, Sweep };
 struct Device {
@@ -150,6 +150,10 @@ bool ScsiDrive::SendSCSIWithSense(void* c,BYTE,void* buf,DWORD n,BYTE* key,BYTE*
         return true;
     }
     dev.sweep.push_back(at);
+    if (dev.reply==Reply::ReplacedAudio && at==0) {
+        if (cmd[9]==0xfc) { b[0]=0; bits[293]=0x20; }
+        if (cmd[9]==0x12) bits[1]=2;
+    }
     if (dev.reply==Reply::NoData) return fail(4,0x44);
     if (at==1499 && dev.reply==Reply::Cancel) g_interrupt.SetInterrupted(true);
     if (at==1499 && dev.reply==Reply::Swap) ++dev.generation;
@@ -302,6 +306,11 @@ int main() {
                 contains(csv,changed ? "audio changed" : response==Reply::ShortCheck ? "Short transfer" : "05/24/00"),
                 "failed, short or changed-audio checks cannot erase evidence or certify the sector");
         }
+        setup(Reply::ReplacedAudio,false,true);
+        check(run(10,quick) && dev.sweep.size()==1502 && !r.totalC2Errors && !r.CanAssessC2() &&
+            evidence().differentAudio==1 && !evidence().rechecked && evidence().unconfirmedPointers==2 &&
+            contains(csv,"audio changed") && both("Audio changed on reread"),
+            "a compact check matching only the replacement audio leaves both disputed positions unconfirmed");
         setup(Reply::CheckSwap,false,true);
         check(!run(10,quick) && r.aborted && r.mediumChanged && dev.sweep.back()==751,
             "disc change during compact verification stops the sweep before the next LBA");

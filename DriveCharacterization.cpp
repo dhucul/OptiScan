@@ -48,24 +48,6 @@ bool ParseProfile(const std::string& line, DriveCharacterization& p) {
     return true;
 }
 
-bool PositionQ(const BYTE* q, DWORD at) {
-    if ((q[0] & 0x4f) != 1 || !q[1] || q[6]) return false;
-    for (int i : {1,2,3,4,5,7,8,9})
-        if ((q[i] >> 4) > 9 || (q[i] & 15) > 9) return false;
-    if (q[4] >= 0x60 || q[5] >= 0x75 || q[8] >= 0x60 || q[9] >= 0x75) return false;
-    const DWORD absolute = (BcdToBin(q[7]) * 60 + BcdToBin(q[8])) * 75 + BcdToBin(q[9]);
-    const uint16_t crc = SubchannelCRC16(q,10);
-    const uint16_t stored = static_cast<uint16_t>((q[10] << 8) | q[11]);
-    return absolute == at + 150 && (crc == stored || (crc ^ 0xffff) == stored);
-}
-
-bool RawQValid(const BYTE* raw, DWORD at) {
-    BYTE q[12]{};
-    for (int bit = 0; bit < 96; ++bit)
-        if (raw[bit] & 0x40) q[bit/8] |= BYTE(0x80 >> (bit%8));
-    return PositionQ(q,at);
-}
-
 void SetAddress(BYTE* cdb, DWORD at) {
     for (int i=0; i<4; ++i) cdb[5-i] = BYTE(at >> (i*8));
 }

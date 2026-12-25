@@ -78,6 +78,7 @@ bool allowNegative=false;
 std::function<void(BalanceProbeEvidence&)> onLeadProbe;
 std::function<void(int,C2ReadTrace::Command&,C2ReadTrace&)> onLeadRead;
 std::function<bool(DWORD,int&)> surfaceRead;
+std::function<void(DWORD,C2ReadTrace&)> surfaceTrace;
 std::shared_ptr<const SurfaceMapPlot> consolePlot;
 bool surfacePioneer=false, surfaceC2=true;
 DWORD geometryAddress=0;
@@ -117,7 +118,7 @@ void Reset(Mode next) {
     leadProbes.clear();leadMode=C2Mode::ErrorBlock;probeStartedWithDefaultForm=false;
     leadReads.clear();leadProbe=MAXDWORD;allowNegative=false;onLeadProbe={};onLeadRead={};
     consolePlot.reset();
-    surfaceRead={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
+    surfaceRead={};surfaceTrace={};surfacePioneer=false;surfaceC2=true;geometryAddress=0;
     surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
     trayDepth=lockCalls=unlockCalls=identityQueries=0;
     scripted={}; mutatePW={}; attempts.clear(); qWindows.clear(); formatted=tocReads=0; leadOut=70;
@@ -2093,6 +2094,11 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba,BYTE* audio,BYTE*,int& pointers,BYT
     BYTE* sk,BYTE* asc,BYTE*,int*,int*) {
     if (!options.trace) return false; // untraced secure-read fixture
     if (!m_balanceReads || trayDepth<1) throw std::runtime_error("Unmonitored boundary read");
+    if (options.recheckMmc) {
+        const bool ok=ReadSectorWithC2(lba,audio,nullptr,pointers);
+        if (surfaceTrace) surfaceTrace(lba,*options.trace);
+        return ok;
+    }
     const int at=static_cast<int>(lba);
     leadReads.push_back(at);
     const BYTE flags=m_c2Mode==C2Mode::PlextorD8 ? BYTE(0x02) :
@@ -2525,6 +2531,29 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             std::ranges::all_of(consolePlot->cells.front(),[](Cell c){return c==Cell::Good;}) &&
             consolePlot->cells.back()[0]==Cell::Empty,
             "11: the console fills the clean recorded band and leaves the unwritten area empty");
+        Reset(Mode::Good);
+        surfaceRead=[](DWORD at,int& n){n=at==400?2:at%200==0?1:0;return true;};
+        surfaceTrace=[](DWORD at,C2ReadTrace& trace) {
+            if (at%200) return;
+            trace.Record({0x14,true,0,0,0,at==400?2:1});
+            if (at==200) return; // genuine last bit
+            trace.conflictingCounters=true;
+            trace.counted=at==400;
+            trace.unconfirmed=1;
+            trace.recheck=at==600 ? C2ReadTrace::Recheck::DifferentAudio :
+                at==800 ? C2ReadTrace::Recheck::Unavailable : C2ReadTrace::Recheck::SameAudio;
+            trace.Record({0x12,at!=800,0,0,0,trace.counted});
+        };
+        run();
+        const auto flagged=contents(csv);
+        check(ok && consolePlot && consolePlot->good==995 && consolePlot->reviewOnly==3 &&
+            consolePlot->weak==2 && hasCell(Cell::Review) && hasCell(Cell::Weak) &&
+            text.find("Total C2 errors:  2")!=std::string::npos && text.find("Unconfirmed C2:    4")!=std::string::npos &&
+            flagged.find("0,OK,REVIEW,1,MMC conflict - compact recheck,1,0")!=std::string::npos &&
+            flagged.find("1,OK,LOW,1,MMC conflict - compact recheck,2,1")!=std::string::npos &&
+            flagged.find("audio changed")!=std::string::npos && flagged.find("recheck unavailable")!=std::string::npos &&
+            contents(html).find("[1,-3,1],[199,0],[1,1],[199,0],[1,1,1]")!=std::string::npos,
+            "11: disputed-only sectors require review, mixed sectors keep confirmed bits in the map, CSV and total");
         sample.tracks.front().endLBA=2;
         TrackInfo data;data.trackNumber=2;data.isAudio=false;data.pregapLBA=data.startLBA=3;data.endLBA=5;
         TrackInfo final;final.trackNumber=3;final.pregapLBA=6;final.startLBA=7;final.endLBA=8;

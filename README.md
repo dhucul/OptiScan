@@ -469,9 +469,11 @@ The console and CSV show confirmed sectors and the first unverified range for ea
 
 Option 8 scans the selected audio ranges, including audio pregaps. Each counted C2 bit flags one suspect audio byte. Only a separate verification can establish whether a rip is accurate. Hardware Quality Scan uses separate C2 correction and CU counters.
 
-**How options 8 and 9 handle conflicting MMC readings.** OptiScan prefers the compact 294-byte bitmap. If the drive supplies the 296-byte form, its summary should equal the bitwise OR of the bitmap bytes. A mismatch triggers one compact read of the same sector. If the audio matches byte for byte, the scan counts the compact pointers and lists any disputed positions that did not repeat as **Unconfirmed C2**. A rejected or short recheck leaves the disputed bits unconfirmed. When the audio changes, the report warns about the difference and keeps the disputed positions from both reads.
+**How options 8, 9 and 11 handle conflicting MMC readings.** OptiScan prefers the compact 294-byte bitmap. If the drive supplies the 296-byte form, its summary should equal the bitwise OR of the bitmap bytes. A mismatch triggers one compact read of the same sector. If all successful reads have identical audio, including any replaced silent buffer, the scan counts the compact pointers and lists any disputed positions that did not repeat as **Unconfirmed C2**. A rejected or short recheck leaves the disputed bits unconfirmed. When the audio changes, the report warns about the difference and keeps the disputed positions from every read. A valid pointer at the end of the bitmap counts just like any other position, including a final byte of `0x20`.
 
-Unconfirmed positions stay outside the totals, rates, graphs and clusters. A conflict prevents an overall grade. All 294 bitmap bytes remain eligible, including the last byte. In the CSV, `Sector` rows separate counted `PointerBits` from `UnconfirmedBits`. The associated `Command` rows preserve the original readings and the recheck. These per-command counts overlap and should not be added together.
+For options 8 and 9, unconfirmed positions stay outside the totals, rates, graphs and clusters. A conflict prevents an overall grade. In the CSV, `Sector` rows separate counted `PointerBits` from `UnconfirmedBits`. The associated `Command` rows preserve the original readings and the recheck. These per-command counts overlap and should not be added together. Option 11 marks unresolved sectors on the [surface map](#disc-surface-map).
+
+**C2 with raw P–W subchannels.** OptiScan treats the 294-byte and 296-byte layouts independently. It prefers a verified extended layout if the compact order is unknown. If the drive rejects a combined format as unsupported, OptiScan tries the other format at the same sector. Without a saved order, an addressed Q frame with a valid CRC identifies the subchannel. When position information is absent, a separate P–W read must match the audio and exactly one possible subchannel location. An ambiguous layout fails the read.
 
 **Drive C2 reporting** describes how reliably the drive flags suspect audio. The pointer count covers only the current scan. The first line of the report shows the scan result separately.
 
@@ -635,7 +637,7 @@ The console and saved report show elapsed time and the number of sectors success
 
 ## Disc surface map
 
-Choose **11. Generate surface map** with a drive that reports C2 errors. OptiScan reads each audio sector once, including pregaps. The completed scan appears directly in the console as a disc with concentric rings and clock divisions. The console and HTML report use the same estimated radii on a 120 mm disc. The dark outer area lies beyond the recording. The legend counts individual sectors. Gray bands mark unscanned gaps separately from the worst measured read in each cell. A dashed gray line marks a gap narrower than a pixel. The console expands to show the whole disc when the scan finishes. Press **Esc** or choose **Show controls** to return to the command buttons. Choose **Enlarge map** to expand it again. If you scroll up during a scan, the console leaves your reading position alone.
+Choose **11. Generate surface map** with a drive that reports C2 errors. OptiScan scans each audio sector, including pregaps, and rechecks conflicting MMC readings. The completed scan appears directly in the console as a disc with concentric rings and clock divisions. The console and HTML report use the same estimated radii on a 120 mm disc. The dark outer area lies beyond the recording. The legend counts individual sectors. Gray bands mark unscanned gaps separately from the worst measured read in each cell. A dashed gray line marks a gap narrower than a pixel. The console expands to show the whole disc when the scan finishes. Press **Esc** or choose **Show controls** to return to the command buttons. Choose **Enlarge map** to expand it again. If you scroll up during a scan, the console leaves your reading position alone.
 
 Open `surface_map.html` in the working folder for the interactive view, photo comparison and PNG export. The folder also contains `surface_map.csv` with the sector log.
 
@@ -645,10 +647,11 @@ OptiScan requests a tray lock and checks the disc before publishing both reports
 |---|---|
 | Green · Good | The drive returned audio and reported zero C2 errors. |
 | Amber · Weak | The drive returned audio with C2 activity. |
+| Purple · Review | No C2 pointers counted, but the read needs review. The CSV gives the reason. |
 | Red · Bad | The read command failed. The C2 count is unavailable. |
 | Gray · Unscanned | Data tracks and gaps outside the scanned audio ranges. |
 
-Select an arc or enter a sector address (LBA). The inspector shows the track, absolute time, C2 result and estimated distance from the center. Use the issue arrows to visit every weak or failed sector. The map emphasizes narrow warnings and shows the worst reading where multiple sectors overlap. The counts and CSV retain individual results.
+Select an arc or enter a sector address (LBA). The inspector shows the track, absolute time, C2 result and estimated distance from the center. Use the issue arrows to visit every flagged sector. The map emphasizes narrow warnings and shows the worst reading where multiple sectors overlap. The counts and CSV retain individual results. If a sector has both counted and unconfirmed pointers, it remains amber. The inspector and CSV show the two counts separately. The CSV also records the read outcome and the first and recheck pointer counts when available.
 
 **Comparing a scratch.** Use a straight-on photo of the read side, centered and cropped to the rim of a standard 120 mm disc. Choose **Add disc photo**, adjust the map opacity and rotate the overlay to compare an error pattern with a visible mark. Use **Trace scratch** to draw along the actual mark. The white lines stay fixed to the photo. **Save PNG** preserves the comparison. The photo stays in the browser and is discarded with the traces when you close the page.
 

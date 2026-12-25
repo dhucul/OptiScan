@@ -23,6 +23,7 @@ namespace {
     Color Swatch(Cell cell) {
         switch (cell) {
         case Cell::Good:      return Color(67, 214, 158);
+        case Cell::Review:    return Color(181, 151, 255);
         case Cell::Weak:      return Color(255, 189, 66);
         case Cell::Bad:       return Color(255, 81, 93);
         default:              return Ink(ActiveTheme().outputBg);
@@ -100,6 +101,7 @@ namespace {
                 }
             }
         };
+        if (plot.reviewOnly) issues(Cell::Review);
         if (plot.weak) issues(Cell::Weak);
         if (plot.bad) issues(Cell::Bad);
 
@@ -152,10 +154,13 @@ void Draw(HDC dc, const SurfaceMapPlot& plot, int y, int width, int height, UINT
     const float w = width / scale, h = height / scale;
     // Stack the legend when it would squeeze the disc against the left edge.
     const float beside = std::min(w - legendWidth - 48, h - 6);
-    const float above = std::min(w - 6, h - 82);
+    const int count = plot.reviewOnly ? 5 : 4;
+    const int rows = (count + 1) / 2;
+    const float extra = plot.reviewOnly ? 22.f : 0.f;
+    const float above = std::min(w - 6, h - 82 - extra);
     const bool wide = w >= 400 && beside >= above;
     const bool compact = wide && h < 210;
-    const bool mini = h < (wide ? 112 : 185);
+    const bool mini = h < (wide ? 112 + extra : 185 + extra);
     const Font smallFont(L"Segoe UI", 12, FontStyleRegular, UnitPixel);
     const Font body(L"Segoe UI", 14, FontStyleRegular, UnitPixel);
     const Font heading(L"Segoe UI", 16, FontStyleBold, UnitPixel);
@@ -165,7 +170,8 @@ void Draw(HDC dc, const SurfaceMapPlot& plot, int y, int width, int height, UINT
         {Swatch(Cell::Good), L"Good", plot.good},
         {Swatch(Cell::Weak), wide ? L"Weak (C2)" : L"Weak", plot.weak},
         {Swatch(Cell::Bad), wide && !mini ? L"Bad (read failed)" : L"Bad", plot.bad},
-        {unscanned, L"Unscanned", plot.skipped}
+        {unscanned, L"Unscanned", plot.skipped},
+        {Swatch(Cell::Review), L"Review", plot.reviewOnly}
     };
     auto entry = [&](const Entry& e, const Font& font, float x, float y, float end) {
         SolidBrush ink(e.color);
@@ -174,18 +180,18 @@ void Draw(HDC dc, const SurfaceMapPlot& plot, int y, int width, int height, UINT
         Label(g, font, Ink(theme.bright), end, y, Number(e.count).c_str(), StringAlignmentFar);
     };
     if (mini) {
-        // Short Overview panes get a two-row key. On very narrow panes the
+        // Short Overview panes get a two-column key. On very narrow panes the
         // text summary immediately above the plot already provides the totals.
         const float col = std::min(184.f, (w - h - 20) / 2);
-        const bool key = col >= 142 && h >= 36;
+        const bool key = col >= 142 && h >= rows * 18;
         const float size = std::min(w, h) - 2;
         if (size < 10) return;
         const float left = (w - size - (key ? col * 2 + 16 : 0)) / 2;
         Disc(g, plot, left + size / 2, h / 2, size, smallFont);
         if (key) {
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < count; ++i) {
                 const float x = left + size + 16 + (i % 2) * col;
-                const float rowY = h / 2 + (i / 2 - .5f) * std::min(24.f, h / 2);
+                const float rowY = h / 2 + (i / 2 - (rows-1) * .5f) * std::min(24.f, h / rows);
                 entry(entries[i], smallFont, x, rowY, x + col - 12);
             }
         }
@@ -194,32 +200,32 @@ void Draw(HDC dc, const SurfaceMapPlot& plot, int y, int width, int height, UINT
     const float size = wide ? beside : above;
     if (size < 32) return;
     const float left = (w - size - (wide ? legendWidth + 28 : 0)) / 2;
-    Disc(g, plot, left + size / 2, wide ? h / 2 : (h - 74) / 2, size, smallFont);
-    const float step = std::min(34.f, (h - (compact ? 44 : 106)) / 4);
-    const float top = (h - step * 4) / 2 + (compact ? 0 : 4);
+    Disc(g, plot, left + size / 2, wide ? h / 2 : (h - 74 - extra) / 2, size, smallFont);
+    const float step = std::min(34.f, (h - (compact ? 44 : 106)) / count);
+    const float top = (h - step * count) / 2 + (compact ? 0 : 4);
     const float x = left + size + 28;
     Pen rule(Ink(theme.dim, 110), 1);
     if (compact) {
         Label(g, body, Ink(theme.bright), x, top - 11, L"Disc surface");
     } else if (wide) {
         Label(g, heading, Ink(theme.bright), x, top - 42, L"Disc surface");
-        const int scanned = plot.good + plot.weak + plot.bad;
+        const int scanned = plot.good + plot.reviewOnly + plot.weak + plot.bad;
         const auto total = Number(scanned) + (scanned == 1 ? L" sector scanned" : L" sectors scanned");
         Label(g, body, Ink(theme.fg), x, top - 20, total.c_str());
         g.DrawLine(&rule, x, top - 3, x + legendWidth, top - 3);
     }
     const float col = std::min(196.f, (w - 16) / 2);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < count; ++i) {
         const float lx = wide ? x : w / 2 - col + (i % 2) * col + 3;
-        const float ly = wide ? top + (i + .5f) * step : h - 62 + (i / 2) * 22.f;
+        const float ly = wide ? top + (i + .5f) * step : h - 62 - extra + (i / 2) * 22.f;
         const float end = lx + (wide ? legendWidth : col - 12);
         const auto& font = (wide && h >= 140) || (!wide && col >= 170) ? body : smallFont;
         entry(entries[i], font, lx, ly, end);
     }
     if (compact) {
-        Label(g, smallFont, Ink(theme.dim), x, top + step * 4 + 11, L"Positions are estimates");
+        Label(g, smallFont, Ink(theme.dim), x, top + step * count + 11, L"Positions are estimates");
     } else if (wide) {
-        const float bottom = top + step * 4;
+        const float bottom = top + step * count;
         g.DrawLine(&rule, x, bottom + 3, x + legendWidth, bottom + 3);
         SolidBrush blank(outside);
         g.FillRectangle(&blank, x, bottom + 15, 10.f, 10.f);

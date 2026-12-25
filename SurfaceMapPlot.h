@@ -10,16 +10,16 @@
 // Immutable after publication. Counts retain sector resolution. The colours
 // summarize measured reads only, with separate radial bounds for gaps.
 struct SurfaceMapPlot {
-    enum class Cell : unsigned char { Empty, Good, Weak, Bad };
+    enum class Cell : unsigned char { Empty, Good, Review, Weak, Bad };
     struct Gap { double startMm, endMm; };
     static constexpr int bands = 144, slices = 144;
     static constexpr double innerMm = 25, outerMm = 58, rimMm = 60;
     static constexpr double bandMm = (outerMm - innerMm) / bands;
-    static constexpr int unscanned = -2, failed = -1;
+    static constexpr int review = -3, unscanned = -2, failed = -1;
     std::array<std::array<Cell, slices>, bands> cells{};
     std::vector<Gap> gaps;
     double recordedMm = innerMm;
-    int good = 0, weak = 0, bad = 0, skipped = 0;
+    int good = 0, reviewOnly = 0, weak = 0, bad = 0, skipped = 0;
 
     SurfaceMapPlot(std::span<const int> readings, double velocity, double pitch) {
         if (readings.empty()) return;
@@ -45,6 +45,7 @@ struct SurfaceMapPlot {
             }
             Cell value;
             if (readings[i] == failed) { ++bad; value = Cell::Bad; }
+            else if (readings[i] == review) { ++reviewOnly; value = Cell::Review; }
             else if (readings[i] > 0) { ++weak; value = Cell::Weak; }
             else { ++good; value = Cell::Good; }
 

@@ -129,8 +129,8 @@ private:
 	// Some firmware returns READ CD + C2 + raw subchannel as data/sub/C2
 	// instead of the MMC data/C2/sub order. Characterization validates the
 	// Q-channel CRC and caches the observed layout for extraction.
-	RawSectorLayout m_rawSectorLayout = RawSectorLayout::DataC2Sub;
-	RawSectorLayout m_compactLayout = RawSectorLayout::DataC2Sub;
+	RawSectorLayout m_rawSectorLayout = RawSectorLayout::Unknown;
+	RawSectorLayout m_compactLayout = RawSectorLayout::Unknown;
 	RawSectorLayout LayoutFor(int c2Bytes) const {
 		return c2Bytes == C2_POINTER_BYTES ? m_compactLayout : m_rawSectorLayout;
 	}

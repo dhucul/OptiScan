@@ -39,6 +39,26 @@ async function whitePhoto(page) {
     await page.locator('#mark').waitFor();
 }
 
+test('review sectors stay visible and mixed sectors retain counted and disputed pointers', async t => {
+    const page = await report(t, { tracks: [[1,0,0,299999]],
+        runs: [[100000,0],[1,-3,1],[99999,0],[1,1,2],[99999,0]] });
+    assert.equal(await page.locator('#total').innerText(),'300,000');
+    assert.deepEqual(await page.locator('#legend strong').allInnerTexts(),['299,998','1','0','0','1']);
+    assert.equal(await page.locator('#status').innerText(),'Review');
+    assert.equal(await page.locator('#errors').innerText(),'0 counted · 1 unconfirmed');
+    await page.locator('#next').click();
+    assert.equal(await page.locator('#lba').inputValue(),'200000');
+    assert.equal(await page.locator('#status').innerText(),'Weak');
+    assert.equal(await page.locator('#errors').innerText(),'1 · 2 unconfirmed');
+    const pixel = await page.evaluate(() => {
+        const [x,y] = atAngle(theta(100000)+0.1, radius(100000.5)*unit);
+        return [...map.getContext('2d').getImageData(mid+x,mid+y,1,1).data];
+    });
+    assert.ok(pixel[2]>pixel[1]+60 && pixel[0]>pixel[1]);
+    await page.locator('#prev').click();
+    assert.equal(await page.locator('#lba').inputValue(),'100000');
+});
+
 test('a good sector on the next turn cannot repaint a failed read green', async t => {
     const page = await report(t, { tracks: [[1, 0, 0, 299999]], runs: [[100000, 0], [1, -1], [199999, 0]] });
     const pixel = () => page.evaluate(() => {

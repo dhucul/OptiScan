@@ -141,8 +141,8 @@ bool ScsiDrive::Open(wchar_t driveLetter) {
 		m_cddaSectorType = 0x04;        // Re-probe the expected sector type too
 		m_cddaReadFormProbed = false;
 		m_cddaFormDiscovered = false;
-		m_rawSectorLayout = RawSectorLayout::DataC2Sub;
-		m_compactLayout = RawSectorLayout::DataC2Sub;
+		m_rawSectorLayout = RawSectorLayout::Unknown;
+		m_compactLayout = RawSectorLayout::Unknown;
 		m_lastReadSenseKey = 0;
 		m_lastReadASC = 0;
 		m_lastReadASCQ = 0;

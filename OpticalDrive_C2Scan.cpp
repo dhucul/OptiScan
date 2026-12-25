@@ -264,21 +264,12 @@ bool OpticalDrive::CollectC2Sectors(const DiscInfo& disc, BlerResult& result, in
             for (DWORD lba=first;lba<=last;++lba) {
                 if (stopped()) return false;
                 while (disc.tracks[track].endLBA<lba) ++track;
-                Event event;
-                event.lba=lba;
                 const auto& t=disc.tracks[track];
-                event.track=t.trackNumber;
                 const DWORD start=t.trackNumber==1 ? 0 : t.pregapLBA;
                 const bool trackStart=detailed && lba==start;
                 int c1=0;
-                C2ReadOptions options;
-                options.trace=&event.trace; // bit counts, negotiated layout, every command
-                options.recheckMmc=true;
-                BYTE key=0,asc=0,ascq=0;
-                event.readable=m_drive.ReadSectorWithC2Ex(lba,audio.data(),nullptr,event.pointers,
-                    nullptr,options,&key,&asc,&ascq,collectC1 ? &c1 : nullptr);
+                auto event=QuickC2::ReadSweepSector(m_drive,lba,t.trackNumber,audio.data(),collectC1 ? &c1 : nullptr);
                 if (stopped()) return false;
-                event.Classify();
                 RecordSector(result,scan,event,trackStart);
                 if (detailed) RecordTrack(result,t,event,start,collectC1,c1);
                 // Only media observations contribute to spatial patterns.

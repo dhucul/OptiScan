@@ -56,6 +56,23 @@ struct Event {
     }
 };
 
+// Use one evidence policy for quick, detailed and surface sweeps. Secure
+// extraction uses the original bitmap and its own stricter acceptance rules.
+template<class Drive>
+Event ReadSweepSector(Drive& drive, DWORD lba, int track, BYTE* audio, int* c1 = nullptr) {
+    Event event;
+    event.lba=lba;
+    event.track=track;
+    C2ReadOptions options;
+    options.trace=&event.trace;
+    options.recheckMmc=true;
+    BYTE key=0,asc=0,ascq=0;
+    event.readable=drive.ReadSectorWithC2Ex(lba,audio,nullptr,event.pointers,
+        nullptr,options,&key,&asc,&ascq,c1);
+    event.Classify();
+    return event;
+}
+
 // Only the independent comparison can confirm or disprove detection.
 // A positive sweep alone is evidence of activity, never of accuracy.
 enum class Reporting { Unknown, Inconclusive, Active, Confirmed, Unreliable };

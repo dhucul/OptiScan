@@ -282,9 +282,8 @@ bool ScsiDrive::ReadSectorTraced(DWORD lba, BYTE* audio, BYTE* subchannel, C2Rea
 // everywhere, fixing several scan functions that previously hard-coded
 // the C2 layout.
 
-// FIX A: Delegate to ReadSectorWithC2Ex so m_c2Mode is respected everywhere.
-// This fixes RunDiscRotScan, RunSpeedComparisonTest, CheckLeadAreas,
-// GenerateSurfaceMap, and ScanDiscForC2Errors dual-speed validation.
+// Keep the original bitmap here. Scans which resolve contradictory MMC
+// summaries use QuickC2::ReadSweepSector.
 bool ScsiDrive::ReadSectorWithC2(DWORD lba, BYTE* audio, BYTE* subchannel, int& c2Errors) {
 	C2ReadOptions opts;
 	return ReadSectorWithC2Ex(lba, audio, subchannel, c2Errors, nullptr, opts);
@@ -346,9 +345,9 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
 	}
 
 	BYTE cdb[12] = {};
-	int c2Bytes = (m_c2Mode == C2Mode::ErrorBlock) ? C2_POINTER_BYTES : C2_ERROR_SIZE;
-	int bufferSize = AUDIO_SECTOR_SIZE + c2Bytes + (subchannel ? SUBCHANNEL_SIZE : 0);
-	std::vector<BYTE> buffer(bufferSize);
+	int c2Bytes = 0, bufferSize = 0;
+	std::vector<BYTE> buffer;
+	RawSectorLayout layout = RawSectorLayout::Unknown;
 
 	cdb[0] = SCSI_READ_CD;
 	cdb[1] = m_cddaSectorType;
@@ -365,12 +364,43 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
     // Keep the bit positions from both until the final PCM has been selected.
     const bool review = options.recheckMmc && options.trace && !options.countBytes &&
         !subchannel && m_c2Mode == C2Mode::ErrorPointers;
-    bool mismatch = false;
+    bool mismatch = false, replacedAudio = false;
+    bool rejectedFormat = true;
     std::array<BYTE,C2_POINTER_BYTES> disputed{}, supported{};
     auto readC2 = [&](BYTE* data, BYTE* key, BYTE* a, BYTE* aq) {
         if (BalanceReadStopped()) return false;
         bool shortTransfer=false;
-        const bool ok = ReadExact(*this, cdb, 12, data, bufferSize, key, a, aq, 60, &shortTransfer);
+        bool ok = ReadExact(*this, cdb, 12, data, bufferSize, key, a, aq, 60, &shortTransfer);
+        if (ok && subchannel && LayoutFor(c2Bytes) == RawSectorLayout::Unknown) {
+            // Resolve this packet only. Persistent layouts require independent
+            // corroboration during characterization, separately for each form.
+            const BYTE* tail = data + AUDIO_SECTOR_SIZE;
+            bool before = RawQValid(tail, lba), after = RawQValid(tail + c2Bytes, lba);
+            if (!before && !after && !MonitoredReadStopped()) {
+                // A boundary, ISRC or catalog frame may lack a matching
+                // position. Compare all 96 bytes to a P-W-only reference
+                // at this LBA, requiring identical PCM and a unique match.
+                BYTE refCdb[12];
+                memcpy(refCdb, cdb, sizeof(cdb));
+                refCdb[9] &= ~6;
+                BYTE reference[RAW_SECTOR_SIZE]{};
+                BYTE sk=0, ascRef=0, ascqRef=0;
+                if (ReadExact(*this, refCdb, 12, reference, sizeof(reference),
+                        &sk, &ascRef, &ascqRef, 60, &shortTransfer) &&
+                    !memcmp(data, reference, AUDIO_SECTOR_SIZE)) {
+                    const BYTE* pw = reference + AUDIO_SECTOR_SIZE;
+                    before = !memcmp(pw, tail, SUBCHANNEL_SIZE);
+                    after = !memcmp(pw, tail + c2Bytes, SUBCHANNEL_SIZE);
+                }
+                if (sk) { *key=sk; *a=ascRef; *aq=ascqRef; }
+            }
+            const auto order = before ? RawSectorLayout::DataSubC2 : RawSectorLayout::DataC2Sub;
+            ok = before != after && (layout == RawSectorLayout::Unknown || layout == order);
+            if (ok) layout = order;
+            else rejectedFormat = false; // The combined opcode itself succeeded.
+        }
+        if (!ok && (shortTransfer || *key != 5 || (*a != 0x20 && *a != 0x24) || *aq))
+            rejectedFormat = false;
         if (!ok && m_balanceReads)
             m_balanceReads->Failure(BalanceProbeEvidence::Phase::Sweep,lba,*key,*a,*aq,shortTransfer);
         // Decode each successful response before a second form can replace it.
@@ -379,7 +409,7 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
             cmd.shortTransfer=shortTransfer;
             if (ok) {
                 const BYTE* counters = data + AUDIO_SECTOR_SIZE;
-                if (subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2)
+                if (subchannel && layout == RawSectorLayout::DataSubC2)
                     counters += SUBCHANNEL_SIZE;
                 const BYTE* bitmap = BalanceMmcBitmap(counters, !cmd.ErrorBlock(), cmd.mmc);
                 cmd.pointers = CountC2Pointers(bitmap, options.countBytes);
@@ -394,135 +424,75 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
         return ok;
     };
 
-	// Compare the actual pointer locations before accepting a second form.
-	// Equal counts can describe different bytes. Ignore MMC padding.
-	auto useAlternate = [&](std::vector<BYTE>& alt, BYTE bits) {
-		if (options.trace) {
-			const auto offset = AUDIO_SECTOR_SIZE +
-				(subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2 ? SUBCHANNEL_SIZE : 0) +
-				(bits == 0x04 ? 2 : 0);
+	// Negotiate the combined command independently. Standalone support
+	// proves neither P-W ordering nor support for C2 and P-W together.
+	auto tryFormat = [&](bool compact) {
+		useErrorBlock = compact;
+		c2Bytes = compact ? C2_POINTER_BYTES : C2_ERROR_SIZE;
+		layout = LayoutFor(c2Bytes);
+		bufferSize = AUDIO_SECTOR_SIZE + c2Bytes + (subchannel ? SUBCHANNEL_SIZE : 0);
+		buffer.assign(bufferSize, 0);
+		const BYTE bits = compact ? 0x02 : 0x04;
+		cdb[9] = m_cddaMainChannelFlags | bits;
+		cdb[10] = subchannel ? 0x01 : 0x00;
+		rejectedFormat = true;
+		bool ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
+		if (m_cddaReadFormProbed || m_cddaMainChannelFlags != 0xF8 || MonitoredReadStopped())
+			return ok;
+		if (ok && !IsAllZeroAudio(buffer.data(), bufferSize)) {
+			m_cddaReadFormProbed = true;
+			return true;
+		}
+		if (subchannel && !ok && !rejectedFormat) return false;
+
+		cdb[9] = 0x10 | bits;
+		std::vector<BYTE> alt(bufferSize, 0);
+		BYTE key = 0, a = 0, aq = 0;
+		if (!readC2(alt.data(), &key, &a, &aq)) {
+			if (ok) return true; // retain the original silent response
+			senseKey = key; asc = a; ascq = aq;
+			return false;
+		}
+		if (ok && options.trace) {
+			const int offset = AUDIO_SECTOR_SIZE +
+				(subchannel && layout == RawSectorLayout::DataSubC2 ? SUBCHANNEL_SIZE : 0) +
+				(compact ? 0 : 2);
 			if (memcmp(buffer.data() + offset, alt.data() + offset, C2_POINTER_BYTES))
 				options.trace->conflictingCounters = true;
+			// A compact check against only the replacement cannot verify
+			// the PCM that accompanied the first disputed bitmap.
+			replacedAudio = review && memcmp(buffer.data(), alt.data(), AUDIO_SECTOR_SIZE) != 0;
 		}
 		buffer.swap(alt);
+		senseKey = key; asc = a; ascq = aq;
+		if (!ok || !IsAllZeroAudio(buffer.data(), bufferSize)) {
+			m_cddaMainChannelFlags = 0x10;
+			m_cddaReadFormProbed = true;
+		}
+		return true;
 	};
 
-	if (m_c2Mode == C2Mode::ErrorBlock) {
-		BYTE c2Bits = 0x02;
-		cdb[9] = m_cddaMainChannelFlags | c2Bits;
-		cdb[10] = subchannel ? 0x01 : 0x00;
-		useErrorBlock = true;
-		bool ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
-			IsAllZeroAudio(buffer.data(), bufferSize)) {
-			cdb[9] = 0x10 | c2Bits;
-			std::vector<BYTE> alt(bufferSize, 0);
-			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
-				useAlternate(alt, c2Bits);
-				senseKey = altSk; asc = altAsc; ascq = altAscq;
-				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
-					m_cddaMainChannelFlags = 0x10;
-					m_cddaReadFormProbed = true;
-					OutputDebugStringA("ReadSectorWithC2Ex: 0xF8+C2 returned zero audio; "
-						"switched to 0x10+C2 for this session.\n");
-				}
-			}
-		}
-		if (!ok) {
-			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-				cdb[9] = 0x10 | c2Bits;
-				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-				if (ok) {
-					m_cddaMainChannelFlags = 0x10;
-					m_cddaReadFormProbed = true;
-					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2; "
-						"switched to 0x10+C2 for this session.\n");
-				}
-			}
-			if (!ok) {
-				if (outSenseKey) *outSenseKey = senseKey;
-				if (outASC) *outASC = asc;
-				if (outASCQ) *outASCQ = ascq;
-				return false;
-			}
-		}
-		else if (ok && !IsAllZeroAudio(buffer.data(), bufferSize)) {
-			m_cddaReadFormProbed = true;
-		}
-	}
-	else {
-		BYTE c2Bits = 0x04;
-		cdb[9] = m_cddaMainChannelFlags | c2Bits;
-		cdb[10] = subchannel ? 0x01 : 0x00;
-
-		bool ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-		if (ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8 &&
-			IsAllZeroAudio(buffer.data(), bufferSize)) {
-			cdb[9] = 0x10 | c2Bits;
-			std::vector<BYTE> alt(bufferSize, 0);
-			BYTE altSk = 0, altAsc = 0, altAscq = 0;
-			if (readC2(alt.data(), &altSk, &altAsc, &altAscq)) {
-				useAlternate(alt, c2Bits);
-				senseKey = altSk; asc = altAsc; ascq = altAscq;
-				if (!IsAllZeroAudio(buffer.data(), bufferSize)) {
-					m_cddaMainChannelFlags = 0x10;
-					m_cddaReadFormProbed = true;
-					OutputDebugStringA("ReadSectorWithC2Ex: 0xF8+C2 returned zero audio; "
-						"switched to 0x10+C2 for this session.\n");
-				}
-			}
-		}
-		if (!ok) {
-			if (!m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-				cdb[9] = 0x10 | c2Bits;
-				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-				if (ok) {
-					m_cddaMainChannelFlags = 0x10;
-					m_cddaReadFormProbed = true;
-					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2; "
-						"switched to 0x10+C2 for this session.\n");
-				}
-			}
-		}
-		if (!ok) {
-			// First mode failed — try fallback
-			c2Bits = 0x02;
-			c2Bytes = C2_POINTER_BYTES;
-			bufferSize = AUDIO_SECTOR_SIZE + c2Bytes + (subchannel ? SUBCHANNEL_SIZE : 0);
-			buffer.assign(bufferSize, 0);
-			cdb[9] = m_cddaMainChannelFlags | c2Bits;
-			cdb[10] = subchannel ? 0x01 : 0x00;
-
-			ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-			if (!ok && !m_cddaReadFormProbed && m_cddaMainChannelFlags == 0xF8) {
-				cdb[9] = 0x10 | c2Bits;
-				ok = readC2(buffer.data(), &senseKey, &asc, &ascq);
-				if (ok) {
-					m_cddaMainChannelFlags = 0x10;
-					m_cddaReadFormProbed = true;
-					OutputDebugStringA("ReadSectorWithC2Ex: drive rejected 0xF8+C2 fallback; "
-						"switched to 0x10+C2 for this session.\n");
-				}
-			}
-			if (!ok) {
-				if (outSenseKey) *outSenseKey = senseKey;
-				if (outASC) *outASC = asc;
-				if (outASCQ) *outASCQ = ascq;
-				return false;
-			}
-			useErrorBlock = true;
-		}
-		else if (ok && !IsAllZeroAudio(buffer.data(), bufferSize)) {
-			m_cddaReadFormProbed = true;
-		}
+	bool compactFirst = m_c2Mode == C2Mode::ErrorBlock;
+	if (subchannel && m_compactLayout == RawSectorLayout::Unknown &&
+		m_rawSectorLayout != RawSectorLayout::Unknown)
+		compactFirst = false;
+	bool received = tryFormat(compactFirst);
+	// At most two forms per format. Only unsupported commands/fields
+	// justify switching combined formats. Keep all failures in the trace.
+	if (!received && !MonitoredReadStopped() && (subchannel ? rejectedFormat : !compactFirst))
+		received = tryFormat(!compactFirst);
+	if (!received) {
+		if (outSenseKey) *outSenseKey = senseKey;
+		if (outASC) *outASC = asc;
+		if (outASCQ) *outASCQ = ascq;
+		return false;
 	}
 
 	memcpy(audio, buffer.data(), AUDIO_SECTOR_SIZE);
 
 	const BYTE* c2Data = buffer.data() + AUDIO_SECTOR_SIZE;
 	const BYTE* subData = buffer.data() + AUDIO_SECTOR_SIZE + c2Bytes;
-	if (subchannel && LayoutFor(c2Bytes) == RawSectorLayout::DataSubC2) {
+	if (subchannel && layout == RawSectorLayout::DataSubC2) {
 		subData = buffer.data() + AUDIO_SECTOR_SIZE;
 		c2Data = subData + SUBCHANNEL_SIZE;
 	}
@@ -545,8 +515,9 @@ bool ScsiDrive::ReadSectorWithC2Ex(DWORD lba, BYTE* audio, BYTE* subchannel,
         std::array<BYTE,AUDIO_SECTOR_SIZE+C2_POINTER_BYTES> check{};
         BYTE key=0, a=0, aq=0;
         const bool ok = readC2(check.data(),&key,&a,&aq);
-        const bool same = ok && !memcmp(audio,check.data(),AUDIO_SECTOR_SIZE);
-        trace.recheck = !ok ? C2ReadTrace::Recheck::Unavailable :
+        const bool same = ok && !replacedAudio && !memcmp(audio,check.data(),AUDIO_SECTOR_SIZE);
+        trace.recheck = replacedAudio ? C2ReadTrace::Recheck::DifferentAudio :
+            !ok ? C2ReadTrace::Recheck::Unavailable :
             same ? C2ReadTrace::Recheck::SameAudio : C2ReadTrace::Recheck::DifferentAudio;
         for (int i=0; i<C2_POINTER_BYTES; ++i) {
             if (ok) (same ? supported : disputed)[i] |= check[AUDIO_SECTOR_SIZE+i];

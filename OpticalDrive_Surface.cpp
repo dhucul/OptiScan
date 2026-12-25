@@ -508,10 +508,10 @@ OpticalDrive::LeadAreaResult OpticalDrive::CheckLeadAreas(DiscInfo& disc, int sc
 
 namespace {
 
-// The embedded view receives numeric values only. Each run is [length, reading]
+// The embedded view receives runs of [length, reading, optional unconfirmed bits]
 // in absolute LBA order, including data tracks and other unmeasured gaps.
 bool WriteSurfaceView(std::ostream& out, const DiscInfo& disc, const std::vector<int>& readings,
-	double velocity, double pitch) {
+	const std::vector<uint16_t>& unconfirmed, double velocity, double pitch) {
 	const HRSRC resource = FindResourceW(nullptr, L"SURFACE_MAP", RT_RCDATA);
 	if (!resource) return false;
 	const HGLOBAL handle = LoadResource(nullptr, resource);
@@ -536,9 +536,11 @@ bool WriteSurfaceView(std::ostream& out, const DiscInfo& disc, const std::vector
 	out << "],\"runs\":[";
 	for (size_t i = 0; i < readings.size();) {
 		size_t end = i + 1;
-		while (end < readings.size() && readings[end] == readings[i]) ++end;
+		while (end < readings.size() && readings[end] == readings[i] && unconfirmed[end] == unconfirmed[i]) ++end;
 		if (i) out << ',';
-		out << '[' << end - i << ',' << readings[i] << ']';
+		out << '[' << end - i << ',' << readings[i];
+		if (unconfirmed[i]) out << ',' << unconfirmed[i];
+		out << ']';
 		i = end;
 	}
 	out << "]}" << view.substr(position + marker.size());
@@ -582,7 +584,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	if ((disc.mediaIdentity && disc.mediaIdentity != media) || (!media && !mediaPresent()))
 		return lostMedia();
 	// Capture medium-change sense even if a different READ CD format is
-	// available as a fallback. Keep the normal single-pass C2 interpretation.
+	// available as a fallback or a compact recheck is in progress.
 	BalanceProbeEvidence evidence;
 	ScopedBalanceReads monitor(m_drive, &evidence);
 	if (!m_drive.CheckC2Support()) {
@@ -599,8 +601,10 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	std::filesystem::path htmlPath(filename);
 	std::ofstream mapFile, html;
 	std::vector<int> readings;
+	std::vector<uint16_t> unconfirmed;
 	try {
 		readings.assign(length, SurfaceMapPlot::unscanned);
+		if (!filename.empty()) unconfirmed.resize(length);
 	}
 	catch (const std::bad_alloc&) {
 		Console::Error("Could not allocate the sector map.\n");
@@ -642,6 +646,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	int totalC2Errors = 0;
 	int failedReads = 0;
 	int errorSectors = 0;
+	int reviewOnly = 0, unconfirmedBits = 0, conflicts = 0, changedAudio = 0, unavailable = 0;
 	bool headerWritten = false;
 
 	for (const auto& t : disc.tracks) {
@@ -657,8 +662,10 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 				return false;
 			}
 
-			int c2Errors = 0;
-			bool readOk = m_drive.ReadSectorWithC2(lba, buf.data(), nullptr, c2Errors);
+			const auto event = QuickC2::ReadSweepSector(m_drive, lba, t.trackNumber, buf.data());
+			const auto& trace = event.trace;
+			const bool readOk = event.readable;
+			const int c2Errors = readOk ? event.pointers : 0;
 			// Check the first failure and periodically during a long scan.
 			// A damaged disc should not need a second command per sector.
 			const bool checkMedia = (!readOk && failedReads % 64 == 0) || (scannedSectors + 1) % 4096 == 0;
@@ -666,21 +673,28 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 				progress.Finish(false);
 				return lostMedia();
 			}
-			if (!readOk) {
-				++failedReads;
-				c2Errors = 0; // The failed command did not supply a valid counter.
+			if (!readOk) ++failedReads;
+			const bool review = readOk && !c2Errors && event.Flagged();
+			if (review) ++reviewOnly;
+			if (readOk) {
+				if (!unconfirmed.empty()) unconfirmed[lba] = static_cast<uint16_t>(trace.unconfirmed);
+				unconfirmedBits += trace.unconfirmed;
+				conflicts += trace.conflictingCounters;
+				changedAudio += trace.recheck == C2ReadTrace::Recheck::DifferentAudio;
+				unavailable += trace.recheck == C2ReadTrace::Recheck::Unavailable;
 			}
-			readings[lba] = readOk ? c2Errors : SurfaceMapPlot::failed;
+			readings[lba] = !readOk ? SurfaceMapPlot::failed : review ? SurfaceMapPlot::review : c2Errors;
 			if (c2Errors > 0) {
 				errorSectors++;
 				totalC2Errors += c2Errors;
 			}
 
 			// Only write rows for problem sectors
-			if (mapFile.is_open() && (!readOk || c2Errors > 0)) {
+			if (mapFile.is_open() && event.Flagged()) {
 				// Write header on first problem row
 				if (!headerWritten) {
-					mapFile << "LBA,Track,Region,Time_MMSSFF,C2_Errors,Read_Status,Severity\n";
+					mapFile << "LBA,Track,Region,Time_MMSSFF,C2_Errors,Read_Status,Severity,"
+						"UnconfirmedBits,Evidence,FirstRawPointers,RecheckPointers\n";
 					headerWritten = true;
 				}
 
@@ -695,7 +709,8 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 				// Classify severity
 				const char* severity = "CRITICAL";
 				if (readOk) {
-					if (c2Errors > 50)      severity = "HIGH";
+					if (review)             severity = "REVIEW";
+					else if (c2Errors > 50) severity = "HIGH";
 					else if (c2Errors > 10) severity = "MEDIUM";
 					else                    severity = "LOW";
 				}
@@ -708,7 +723,12 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 					<< std::setw(2) << ff << ","
 					<< c2Errors << ","
 					<< (readOk ? "OK" : "FAIL") << ","
-					<< severity << "\n";
+					<< severity << "," << trace.unconfirmed << "," << event.Status() << ",";
+				if (trace.attempts && trace.commands[0].ok) mapFile << trace.commands[0].pointers;
+				mapFile << ",";
+				if (trace.recheck != C2ReadTrace::Recheck::None && trace.attempts &&
+					trace.commands[trace.attempts-1].ok) mapFile << trace.commands[trace.attempts-1].pointers;
+				mapFile << "\n";
 			}
 
 			scannedSectors++;
@@ -728,7 +748,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	}
 
 	if (reports) {
-		const bool rendered = WriteSurfaceView(html, disc, readings, velocity, pitch);
+		const bool rendered = WriteSurfaceView(html, disc, readings, unconfirmed, velocity, pitch);
 		mapFile.close();
 		html.close();
 		if (!rendered || !mapFile || !html) {
@@ -757,13 +777,18 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	std::cout << "              SURFACE MAP SUMMARY\n";
 	std::cout << std::string(60, '=') << "\n";
 	std::cout << "  Sectors scanned:  " << scannedSectors << "\n";
-	std::cout << "  Good (zero C2):   " << scannedSectors - errorSectors - failedReads << "\n";
+	std::cout << "  Good (zero C2):   " << scannedSectors - errorSectors - failedReads - reviewOnly << "\n";
+	if (reviewOnly) std::cout << "  Review only:      " << reviewOnly << " (unresolved readings)\n";
 	std::cout << "  Weak (C2):        " << errorSectors;
 	if (scannedSectors > 0)
 		std::cout << " (" << std::fixed << std::setprecision(3)
 		<< (errorSectors * 100.0 / scannedSectors) << "%)";
 	std::cout << "\n";
 	std::cout << "  Total C2 errors:  " << totalC2Errors << "\n";
+	if (conflicts) std::cout << "  Sectors with counter conflicts: " << conflicts << "\n";
+	if (unconfirmedBits) std::cout << "  Unconfirmed C2:    " << unconfirmedBits << " (excluded from totals)\n";
+	if (changedAudio) std::cout << "  Audio changed on reread: " << changedAudio << "\n";
+	if (unavailable) std::cout << "  Compact recheck unavailable: " << unavailable << "\n";
 	std::cout << "  Bad (read failed): " << failedReads << "\n";
 	std::cout << "  Unscanned:         " << length - scannedSectors << "\n";
 

@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "../ScsiDrive.h"
 #include "../ScsiFieldPointer.h"
+#include "../QuickC2.h"
 #include "../BalanceMeasurements.h"
 #include "../DriveCapabilityParsing.h"
 #include <cstring>
@@ -16,6 +17,9 @@ enum class Reply { Clean, MediumError, Unsupported, BothFail, Conflict, BlockOnl
     ShortPrimary, ShortExtended, RawTail, BadSummary, PadOnly, FormError, FormChange, FormUnsupported,
     MixedBlock, RawSilent, ZeroFallback, FailedZeroFallback };
 int bitmapByte=-1;
+enum class BitCase { Valid, Repeated, Unconfirmed, DifferentPosition };
+BitCase bitCase=BitCase::Valid;
+int bitPosition=-1;
 bool plextor=false, extendedOnly=false, probeCompact=false;
 Reply reply=Reply::Clean;
 int primary=0, fallback=0;
@@ -129,6 +133,11 @@ bool ScsiDrive::SendSCSIWithSense(void* command,BYTE,void* data,DWORD size,
             throw std::runtime_error("Wrong MMC allocation");
         auto* field=bytes+AUDIO_SECTOR_SIZE;
         auto* bitmap=field+(extended ? 2 : 0);
+        if (bitPosition>=0) {
+            const int pos=!extended && bitCase==BitCase::DifferentPosition ? bitPosition^1 : bitPosition;
+            if (extended || bitCase!=BitCase::Unconfirmed) bitmap[pos/8]=BYTE(1u<<(pos%8));
+            if (extended && bitCase==BitCase::Valid) field[0]=bitmap[pos/8];
+        }
         if (replaced || reply==Reply::Conflict || reply==Reply::Positive || reply==Reply::Short)
             bitmap[0]=1;
         if (reply==Reply::RawTail || (extended && reply==Reply::BadSummary))
@@ -509,6 +518,33 @@ int main() {
             check(silent.CheckBalanceC2Support(300) && !silent.ReadCheckedC2(300,audio.data(),nullptr,c2,raw),
                 "a failed or contradictory alternate cannot validate a silent response");
         }
+    }
+    // A valid location anywhere in the bitmap must survive, including the
+    // last 0x20. A different compact bit with the same count is distinct.
+    for (bool extended : {false,true}) {
+        ScsiDrive test;
+        test.Open(L'X');
+        reply=Reply::Clean;
+        extendedOnly=extended;
+        bool ok=test.CheckC2Support() && test.ActiveC2Mode()==
+            (extended ? C2Mode::ErrorPointers : C2Mode::ErrorBlock);
+        extendedOnly=false;
+        for (auto variant : {BitCase::Valid,BitCase::Repeated,BitCase::Unconfirmed,BitCase::DifferentPosition}) {
+            if (!extended && variant!=BitCase::Valid) continue;
+            bitCase=variant;
+            const bool recheck=variant!=BitCase::Valid;
+            const int counted=variant==BitCase::Unconfirmed ? 0 : 1;
+            const int pending=variant==BitCase::Unconfirmed || variant==BitCase::DifferentPosition;
+            for (bitPosition=0;bitPosition<C2_POINTER_BYTES*8;++bitPosition) {
+                auto e=QuickC2::ReadSweepSector(test,300,1,audio.data());
+                ok &= e.readable && e.Flagged() && e.pointers==counted && e.trace.unconfirmed==pending &&
+                    e.trace.attempts==1+int(recheck) && e.trace.conflictingCounters==recheck &&
+                    e.trace.recheck==(recheck ? C2ReadTrace::Recheck::SameAudio : C2ReadTrace::Recheck::None);
+            }
+            bitPosition=-1;
+        }
+        check(ok,extended ? "all 2352 positions survive valid extended reads, repeat checks and separate disputed bits"
+                          : "all 2352 compact positions count in the shared scan reader");
     }
     BYTE capacity[12]={0,10,0,0,0,1,0,1};
     using DriveCapabilityParsing::ReadBufferKiB;
