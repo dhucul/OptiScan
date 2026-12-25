@@ -396,7 +396,12 @@ void PrintHelpMenu() {
 		"   fails, support remains unconfirmed. The raw values and units are\n"
 		"   unverified and cannot diagnose disc or drive faults.\n"
 		"   Use Cancel to stop. Completed scans go to fete_scan.csv. Usable\n"
-		"   partial results go to fete_scan_partial.csv.",
+		"   partial results go to fete_scan_partial.csv.\n"
+		"   iHAS124 F CL9P graphs FE, TE, 0x6C level and span. Sustained\n"
+		"   span increases mark areas to inspect for possible defects.\n"
+		"   Measurements are sequential. Temporary PLDS mode may be used.\n"
+		"   See fete_sweep.csv or, if interrupted, fete_sweep_partial.csv.\n"
+		"   CL99 keeps a single observation in fete_snapshot.csv.",
 		"Collecting experimental servo readings from audio tracks." });
 
 	PrintEntry({ "34. Check CD against AccurateRip",

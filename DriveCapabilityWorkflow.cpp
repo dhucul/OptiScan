@@ -199,7 +199,15 @@ int OpticalDrive::RunDriveCapabilities() {
             if (caps.liteOn && current()) {
                 caps.liteOnIntervals = drive.LiteOnScanMeasuresCu();
                 caps.jitter = drive.SupportsLiteOnJitter(first,last,current);
-                if (current()) caps.servo = drive.SupportsLiteOnFeTe(first,last,current);
+            }
+            if (!pioneer && current() && Cl99Servo::IsIhas124F(caps.model)) {
+                caps.servoSnapshot=drive.ReadIhasServo(caps,current);
+                if (caps.servoSnapshot->cleanupFailed) {
+                    Console::Error((caps.servoSnapshot->detail+"\n").c_str());
+                    return false;
+                }
+            } else if (caps.liteOn && current()) {
+                caps.servo=drive.SupportsLiteOnFeTe(first,last,current);
             }
         }
         return current();

@@ -359,6 +359,9 @@ public:
 	// ── LiteOn/MediaTek focus/tracking-error scan (0xDF/0x08 vendor command) ─
     // Experimental DF 08 01 initialization, DF 08 02 readback. A fresh
     // positioned trial is required for each scan, even on the same handle.
+    // With a sweep plan, CL9P stays in one guarded session across all ranges.
+    Cl99Servo::Snapshot ReadIhasServo(const DriveCapabilities& caps, const std::function<bool()>& current,
+                                     Cl99Servo::Sweep* sweep = nullptr);
     bool SupportsLiteOnFeTe(DWORD first, DWORD last, const std::function<bool()>& current = {});
     bool LiteOnFeTeStart(DWORD first, DWORD last, const std::function<bool()>& current = {});
     bool LiteOnFeTePoll(FeTeSample& sample, bool& done, const std::function<bool()>& current = {});

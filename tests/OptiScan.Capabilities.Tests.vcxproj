@@ -23,6 +23,7 @@
     <Link><SubSystem>Console</SubSystem></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="IhasServoDevice.h" />
     <ClCompile Include="DriveCapabilitiesTests.cpp" />
     <ClCompile Include="..\DriveCharacterization.cpp" />
     <ClCompile Include="..\ScsiDrive.Capabilities.cpp" />

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <functional>
 #include "ScsiTypes.h"
+#include "Cl99Servo.h"
 #include <vector>
 #include <string>
 
@@ -111,6 +112,7 @@ struct DriveCapabilities {
 	bool hardwareTested = false, qcheck = false, pioneerScan = false, liteOn = false;
 	bool pioneerBDR = false;
 	bool liteOnIntervals = false, jitter = false, servo = false;
+	std::optional<Cl99Servo::Snapshot> servoSnapshot;
 	bool audioPresent = false, tocAvailable = false, cdMedia = false;
 	// ── Identification ──
 	std::string vendor;                           // e.g. "PLEXTOR"

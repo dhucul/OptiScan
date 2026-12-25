@@ -5,6 +5,7 @@
 #include "../MainMenu.h"
 #include "../GuiWorker.h"
 #include "../ScsiFieldPointer.h"
+#include "IhasServoDevice.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -32,6 +33,7 @@ enum class Case {
     ShortHead, NoField, NoQualifier
 };
 struct Device {
+    IhasServoDevice ihas;
     Case test=Case::Control;
     WORD read=3520,write=5280;
     int sets=0, probes=0, trials=0, polls=0, seeks=0, gateCalls=0, postCancel=0, modes=0;
@@ -55,7 +57,7 @@ bool ScsiDrive::TestUnitReady(){return true;}
 bool ScsiDrive::WaitForDriveReady(int){return true;}
 std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     if(is(Case::NoIdentity))return std::nullopt;
-    return MediaIdentity{m_openSession,dev.changed?2u:1u};
+    return MediaIdentity{m_openSession,(dev.changed || dev.ihas.changed)?2u:1u};
 }
 bool ScsiDrive::TrySetSpeedAndVerify(int,int,WORD*,WORD*){++dev.legacySpeedCalls;return false;}
 bool ScsiDrive::DetectChipset(ChipsetInfo&){throw std::runtime_error("unexpected chipset query");}
@@ -123,6 +125,7 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
         memset(p+8,' ',28);p[0]=5;p[4]=31;
         if(is(Case::Pioneer))memcpy(p+8,"PIONEER",7);else memcpy(p+8,"FAKE",4);
         memcpy(p+16,"SYNTHETIC",9);memcpy(p+32,"1.00",4);
+        if(dev.ihas.scenario!=IhasServoDevice::S::None)dev.ihas.Inquiry(p);
         *got=36;return true;
     case 0x46: case 0x1a: return false;
     case 0x5a:
@@ -149,6 +152,12 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
 
 bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& sense,
                                     bool in,DWORD,DWORD* got){
+    if(dev.ihas.scenario!=IhasServoDevice::S::None){
+        auto* cmd=static_cast<BYTE*>(arg);
+        bool ok=dev.ihas.Send(cmd,size,static_cast<BYTE*>(data),len,sense,in,got);
+        if(dev.ihas.scenario==IhasServoDevice::S::Reopen && cmd[0]==0xdf && ok)++m_openSession;
+        return ok;
+    }
     if(g_interrupt.IsInterrupted())++dev.postCancel;
     const BYTE* c=static_cast<BYTE*>(arg);
     sense={};sense.key=0;
@@ -292,7 +301,7 @@ std::string contents(const fs::path& path){
 struct Report {
     int status=0;
     bool hasTOC=true, stopped=false;
-    std::string text,normal,partial;
+    std::string text,normal,partial,snapshot,sweep,sweepPartial;
     bool has(const char* s)const{return text.find(s)!=std::string::npos;}
     bool preserved()const{return normal=="old";}
     bool complete()const{return status==0 && normal.starts_with("# completed=true") && partial.empty();}
@@ -305,7 +314,7 @@ BOOL WINAPI replaceWithCancel(LPCWSTR from,LPCWSTR to,DWORD flags){
     return saved;
 }
 template<int Operation>
-Report runMeasurement(Case test, DiscInfo disc=plain()) {
+Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None) {
     constexpr bool servo=Operation==FeTeMenuOperation;
     static int number=0;
     auto folder=root/std::to_wstring(++number);
@@ -318,6 +327,12 @@ Report runMeasurement(Case test, DiscInfo disc=plain()) {
     if(test==Case::NoIdentity)disc.mediaIdentity.reset();
     if(test==Case::Stale)disc.mediaIdentity=MediaIdentity{1,0};
     dev=Device(test);
+    dev.ihas.scenario=scenario;
+    auto snapshot=folder/L"fete_snapshot.csv";
+    auto sweep=folder/L"fete_sweep.csv";
+    if(scenario!=IhasServoDevice::S::None)std::ofstream(snapshot)<<"prior";
+    if(scenario==IhasServoDevice::S::BlockLog)fs::create_directory(sweep);
+    else if(scenario!=IhasServoDevice::S::None)std::ofstream(sweep)<<"prior";
     g_interrupt.SetInterrupted(false);
     OpticalDrive o;
     ScopedMeasurementPrescan prescan(o.GetDriveRef(),Operation);
@@ -333,7 +348,8 @@ Report runMeasurement(Case test, DiscInfo disc=plain()) {
     r.stopped=g_interrupt.IsInterrupted();
     r.status=MenuOutcome::Finish(status,true,r.stopped,Operation);
     std::cout.rdbuf(old);std::wcout.rdbuf(oldWide);
-    r.text=output.str();r.normal=contents(normal);r.partial=contents(partial);
+    r.text=output.str();r.normal=contents(normal);r.partial=contents(partial);r.snapshot=contents(snapshot);
+    r.sweep=contents(sweep);r.sweepPartial=contents(folder/L"fete_sweep_partial.csv");
     g_interrupt.SetInterrupted(false);
     return r;
 }

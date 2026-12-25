@@ -132,6 +132,7 @@
     <ClInclude Include="DriveSettingsGuard.h" />
     <ClInclude Include="LiteOnJitter.h" />
     <ClInclude Include="LiteOnMeasurement.h" />
+    <ClInclude Include="Cl99Servo.h" />
     <ClInclude Include="LiteOnPacketChecks.h" />
     <ClInclude Include="LiteOnMeasurementWorkflow.h" />
     <ClInclude Include="DriveTypes.h" />

@@ -1,8 +1,113 @@
-// Menu 33. Experimental raw observations only.
+// Menu 33. Experimental servo observations and CL9P span screening.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
+#include "ConsoleGraph.h"
 
 namespace {
+// All four charts share the requested disc-time axis. Keep the largest
+// observation in each column and leave unobserved columns empty.
+enum class Chart { Focus, Tracking, Level, Span };
+void DrawSweepGraph(const Cl99Servo::Sweep& sweep,const char* title,Chart chart) {
+    if (sweep.windows.empty() || sweep.ranges.empty()) return;
+    Console::GraphOptions opts;
+    opts.title=title;
+    opts.subtitle="Highest sample per column by host position";
+    opts.height=10;
+    opts.colorize=false;
+    opts.timedIntervals=true;
+    opts.firstLba=sweep.ranges.front().first;
+    opts.sectorCount=std::uint64_t{sweep.ranges.back().second}+1-opts.firstLba;
+    std::vector<int> columns(opts.width,-1);
+    int peak=-1;
+    auto plot=[&](std::uint32_t start,int v) {
+        const auto relative=std::uint64_t{start}-opts.firstLba;
+        if (relative>=opts.sectorCount) return;
+        const auto column=relative*columns.size()/opts.sectorCount;
+        columns[column]=std::max(columns[column],v);
+        if (v>peak) { peak=v; opts.peakLba=start; }
+    };
+    for (const auto& row:sweep.windows) {
+        switch (chart) {
+        case Chart::Focus: plot(row.start,row.reply.reading.s24); break;
+        case Chart::Tracking: plot(row.start,row.reply.reading.s75); break;
+        case Chart::Level: plot(row.start,row.signal.level); break;
+        case Chart::Span:
+            for (const auto& point:row.points)
+                if (point.positioned) plot(point.start,point.span);
+            break;
+        }
+    }
+    if (peak>=0) Console::DrawBarGraph(columns,std::max(1,peak),opts);
+}
+
+void PrintSpanIndicators(const Cl99Servo::Sweep& sweep) {
+    using Point=Cl99Servo::SpanPoint;
+    const Point *first=nullptr,*peak=nullptr;
+    unsigned end=0,failures=0,count=0,assessed=0,regions=0;
+    std::cout << "\n  0x6C span - possible disc defects (experimental)\n"
+              << "  Flags need 3 consecutive elevated samples. Q checks are separate.\n";
+    auto finish=[&] {
+        if (!first) return;
+        ++regions;
+        std::cout << "  Inspect track " << unsigned(first->track) << " at host LBAs "
+                  << first->start << "-" << end-1 << ". Peak span " << peak->span
+                  << " at " << peak->start << ", local median " << peak->baseline
+                  << ", threshold " << peak->threshold << ". Q CRC failures "
+                  << failures << "/" << end-first->start << ".\n";
+        first=nullptr;
+        failures=0;
+    };
+    for (const auto& row:sweep.windows) {
+        for (const auto& p:row.points) {
+            ++count;
+            if (p.threshold>0) ++assessed;
+            if (first && (!p.flagged || p.startsRun)) finish();
+            if (!p.flagged) continue;
+            if (!first) first=peak=&p;
+            if (p.span>peak->span) peak=&p;
+            end=p.start+p.sectors;
+            failures+=p.badCrc;
+        }
+    }
+    finish();
+    std::cout << "  Span samples assessed " << assessed << "/" << count
+              << ". Regions to inspect " << regions << ".\n";
+    if (!assessed) std::cout << "  Insufficient positioned samples or local baseline.\n";
+    else if (!regions) std::cout << "  No sustained span increase in the assessed samples.\n";
+    std::cout << "  A flag cannot establish audio damage or identify a drive fault.\n";
+}
+
+// Keep one CSV row per FE/TE measurement. Store the additional samples in
+// that row so a cancelled or failed publication cannot leave two files out of sync.
+bool WriteSpanProfile(std::ostream& file,const Cl99Servo::Window& row,bool completed) {
+    if (row.points.empty() || row.points.front().span!=row.signal.span) return false;
+    unsigned at=row.start,failures=0,assessed=0,flags=0;
+    int peak=-1;
+    for (const auto& p:row.points) {
+        if (p.start!=at || !p.sectors || p.sectors>224 || p.badCrc>p.sectors ||
+            p.span<0 || p.span>1023 || (p.flagged && (!p.positioned || !p.Elevated()))) return false;
+        if (p.positioned) peak=std::max(peak,p.span);
+        if (p.threshold>0) ++assessed;
+        if (p.flagged) ++flags;
+        failures+=p.badCrc;
+        at+=p.sectors;
+    }
+    if (at!=row.start+row.sectors) return false;
+    file << ',' << failures << ',' << row.points.size() << ',';
+    if (peak>=0) file << peak;
+    file << ',' << (completed ? assessed : 0) << ',' << (completed ? flags : 0)
+         << ',' << (!completed || !assessed ? "unassessed" : flags ? "inspect" : "no_flag") << ',';
+    for (const auto& p:row.points) {
+        if (p.start!=row.start) file << '|';
+        file << p.start << ':' << p.sectors << ':' << p.span << ':' << p.badCrc << ':'
+             << p.before << ':' << p.after << ':' << unsigned(p.track) << ':' << unsigned(p.endTrack)
+             << ':' << p.gains[0] << ':' << p.gains[1] << ':' << p.gains[2] << ':' << int(p.positioned)
+             << ':' << (completed ? p.baseline : -1) << ':' << (completed ? p.threshold : -1)
+             << ':' << int(completed && p.flagged);
+    }
+    return true;
+}
+
 struct ServoMode {
     using Result=FeTeResult;
     using Sample=FeTeSample;
@@ -27,6 +132,110 @@ struct ServoMode {
     static constexpr auto saved="FE/TE log saved.\n";
     static constexpr auto partialFailure="Could not save the partial FE/TE log.\n";
     static constexpr auto cancelled="FE/TE scan cancelled.\n";
+
+    static bool ScanIhas(ScsiDrive& drive,const DriveCapabilities& caps,const DiscRot::AudioRanges& audio,
+                         Result& r,const std::function<bool()>& current) {
+        auto& sweep=r.servoSweep.emplace();
+        sweep.ranges.assign(audio.begin(),audio.end());
+        std::cout << "  CL9P disc-wide servo sampling. Reading Q positions across "
+                  << r.totalSectors << " audio sectors.\n"
+                  << "  FE, TE, signal level and span (0x6C) are sampled sequentially.\n"
+                  << "  Temporary PLDS mode may be used. Use Cancel to stop.\n";
+        const auto status=drive.ReadIhasServo(caps,current,&sweep);
+        std::cout << "\n";
+        r.reason=status.detail;
+        r.cleanupFailed=status.cleanupFailed;
+        if (r.cleanupFailed) Console::Error((r.reason+"\n").c_str());
+        r.covered=sweep.covered;
+        r.supported=!sweep.windows.empty();
+        r.completed=current() && status.reply.has_value() && !r.cleanupFailed &&
+            r.supported && r.totalSectors==r.covered;
+        return r.completed;
+    }
+
+    static bool SaveSweep(const Result& r,const std::wstring& filename,
+                          const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
+        const auto& sweep=*r.servoSweep;
+        if (r.servoSnapshot || !r.samples.empty() || sweep.windows.empty() ||
+            r.cleanupFailed || r.mediumChanged || !r.totalSectors || r.totalSectors!=sweep.total ||
+            r.covered!=sweep.covered || r.covered>r.totalSectors ||
+            (r.completed && (r.covered!=r.totalSectors || g_interrupt.IsInterrupted()))) return false;
+        ArtifactTransaction stage(filename);
+        const auto temp=stage.Stage(filename);
+        if (temp.empty()) return false;
+        std::ofstream file(temp);
+        if (!file) return false;
+        file << "# completed=" << (r.completed ? "true" : "false")
+             << "\n# drive=ATAPI iHAS124 F CL9P\n# experimental=true\n"
+             << "# source=DF 08 02 with matching AF F2 77 01 0C 00 trace\n"
+             << "# units=unknown. Selector 75 likely tracking, selector 24 likely focus.\n"
+             << "# selector_6c=route 22 midpoint in whole counts. span_6c is from a separate window.\n"
+             << "# gain fields=packed controller settings in decimal. command_ms times DF 08 02 only.\n"
+             << "# Positions bracket a moving measurement. No exact servo LBA or per-sector values.\n"
+             << "# span_indicator=inspect for 3+ consecutive high spans. No confirmed defect or audio verdict.\n"
+             << "# span_profile=pipe-separated start:sectors:span:bad_crc:before:after:track:end_track:"
+                "gain_576a:gain_5733:gain_577b:positioned:median:threshold:flag. -1 means unavailable.\n"
+             << "# q_sectors_traversed=" << r.covered << "\n# q_sectors_planned=" << r.totalSectors << "\n";
+        if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
+        file << "host_start_lba,q_sectors,q_matches,first_q_lba,last_q_lba,position_before_lba,"
+                "position_after_lba,track_before,track_after,boundary,command_ms,selector_75,selector_24,raw_packet_hex,"
+                "selector_6c,span_6c,gain_576a,gain_5733,gain_577b,"
+                "q_crc_failures,span_samples,span_peak,span_assessed,span_flags,span_indicator,span_profile\n";
+        size_t index=0;
+        DWORD planned=0,covered=0,next=0;
+        for (const auto& [begin,last]:sweep.ranges) {
+            if (begin<next || last<begin || last>=449850) return false;
+            planned+=last-begin+1;
+            next=last+1;
+            DWORD at=begin;
+            while (at<=last && index<sweep.windows.size()) {
+                const auto& row=sweep.windows[index++];
+                if (!row.signal.Valid() || row.start!=at || !row.sectors || row.sectors>last-at+1 ||
+                    row.qMatches<=row.sectors/2 || row.qMatches>row.sectors ||
+                    row.firstQ+4<at || row.firstQ>=at+row.sectors+4 ||
+                    row.lastQ+4<at || row.lastQ>=at+row.sectors+4 ||
+                    row.beforeTrack==0xaa || row.before<begin || !row.ForwardMotion() ||
+                    row.points.front().after>last) return false;
+                covered+=row.sectors;
+                at+=row.sectors;
+                file << row.start << ',' << row.sectors << ',' << row.qMatches << ','
+                     << row.firstQ << ',' << row.lastQ << ',' << row.before << ',' << row.after << ','
+                     << int(row.beforeTrack) << ',' << int(row.afterTrack) << ','
+                     << (row.Boundary(last) ? "yes" : "no") << ',' << row.elapsedMs << ','
+                     << int(row.reply.reading.s75) << ',' << int(row.reply.reading.s24) << ','
+                     << row.reply.RawHex() << ',' << row.signal.level << ',' << row.signal.span << ','
+                     << row.signal.gains[0] << ',' << row.signal.gains[1] << ',' << row.signal.gains[2];
+                if (!WriteSpanProfile(file,row,r.completed)) return false;
+                file << '\n';
+            }
+        }
+        file.close();
+        if (!file.good() || planned!=r.totalSectors || covered!=r.covered || index!=sweep.windows.size() ||
+            (mayPublish && !mayPublish()) || (r.completed && g_interrupt.IsInterrupted())) return false;
+        return replace && replace(temp.c_str(),filename.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+    }
+
+    static bool SaveSnapshot(const Result& r,const std::wstring& filename,
+                             const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
+        const auto& snapshot=*r.servoSnapshot;
+        if (!snapshot.reply || snapshot.cleanupFailed || r.cleanupFailed || r.mediumChanged ||
+            r.completed || r.covered || !r.samples.empty() || g_interrupt.IsInterrupted() ||
+            (snapshot.firmware!="CL99" && snapshot.firmware!="CL9P")) return false;
+        ArtifactTransaction stage(filename);
+        const auto temp=stage.Stage(filename);
+        if (temp.empty()) return false;
+        std::ofstream file(temp);
+        if (!file) return false;
+        const auto& reading=snapshot.reply->reading;
+        file << "# experimental=true\n# unpositioned=true\n# units=unknown\n"
+             << "# source=DF 08 02 with matching AF F2 77 01 0C 00 trace\n"
+             << "vendor,model,firmware,selector_75,selector_24,raw_packet_hex\n"
+             << "ATAPI,iHAS124 F," << snapshot.firmware << ',' << int(reading.s75) << ','
+             << int(reading.s24) << ',' << snapshot.RawHex() << '\n';
+        file.close();
+        if (!file.good() || (mayPublish && !mayPublish()) || g_interrupt.IsInterrupted()) return false;
+        return replace && replace(temp.c_str(),filename.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+    }
 
     static void SetFormat(Result&,ScsiDrive&) {}
     static const char* Format(const Result&) { return "DF 08 02 (16 bytes)"; }
@@ -67,6 +276,42 @@ int OpticalDrive::RunFeTeWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstri
 }
 
 void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
+    if (r.servoSweep) {
+        const auto& sweep=*r.servoSweep;
+        size_t boundary=0,index=0;
+        DWORD matches=0;
+        int lo75=255,hi75=0,lo24=255,hi24=0,lo6c=1023,hi6c=0;
+        for (const auto& row:sweep.windows) {
+            while (index<sweep.ranges.size() && row.start>sweep.ranges[index].second) ++index;
+            if (index<sweep.ranges.size() && row.Boundary(sweep.ranges[index].second)) ++boundary;
+            matches+=row.qMatches;
+            lo6c=std::min(lo6c,row.signal.level); hi6c=std::max(hi6c,row.signal.level);
+            const auto reading=row.reply.reading;
+            lo75=std::min(lo75,int(reading.s75)); hi75=std::max(hi75,int(reading.s75));
+            lo24=std::min(lo24,int(reading.s24)); hi24=std::max(hi24,int(reading.s24));
+        }
+        std::cout << "\n--- iHAS124 F CL9P servo sweep (experimental) ---\n"
+                  << "  Q sectors traversed   " << r.covered << "/" << r.totalSectors << "\n"
+                  << "  Matching Q positions  " << matches << "\n"
+                  << "  Trace-matched pairs   " << sweep.windows.size() << "\n"
+                  << "  Boundary samples      " << boundary << "\n";
+        if (!sweep.windows.empty())
+            std::cout << "  0x75 (likely tracking) range " << lo75 << " to " << hi75 << "\n"
+                      << "  0x24 (likely focus) range    " << lo24 << " to " << hi24 << "\n"
+                      << "  0x6C signal level range      " << lo6c << " to " << hi6c << " counts\n";
+        std::cout << "  Positions bracket each measurement. Exact servo locations and units are unknown.\n"
+                  << "  No disc grade or hardware failure verdict.\n";
+        if (r.completed) PrintSpanIndicators(sweep);
+        DrawSweepGraph(sweep,"FE - Focus error (0x24, inferred)",Chart::Focus);
+        DrawSweepGraph(sweep,"TE - Tracking error (0x75, inferred)",Chart::Tracking);
+        DrawSweepGraph(sweep,"Signal level (0x6C) - midpoint in counts",Chart::Level);
+        DrawSweepGraph(sweep,"Signal span (0x6C) - variation in counts",Chart::Span);
+        return;
+    }
+    if (r.servoSnapshot) {
+        std::cout << "\n  " << r.servoSnapshot->Describe() << "\n";
+        return;
+    }
     std::ostringstream report;
     report << "\n--- FE/TE Report (experimental raw values) ---\n"
            << "  Audio coverage  " << r.covered << "/" << r.totalSectors << " sectors\n"

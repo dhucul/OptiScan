@@ -1,0 +1,185 @@
+#pragma once
+#include "../ScsiFieldPointer.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <stdexcept>
+
+// Reproduce the real CL9P command/trace exchange in either menu without a drive.
+struct IhasServoDevice {
+    enum class Scenario {
+        None, Live, Direct, CL99, Unknown, WrongVendor, InvalidConfig, BadChecksum, ShortConfig,
+        Stale, Mismatch, Wrapped, MissingTrace, ShortReply, Padded, Deferred, InvalidField,
+        Cancel, Swap, Reopen, RefuseMode, RestoreFailure, BlockLog,
+        QShort, QDamaged, QDisplaced, QRetry, QSparse, PositionStale, PositionJump, PositionShort,
+        PositionReject, LateReject, LateCancel, LateSwap, LateRestore, LeadOut,
+        WrongSlot, WrongRoute, BadRegister, ShortRegister, ShortLevel, InvalidLevel, InvalidSpan,
+        SignalCancelled, LateSignal, LowLevel, MaxLevel,
+        SpanRun, SpanSpike, SpanZero, ShortSpan, SpanCancel, SpanSwap, SpanGain, SpanPosition, FirstPositionOld,
+        BeforeRange, DataStart, DataAfterSpan, DataExtra, SpanRewind, ServoRewind, ZeroCRC, BlankQ, AdjacentGains
+    };
+    using S=Scenario;
+    S scenario=S::None;
+    int config=0, traces=0, probes=0, enables=0, disables=0;
+    bool enabled=false, changed=false;
+    int positions=0, measurements=0, levels=0, spans=0, regs=0;
+    DWORD head=0;
+    std::vector<std::pair<DWORD,DWORD>> qReads;
+
+    void Inquiry(BYTE* data) const {
+        memcpy(data+8,scenario==S::WrongVendor ? "OTHER" : "ATAPI",5);
+        memcpy(data+16,"iHAS124   F",11);
+        memcpy(data+32,scenario==S::CL99 ? "CL99" : scenario==S::Unknown ? "CL90" : "CL9P",4);
+    }
+
+    bool Send(const BYTE* c,BYTE size,BYTE* data,DWORD len,ScsiCommandSense& s,bool in,DWORD* got) {
+        s={}; s.key=0;
+        if (got) *got=0;
+        if (c[0]==0xf3) {
+            if (size!=12 || memcmp(c,"\xF3\0PLDSVUC",9) || data || len || in ||
+                (c[9]!=0 && c[9]!=0x80) || c[10] || c[11]) throw std::runtime_error("bad PLDS mode");
+            if (c[9]) {
+                ++enables;
+                enabled=true;
+                if (scenario==S::Cancel) g_interrupt.SetInterrupted(true);
+                return scenario!=S::RefuseMode;
+            }
+            ++disables;
+            enabled=false;
+            return scenario!=S::RestoreFailure && scenario!=S::LateRestore;
+        }
+        if (!got || !data || !in || g_interrupt.IsInterrupted() || changed)
+            throw std::runtime_error("unexpected servo read");
+        memset(data,0,len);
+        *got=len;
+        if (size==12 && c[0]==0xbe) {
+            DWORD at=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
+            if (c[1] || c[2] || c[6] || c[7] || !c[8] || c[8]>150 || c[9] || c[10]!=2 || c[11] ||
+                len!=c[8]*16u) throw std::runtime_error("expected Q-only metadata");
+            qReads.emplace_back(at,c[8]);
+            if (scenario==S::QShort) --*got;
+            for (DWORD i=0;i<c[8];++i) {
+                DWORD frame=at+i+150+(scenario==S::QDisplaced ? 6 : 0);
+                auto* q=data+i*16;
+                BuildPositionQ(q,0,1,1,0,0,0,BYTE(frame/4500),BYTE(frame/75%60),BYTE(frame%75));
+                if (scenario==S::ZeroCRC && at+i==76278)
+                    BuildPositionQ(q,0,7,1,1,10,69,16,59,3); // inverted CRC = 0000
+                if (scenario==S::BlankQ && at+i==0) memset(q,0,12);
+                if (scenario==S::QDamaged || (scenario==S::QRetry && qReads.size()==1) ||
+                    (scenario==S::QSparse && i%8==0)) q[10]^=1;
+            }
+            head=at+c[8];
+            return true;
+        }
+        if (size==10 && len==16 && !memcmp(c,"\x42\0\x40\x01\0\0\0\0\x10\0",10)) {
+            ++positions;
+            if (scenario==S::PositionReject) {
+                s.response=0x70;s.key=5;s.asc=0x20;s.hasCodes=true;*got=0;
+                return false;
+            }
+            if (scenario==S::PositionShort) --*got;
+            data[3]=12;data[4]=1;data[5]=0x10;data[6]=1;data[7]=1;
+            if (scenario==S::LeadOut && measurements) data[6]=0xaa;
+            if (scenario==S::DataStart || (scenario==S::DataAfterSpan && positions==2) ||
+                (scenario==S::DataExtra && positions==5)) data[5]|=4;
+            DWORD p=head+(scenario==S::PositionJump || (scenario==S::FirstPositionOld && positions==1) ||
+                               (scenario==S::SpanPosition && head==1932) ? 1000 : 0);
+            if (scenario==S::BeforeRange) p=999;
+            if (scenario==S::SpanRewind && positions==2) p=31;
+            if (scenario==S::ServoRewind) p=positions==2 ? 82 : positions==3 ? 42 : p;
+            data[9]=BYTE(p>>16);data[10]=BYTE(p>>8);data[11]=BYTE(p);
+            return true;
+        }
+        if (size==10 && len==8192 && !memcmp(c,"\xf1\x06\0\x07\x40\0\0\0\x20\0",10)) {
+            ++config;
+            data[0]=data[8190]='L';
+            data[1]=data[8191]='T';
+            data[0x114]=scenario==S::InvalidConfig ? 16 : 255;
+            int sum='L'+'T'+data[0x114];
+            data[8188]=BYTE(sum>>8);
+            data[8189]=BYTE(sum);
+            if (scenario==S::ShortConfig) --*got;
+            if (scenario==S::BadChecksum) data[0x115]=1;
+            return true;
+        }
+        if (size==10 && len==16384 && !memcmp(c,"\xf1\x06\0\x07\0\0\0\0\x40\0",10)) {
+            if (++traces==2 && scenario==S::MissingTrace) return false;
+            if (traces%2==0 || scenario==S::Stale) {
+                BYTE record[]{0xaf,0xf2,0x77,1,0x0c,0,0x27,0};
+                if (scenario==S::Mismatch) record[6]=9;
+                if (scenario==S::CL99) {record[6]=0x19;record[7]=0x64;}
+                size_t at=scenario==S::Wrapped ? 16380 : 0x1a3c;
+                for (auto v : record) data[at++%len]=v;
+            }
+            return true;
+        }
+        if (size==10 && c[0]==0xf1 && c[1]==2 && len==4) {
+            if (c[2] || c[3] || c[6]!=1 || c[7] || c[8] || c[9])
+                throw std::runtime_error("bad register request");
+            ++regs;
+            switch ((c[4]<<8)|c[5]) {
+            case 0x57f9: data[3]=scenario==S::WrongSlot ? 0x24 : 0x6c; break;
+            case 0x5968: data[3]=scenario==S::WrongRoute ? 0x21 : 0x20; break;
+            case 0x58d2: data[3]=0x32; break;
+            case 0x576a:
+                data[3]=((scenario==S::SpanGain && head>=1750 && head<2300) ||
+                         (scenario==S::AdjacentGains && head>=3000)) ? 0x80 : 0x2e;
+                break;
+            case 0x5734: data[3]=0xa2; break;
+            case 0x5733: data[3]=0x41; break;
+            case 0x577b: data[3]=0x2b; break;
+            default: throw std::runtime_error("unexpected register");
+            }
+            if (scenario==S::BadRegister) data[2]=1;
+            if (scenario==S::ShortRegister) --*got;
+            return true;
+        }
+        const BYTE sample[12]{0xdf,8,2};
+        const BYTE signal[12]{0xdf,0,9,0x59,0xa0,0x22,c[6],5,1};
+        const bool optical=size==12 && len==2 && (c[6]==0x89 || c[6]==0x88) && !memcmp(c,signal,12);
+        if (!optical && (size!=12 || len!=4 || memcmp(c,sample,12)))
+            throw std::runtime_error("unexpected DF command");
+        ++probes;
+        if ((!enabled && scenario!=S::Direct && scenario!=S::CL99) ||
+            (scenario==S::LateSignal && optical && c[6]==0x89 && measurements)) {
+            s.response=scenario==S::Deferred ? 0x71 : 0x70;
+            s.key=5; s.asc=scenario==S::InvalidField ? 0x24 : 0x20; s.hasCodes=true;
+            *got=0;
+            return false;
+        }
+        if (optical) {
+            if (c[6]==0x89) {
+                ++levels;
+                const int value=scenario==S::LowLevel ? -512 : scenario==S::MaxLevel ? 511 :
+                    scenario==S::InvalidLevel ? -513 : 256+measurements;
+                data[0]=BYTE(unsigned(value)>>8); data[1]=BYTE(value);
+                if (scenario==S::ShortLevel) --*got;
+                if (scenario==S::SignalCancelled) g_interrupt.SetInterrupted(true);
+            } else {
+                ++spans;
+                data[0]=scenario==S::InvalidSpan ? 4 : 0;
+                const bool elevated=(scenario==S::SpanRun || scenario==S::SpanGain ||
+                    scenario==S::SpanPosition) && head>=1750 && head<2300;
+                data[1]=scenario==S::SpanZero ? 0 :
+                    (elevated || (scenario==S::SpanSpike && head==1932)) ? 180 : 90;
+                if (scenario==S::AdjacentGains)
+                    data[1]=head<2600 ? 60 : head<3000 ? 140 : head<3450 ? 200 : 90;
+                if (spans==3 && scenario==S::ShortSpan) --*got;
+                if (spans==3 && scenario==S::SpanCancel) g_interrupt.SetInterrupted(true);
+                if (spans==3 && scenario==S::SpanSwap) changed=true;
+            }
+            return true;
+        }
+        memcpy(data,scenario==S::CL99 ? "\x19\x64\xaa\xbb" : "\x27\x00\x01\x13",4);
+        ++measurements;
+        if (scenario!=S::PositionStale) head+=1000;
+        if (measurements==2 && scenario==S::LateReject) {
+            s.response=0x70;s.key=5;s.asc=0x20;s.hasCodes=true;*got=0;return false;
+        }
+        if (measurements==2 && scenario==S::LateCancel) g_interrupt.SetInterrupted(true);
+        if (scenario==S::Swap || (measurements==2 && scenario==S::LateSwap)) changed=true;
+        if (scenario==S::ShortReply) *got=3;
+        if (scenario==S::Padded) *got=16;
+        return true;
+    }
+};

@@ -10,7 +10,206 @@ int main() {
     root=fs::temp_directory_path()/(L"OptiScan-fete-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
-    auto r=run(Case::Control);
+    using S=IhasServoDevice::S;
+    auto sweep=[](S s,DiscInfo disc=plain(2300)){
+        return runMeasurement<FeTeMenuOperation>(Case::Control,std::move(disc),s);
+    };
+    auto r=sweep(S::Live);
+    check(r.status==0 && r.preserved() && r.partial.empty() && r.snapshot=="prior" &&
+          r.has("CL9P servo sweep") && r.has("0x75 (likely tracking) range 39") &&
+          r.has("0x24 (likely focus) range    0") && !r.has("Average FE") &&
+          !dev.gateCalls && !dev.sets && !dev.seeks && dev.addresses.empty() &&
+          dev.ihas.traces==6 && dev.ihas.probes==23 && dev.ihas.config==3 &&
+          dev.ihas.enables==1 && dev.ihas.disables==1 && !dev.ihas.enabled,
+          "CL9P traverses multiple intervals within one temporary session");
+    const auto initial=r.text.find("\r  0.0%  0/2300 Q sectors");
+    const auto first=r.text.find("\r  6.5%  150/2300 Q sectors  Samples 1");
+    const auto second=r.text.find("\r  13.0%  300/2300 Q sectors  Samples 1");
+    const auto full=r.text.find("\r  100.0%  2300/2300 Q sectors  Samples 3");
+    check(initial<first && first<second && second<full && full!=std::string::npos &&
+          r.text.rfind("100.0%")==full+3,
+          "CL9P resets the native meter, advances within the first sample and reaches 100% once");
+    check(r.sweep.find("0,1000,1000,0,999,32,1032,")!=std::string::npos &&
+          r.sweep.find("2000,300,300,2000,2299,2032,3032,1,1,yes,")!=std::string::npos &&
+          r.sweep.find(",39,0,27000113,768,90,558,577,811,")!=std::string::npos && r.sweepPartial.empty() &&
+          r.sweep.find("msf")==std::string::npos && r.sweep.find("reported_lba")==std::string::npos,
+          "CSV separates the Q traversal, drive positions and trace-matched readings");
+    check(r.has("FE - Focus error (0x24") && r.has("TE - Tracking error (0x75") &&
+          r.has("Signal level (0x6C)") && r.has("Peak 770.00") && r.has("Peak 0.00") &&
+          r.sweep.find("selector_6c,span_6c,gain_576a,gain_5733,gain_577b")!=std::string::npos &&
+          dev.ihas.regs==112 && dev.ihas.levels==3 && dev.ihas.spans==16,
+          "CL9P graphs include the measured zero and aligned level with separate span and gains");
+    DWORD nextQ=0;
+    bool contiguous=true;
+    for(auto [at,count]:dev.ihas.qReads){contiguous&=at==nextQ;nextQ+=count;}
+    check(contiguous && nextQ==2300,"Q reads traverse every sector including the partial end");
+    check(r.has("Signal span (0x6C)") && r.has("No sustained span increase") &&
+          r.sweep.find("span_peak,span_assessed,span_flags,span_indicator,span_profile")!=std::string::npos &&
+          r.sweep.find(",90,7,0,no_flag,")!=std::string::npos,
+          "stable spans are graphed and exported without a warning");
+    r=sweep(S::FirstPositionOld);
+    check(!r.status && r.has("Stale starting position") && dev.ihas.measurements==3 &&
+          dev.ihas.qReads.size()>3 && dev.ihas.qReads[1].first==2268 && dev.ihas.qReads[1].second==32 &&
+          dev.ihas.qReads[2]==dev.ihas.qReads.front() && r.sweep.find("0,1000,1000,0,999,")!=std::string::npos,
+          "retry a stale range start once before measuring without double counting Q");
+    r=sweep(S::PositionJump);
+    check(r.status==1 && !dev.ihas.enables && dev.ihas.qReads.size()==3 && !dev.ihas.measurements &&
+          r.sweep=="prior","a second stale position stops the sweep before any measurement");
+    DiscInfo dataFirst;
+    track(dataFirst,1,0,999,false);
+    track(dataFirst,2,1000,2999);
+    for (auto s:{S::BeforeRange,S::DataStart}) {
+        r=sweep(s,dataFirst);
+        check(r.status==1 && dev.ihas.positions==2 && !dev.ihas.probes &&
+              r.sweep=="prior" && r.sweepPartial.empty(),
+              "an earlier LBA or a data-track report cannot start an audio measurement "+std::to_string(int(s)));
+    }
+    for (auto s:{S::SpanRewind,S::ServoRewind,S::DataAfterSpan}) {
+        r=sweep(s);
+        check(r.status==1 && dev.ihas.measurements==(s==S::ServoRewind ? 1 : 0) &&
+              r.sweep=="prior" && r.sweepPartial.empty() && !r.has("100.0%") &&
+              dev.ihas.disables==1 && !dev.ihas.enabled,
+              "reject a backwards step or a data track between measurements "+std::to_string(int(s)));
+    }
+    r=sweep(S::DataExtra);
+    check(!r.status && r.sweep.find("150:150:90:0:182:182:1:1:558:577:811:0:-1:-1:0")!=std::string::npos,
+          "a data-track report after an extra span excludes just that reading");
+    DiscInfo zeroCRC;
+    track(zeroCRC,7,76278,76652);
+    r=sweep(S::ZeroCRC,zeroCRC);
+    check(!r.status && r.sweep.find("76278,375,375,76278,76652,")!=std::string::npos &&
+          r.sweep.find("76278:150:90:0:")!=std::string::npos,
+          "a populated Q frame with a valid 0000 checksum counts as a match");
+    r=sweep(S::BlankQ);
+    check(!r.status && r.sweep.find("0:150:90:1:")!=std::string::npos,
+          "a completely blank Q slot still counts as a failure");
+    r=sweep(S::AdjacentGains,plain(6000));
+    check(!r.status && r.has("Inspect track 1 at host LBAs 2600-2999. Peak span 140") &&
+          r.has("Inspect track 1 at host LBAs 3000-3449. Peak span 200") &&
+          r.has("local median 60, threshold 105") && r.has("local median 90, threshold 158") &&
+          r.has("Regions to inspect 2."),
+          "adjacent elevated runs with incompatible gains keep separate peaks and thresholds");
+    r=sweep(S::SpanRun,plain(6000));
+    check(r.status==0 && r.has("Inspect track 1 at host LBAs 1750-2299") &&
+          r.has("local median 90, threshold 158") && r.has("Q CRC failures 0/550") &&
+          r.sweep.find(",180,7,2,inspect,")!=std::string::npos && dev.ihas.measurements==6,
+          "a span run crosses two FE/TE windows and does not require Q errors");
+    for (auto s:{S::SpanSpike,S::SpanGain,S::SpanPosition,S::SpanZero}) {
+        r=sweep(s,plain(6000));
+        check(!r.status && !r.has("Inspect track") && r.sweep.find(",inspect,")==std::string::npos &&
+              (s!=S::SpanZero || r.has("Insufficient positioned samples")),
+              "isolated, incomparable or unpositioned spans cannot form a flag "+std::to_string(int(s)));
+    }
+    r=sweep(S::QSparse,plain(6000));
+    check(!r.status && !r.has("Inspect track") && r.sweep.find("0:150:90:19:")!=std::string::npos,
+          "Q checksum failures are counted separately and cannot trigger the span screen");
+    r=sweep(S::QRetry,plain(6000));
+    check(!r.status && r.sweep.find("0:150:90:0:")!=std::string::npos,
+          "a repeated Q block counts only the accepted attempt");
+    for (auto s:{S::ShortSpan,S::SpanCancel,S::SpanSwap}) {
+        r=sweep(s,plain(6000));
+        check(r.status==(s==S::SpanCancel?2:1) && r.sweep=="prior" && r.sweepPartial.empty() &&
+              !dev.ihas.enabled && dev.ihas.disables==1 && (s!=S::SpanSwap || !r.hasTOC),
+              "extra span reads honor reply length, cancellation and media guards "+std::to_string(int(s)));
+    }
+    for (auto s:{S::WrongSlot,S::WrongRoute,S::BadRegister,S::ShortRegister}) {
+        r=sweep(s);
+        check(r.status==1 && r.sweep=="prior" && !dev.ihas.probes && !dev.ihas.enables,
+              "unsafe monitor route or invalid register reply blocks measurement");
+    }
+    for (auto s:{S::ShortLevel,S::InvalidLevel,S::InvalidSpan,S::SignalCancelled}) {
+        r=sweep(s);
+        check(r.status==(s==S::SignalCancelled ? 2 : 1) && r.sweep=="prior" &&
+              r.sweepPartial.empty() && dev.ihas.disables==1 && !dev.ihas.measurements,
+              "failed signal sample cannot publish a window or strand temporary mode");
+    }
+    r=sweep(S::LateSignal);
+    check(r.status==1 && r.sweep=="prior" && dev.ihas.enables==1 && dev.ihas.disables==1 &&
+          r.sweepPartial.find("27000113,768,90,558,577,811")!=std::string::npos &&
+          r.sweepPartial.find(",unassessed,")!=std::string::npos &&
+          r.sweepPartial.find("# q_sectors_traversed=1000")!=std::string::npos,
+          "failed second signal keeps only the complete first window");
+    r=sweep(S::LowLevel,plain(375));
+    check(!r.status && r.has("level range      0 to 0") && r.sweep.find("27000113,0,90,")!=std::string::npos,
+          "signed level offset -512 is zero, distinct from absent data");
+    r=sweep(S::MaxLevel,plain(375));
+    check(!r.status && r.has("level range      1023 to 1023"),"maximum 10-bit level is valid");
+    auto mixed=plain(1200);
+    track(mixed,2,1200,2199,false);
+    track(mixed,3,2200,2599);
+    r=sweep(S::Live,mixed);
+    check(!r.status && r.sweep.find("# q_sectors_traversed=1600")!=std::string::npos &&
+        r.sweep.find("2200,400,400")!=std::string::npos &&
+        r.has("\r  75.0%  1200/1600 Q sectors") && r.has("\r  100.0%  1600/1600 Q sectors") &&
+        std::all_of(dev.ihas.qReads.begin(),dev.ihas.qReads.end(),[](auto pair){
+            return pair.first+pair.second<=1200 || pair.first>=2200;
+        }),"CL9P skips data ranges without pretending to measure the gap");
+    r=sweep(S::CL99);
+    check(!r.status && r.preserved() && !dev.ihas.enables && !dev.ihas.disables &&
+          dev.ihas.qReads.empty() && !dev.ihas.regs && dev.ihas.probes==1 && r.sweep=="prior" &&
+          !r.has("\r  0.0%") && r.snapshot.find("CL99,25,100,1964AABB")!=std::string::npos,
+          "CL99 retains its unpositioned decoder without negotiating a CL9P sweep");
+    r=sweep(S::Direct);
+    check(!r.status && !dev.ihas.enables && !dev.ihas.disables && dev.ihas.probes==22,
+          "an existing vendor session is left untouched");
+    for(auto s:{S::QShort,S::QDamaged,S::QDisplaced,S::PositionStale,S::PositionJump,
+                S::PositionShort,S::PositionReject}){
+        r=sweep(s);
+        check(r.status==1 && r.sweep=="prior" && r.sweepPartial.empty() && !dev.sets &&
+              (s!=S::PositionReject || !dev.ihas.enables),
+              "bad position evidence cannot publish a sweep "+std::to_string(int(s)));
+    }
+    for(auto s:{S::QRetry,S::QSparse,S::LeadOut}){
+        r=sweep(s,plain(375));
+        check(!r.status && r.sweep.find("yes,")!=std::string::npos &&
+            (s!=S::QRetry || dev.ihas.qReads[0]==dev.ihas.qReads[1]),
+            "Q retry, sparse errors and lead-out are handled explicitly "+std::to_string(int(s)));
+    }
+    for(auto s:{S::LateReject,S::LateCancel,S::LateSwap,S::LateRestore}){
+        r=sweep(s);
+        const bool discard=s==S::LateSwap || s==S::LateRestore;
+        check(r.has("\r  43.4%  1000/2300 Q sectors") && !r.has("100.0%"),
+              "an interrupted scan or failed cleanup cannot finish the meter "+std::to_string(int(s)));
+        check(r.status==(s==S::LateCancel?2:1) && r.sweep=="prior" &&
+            dev.ihas.enables==1 && dev.ihas.disables==1 &&
+            (discard ? r.sweepPartial.empty() : r.sweepPartial.starts_with("# completed=false") &&
+             r.sweepPartial.find("# q_sectors_traversed=1000")!=std::string::npos),
+            "interrupted sweep cleanup and publication "+std::to_string(int(s)));
+    }
+    r=sweep(S::Wrapped);
+    check(!r.status && r.preserved(),"the 25-pair record can wrap around the ring");
+    for(auto s:{S::Unknown,S::WrongVendor,S::InvalidConfig,S::BadChecksum,S::ShortConfig}){
+        r=sweep(s);
+        check(r.status==1 && r.sweep=="prior" && r.preserved() && !dev.ihas.probes &&
+              !dev.ihas.enables && !dev.gateCalls && !dev.sets &&
+              (dev.ihas.config==0)==(s==S::Unknown || s==S::WrongVendor),
+              "identity and configuration guards reject unsafe probes "+std::to_string(int(s)));
+    }
+    for(auto s:{S::Stale,S::Mismatch,S::MissingTrace,S::ShortReply,S::Padded,S::RefuseMode,S::RestoreFailure}){
+        r=sweep(s);
+        check(r.status==1 && r.sweep=="prior" && r.preserved() && !r.has("likely tracking") &&
+              dev.ihas.enables==1 && dev.ihas.disables==1 && !dev.sets && !dev.probes &&
+              (s!=S::RestoreFailure || r.has("Could not restore PLDS mode")),
+              "no publication on invalid evidence or failed mode change "+std::to_string(int(s)));
+    }
+    for(auto s:{S::Deferred,S::InvalidField}){
+        r=sweep(s);
+        check(r.status==1 && r.sweep=="prior" && !dev.ihas.enables && dev.ihas.probes==1,
+              "deferred errors and bad fields do not trigger temporary mode");
+    }
+    r=sweep(S::Cancel);
+    check(r.status==2 && r.sweep=="prior" && dev.ihas.disables==1 && dev.ihas.probes==1,
+          "cancel after enabling still restores the mode");
+    r=sweep(S::Swap);
+    check(r.status==1 && r.sweep=="prior" && !r.hasTOC && dev.ihas.disables==1,
+          "media change discards the snapshot and restores the same handle");
+    r=sweep(S::Reopen);
+    check(r.status==1 && r.sweep=="prior" && !r.hasTOC && !dev.ihas.disables,
+          "never restore vendor mode on a replacement drive");
+    r=sweep(S::BlockLog);
+    check(r.status==MenuOutcome::CompletedWithWarnings && r.preserved() && r.has("Could not save"),
+          "a blocked sweep log leaves the scan log intact");
+    r=run(Case::Control);
     check(r.complete() && dev.probes==2 && dev.trials==1 && dev.polls==5 &&
           dev.positioning==std::vector<DWORD>{75,1} && dev.initializations==dev.positioning &&
           dev.addresses==std::vector<DWORD>{75,1,75,150,225,300},

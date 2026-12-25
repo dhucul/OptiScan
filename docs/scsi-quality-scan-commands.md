@@ -40,6 +40,149 @@ result observed on the PX-891SAF PLUS.
 
 ### Experimental FE/TE readback
 
+#### ATAPI iHAS124 F
+
+Menus 20 and 33 select this model before the ordinary FE/TE probe. Only
+CL9P and CL99 are eligible. Menu 20 retains a single observation. On
+CL9P, menu 33 sweeps the audio ranges of the selected session. CL99
+retains the single observation in `fete_snapshot.csv`. Neither menu
+assigns an exact servo LBA, disc score or fault verdict.
+
+* Read the 8 KiB LT configuration mirror at `0x74000` with `F1 06`.
+  Require both signatures, a valid additive checksum and byte `0x114` equal
+  to `FF`. The CL99 readback can change a setting when this byte differs.
+* Read the 16 KiB diagnostic ring at `0x70000`, then request exactly four
+  bytes with `DF 08 02` and nine zero bytes. This path skips `DF 08 01`,
+  positioning and speed changes. Other menu 20 tests run separately.
+* On CL9P only, a complete current `05/20/00` permits one retry in temporary
+  PLDS command mode for the first observation (the level request or
+  `DF 08 02`). Keep the mode for the sweep. Release it even after
+  cancellation or failure. A failed release prevents publication. A direct
+  success leaves any existing mode alone. CL99 was studied offline only.
+* Read the ring again and require a changed, word-aligned
+  `AF F2 77 01 0C 00 xx yy` record matching the first two bytes. The ring
+  wraps. An old record or a four-byte transfer alone cannot confirm a sample.
+  OptiScan does not save the configuration or ring.
+
+The CL9P hardware check returned `27 00 01 13`. Its new trace record ended
+in `27 00`. The drive again returned `05/20/00` after leaving PLDS mode.
+The first two values are the processed selector `0x75` (likely tracking) and
+selector `0x24` (likely focus), in that order. The last two bytes are
+opaque. A new record confirms the exchange. The signal age, position,
+filter placement and units remain unknown. The limit in the separate
+four-pair firmware check does not apply here.
+
+##### CL9P sweep
+
+For each contiguous audio range, request up to 32 sectors of formatted
+Q with `READ CD` (`BE`, byte 9 zero, byte 10 set to 2). No audio payload
+is requested by this loop. Check the LT mirror before each sample group.
+Bracket the group with `READ SUB-CHANNEL` (`42`, SubQ set, format 1, LBA units).
+
+* Verify route `0x22` using ten-byte `F1 02` register reads. Require
+  `X57F9=6C` and `X5968=20`. Stop if the route differs. OptiScan leaves
+  the monitor selections untouched. Record the packed 12-bit gain settings
+  from X576A, X5733 and X577B with their high bits from X58D2 and X5734.
+* Read two bytes with `DF 00 09 59 A0 22 89 05 01 00 00 00` and add 512
+  to the signed big-endian midpoint offset. Repeat with mode `88` for the
+  unsigned span in a separate measurement window. Both results must be
+  in 0–1023. The level is in controller counts. Its physical source is
+  unconfirmed. Changes in gain may affect comparisons.
+* Read the initial ring, issue `DF 08 02`, check the ending position and
+  verify the new trace record. The trace confirms the FE/TE packet only.
+
+Require a current-position reply near the end of the initial Q request.
+Both positions around the first span must be in the selected audio
+range with the data-track bit clear. The span may end at its starting
+position or later. The FE/TE command must advance beyond that second
+position and produce a matching new trace record. A saved position can
+appear in a successful reply, so these checks only support a sampled
+profile. They cannot prove that the drive followed a continuous physical
+path between those positions. All three channels are sampled sequentially.
+
+Use the reported advance as the host step, clamped to 750–2,250 sectors
+(10–30 seconds of CD time). Merge a final remainder of up to 75 sectors.
+This is a host sampling policy. A CL9P command took about 2.44 seconds
+in testing. The reported advance varied with radius and drive speed.
+Complete the Q traversal of each step in intervals of 150 sectors. Merge
+a trailing remainder shorter than 75 sectors into the last interval.
+Read up to 32 Q sectors at each interval start, then read the rest in
+blocks of up to 150 sectors.
+Require a majority of position records in every block with valid CRC,
+BCD time and displacement at most four frames. A populated Q frame can
+have a valid zero checksum. A zero-filled frame is missing and counts
+as a checksum failure. Retry a block with too few
+matches once. If the first position of an audio range is stale and the
+range exceeds 750 sectors, request the last 32 Q frames of that range
+and retry the start once before measuring. This retry excludes lead-out
+reports and does not count the extra reads toward coverage or CRC totals.
+Reject short transfers and stop on loss of position evidence.
+
+`fete_sweep.csv` records the host ranges, accepted Q counts, first and
+last matching Q addresses, the two current-position reports, their track
+numbers, `DF 08 02` elapsed time, its two selectors and the four raw bytes.
+The appended columns contain `selector_6c`, `span_6c`, `gain_576a`,
+`gain_5733` and `gain_577b` in decimal. The four graphs share the same
+time axis. Each column shows the highest value among samples whose host
+start LBA falls in that column. A question mark indicates a gap. The third
+graph plots the midpoint. The fourth plots all positioned spans. These
+measurements have no established fault thresholds.
+Track 170 (AA hex) is lead-out. A boundary flag identifies readings ending
+beyond the selected audio range or reporting lead-out. A complete sweep
+covers the requested Q sectors and takes one FE/TE pair per host step. It gives
+no per-sector servo guarantee. A failed or cancelled sweep can save valid
+rows to `fete_sweep_partial.csv`. Discard results after a drive or disc
+change or a failed PLDS release. Existing CSV files for other formats
+remain separate.
+
+##### Experimental span indicator
+
+Each FE/TE step starts with the existing level and span measurements.
+For subsequent intervals in the same step, verify the monitor route and
+gains again and issue only the span command (mode 88). Check the drive
+position immediately before the monitor reading and again before the
+longer FE/TE measurement. Additional span reads also have separate
+position checks. Use spans whose starting report is within 75 frames of
+the initial Q block end, whose ending report stays on the same track
+without going backwards and within 300 frames of the interval start,
+and which start and end within the audio range. Exclude data-track and
+lead-out reports at either end. A failed command
+stops the sweep. A successful but inconsistent extra position report
+makes that interval unavailable for assessment.
+
+After completion and successful cleanup, compare each positioned span to
+other positioned spans within 6,000 sectors on either side on the same
+reported track and in the same audio range. Each of the three gain
+settings must differ by at most 2% of the smaller value. Require at least
+12 neighbors and a positive median. Round medians up to whole counts.
+Use the higher of 1.75 times the median rounded up and the median plus
+four median absolute deviations. Flag three or more consecutive spans at
+or above this threshold. Gaps, track or range changes, insufficient
+evidence and incompatible gains break the run. These are exploratory
+settings. There is no device-specific or calibrated failure limit.
+
+The report lists the requested LBA intervals to inspect and the span
+peak, local median, threshold and Q checksum failures for each run.
+Adjacent flagged runs separated by a gain change above the 2% limit
+keep separate entries and statistics. Count
+only the accepted Q read attempt. Valid alternate Q records do not count
+as checksum failures. Q results never trigger the span indicator.
+
+The sweep CSV keeps one row per FE/TE step. Its original fields retain
+their meanings. `span_6c` is the first reading in the step. The new
+fields count failed Q checks, total span samples, the highest positioned
+span, assessed samples and flagged samples. `span_indicator` is
+`inspect`, `no_flag` or `unassessed`. A row marked `inspect` contains
+at least one flagged interval, which may belong to a longer run across
+rows. `span_profile` contains the individual readings in the field order
+listed above the CSV header. Separate readings with a vertical bar and
+values with a colon. A missing baseline or threshold is -1. Partial
+sweeps retain the observed values and omit all assessments. A flag
+identifies a location to recheck. The signal source is unconfirmed and
+the readings cannot establish a physical defect or an audio error.
+
+#### Other models
+
 Menu 33 uses the following experimental command sequence. The drive must
 first pass the LiteOn quality probe. A successful C1/C2 probe alone cannot
 establish FE/TE support.

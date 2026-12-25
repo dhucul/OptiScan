@@ -558,7 +558,7 @@ inline void DrawBarGraph(const std::vector<int>& buckets, int maxVal,
 	// Legend (indented under the bars).
 	if (opts.rawCounts)
 		std::cout << std::string(barCol, ' ') << "Recorded counts; no rate-based severity rating\n";
-	else
+	else if (opts.colorize)
 		detail::DrawSeverityLegend(barCol, opts);
 
 	std::cout << "\n";

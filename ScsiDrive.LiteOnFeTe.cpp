@@ -4,8 +4,29 @@
 #include "ScsiDrive.h"
 #include "CdScanInterval.h"
 #include "LiteOnPacketChecks.h"
+#include "DriveSettingsGuard.h"
+#include <iostream>
+#include <sstream>
 
 namespace {
+// GuiSink reads a percentage from each carriage-return line and drives
+// the native 0..1000 meter. Truncate so even the last partial step stays
+// below 100% until the scan has finished and the drive has been restored.
+void ReportSweepProgress(DWORD done,DWORD total,size_t samples,const Cl99Servo::Window* row) {
+    const auto tenths=1000ULL*done/total;
+    std::ostringstream line;
+    line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << done << '/' << total
+         << " Q sectors  Samples " << samples;
+    if (row) {
+        const auto& point=row->points.back();
+        line << "  0x75=" << int(row->reply.reading.s75) << "  0x24=" << int(row->reply.reading.s24)
+             << "  0x6C=" << row->signal.level << "  Span=";
+        if (point.positioned) line << point.span;
+        else line << "n/a";
+    }
+    std::cout << line.str() << std::flush;
+}
+
 DWORD ServoAddress(DWORD first, DWORD last) {
     // Sector zero is still read as audio. Only the vendor address must
     // be nonzero, and it must stay inside this interval.
@@ -24,6 +45,360 @@ std::string ReadFailures(const BalanceProbeEvidence* evidence, size_t before) {
     }
     return text;
 }
+
+// READ CD, formatted Q only. A frame can contain a catalogue number or
+// ISRC instead of position. Require a majority of CRC-checked positions
+// close to their requested slots, using the pregap reader's four-frame limit.
+bool ValidQChecksum(const BYTE* q) {
+    // A zero-filled slot is missing, but 0000 is a valid checksum for
+    // some populated Q frames (including an inverted raw CRC of FFFF).
+    if (std::all_of(q,q+12,[](BYTE b){return b==0;})) return false;
+    const unsigned stored=q[10]*256u+q[11], crc=SubchannelCRC16(q,10);
+    return stored==crc || stored==(crc^0xffffu);
+}
+
+bool MatchQ(const BYTE* q,DWORD requested,DWORD& absolute) {
+    auto bcd=[](BYTE b) { return b<0xa0 && (b&15)<10; };
+    if ((q[0]&0x4f)!=1 || !q[1] || !bcd(q[1]) || !bcd(q[2]) ||
+        !bcd(q[7]) || !bcd(q[8]) || !bcd(q[9]) || q[8]>=0x60 || q[9]>=0x75)
+        return false;
+    const DWORD frames=BcdToBin(q[7])*4500u+BcdToBin(q[8])*75u+BcdToBin(q[9]);
+    if (frames<150) return false;
+    absolute=frames-150;
+    return (std::max)(absolute,requested)-(std::min)(absolute,requested)<=4;
+}
+
+template<class Read>
+bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::string& detail,std::uint32_t& badCrc) {
+    constexpr DWORD block=150;
+    alignas(16) std::array<BYTE,block*16> buffer{};
+    while (count) {
+        // Balance the final two transfers to avoid tiny trailing blocks.
+        const DWORD size=count<=block ? count : (std::min)(block,(count+1)/2);
+        BYTE cmd[12]{0xbe,0,0,BYTE(at>>16),BYTE(at>>8),BYTE(at),0,0,BYTE(size),0,2};
+        auto data=std::span(buffer).first(size*16);
+        DWORD hits=0,first=0,last=0,failed=0;
+        for (int attempt=0;attempt!=2;++attempt) {
+            if (!read(cmd,data,"READ CD (Q only)")) return false;
+            hits=failed=0;
+            for (DWORD i=0;i<size;++i) {
+                DWORD position=0;
+                if (!ValidQChecksum(buffer.data()+16*i)) { ++failed; continue; }
+                if (!MatchQ(buffer.data()+16*i,at+i,position)) continue;
+                if (!hits) first=position;
+                last=position;
+                ++hits;
+            }
+            if (hits>size/2) break;
+        }
+        if (hits<=size/2) {
+            detail="Too few valid Q positions at LBA "+std::to_string(at)+" ("+
+                std::to_string(hits)+" of "+std::to_string(size)+").";
+            return false;
+        }
+        if (!row.qMatches) row.firstQ=first;
+        row.lastQ=last;
+        row.qMatches+=hits;
+        badCrc+=failed;
+        at+=size;
+        count-=size;
+    }
+    return true;
+}
+
+template<class Read>
+bool CurrentPosition(Read& read,std::uint32_t& lba,BYTE& track,bool& onAudio,std::string& detail) {
+    BYTE cmd[10]{0x42,0,0x40,1,0,0,0,0,16,0};
+    alignas(16) std::array<BYTE,16> p{};
+    if (!read(cmd,p,"READ SUB-CHANNEL (current position)")) return false;
+    lba=(DWORD(p[8])<<24)|(DWORD(p[9])<<16)|(DWORD(p[10])<<8)|p[11];
+    track=p[6];
+    // READ SUB-CHANNEL returns ADR in the high nibble and CONTROL in
+    // the low nibble, the opposite order to the formatted Q frame.
+    onAudio=track!=0xaa && !(p[5]&4);
+    if (p[2] || p[3]!=12 || p[4]!=1 || (p[5]>>4)!=1 || !track ||
+        (track>99 && track!=0xaa) || lba>=450000) {
+        detail="Invalid current-position response from the drive.";
+        return false;
+    }
+    return true;
+}
+
+template<class Read>
+bool SignalRoute(Read& read,std::string& detail,Cl99Servo::Signal6C& signal) {
+    // F1 02 returns a zero-extended register byte. Do not reprogram the mux.
+    constexpr std::array<unsigned,7> addresses{0x57f9,0x5968,0x58d2,0x576a,0x5734,0x5733,0x577b};
+    std::array<unsigned,addresses.size()> v{};
+    for (size_t i=0;i<addresses.size();++i) {
+        const auto reg=addresses[i];
+        BYTE cmd[10]{0xf1,2,0,0,BYTE(reg>>8),BYTE(reg),1};
+        alignas(16) std::array<BYTE,4> data{};
+        if (!read(cmd,data,"Signal monitor check")) return false;
+        if (data[0] || data[1] || data[2]) {
+            detail="Invalid signal monitor register response.";
+            return false;
+        }
+        v[i]=data[3];
+    }
+    if (v[0]!=0x6c || v[1]!=0x20) {
+        detail="Route 0x22 is not set to monitor 0x6C. No routing changes were made.";
+        return false;
+    }
+    signal.gains={((v[2]&15)<<8)|v[3],((v[4]&15)<<8)|v[5],((v[2]>>4)<<8)|v[6]};
+    return true;
+}
+
+}
+
+// Menu 20 and CL99 use one observation. Menu 33 on CL9P uses a single
+// session and a separate Q-only traversal. No DF 08 01 or speed changes.
+Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
+                                            const std::function<bool()>& current,
+                                            Cl99Servo::Sweep* sweep) {
+    Cl99Servo::Snapshot result;
+    result.firmware=caps.firmware;
+    if (!Cl99Servo::IsIhas124F(caps.model) || caps.vendor!="ATAPI" ||
+        (caps.firmware!="CL99" && caps.firmware!="CL9P")) {
+        result.detail="Unverified iHAS124 F identity or firmware. Servo commands skipped.";
+        return result;
+    }
+    if (sweep) {
+        sweep->windows.clear();
+        sweep->total=sweep->covered=0;
+        DWORD next=0;
+        for (const auto& [first,last]:sweep->ranges) {
+            if (first<next || first>last || last>=449850) {
+                result.detail="Invalid audio range in the servo scan.";
+                return result;
+            }
+            sweep->total+=last-first+1;
+            next=last+1;
+        }
+        if (!sweep->total || caps.firmware!="CL9P") {
+            result.detail="A CL9P drive and a valid audio range are required.";
+            return result;
+        }
+    }
+    if (m_feTe.active || m_jitter.active || m_liteonScanActive) {
+        result.detail="A drive scan is already active.";
+        return result;
+    }
+    LiteOnFeTeStop();
+    const auto session=OpenSession();
+    auto ready=[&] {
+        return IsOpen() && OpenSession()==session && !MonitoredReadStopped();
+    };
+    auto valid=[&] {
+        if (ready() && current && current() && ready()) return true;
+        result.detail="Cancelled or drive/disc changed.";
+        return false;
+    };
+    ScsiCommandSense sense;
+    auto read=[&](auto& cdb,auto& data,const char* label) {
+        if (!valid()) return false;
+        sense={};
+        DWORD bytes=0;
+        const DWORD length=static_cast<DWORD>(data.size());
+        const bool ok=SendSCSIWithDetails(cdb,sizeof(cdb),data.data(),length,sense,true,10,&bytes);
+        if (!valid()) return false;
+        if (!ok || sense.response) {
+            result.detail=std::string(label)+LiteOnReadback::CommandFailure(sense);
+            return false;
+        }
+        if (bytes==length) return true;
+        result.detail=std::string(label)+" returned "+std::to_string(bytes)+
+                      " of "+std::to_string(length)+" bytes.";
+        return false;
+    };
+    auto mode=[&](bool enable) {
+        BYTE cmd[12]{0xf3,0,'P','L','D','S','V','U','C',BYTE(enable ? 0x80 : 0)};
+        ScsiCommandSense status;
+        return IsOpen() && OpenSession()==session &&
+            SendSCSIWithDetails(cmd,12,nullptr,0,status,false,10,nullptr) && !status.response;
+    };
+    DriveSettingsGuard restore([&] { return !result.temporaryMode || mode(false); });
+    BYTE configCmd[10]{0xf1,6,0,7,0x40,0,0,0,0x20,0};
+    BYTE traceCmd[10]{0xf1,6,0,7,0,0,0,0,0x40,0};
+    BYTE sampleCmd[12]{0xdf,8,2};
+    alignas(16) std::array<BYTE,8192> config{};
+    alignas(16) std::array<BYTE,16384> before{},after{};
+    alignas(16) std::array<BYTE,4> packet{};
+    bool firstCommand=true;
+    auto vendorRead=[&](auto& cdb,auto& data,const char* label) {
+        if (read(cdb,data,label)) return true;
+        // Only an explicit unsupported opcode on the first observation
+        // can negotiate PLDS. Never retry a short transfer or position error.
+        if (!firstCommand || result.temporaryMode || caps.firmware!="CL9P" ||
+            !sense.Rejected() || sense.malformed || sense.asc!=0x20 || sense.ascq!=0 || !valid())
+            return false;
+        result.temporaryMode=true;
+        if (!mode(true)) {
+            result.detail+=" Temporary PLDS mode unavailable.";
+            return false;
+        }
+        result.detail.clear();
+        return read(cdb,data,label);
+    };
+    auto readSpan=[&](Cl99Servo::SpanPoint& p) {
+        BYTE cmd[12]{0xdf,0,9,0x59,0xa0,0x22,0x88,5,1};
+        alignas(16) std::array<BYTE,2> data{};
+        if (!read(cmd,data,"0x6C span")) return false;
+        p.span=data[0]*256+data[1];
+        if (p.span>1023) {
+            result.detail="Signal span outside its 10-bit range.";
+            return false;
+        }
+        bool endsOnAudio=false;
+        if (!CurrentPosition(read,p.after,p.endTrack,endsOnAudio,result.detail)) return false;
+        p.onAudio=p.onAudio && endsOnAudio;
+        return true;
+    };
+    auto sample=[&](Cl99Servo::Window* row,DWORD first,DWORD last) {
+        if (!read(configCmd,config,"Configuration check")) return false;
+        if (!Cl99Servo::CanRead(config)) {
+            result.detail="Configuration guard failed. Servo commands skipped.";
+            return false;
+        }
+        if (row) {
+            const DWORD lead=(std::min)(last-row->start+1,32UL);
+            const DWORD expected=row->start+lead;
+            auto& point=row->points.front();
+            for (unsigned attempt=0;;++attempt) {
+                if (!SignalRoute(read,result.detail,row->signal) ||
+                    !CurrentPosition(read,row->before,row->beforeTrack,point.onAudio,result.detail)) return false;
+                if (point.onAudio && row->before>=first && row->before<=last &&
+                    row->before+75>=expected && row->before<=expected+75) break;
+                // Some first Q reads hit cached data while the drive reports
+                // an old position. Re-anchor once within this same audio range,
+                // before any measurement. Count only the final 32-frame read.
+                if (attempt || row->start!=first || last-first<750 || row->beforeTrack==0xaa) {
+                    result.detail="Inconsistent drive position at host LBA "+std::to_string(row->start)+
+                        " (reported "+std::to_string(row->before)+").";
+                    return false;
+                }
+                std::cout << "\n  Stale starting position. Retrying with Q metadata inside the audio range.\n";
+                Cl99Servo::Window probe;
+                std::uint32_t ignored=0;
+                if (!ReadQInterval(read,last-31,32,probe,result.detail,ignored)) return false;
+                row->firstQ=row->lastQ=row->qMatches=row->points.front().badCrc=0;
+                if (!ReadQInterval(read,first,lead,*row,result.detail,row->points.front().badCrc)) return false;
+            }
+            // Capture the level near the Q reference, before the much longer
+            // servo command can reach lead-out. No manual result selector writes.
+            BYTE levelCmd[12]{0xdf,0,9,0x59,0xa0,0x22,0x89,5,1};
+            point.before=row->before;
+            point.track=row->beforeTrack;
+            point.gains=row->signal.gains;
+            alignas(16) std::array<BYTE,2> level{};
+            if (!vendorRead(levelCmd,level,"0x6C midpoint") || !readSpan(point)) return false;
+            if (!point.onAudio || point.after>last) {
+                result.detail="Drive left the selected audio range before the FE/TE measurement.";
+                return false;
+            }
+            if (point.after<point.before) {
+                result.detail="Drive moved backwards during the first span at host LBA "+
+                    std::to_string(row->start)+".";
+                return false;
+            }
+            const int raw=level[0]*256+level[1];
+            row->signal.level=512+(raw>=0x8000 ? raw-65536 : raw);
+            row->signal.span=point.span;
+            if (!row->signal.Valid()) {
+                result.detail="Signal monitor result outside its 10-bit range.";
+                return false;
+            }
+        }
+        if (!read(traceCmd,before,"Initial trace")) return false;
+        const auto start=GetTickCount64();
+        if (!vendorRead(sampleCmd,packet,"DF 08 02")) return false;
+        if (row) row->elapsedMs=DWORD(GetTickCount64()-start);
+        firstCommand=false;
+        if (row) {
+            bool onAudio=false;
+            if (!CurrentPosition(read,row->after,row->afterTrack,onAudio,result.detail)) return false;
+            if (!onAudio && !row->Boundary(last)) {
+                result.detail="Drive reported a data track inside the selected audio range.";
+                return false;
+            }
+        }
+        if (!read(traceCmd,after,"Final trace")) return false;
+        const auto reply=Cl99Servo::DecodeKnownDf0802(packet);
+        if (!reply || !Cl99Servo::NewTraceMatches(before,after,reply->reading)) {
+            result.detail="DF 08 02 returned four bytes without a new matching servo trace.";
+            return false;
+        }
+        if (row) row->reply=*reply;
+        result.reply=reply;
+        return true;
+    };
+    auto scan=[&]() {
+        if (!sweep) return sample(nullptr,0,0);
+        ReportSweepProgress(0,sweep->total,0,nullptr);
+        for (const auto& [first,last]:sweep->ranges) {
+            for (DWORD at=first;at<=last;) {
+                const DWORD remaining=last-at+1;
+                const DWORD lead=(std::min)(remaining,32UL);
+                Cl99Servo::Window row;
+                row.start=at;
+                row.points.emplace_back();
+                if (!ReadQInterval(read,at,lead,row,result.detail,row.points.front().badCrc) ||
+                    !sample(&row,first,last)) return false;
+                if (!row.ForwardMotion()) {
+                    result.detail="Inconsistent drive positions at host LBA "+std::to_string(at)+
+                        " ("+std::to_string(row.before)+" to "+std::to_string(row.points.front().after)+
+                        " to "+std::to_string(row.after)+").";
+                    return false;
+                }
+                // CL9P takes ~2.44 s per pair. Adapt to its observed advance,
+                // limiting spacing to 10-30 seconds of CD time. Traverse the
+                // whole host interval, including any overlap with read-ahead.
+                const DWORD stride=std::clamp<DWORD>(row.after-row.before,750,2250);
+                row.sectors=remaining<=stride+75 ? remaining : stride;
+                // Reuse the original sample at the first point. Read only
+                // span at the intervening Q positions, never retrigger FE/TE.
+                for (DWORD offset=0;offset<row.sectors;) {
+                    const DWORD left=row.sectors-offset;
+                    const DWORD size=left<225 ? left : 150;
+                    auto& p=offset ? row.points.emplace_back() : row.points.front();
+                    p.start=at+offset;
+                    p.sectors=size;
+                    const DWORD prefix=(std::min)(32UL,size);
+                    if (offset) {
+                        Cl99Servo::Signal6C route;
+                        if (!ReadQInterval(read,p.start,prefix,row,result.detail,p.badCrc) ||
+                            !SignalRoute(read,result.detail,route) ||
+                            !CurrentPosition(read,p.before,p.track,p.onAudio,result.detail)) return false;
+                        p.gains=route.gains;
+                        if (!readSpan(p)) return false;
+                    }
+                    const DWORD anchor=p.start+prefix;
+                    p.positioned=p.onAudio && p.before>=first && p.track==p.endTrack &&
+                        p.before+75>=anchor && p.before<=anchor+75 &&
+                        p.after>=p.before && p.after<=p.start+300 && p.after<=last;
+                    if (!ReadQInterval(read,anchor,size-prefix,row,result.detail,p.badCrc)) return false;
+                    offset+=size;
+                    const DWORD done=sweep->covered+offset;
+                    if (done<sweep->total)
+                        ReportSweepProgress(done,sweep->total,sweep->windows.size()+1,&row);
+                }
+                sweep->covered+=row.sectors;
+                at+=row.sectors;
+                sweep->windows.push_back(std::move(row));
+            }
+        }
+        return sweep->covered==sweep->total;
+    };
+    const bool ok=scan();
+    if (!restore.Finish()) {
+        result.cleanupFailed=true;
+        result.detail="Could not restore PLDS mode. Power cycle the drive before further use.";
+    }
+    if (!ok || result.cleanupFailed || !valid()) result.reply.reset();
+    else if (sweep) {
+        Cl99Servo::AnalyzeSpans(*sweep);
+        ReportSweepProgress(sweep->covered,sweep->total,sweep->windows.size(),&sweep->windows.back());
+    }
+    return result;
 }
 
 bool ScsiDrive::FeTeReady(const std::function<bool()>& current) {

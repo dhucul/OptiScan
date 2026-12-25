@@ -25,6 +25,7 @@
   <ItemGroup>
     <ClInclude Include="LiteOnMeasurementDevice.h" />
     <ClInclude Include="LiteOnMeasurementChecks.h" />
+    <ClInclude Include="IhasServoDevice.h" />
     <ClCompile Include="FeTeWorkflowTests.cpp" />
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\DriveCharacterization.cpp" />

@@ -2,6 +2,7 @@
 #include "../OpticalDrive.h"
 #include "../QRecoverySpeed.h"
 #include "../ScsiFieldPointer.h"
+#include "IhasServoDevice.h"
 #include "../PioneerVendor.h"
 #include <filesystem>
 #include <fstream>
@@ -14,7 +15,7 @@
 #include "../MainMenu.h"
 
 namespace fs=std::filesystem;
-enum class Test {Control, Truncated, Mixed, Compact, ShortC2, ShortTOC, ShortEdge, BadQ, MissingPage,
+enum class Test {Ihas, IhasStale, IhasRestoreFailure, Control, Truncated, Mixed, Compact, ShortC2, ShortTOC, ShortEdge, BadQ, MissingPage,
     Interrupted, Removed, D8Only, BadRestore, IncompleteRW, Writer, ZeroInquiry, Dvd, Drift, FakeQ, NoC2,
     RefuseReads, LiteOnBad, D8C2, QCheckAndLiteOn, SaveDenied, ShortPerf, Cached, DefaultRW, Extended, ExtendedSub, ShortCombined, Ambiguous, Contradictory, Blank,
     Empty, Data, Swap, LateSwap, CancelSpeed, CancelMode, IgnoreSpeed, Recovery, KnownBad, Confirmed,
@@ -25,6 +26,7 @@ enum class Test {Control, Truncated, Mixed, Compact, ShortC2, ShortTOC, ShortEdg
     ServoZero, ServoShort, ServoUnsupported, ServoCancel, LaterCompact, LaterReversed, LaterExtended,
     LaterExtendedReversed, LaterStandalone, BadSummary, PadOnly, InvalidSession, MissingWriteDrift, LateSessionLoss};
 struct Fake {
+    IhasServoDevice ihas;
     Test t=Test::Control;
     int selects=0, restores=0, buffers=0, sets=0, combined=0, compact=0;
     int dataReads=0, ready=0, hits=0;
@@ -42,7 +44,11 @@ struct Fake {
     WORD speed=1760;
     bool lost=false;
     std::array<BYTE,52> page{};
-    Fake(Test k):t(k) {page[0]=5;page[1]=50;page[2]=0x42;page[3]=0x24;
+    Fake(Test k):t(k) {
+        if(t==Test::Ihas)ihas.scenario=IhasServoDevice::S::Live;
+        if(t==Test::IhasStale)ihas.scenario=IhasServoDevice::S::Stale;
+        if(t==Test::IhasRestoreFailure)ihas.scenario=IhasServoDevice::S::RestoreFailure;
+        page[0]=5;page[1]=50;page[2]=0x42;page[3]=0x24;
         if(t==Test::DefaultRW)page[4]=3;}
 } dev{Test::Control};
 // No device handles. Provide only the commands that this inspection can issue.
@@ -106,6 +112,8 @@ void trackGap(const BYTE* c){
     if(at>=5000 && at<15000)++dev.gapAccess;
 }
 bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& s,bool in,DWORD timeout,DWORD* got){
+    if(dev.ihas.scenario!=IhasServoDevice::S::None && *static_cast<BYTE*>(arg)!=0x2b)
+        return dev.ihas.Send(static_cast<BYTE*>(arg),size,static_cast<BYTE*>(data),len,s,in,got);
     if(*static_cast<BYTE*>(arg)==0xdf){
         return SendSCSIWithSense(arg,size,data,len,&s.key,&s.asc,&s.ascq,in,timeout,got);
     }
@@ -134,6 +142,7 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* buffer,DWORD len,BYTE* ke
         else if(t==Test::D8C2){memcpy(b+8,"PLEXTOR",7);memcpy(b+16,"SIMULATION",10);}
         else{memcpy(b+8,"FAKE",4);memcpy(b+16,"REVIEW",6);}
         if(t!=Test::MissingFirmware)memcpy(b+32,"1.00",4);
+        if(dev.ihas.scenario!=IhasServoDevice::S::None)dev.ihas.Inquiry(b);
         return respond(36);
     case 0x46:
         if(t==Test::BadFeature && !c[2] && c[3]==0x1e) {
@@ -683,6 +692,16 @@ int main(){
     check(r.has("ACTIVE (accuracy unconfirmed)"),"activity is distinct from confirmed reporting");
     r=run(Test::NoC2);
     check(r.has("No reliable software C2 fallback established") && !r.has("still works"),"rejected C2 is not promised as fallback");
+    r=run(Test::Ihas);
+    check(!r.status && !dev.trials && dev.ihas.disables==1 && r.has("NO POSITIONED SCAN") &&
+          r.has("CL9P servo snapshot") && r.has("27000113") && !r.has("FE/TE servo scan       YES"),
+          "menu 20 reports CL9P independently of ordinary quality support");
+    r=run(Test::IhasStale);
+    check(!r.status && r.has("without a new matching servo trace") && !r.has("likely tracking"),
+          "a stale trace cannot confirm a menu 20 snapshot");
+    r=run(Test::IhasRestoreFailure);
+    check(r.status==1 && r.has("Could not restore PLDS mode") && !r.has("likely tracking"),
+          "a PLDS restoration failure aborts inspection");
     r=run(Test::LiteOnBad);
     check(r.has("Jitter / beta          NOT CONFIRMED") && r.has("FE/TE servo scan       NOT CONFIRMED"),
         "failed command with residue and zero-byte response rejected");

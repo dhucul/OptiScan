@@ -65,6 +65,18 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
         result.reason="The LiteOn measurement probe is unavailable on Pioneer drives.";
         return false;
     }
+    if constexpr (requires { result.servoSnapshot; }) {
+        if (Cl99Servo::IsIhas124F(caps.model)) {
+            if (caps.firmware=="CL9P") return Mode::ScanIhas(drive,caps,audio,result,current);
+            auto snapshot=drive.ReadIhasServo(caps,current);
+            result.cleanupFailed=snapshot.cleanupFailed;
+            if (snapshot.cleanupFailed) Console::Error((snapshot.detail+"\n").c_str());
+            if (!current()) return false;
+            result.reason=snapshot.detail;
+            result.servoSnapshot=std::move(snapshot);
+            return result.servoSnapshot->reply.has_value();
+        }
+    }
     const auto [first,last]=audio.front();
     const bool probed=(drive.*Mode::probe)(first,last,current);
     // A failed command can itself be the first sign of a media change.
@@ -162,6 +174,10 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
 template<class Mode>
 bool Save(const typename Mode::Result& r, const std::wstring& filename,
           const std::function<bool()>& mayPublish, OpticalDrive::MeasurementReplace replace) {
+    if constexpr (requires { r.servoSnapshot; }) {
+        if (r.servoSweep) return Mode::SaveSweep(r,filename,mayPublish,replace);
+        if (r.servoSnapshot) return Mode::SaveSnapshot(r,filename,mayPublish,replace);
+    }
     if (r.samples.empty() || r.mediumChanged || !r.totalSectors || r.covered>r.totalSectors ||
         !Mode::PacketSize(r) ||
         (r.completed && (r.covered!=r.totalSectors || r.cleanupFailed || g_interrupt.IsInterrupted())))
@@ -214,17 +230,26 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
     ScopedBalanceReads monitor(drive,&evidence);
     auto unchanged=[&] { return SameMedium(drive,result,evidence); };
     const std::filesystem::path folder(workDir);
-    if (result.completed && !g_interrupt.IsInterrupted() && unchanged()) {
-        const auto path=folder/Mode::log;
+    bool snapshot=false, sweep=false;
+    size_t rows=result.samples.size();
+    if constexpr (requires { result.servoSnapshot; }) {
+        snapshot=result.servoSnapshot && result.servoSnapshot->reply.has_value();
+        sweep=result.servoSweep.has_value();
+        if (sweep) rows=result.servoSweep->windows.size();
+    }
+    if ((result.completed || snapshot) && !g_interrupt.IsInterrupted() && unchanged()) {
+        const auto path=folder/(snapshot ? L"fete_snapshot.csv" : sweep ? L"fete_sweep.csv" : Mode::log);
         const bool saved=Save<Mode>(result,path.wstring(),unchanged,replace);
         if (saved || (!result.mediumChanged && !g_interrupt.IsInterrupted())) {
             (optical.*Mode::print)(result);
             if (!saved) {
-                Console::Warning(Mode::saveFailure);
+                Console::Warning(snapshot ? "Could not save the servo snapshot.\n" :
+                                 sweep ? "Could not save the servo sweep.\n" : Mode::saveFailure);
                 std::wcout << L"  Requested path  " << path.wstring() << L"\n";
                 return MenuOutcome::CompletedWithWarnings;
             }
-            Console::Success(Mode::saved);
+            Console::Success(snapshot ? "Servo snapshot saved.\n" :
+                             sweep ? "Servo sweep saved.\n" : Mode::saved);
             std::wcout << L"  " << path.wstring() << L"\n";
             return 0;
         }
@@ -232,9 +257,9 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
 
     result.completed=false;
     const bool cancelled=g_interrupt.IsInterrupted();
-    if (!result.mediumChanged && !result.samples.empty() && unchanged()) {
+    if (!result.mediumChanged && rows && !(sweep && result.cleanupFailed) && unchanged()) {
         if (cancelled) result.reason="Cancelled.";
-        const auto path=folder/Mode::partial;
+        const auto path=folder/(sweep ? L"fete_sweep_partial.csv" : Mode::partial);
         const bool saved=Save<Mode>(result,path.wstring(),unchanged,replace);
         if (!result.mediumChanged) {
             Console::Warning(saved ? "Incomplete measurements saved separately.\n" :
@@ -249,13 +274,13 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
     } else if (cancelled) {
         Console::Warning(Mode::cancelled);
     } else {
-        if (result.samples.empty()) {
+        if (!rows) {
             if (!result.supported) std::cout << "  " << Mode::support << " support remains unconfirmed on this drive.\n";
             std::cout << "  No " << Mode::fields << " measurements were collected.\n"
                       << "  This probe cannot determine disc quality.\n";
-        } else std::cout << "  Incomplete scan. " << result.samples.size() << " samples, "
+        } else std::cout << "  Incomplete scan. " << rows << " samples, "
                          << result.covered << "/" << result.totalSectors
-                         << " sectors measured.\n";
+                         << (sweep ? " Q sectors traversed.\n" : " sectors measured.\n");
         if (!result.reason.empty()) std::cout << "  " << result.reason << "\n";
     }
     return g_interrupt.IsInterrupted() ? 2 : 1;

@@ -266,8 +266,10 @@ void OpticalDrive::PrintDriveCapabilities(const DriveCapabilities& caps,
         else std::cout << "NOT CONFIRMED";
         std::cout << "\n  Jitter / beta          " << (caps.liteOn ? seen(caps.jitter) : "NOT TESTED")
             << " (experimental)"
-            << "\n  FE/TE servo scan       " << (caps.liteOn ? seen(caps.servo) : "NOT TESTED")
+            << "\n  FE/TE servo scan       " << (caps.servoSnapshot ?
+                "NO POSITIONED SCAN" : caps.liteOn ? seen(caps.servo) : "NOT TESTED")
             << " (experimental)\n";
+        if (caps.servoSnapshot) std::cout << "  " << caps.servoSnapshot->Describe() << "\n";
         if (caps.pioneerScan) std::cout << "  C2 and BLER scans use the Pioneer quality backend.\n";
         else if (caps.pioneerBDR || unreliable || !r.c2Functional || r.c2Inconclusive)
             std::cout << "  No reliable software C2 fallback established.\n";

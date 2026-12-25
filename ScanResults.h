@@ -10,6 +10,7 @@
 #include "DiagnosticHistory.h"
 #include "QualityScanPreparation.h"
 #include "LiteOnJitter.h"
+#include "Cl99Servo.h"
 #include "QuickC2.h"
 #include <windows.h>
 #include <vector>
@@ -680,6 +681,9 @@ struct JitterResult : LiteOnMeasurementResult {
 
 // Provisional raw FE/TE values. See docs/scsi-quality-scan-commands.md.
 struct FeTeResult : LiteOnMeasurementResult {
+    // Snapshot success never sets completed or contributes to interval statistics.
+    std::optional<Cl99Servo::Snapshot> servoSnapshot;
+    std::optional<Cl99Servo::Sweep> servoSweep;
 	long long totalFe = 0, totalTe = 0;
 	double avgFe = 0.0, avgTe = 0.0;
 	int maxFe = 0, maxTe = 0;
