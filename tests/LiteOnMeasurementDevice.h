@@ -6,6 +6,7 @@
 #include "../GuiWorker.h"
 #include "../ScsiFieldPointer.h"
 #include "IhasServoDevice.h"
+#include "Cl9pJitterDevice.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -34,6 +35,7 @@ enum class Case {
 };
 struct Device {
     IhasServoDevice ihas;
+    Cl9pJitterDevice cl9p;
     Case test=Case::Control;
     WORD read=3520,write=5280;
     int sets=0, probes=0, trials=0, polls=0, seeks=0, gateCalls=0, postCancel=0, modes=0;
@@ -126,6 +128,7 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
         if(is(Case::Pioneer))memcpy(p+8,"PIONEER",7);else memcpy(p+8,"FAKE",4);
         memcpy(p+16,"SYNTHETIC",9);memcpy(p+32,"1.00",4);
         if(dev.ihas.scenario!=IhasServoDevice::S::None)dev.ihas.Inquiry(p);
+        if(dev.cl9p.scenario!=Cl9pJitterDevice::S::None)dev.ihas.Inquiry(p);
         *got=36;return true;
     case 0x46: case 0x1a: return false;
     case 0x5a:
@@ -152,6 +155,9 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
 
 bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& sense,
                                     bool in,DWORD,DWORD* got){
+    if(dev.cl9p.scenario!=Cl9pJitterDevice::S::None)
+        return dev.cl9p.Send(static_cast<BYTE*>(arg),size,static_cast<BYTE*>(data),len,sense,
+                             in,got,dev.read,dev.changed);
     if(dev.ihas.scenario!=IhasServoDevice::S::None){
         auto* cmd=static_cast<BYTE*>(arg);
         bool ok=dev.ihas.Send(cmd,size,static_cast<BYTE*>(data),len,sense,in,got);
@@ -314,7 +320,8 @@ BOOL WINAPI replaceWithCancel(LPCWSTR from,LPCWSTR to,DWORD flags){
     return saved;
 }
 template<int Operation>
-Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None) {
+Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None,
+                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None) {
     constexpr bool servo=Operation==FeTeMenuOperation;
     static int number=0;
     auto folder=root/std::to_wstring(++number);
@@ -328,6 +335,11 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     if(test==Case::Stale)disc.mediaIdentity=MediaIdentity{1,0};
     dev=Device(test);
     dev.ihas.scenario=scenario;
+    dev.cl9p.scenario=jitter;
+    if(jitter!=Cl9pJitterDevice::S::None && jitter!=Cl9pJitterDevice::S::OtherRate){
+        dev.read=8468;
+        dev.write=0;
+    }
     auto snapshot=folder/L"fete_snapshot.csv";
     auto sweep=folder/L"fete_sweep.csv";
     if(scenario!=IhasServoDevice::S::None)std::ofstream(snapshot)<<"prior";

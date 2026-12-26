@@ -55,6 +55,7 @@
 	<ClInclude Include="DriveCapabilityParsing.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveSettingsGuard.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnJitter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Cl9pJitter.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnMeasurement.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl99Servo.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnPacketChecks.h"><Filter>Header Files</Filter></ClInclude>

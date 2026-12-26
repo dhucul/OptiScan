@@ -77,6 +77,12 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
             return result.servoSnapshot->reply.has_value();
         }
     }
+    if constexpr (requires { result.cl9pBlocks; }) {
+        if (caps.vendor=="ATAPI" && Cl99Servo::IsIhas124F(caps.model) && caps.firmware=="CL9P") {
+            auto unchanged=[&] { return SameMedium(drive,result,evidence); };
+            return Mode::ScanCl9p(drive,disc,audio,result,unchanged);
+        }
+    }
     const auto [first,last]=audio.front();
     const bool probed=(drive.*Mode::probe)(first,last,current);
     // A failed command can itself be the first sign of a media change.
@@ -178,6 +184,9 @@ bool Save(const typename Mode::Result& r, const std::wstring& filename,
         if (r.servoSweep) return Mode::SaveSweep(r,filename,mayPublish,replace);
         if (r.servoSnapshot) return Mode::SaveSnapshot(r,filename,mayPublish,replace);
     }
+    if constexpr (requires { r.cl9pBlocks; }) {
+        if (r.format==JitterFormat::Cl9pRaw) return Mode::SaveCl9p(r,filename,mayPublish,replace);
+    }
     if (r.samples.empty() || r.mediumChanged || !r.totalSectors || r.covered>r.totalSectors ||
         !Mode::PacketSize(r) ||
         (r.completed && (r.covered!=r.totalSectors || r.cleanupFailed || g_interrupt.IsInterrupted())))
@@ -257,7 +266,10 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
 
     result.completed=false;
     const bool cancelled=g_interrupt.IsInterrupted();
-    if (!result.mediumChanged && rows && !(sweep && result.cleanupFailed) && unchanged()) {
+    bool unsafeCleanup=sweep && result.cleanupFailed;
+    if constexpr (requires { result.cl9pBlocks; })
+        unsafeCleanup=result.format==JitterFormat::Cl9pRaw && result.cleanupFailed;
+    if (!result.mediumChanged && rows && !unsafeCleanup && unchanged()) {
         if (cancelled) result.reason="Cancelled.";
         const auto path=folder/(sweep ? L"fete_sweep_partial.csv" : Mode::partial);
         const bool saved=Save<Mode>(result,path.wstring(),unchanged,replace);
@@ -278,9 +290,15 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
             if (!result.supported) std::cout << "  " << Mode::support << " support remains unconfirmed on this drive.\n";
             std::cout << "  No " << Mode::fields << " measurements were collected.\n"
                       << "  This probe cannot determine disc quality.\n";
-        } else std::cout << "  Incomplete scan. " << rows << " samples, "
-                         << result.covered << "/" << result.totalSectors
-                         << (sweep ? " Q sectors traversed.\n" : " sectors measured.\n");
+        } else {
+            std::cout << "  Incomplete scan. " << rows << " samples, ";
+            if constexpr (requires { result.cl9pBlocks; }) {
+                if (result.format==JitterFormat::Cl9pRaw)
+                    std::cout << rows << "/" << result.totalSeconds << " whole CD seconds verified.\n";
+                else std::cout << result.covered << "/" << result.totalSectors << " sectors measured.\n";
+            } else std::cout << result.covered << "/" << result.totalSectors
+                             << (sweep ? " Q sectors traversed.\n" : " sectors measured.\n");
+        }
         if (!result.reason.empty()) std::cout << "  " << result.reason << "\n";
     }
     return g_interrupt.IsInterrupted() ? 2 : 1;

@@ -367,12 +367,11 @@ void PrintHelpMenu() {
 		"Authoritative quality assessment of an audio CD on Pioneer drives." });
 
 	PrintEntry({ "31. Jitter / Beta Scan (LiteOn, experimental)",
-		"Checks whether the drive returns usable DF 1B readbacks, then scans\n"
-		"   the selected audio in intervals of up to 75 sectors.\n"
-		"\n"
-		"   Jitter and beta are experimental raw values. Their units and field\n"
-		"   layout are unverified. They cannot establish disc quality. If the\n"
-		"   drive rejects a command, support remains unconfirmed.\n"
+		"The iHAS124 F with CL9P samples whole seconds of an audio CD at\n"
+		"   the default speed. The firmware controls speed during each interval.\n"
+		"   Only a raw jitter candidate is available. Beta is unavailable.\n"
+		"   Other drives use the experimental DF 1B jitter and beta probe.\n"
+		"   These uncalibrated values cannot establish disc quality.\n"
 		"\n"
 		"   Use Cancel to stop. Completed scans go to jitter_scan.csv. Usable\n"
 		"   partial results go to jitter_scan_partial.csv.",

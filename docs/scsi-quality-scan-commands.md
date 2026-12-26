@@ -211,6 +211,49 @@ command sequence, field mapping or units.
 
 ### Experimental jitter and beta readback
 
+#### ATAPI iHAS124 F with CL9P
+
+Menu 31 uses a separate path for this exact identity. The stock CL99
+reference firmware checks another field at bank `11:CD83`. The two legacy
+packets with byte 3 zero both returned `05/24/00` on CL9P. CL99 is evidence
+for command discovery. The response lengths, buffer layout and summary
+calculation below were tested on CL9P with an audio CD.
+
+* The CD branch at `04:79F3` dispatches the low nibble of CDB byte 2.
+  `FF 10 01` starts a bounded measurement. Bytes 5–6 and 9–10 are inclusive
+  binary minute and second pairs, offset by 150 frames from program LBA 0.
+  This path requires one continuous all-audio session, a stable media counter
+  and the tested default read/write speed report of 8468/0 KB/s. The firmware
+  controls speed during the measurement. Menu 31 checks the rates on return.
+* Poll only `FF 00 02` while running. The six-byte result has state 3 while
+  busy and 1 on completion. Verify the end position in bytes 3–5 before
+  reading results. Cancel waits for the current interval to finish. No new
+  interval is started. A changed drive or disc invalidates the scan.
+* `FF 00 03` with byte 3 equal to the absolute minute divided by two
+  (rounded down) returns a 22-byte summary. The first four bytes are a
+  big-endian count, integer mean code and peak code. Each new start clears
+  the summaries. Read the matching summary before another start.
+* The CL99 routine at `11:5A48` uses the two settings of X5225 bit 0 and
+  combines two X5227–X5228 readings. At `11:5BF1` it writes ten-byte records.
+  CL9P exposes these at `0x06E66C` via a read-only `F1 06` transfer. Bytes
+  0–1 mark the ending second and frame. Bytes 2–3 hold the unsigned
+  big-endian raw value. Bytes 4–9 have no assigned meaning in OptiScan.
+  CL99 at `11:5FBF` scales the summary. The checks are integer truncation
+  of `25 * sum / (2048 * count)` and `25 * peak / 2048`.
+* The detail area is reused on a minute boundary and can retain stale
+  rows. Split at each absolute minute, use only the reported count and
+  require ordered, unique markers. Retry up to five skipped seconds per
+  minute individually, each with its own summary. The CSV links every
+  record to its original block. A failed minute contributes no rows.
+  A partial final second is explicitly excluded. The LBA is the nominal
+  start of the window. Sampling is not sector-synchronous.
+
+The channel is an **uncalibrated jitter candidate**. Agreement with the
+firmware verifies decoding and arithmetic. It does not establish physical
+units, a quality threshold or a beta measurement.
+
+#### Other drives
+
 Menu 31 tries the legacy `DF 1B A1` initialization and addressed `DF 1B A2`
 readback, each requesting 12 bytes. A current `05/24/00` (invalid command
 field) on initialization allows a trial of `DF 1B 80` as a **16-byte readback**

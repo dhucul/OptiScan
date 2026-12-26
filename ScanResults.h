@@ -677,6 +677,7 @@ struct JitterResult : LiteOnMeasurementResult {
 	double avgAbsBeta = 0.0;
 
 	std::vector<JitterSample> samples;
+    std::vector<Cl9pJitterBlock> cl9pBlocks;
 };
 
 // Provisional raw FE/TE values. See docs/scsi-quality-scan-commands.md.

@@ -10,6 +10,45 @@ int main() {
     root=fs::temp_directory_path()/(L"OptiScan-jitter-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
+    using S=Cl9pJitterDevice::S;
+    auto cl9p=[](S scenario,DiscInfo d=plain(),Case test=Case::Control) {
+        return runMeasurement<JitterMenuOperation>(test,std::move(d),IhasServoDevice::S::None,scenario);
+    };
+    auto live=cl9p(S::Good,plain(120*75+10));
+    check(live.complete() && live.has("100.0%") && live.has("Beta unavailable") &&
+          live.has("120/120") && dev.cl9p.starts==3 && !dev.sets && !dev.seeks &&
+          live.normal.find("trailing_sectors_excluded=10")!=std::string::npos &&
+          live.normal.find("4275,908,1,0,2,0,2,58,58,11,11,")!=std::string::npos &&
+          live.normal.find("jitter,beta")==std::string::npos,
+          "CL9P validates absolute minute rollover, paired summary index and fractional tail");
+    live=cl9p(S::Hole);
+    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==2 &&
+          live.normal.find("150,913,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
+          "a skipped marker gets an independent one-second read and summary");
+    for (S scenario:{S::Busy,S::OtherRate,S::BadMean,S::BadPeak,S::BadCount,S::WrongEnd,
+                    S::Duplicate,S::Short,S::BadFrame,S::LostMarker,S::SpeedChanged}) {
+        live=cl9p(scenario);
+        check(live.status==1 && live.preserved() && live.partial.empty() && !dev.sets &&
+              !live.has("100.0%") && ((scenario!=S::Busy && scenario!=S::OtherRate) || !dev.cl9p.starts),
+              "CL9P fails closed on invalid state or evidence "+std::to_string(int(scenario)));
+    }
+    live=cl9p(S::FailLater,plain(70*75));
+    check(live.status==1 && live.preserved() && live.partial.starts_with("# completed=false") &&
+          live.partial.find("# samples=58\n")!=std::string::npos && !live.has("100.0%"),
+          "a failed CL9P interval preserves the previous file and publishes only validated minutes");
+    live=cl9p(S::Cancel);
+    check(live.status==2 && live.preserved() && dev.cl9p.polls==2 && !dev.cl9p.running &&
+          !dev.cl9p.summaries && !dev.cl9p.details,
+          "CL9P cancellation drains status, verifies speed and starts no further commands");
+    live=cl9p(S::Change);
+    check(live.status==1 && !live.hasTOC && live.preserved() && dev.cl9p.polls==1 &&
+          !dev.cl9p.details,"a media change vetoes CL9P cleanup commands and data publication");
+    auto mixed=plain();track(mixed,2,375,449,false);
+    live=cl9p(S::Good,mixed);
+    check(live.status==1 && live.preserved() && !dev.cl9p.polls,"mixed CDs never start FF");
+    live=cl9p(S::Good,plain(),Case::NoIdentity);
+    check(live.status==1 && live.preserved() && !dev.cl9p.polls,"CL9P requires a media counter");
+
     auto r=run(Case::Control);
     check(r.complete() && dev.trials==1 && dev.polls==5 && dev.probes==1 &&
         dev.addresses.front()==75 && dev.addresses[1]==1 && r.has("DF 1B 80 (16 bytes)"),

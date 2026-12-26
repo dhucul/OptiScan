@@ -1,6 +1,7 @@
 // Menu 31. Experimental raw observations only.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
+#include "Cl9pJitter.h"
 
 namespace {
 struct JitterMode {
@@ -33,6 +34,56 @@ struct JitterMode {
     static DWORD PacketSize(const Result& r) {
         if (r.format==JitterFormat::Unknown) return 0;
         return r.format==JitterFormat::Addressed80 ? 16 : 12;
+    }
+
+    static bool ScanCl9p(ScsiDrive& drive,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+                         Result& r,const std::function<bool()>& unchanged) {
+        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges);
+    }
+
+    static bool SaveCl9p(const Result& r,const std::wstring& filename,
+                         const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
+        if (r.samples.empty() || r.cleanupFailed || r.mediumChanged || !r.totalSeconds ||
+            r.totalSeconds!=r.totalSectors/75 || r.samples.size()>r.totalSeconds ||
+            r.covered!=r.samples.size()*75 ||
+            (r.completed && (r.samples.size()!=r.totalSeconds || g_interrupt.IsInterrupted()))) return false;
+        ArtifactTransaction stage(filename);
+        const auto temp=stage.Stage(filename);
+        if (temp.empty()) return false;
+        std::ofstream file(temp);
+        if (!file) return false;
+        file << "# completed=" << (r.completed ? "true" : "false")
+             << "\n# experimental=true\n# drive=ATAPI iHAS124 F CL9P\n# format=" << Format(r)
+             << "\n# units=uncalibrated jitter candidate, beta unavailable"
+             << "\n# lba=nominal window start, marker=firmware end timestamp in absolute binary MSF"
+             << "\n# whole_seconds_planned=" << r.totalSeconds << "\n# samples=" << r.samples.size()
+             << "\n# trailing_sectors_excluded=" << r.totalSectors%75
+             << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
+        if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
+        file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
+                "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex\n";
+        std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
+        DWORD index=0;
+        for (const auto& row:r.samples) {
+            if (row.lba!=index*75 || row.blockIndex>=blocks.size()) return false;
+            const auto& block=r.cl9pBlocks[row.blockIndex];
+            blocks[row.blockIndex].push_back(row);
+            file << row.lba << ',' << row.jitter << ',' << (index+Cl9pJitter::offset+1)/60
+                 << ',' << int(row.packet[0]) << ',' << int(row.packet[1]) << ',' << row.blockIndex
+                 << ',' << block.first << ',' << block.seconds << ',' << block.Count()
+                 << ',' << int(block.summary[2]) << ',' << int(block.summary[3]) << ','
+                 << std::hex << std::setfill('0');
+            if (row.bytes!=10) return false;
+            for (DWORD i=0;i<row.bytes;++i) file << std::setw(2) << int(row.packet[i]);
+            file << std::dec << '\n';
+            ++index;
+        }
+        for (size_t i=0;i<blocks.size();++i)
+            if (!Cl9pJitter::ValidBlock(r.cl9pBlocks[i],blocks[i])) return false;
+        file.close();
+        if (!file.good() || index!=r.samples.size() || (mayPublish && !mayPublish()) ||
+            (r.completed && g_interrupt.IsInterrupted())) return false;
+        return replace && replace(temp.c_str(),filename.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
     }
 
     static void Record(Result& result,const Sample& sample) {
@@ -70,6 +121,19 @@ int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wst
 
 void OpticalDrive::PrintJitterReport(const JitterResult& r) {
     std::ostringstream report;
+    if (r.format==JitterFormat::Cl9pRaw) {
+        report << "\n--- CL9P experimental jitter candidate ---\n"
+               << "  One-second samples  " << r.samples.size() << "/" << r.totalSeconds
+               << " in " << r.cl9pBlocks.size() << " verified intervals\n"
+               << "  Raw mean           " << std::fixed << std::setprecision(1) << r.avgJitter
+               << "\n  Raw maximum        " << r.maxJitter;
+        if (r.maxJitterSampleIndex>=0)
+            report << " near LBA " << r.samples[r.maxJitterSampleIndex].lba;
+        report << "\n  Excluded tail      " << r.totalSectors%75 << " sectors\n"
+               << "  Uncalibrated. Beta unavailable. No disc quality grade.\n";
+        std::cout << report.str();
+        return;
+    }
     report << "\n--- Jitter / Beta Report (experimental raw values) ---\n"
            << "  Audio coverage  " << r.covered << "/" << r.totalSectors << " sectors\n"
            << "  Samples         " << r.samples.size() << "\n"
