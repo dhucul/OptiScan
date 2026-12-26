@@ -275,6 +275,46 @@ The channel is an **uncalibrated jitter candidate**. Agreement with the
 firmware verifies decoding and arithmetic. It does not establish physical
 units, a quality threshold or a beta measurement.
 
+#### Optional CL9P beta snapshots
+
+The CL9P prompt defaults to jitter only. Opting in adds one separate
+measurement after each primary interval has finished and its jitter records
+have been validated, before any missing-second retries. A snapshot has no
+reported sector address. The CSV carries it on the last verified jitter row
+of the primary block for convenience. `beta_after_second` is the exclusive
+interval end in absolute CD seconds, including the two-second lead-in.
+Leave all six beta fields blank for other rows and rejected measurements.
+
+* The CL99 two-pass mode (`FF 18 01`, bank `11:5AB0` onward) fills the
+  other jitter record fields with counters and a weighted score. CL9P
+  retained the last score on a subsequent ordinary scan. Those fields
+  cannot establish beta.
+* CL99 `1B:BC60`, `1B:BCA6` and `1B:BD13` onward show a separate trigger,
+  three signed ten-bit values and an unsigned scalar. The CL9P common
+  code points to the same bank entry at `1B:BBD3`. The complete bodies
+  were studied in CL99. OptiScan uses only the tested measurement
+  controls, with the counter settings from `1C:EA93`. It never invokes
+  the full setup routine or changes laser calibration.
+* Check FF completion, speed, the XDATA read response, idle engines and
+  exact original settings. Temporarily set X5210/X5211/X5252/X5248/X5249
+  from `19 F0 00 00 00` to `D9 D0 01 80 07`. Trigger X5247 with 01 and
+  wait for bit 1 to clear. Require two stable result images and a change
+  from the image before triggering. Always check for idle before undoing
+  changes in reverse order, including after cancellation. A changed medium
+  or session blocks further register operations. Unverified restoration
+  stops the scan and prevents publication. A power cycle may be needed.
+* Decode X5234:35 as an unsigned big-endian code and X5236:37, X5238:39
+  and X523A:3B as signed ten-bit H, M and L. Reject clipped or unordered
+  levels and require `code == floor(8192 * (H-M) / (H-L))`. The controller
+  matched this equation in 16/16 short trials on the validation CD. A
+  retained, clipped or inconsistent tuple contributes no estimate.
+* `beta_estimate_pct = 100 * (code - 4096) / 4096`. Ignoring truncation,
+  this is `100 * (H+L-2*M) / (H-L)`. It has the form of optical beta if
+  H and L are RF peaks and M is the appropriate reference. The exact
+  signal tap, bandwidth, polarity and physical calibration are unverified.
+  See [ECMA-394](https://www.ecma-international.org/wp-content/uploads/ECMA-394_1st_edition_december_2010.pdf#page=103)
+  for the optical definition. No disc grade follows from these readings.
+
 #### Other drives
 
 Menu 31 tries the legacy `DF 1B A1` initialization and addressed `DF 1B A2`

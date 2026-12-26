@@ -26,7 +26,8 @@ inline bool SameMedium(ScsiDrive& drive, LiteOnMeasurementResult& result, Balanc
 }
 
 template<class Mode>
-bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result, int scanSpeed) {
+bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result, int scanSpeed,
+          const std::function<bool()>& requestBeta={}) {
     result={};
     result.session=drive.OpenSession();
     result.identity=disc.mediaIdentity;
@@ -80,7 +81,7 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
     if constexpr (requires { result.cl9pBlocks; }) {
         if (caps.vendor=="ATAPI" && Cl99Servo::IsIhas124F(caps.model) && caps.firmware=="CL9P") {
             auto unchanged=[&] { return SameMedium(drive,result,evidence); };
-            return Mode::ScanCl9p(drive,disc,audio,result,unchanged);
+            return Mode::ScanCl9p(drive,disc,audio,result,unchanged,requestBeta);
         }
     }
     const auto [first,last]=audio.front();
@@ -231,10 +232,10 @@ bool Save(const typename Mode::Result& r, const std::wstring& filename,
 
 template<class Mode>
 int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
-        OpticalDrive::MeasurementReplace replace) {
+        OpticalDrive::MeasurementReplace replace, const std::function<bool()>& requestBeta={}) {
     auto& drive=optical.GetDriveRef();
     typename Mode::Result result;
-    Scan<Mode>(drive,disc,result,1);
+    Scan<Mode>(drive,disc,result,1,requestBeta);
     BalanceProbeEvidence evidence;
     ScopedBalanceReads monitor(drive,&evidence);
     auto unchanged=[&] { return SameMedium(drive,result,evidence); };

@@ -369,7 +369,8 @@ void PrintHelpMenu() {
 	PrintEntry({ "31. Jitter / Beta Scan (LiteOn, experimental)",
 		"The iHAS124 F with CL9P samples whole seconds of an audio CD at\n"
 		"   the default speed. The firmware controls speed during each interval.\n"
-		"   Only a raw jitter candidate is available. Beta is unavailable.\n"
+		"   Optional beta estimates are separate snapshots taken after each\n"
+		"   interval, roughly once per minute. They use temporary controls.\n"
 		"   Other drives use the experimental DF 1B jitter and beta probe.\n"
 		"   These uncalibrated values cannot establish disc quality.\n"
 		"\n"

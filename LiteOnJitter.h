@@ -1,5 +1,6 @@
 #pragma once
 #include "LiteOnMeasurement.h"
+#include <optional>
 
 // Vendor readback formats. None has calibrated units in OptiScan.
 enum class JitterFormat { Unknown, LegacyA2, Addressed80, Cl9pRaw };
@@ -13,11 +14,22 @@ inline const char* JitterFormatName(JitterFormat format) {
 }
 
 struct JitterSample : LiteOnPacket {
-    int jitter=0, beta=0; // beta is unavailable for Cl9pRaw
+    int jitter=0, beta=0; // CL9P beta is separate from the one-second packets
     DWORD blockIndex=0;    // CL9P summary that verified this row
 };
 
+// A separate post-interval observation. Never assign it to a jitter sector.
+struct Cl9pBeta {
+    int code=0, high=0, reference=0, low=0;
+    bool Valid() const {
+        return high>0 && high<511 && low<0 && low>-512 && high>reference && reference>low &&
+               code==8192*(high-reference)/(high-low);
+    }
+    double Percent() const { return 100.0*(code-4096)/4096; }
+};
+
 struct Cl9pJitterBlock {
+    std::optional<Cl9pBeta> beta;
     std::array<BYTE,22> summary{};
     DWORD first=0, seconds=0; // absolute CD time, requested length
     DWORD Count() const { return 256u*summary[0]+summary[1]; }

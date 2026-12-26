@@ -2,6 +2,7 @@
 // Private to the CD jitter workflow. See docs/scsi-quality-scan-commands.md.
 #include "LiteOnMeasurementWorkflow.h"
 #include "ScsiFieldPointer.h"
+#include "Cl9pBeta.h"
 #include <algorithm>
 #include <span>
 
@@ -226,6 +227,21 @@ class Reader {
     bool ReadMinute(DWORD first,DWORD count) {
         std::vector<JitterSample> rows;
         if (!Measure(first,first+count) || !Collect(first,count,rows)) return false;
+        // Keep the snapshot with the original interval. Recovery reads
+        // reposition the head, and must never create extra beta samples.
+        if (r.betaRequested) {
+            const auto endpoint=status;
+            if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
+                return Fail("Drive state changed before beta measurement.");
+            const bool measured=BetaReader(drive,unchanged,r).Snapshot(r.cl9pBlocks.back());
+            if (r.cleanupFailed || r.mediumChanged) return false;
+            if (!SameSpeed() || !Poll(true) || status!=endpoint) {
+                r.cleanupFailed=true;
+                Console::Error("\nCould not verify CL9P speed and state after beta measurement.\n");
+                return false;
+            }
+            if (!measured) return Fail("CL9P beta controls or readback could not be verified.");
+        }
         // CL9P sometimes skips an entire marker. Only retry the missing
         // second, with a new status and a separate summary for each retry.
         if (rows.size()+5<count) return Fail("Too many missing CL9P timestamps in one interval.");
@@ -246,7 +262,8 @@ public:
     Reader(ScsiDrive& d,JitterResult& result,const std::function<bool()>& same)
         :drive(d),r(result),unchanged(same) {}
 
-    bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges) {
+    bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+              const std::function<bool()>& requestBeta={}) {
         r.format=JitterFormat::Cl9pRaw;
         // SameMedium can learn a counter later for legacy scans. It cannot
         // retroactively bind the original TOC to that insertion.
@@ -266,7 +283,12 @@ public:
             read!=defaultRate || write || !unchanged())
             return Fail("CL9P needs the verified default CD speed setting (8468 KB/s read, 0 write).");
         r.measuredSpeedKB=read;
-        std::cout << "  CL9P experimental jitter candidate, raw units. Beta unavailable.\n"
+        r.betaRequested=requestBeta && requestBeta();
+        if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        if (r.betaRequested && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))
+            return Fail("Drive state changed during beta confirmation.");
+        std::cout << "  CL9P experimental jitter candidate, raw units. "
+                  << (r.betaRequested ? "Beta estimates after each interval.\n" : "Beta unavailable in jitter-only mode.\n")
                   << "  Firmware controls speed. Use Cancel to stop after the current interval.\n"
                   << "  Scanning " << scanSeconds << " whole CD seconds, omitting "
                   << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";

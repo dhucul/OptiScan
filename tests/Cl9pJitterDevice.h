@@ -5,16 +5,20 @@ struct Cl9pJitterDevice {
     enum class S { None, Good, Hole, BadMean, BadPeak, BadCount, BadFrame, Duplicate, Short,
                    Busy, WrongEnd, Cancel, Change, SpeedChanged, OtherRate, LostMarker, FailLater,
                    CancelLater, CancelWrongSpeed, PeakWrap, BadWrappedPeak, LateOnce, LateReread,
-                   PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange };
+                   PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange, BetaWrong, BetaStale, BetaSetup, BetaCancel,
+                   BetaBadIdle, BetaRestore, BetaTorn, BetaChange };
     S scenario=S::None;
     DWORD start=0,end=0;
     int starts=0, summaries=0, details=0, polls=0;
     bool running=false, aborted=false;
+    BYTE registers[6]{0x19,0xf0};
+    int writes=0,triggers=0,bytesRead=0;
+    bool Restored() const { return !memcmp(registers,"\x19\xf0\0\0\0\0",6); }
 
     bool Send(const BYTE* c,BYTE size,BYTE* p,DWORD len,ScsiCommandSense& sense,
               bool in,DWORD* got,WORD& read,bool& changed) {
         auto expect=[](bool ok) { if (!ok) throw std::runtime_error("unexpected CL9P command"); };
-        expect(got && in==bool(len) && bool(p)==in && size==(c[0]==0xff ? 12 : 10));
+        expect(got && in==bool(len) && bool(p)==in && size==((c[0]==0xff || c[1]==1) ? 12 : 10));
         sense={};sense.key=0;
         if (p) memset(p,0,len);
         *got=len;
@@ -47,13 +51,62 @@ struct Cl9pJitterDevice {
                 p[0]=5;
                 if (scenario==S::AbortSpeed) read=3520;
             }
-            else if (running) {
+            else if (running || starts) {
                 p[0]=1;
                 p[3]=BYTE(end/60);
                 p[4]=BYTE(end%60+(scenario==S::WrongEnd || (scenario==S::LateOnce && starts==1) ||
                                   (scenario==S::LateReread && starts==2)));
                 running=false;
                 if (scenario==S::SpeedChanged || (scenario==S::CancelWrongSpeed && starts==2)) read=3520;
+            }
+            return true;
+        }
+        if (c[0]==0xf1 && (c[1]==1 || c[1]==2)) {
+            expect(starts && !running && !c[2] && !c[3]);
+            constexpr int regs[]{0x5210,0x5211,0x5252,0x5248,0x5249,0x5247};
+            constexpr BYTE off[]{0x19,0xf0,0,0,0,0},on[]{0xd9,0xd0,1,0x80,7,1};
+            const int reg=c[4]*256+c[5];
+            int i=0;
+            while (i<6 && reg!=regs[i]) ++i;
+            if (c[1]==1) {
+                expect(!len && i<6 && !c[6] && !c[7] && !c[8] && !c[10] && !c[11]);
+                bool enable=registers[i]==off[i];
+                expect(c[9]==(enable ? on[i] : off[i]));
+                ++writes;
+                if (i==4 && !enable && scenario==S::BetaRestore) return false;
+                registers[i]=c[9];
+                if (scenario==S::BetaSetup && i==2 && enable) return false;
+                if (i==5 && enable) {
+                    expect(!memcmp(registers,on,6));
+                    ++triggers;
+                    bytesRead=0;
+                    if (scenario==S::BetaCancel) g_interrupt.SetInterrupted(true);
+                    if (scenario==S::BetaChange) changed=true;
+                }
+                return true;
+            }
+            expect(len==4 && c[6]==1 && !c[7] && !c[8] && !c[9]);
+            if (i<6) p[3]=registers[i];
+            else if (reg>=0x5234 && reg<=0x523b) {
+                // Captured CL9P tuple and a synthetic negative estimate.
+                constexpr BYTE sample[]{0x12,0x3b,0x01,0xbb,0xff,0xc1,0xfe,0x43};
+                constexpr BYTE negative[]{0x0e,0x00,0x01,0x90,0x00,0x32,0xfe,0x70};
+                if (triggers || scenario==S::BetaStale) {
+                    p[3]=(triggers>=2 ? negative : sample)[reg-0x5234];
+                    if (scenario==S::BetaWrong && reg==0x5235) ++p[3];
+                    if (scenario==S::BetaTorn && ++bytesRead>8) ++p[3];
+                }
+            } else switch (reg) {
+                case 0x8960:p[3]=0x89;break;
+                case 0x8961:p[3]=0x61;break;
+                case 0x895c:p[3]=0xf1;break;
+                case 0x895d:p[3]=2;break;
+                case 0x8962:p[3]=1;break;
+                case 0x5221:p[3]=0x10;break;
+                case 0x5426:p[3]=0x5f;break;
+                case 0x5220:p[3]=scenario==S::BetaBadIdle;break;
+                case 0x5225:case 0x520a:break;
+                default:expect(false);
             }
             return true;
         }

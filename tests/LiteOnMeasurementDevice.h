@@ -321,7 +321,7 @@ BOOL WINAPI replaceWithCancel(LPCWSTR from,LPCWSTR to,DWORD flags){
 }
 template<int Operation>
 Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None,
-                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None) {
+                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,bool beta=false) {
     constexpr bool servo=Operation==FeTeMenuOperation;
     static int number=0;
     auto folder=root/std::to_wstring(++number);
@@ -356,7 +356,7 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     auto old=std::cout.rdbuf(output.rdbuf());auto oldWide=std::wcout.rdbuf(wide.rdbuf());
     int status;
     if constexpr(servo)status=o.RunFeTeWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel);
-    else status=o.RunJitterWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel);
+    else status=o.RunJitterWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel,[=] { return beta; });
     r.stopped=g_interrupt.IsInterrupted();
     r.status=MenuOutcome::Finish(status,true,r.stopped,Operation);
     std::cout.rdbuf(old);std::wcout.rdbuf(oldWide);

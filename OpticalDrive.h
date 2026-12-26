@@ -120,7 +120,7 @@ public:
 	bool RunJitterScan(const DiscInfo& disc, JitterResult& result, int scanSpeed = 1);
     using MeasurementReplace = decltype(&MoveFileExW);
     int RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
-        MeasurementReplace replace = MoveFileExW);
+        MeasurementReplace replace = MoveFileExW, const std::function<bool()>& requestBeta = {});
 	void PrintJitterReport(const JitterResult& result);
 	bool SaveJitterLog(const JitterResult& result, const std::wstring& filename,
         const std::function<bool()>& mayPublish = {}, MeasurementReplace replace = MoveFileExW);

@@ -22,6 +22,36 @@ int main() {
           live.normal.find("4275,908,1,0,2,0,2,58,58,11,11,")!=std::string::npos &&
           live.normal.find("jitter,beta")==std::string::npos,
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
+    check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
+    auto beta=[](S scenario,DiscInfo d=plain()) {
+        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,true);
+    };
+    live=beta(S::Good,plain(70*75));
+    check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 && dev.cl9p.writes==24 &&
+          dev.cl9p.Restored() && live.normal.find(",60,4667,443,-63,-445,13.9404")!=std::string::npos &&
+          live.normal.find(",72,3584,400,50,-400,-12.5000")!=std::string::npos,
+          "CL9P calculates signed post-interval estimates and verifies restoration");
+    live=beta(S::Hole);
+    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.triggers==1 && dev.cl9p.Restored(),
+          "a recovery read never generates a second beta snapshot");
+    for (S scenario:{S::BetaWrong,S::BetaStale}) {
+        live=beta(scenario);
+        check(live.complete() && live.has("0/1 verified") && dev.cl9p.Restored() &&
+              live.normal.find(",443,-63,-445,")==std::string::npos,"omit invalid or stale beta without manufacturing zero");
+    }
+    live=beta(S::BetaBadIdle);
+    check(live.status==1 && !dev.cl9p.writes && live.preserved(),"unknown initial control state prevents writes");
+    for (S scenario:{S::BetaSetup,S::BetaTorn,S::BetaCancel}) {
+        live=beta(scenario);
+        check(live.status==(scenario==S::BetaCancel ? 2 : 1) && live.preserved() && dev.cl9p.Restored(),
+              "restore controls after a failed write, unstable data or cancellation");
+    }
+    live=beta(S::BetaRestore,plain(70*75));
+    check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
+          !dev.cl9p.Restored() && live.has("beta control restoration"),"failed cleanup stops the scan and vetoes publication");
+    live=beta(S::BetaChange);
+    check(live.status==1 && live.preserved() && !live.hasTOC && dev.cl9p.writes==6,
+          "never send restore commands to replacement media");
     live=cl9p(S::Hole);
     check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==2 &&
           live.normal.find("150,913,0,5,2,1,4,1,1,11,11,")!=std::string::npos,

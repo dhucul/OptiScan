@@ -665,6 +665,7 @@ struct LiteOnMeasurementResult {
 
 struct JitterResult : LiteOnMeasurementResult {
     JitterFormat format=JitterFormat::Unknown;
+    bool betaRequested=false;
 	// Aggregate jitter statistics
 	long long totalJitter = 0;
 	double    avgJitter = 0.0;

@@ -973,7 +973,13 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 
 		// Button 31 validates audio and device identity before any speed request.
 		case JitterMenuOperation:
-			dispatchStatus = copier.RunJitterWorkflow(disc,hasTOC,workDir);
+			dispatchStatus = copier.RunJitterWorkflow(disc,hasTOC,workDir,MoveFileExW,[] {
+				return GuiInput::PromptYesNo("Experimental CL9P beta",
+					"Include a beta estimate after each jitter interval (about once per CD minute)?\n\n"
+					"This temporarily changes undocumented measurement controls. OptiScan checks "
+					"restoration after every snapshot. A failed cleanup may require a drive power cycle.\n\n"
+					"Choose No for jitter only.",true);
+			});
 			break;
 
 		// Button 33 owns its speed, drive identity and CSV publication.

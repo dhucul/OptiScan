@@ -37,8 +37,9 @@ struct JitterMode {
     }
 
     static bool ScanCl9p(ScsiDrive& drive,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
-                         Result& r,const std::function<bool()>& unchanged) {
-        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges);
+                         Result& r,const std::function<bool()>& unchanged,
+                         const std::function<bool()>& requestBeta) {
+        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges,requestBeta);
     }
 
     static bool SaveCl9p(const Result& r,const std::wstring& filename,
@@ -55,14 +56,21 @@ struct JitterMode {
         if (!file) return false;
         file << "# completed=" << (r.completed ? "true" : "false")
              << "\n# experimental=true\n# drive=ATAPI iHAS124 F CL9P\n# format=" << Format(r)
-             << "\n# units=uncalibrated jitter candidate, beta unavailable"
+             << "\n# units=uncalibrated jitter candidate, "
+             << (r.betaRequested ? "experimental beta estimate in percent" : "beta unavailable")
              << "\n# lba=nominal window start, marker=firmware end timestamp in absolute binary MSF"
              << "\n# whole_seconds_planned=" << r.totalSeconds << "\n# samples=" << r.samples.size()
              << "\n# trailing_sectors_excluded=" << r.totalSectors-r.covered
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
+        if (r.betaRequested)
+            file << "# beta=separate snapshot after the primary interval, no exact LBA or time alignment\n"
+                    "# beta_after_second=exclusive end in absolute CD seconds. Blank values mean no verified estimate.\n";
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
-                "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex\n";
+                "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex";
+        if (r.betaRequested)
+            file << ",beta_after_second,beta_code,beta_high,beta_reference,beta_low,beta_estimate_pct";
+        file << '\n';
         std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
         DWORD index=0;
         for (const auto& row:r.samples) {
@@ -76,7 +84,17 @@ struct JitterMode {
                  << std::hex << std::setfill('0');
             if (row.bytes!=10) return false;
             for (DWORD i=0;i<row.bytes;++i) file << std::setw(2) << int(row.packet[i]);
-            file << std::dec << '\n';
+            file << std::dec;
+            if (block.beta && (!r.betaRequested || !block.beta->Valid())) return false;
+            if (r.betaRequested) {
+                if (block.beta && blocks[row.blockIndex].size()==block.Count()) {
+                    const auto& b=*block.beta;
+                    file << ',' << block.first+block.seconds << ',' << b.code << ',' << b.high << ','
+                         << b.reference << ',' << b.low << ',' << std::fixed << std::setprecision(4)
+                         << b.Percent();
+                } else file << ",,,,,,";
+            }
+            file << '\n';
             ++index;
         }
         for (size_t i=0;i<blocks.size();++i)
@@ -116,8 +134,8 @@ bool OpticalDrive::SaveJitterLog(const JitterResult& result, const std::wstring&
 }
 
 int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
-                                  MeasurementReplace replace) {
-    return LiteOnMeasurement::Run<JitterMode>(*this,disc,hasTOC,workDir,replace);
+                                  MeasurementReplace replace,const std::function<bool()>& requestBeta) {
+    return LiteOnMeasurement::Run<JitterMode>(*this,disc,hasTOC,workDir,replace,requestBeta);
 }
 
 void OpticalDrive::PrintJitterReport(const JitterResult& r) {
@@ -130,8 +148,26 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
                << "\n  Raw maximum        " << r.maxJitter;
         if (r.maxJitterSampleIndex>=0)
             report << " near LBA " << r.samples[r.maxJitterSampleIndex].lba;
-        report << "\n  Excluded tail      " << r.totalSectors%75 << " sectors\n"
-               << "  Uncalibrated. Beta unavailable. No disc quality grade.\n";
+        report << "\n  Excluded tail      " << r.totalSectors%75 << " sectors\n";
+        if (r.betaRequested) {
+            size_t count=0;
+            double sum=0,lowest=100,highest=-100;
+            for (const auto& block:r.cl9pBlocks) {
+                if (!block.beta) continue;
+                const double pct=block.beta->Percent();
+                lowest=(std::min)(lowest,pct);
+                highest=(std::max)(highest,pct);
+                sum+=pct;
+                ++count;
+            }
+            report << "  Beta snapshots     " << count << '/' << (r.totalSeconds+Cl9pJitter::offset+59)/60
+                   << " verified after scan intervals, separate from jitter samples\n";
+            if (count)
+                report << "  Beta estimate      " << std::setprecision(2) << sum/count
+                       << "% mean, range " << lowest << "% to " << highest << "%\n";
+            else report << "  Beta unavailable. No fresh, consistent readings.\n";
+        } else report << "  Beta unavailable in jitter-only mode.\n";
+        report << "  Uncalibrated. No disc quality grade.\n";
         std::cout << report.str();
         return;
     }
