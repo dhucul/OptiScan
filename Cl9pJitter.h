@@ -153,17 +153,22 @@ class Reader {
                     terminal=Finished() || status[0]==2 || status[0]==0;
                     if (!Finished() || status[4]>=60 || status[5]>=frames)
                         return Fail("Unexpected CL9P completion status.");
-                    if (Position()!=until) {
-                        retryable=Position()+1==until || Position()==until+1;
+                    // Once a busy poll has passed the requested marker the
+                    // interval is suspect, even if completion moves back.
+                    if (Position()!=until || previous>until) {
+                        retryable=Position()+1==until || Position()==until+1 ||
+                                  (previous>until && Position()==until);
                         return false;
                     }
                     return true;
                 }
                 const DWORD position=Position();
                 if (status[1] || status[2] || status[4]>=60 || status[5]>=frames ||
-                    position<previous || position>until) return Fail("CL9P reported an invalid scan position.");
+                    position<previous || position>until+1) return Fail("CL9P reported an invalid scan position.");
+                // A one-second overrun can be visible while FF is still busy.
+                // Keep polling. Only the terminal path can authorize a retry.
                 previous=position;
-                if (!recovery && position<until) Progress(r,position-offset);
+                if (!recovery && position>first && position<until) Progress(r,position-offset);
             } while (std::chrono::steady_clock::now()<deadline);
             return Fail("Timed out waiting for CL9P completion.");
         };
@@ -176,24 +181,30 @@ class Reader {
         return measured && !g_interrupt.IsInterrupted();
     }
 
-    bool Measure(DWORD first,DWORD until,bool recovery=false) {
-        // Retry only a confirmed abort or a clean one-second end mismatch.
-        // Never collect a failed attempt. Every retry needs fresh validation.
+    bool Measure(DWORD first,DWORD count,std::vector<JitterSample>& rows,bool recovery=false) {
+        // Share a single retry budget across aborts, endpoint mismatches
+        // and missing one-second markers. MeasureOnce drains FF and checks
+        // the original speed before a summary read or another start.
+        const DWORD until=first+count;
         for (unsigned attempt=0;;++attempt) {
             bool retryable=false;
-            if (MeasureOnce(first,until,recovery || attempt!=0,retryable)) return true;
+            const bool finished=MeasureOnce(first,until,recovery || attempt!=0,retryable);
+            if (finished && Collect(first,count,rows,retryable)) return true;
             if (r.cleanupFailed || r.mediumChanged || g_interrupt.IsInterrupted() || !r.reason.empty())
                 return false;
             std::ostringstream message;
-            message << "CL9P interval [" << first << ", " << until << ") "
-                    << (status[0]==5 ? "aborted" : "ended") << " at CD second " << Position() << ".";
+            message << "CL9P interval [" << first << ", " << until << ") ";
+            if (finished) message << "returned no jitter marker.";
+            else if (status[0]==5) message << "aborted at CD second " << Position() << ".";
+            else if (Position()==until) message << "overran the target before completion.";
+            else message << "ended at CD second " << Position() << ".";
             if (!retryable || attempt==2) return Fail(message.str());
             if (!unchanged() || g_interrupt.IsInterrupted()) return false;
             std::cout << "\n  " << message.str() << " Discarded. Retrying interval.\n";
         }
     }
 
-    bool Collect(DWORD first,DWORD requested,std::vector<JitterSample>& rows) {
+    bool Collect(DWORD first,DWORD requested,std::vector<JitterSample>& rows,bool& retryable) {
         BYTE summary[12]{0xff,0,3,BYTE(first/120)};
         alignas(64) Cl9pJitterBlock block;
         block.first=first;
@@ -202,6 +213,12 @@ class Reader {
         // Fixed CL9P detail buffer. Read only this interval. The unused
         // tail can contain records left over from a previous measurement.
         const DWORD count=block.Count();
+        if (!count && requested==1) {
+            // Never read the retained detail buffer or trigger beta for a
+            // missing marker. Start a fresh measurement of this second.
+            retryable=true;
+            return false;
+        }
         if (!count || count>requested)
             return Fail("Invalid CL9P sample count "+std::to_string(count)+" at CD second "+std::to_string(first)+".");
         alignas(64) BYTE data[600]{};
@@ -233,7 +250,7 @@ class Reader {
 
     bool ReadInterval(DWORD first,DWORD count) {
         std::vector<JitterSample> rows;
-        if (!Measure(first,first+count) || !Collect(first,count,rows)) return false;
+        if (!Measure(first,count,rows)) return false;
         // Keep the snapshot with the original interval. Recovery reads
         // reposition the head, and must never create extra beta samples.
         if (r.BetaEnabled()) {
@@ -255,8 +272,7 @@ class Reader {
         for (DWORD second=first;rows.size()<count && second<first+count;++second) {
             const auto at=[&](const auto& row) { return row.lba==(second-offset)*frames; };
             if (std::any_of(rows.begin(),rows.end(),at)) continue;
-            if (!unchanged() || g_interrupt.IsInterrupted() || !Measure(second,second+1,true) ||
-                !Collect(second,1,rows)) return false;
+            if (!unchanged() || g_interrupt.IsInterrupted() || !Measure(second,1,rows,true)) return false;
         }
         std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b) { return a.lba<b.lba; });
         if (rows.size()!=count) return Fail("Unresolved CL9P timestamps.");
@@ -270,7 +286,8 @@ public:
         :drive(d),r(result),unchanged(same) {}
 
     bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
-              const Cl9pBetaPrompt& requestBeta={}) {
+              const Cl9pBetaPrompt& requestBeta={},
+              void (*preview)(const JitterResult&)=nullptr) {
         r.format=JitterFormat::Cl9pRaw;
         // SameMedium can learn a counter later for legacy scans. It cannot
         // retroactively bind the original TOC to that insertion.
@@ -316,6 +333,11 @@ public:
                 return false;
             }
             done+=count;
+            // Per-second scans can take hours. Preview the first minute and
+            // three milestones, after the controls have been restored.
+            if (preview && r.BetaPerSecond() && scanSeconds>=240 && done<scanSeconds &&
+                (done==60 || 4*done/scanSeconds!=4*(done-1)/scanSeconds))
+                preview(r);
             if (done<r.totalSeconds) Progress(r,done);
         }
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;

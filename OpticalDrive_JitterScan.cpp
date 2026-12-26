@@ -2,9 +2,94 @@
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
 #include "Cl9pJitter.h"
+#include "ConsoleGraph.h"
 
 namespace {
+// Use the scan itself as a reference. Neither CL9P series is calibrated.
+struct Reading {
+    double value;
+    DWORD lba;
+};
+
+void PrintScanRange(const std::vector<Reading>& readings,bool beta) {
+    if (readings.size()<20) return;
+    std::vector<double> sorted;
+    for (const auto& reading:readings) sorted.push_back(reading.value);
+    std::sort(sorted.begin(),sorted.end());
+    const size_t n=sorted.size(), trim=n/20;
+    const double median=(sorted[(n-1)/2]+sorted[n/2])/2;
+    const char* unit=beta ? "%" : "";
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(beta ? 2 : 0)
+         << "  Typical here (middle ~90%)  " << sorted[trim] << unit
+         << " to " << sorted[n-1-trim] << unit;
+    if (sorted.front()!=sorted.back()) {
+        auto score=[&](double v) { return beta ? std::abs(v-median) : v; };
+        const auto extreme=std::max_element(readings.begin(),readings.end(),
+            [&](const Reading& a,const Reading& b) { return score(a.value)<score(b.value); });
+        line << '\n' << (beta ? "  Furthest from median  " : "  Highest jitter  ")
+             << extreme->value << unit << " near " << Console::detail::FormatDiscTime(extreme->lba);
+    }
+    std::cout << line.str() << '\n';
+}
+
+void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
+    if (r.samples.empty() || r.cleanupFailed || r.mediumChanged) return;
+    const bool cl9p=r.format==JitterFormat::Cl9pRaw;
+    Console::GraphOptions opts;
+    opts.height=6;
+    opts.firstLba=r.samples.front().lba;
+    const auto last=std::uint64_t{r.samples.back().lba}+r.samples.back().sectors;
+    if (last<=opts.firstLba) return;
+    opts.sectorCount=last-opts.firstLba;
+    std::vector<Console::RangeColumn> jitter(opts.width),beta(opts.width);
+    std::vector<Reading> timings,asymmetry;
+    auto plot=[&](auto& columns,std::uint64_t lba,double value) {
+        if (lba<opts.firstLba || lba>=last) return;
+        columns[(lba-opts.firstLba)*columns.size()/opts.sectorCount].Add(value);
+    };
+    for (const auto& sample:r.samples) {
+        plot(jitter,sample.lba+sample.sectors/2,sample.jitter);
+        if (cl9p) timings.push_back({double(sample.jitter),sample.lba});
+        else plot(beta,sample.lba+sample.sectors/2,sample.beta);
+    }
+    if (cl9p && r.BetaEnabled()) {
+        for (const auto& block:r.cl9pBlocks) {
+            if (!block.beta || !block.beta->Valid() || block.first<Cl9pJitter::offset || !block.seconds)
+                continue;
+            // Use the last jitter window preceding the trigger. Beta has no
+            // independent address. Minute recovery blocks have no snapshot.
+            const auto second=block.first-Cl9pJitter::offset+block.seconds-1;
+            plot(beta,second*75u+37,block.beta->Percent());
+            asymmetry.push_back({block.beta->Percent(),DWORD(second*75u)});
+        }
+    }
+    std::cout << (preview ? "\n  Scan in progress" :
+                  r.completed ? "\n  Disc time" : "\n  Partial scan - verified disc time")
+              << "    " << Console::Sym::BlockFull << " mean    " << Console::Sym::Vertical
+              << " min to max    blank = no samples\n";
+    opts.title="Jitter - raw readings";
+    opts.subtitle=cl9p ? "Lower suggests steadier timing. Look for repeated high spikes." :
+                        "Uncalibrated controller values by disc time";
+    Console::DrawRangeGraph(jitter,opts,Console::Color::Cyan,0);
+    if (cl9p) PrintScanRange(timings,false);
+    if (cl9p && !r.BetaEnabled()) return;
+    opts.title=cl9p ? "Beta - experimental estimate (%)" : "Beta - signed raw readings";
+    opts.subtitle=!cl9p ? "Uncalibrated controller values by disc time" :
+        "Zero means balanced peaks. Look for sudden shifts either way.";
+    opts.unitSuffix=cl9p ? "%" : "";
+    Console::DrawRangeGraph(beta,opts,Console::Color::Magenta,cl9p ? 2 : 0);
+    if (cl9p) {
+        PrintScanRange(asymmetry,true);
+        std::cout << (r.BetaPerSecond() ? "  Beta follows each CD second." : "  Beta follows each minute interval.")
+                  << " Times are approximate.\n"
+                  << "  These ranges describe this scan only. No pass/fail limits.\n"
+                  << "  Recheck repeatable spikes with C2 and an AccurateRip comparison.\n";
+    }
+}
+
 struct JitterMode {
+    static void PlotPartial(const JitterResult& r) { DrawJitterGraphs(r); }
     using Result=JitterResult;
     using Sample=JitterSample;
     static constexpr auto probe=&ScsiDrive::SupportsLiteOnJitter;
@@ -39,7 +124,10 @@ struct JitterMode {
     static bool ScanCl9p(ScsiDrive& drive,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                          Result& r,const std::function<bool()>& unchanged,
                          const Cl9pBetaPrompt& requestBeta) {
-        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges,requestBeta);
+        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges,requestBeta,
+            [](const JitterResult& current) {
+                if (!Accessibility::IsEnabled()) DrawJitterGraphs(current,true);
+            });
     }
 
     static bool SaveCl9p(const Result& r,const std::wstring& filename,
@@ -177,6 +265,7 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
         } else report << "  Beta unavailable in jitter-only mode.\n";
         report << "  Uncalibrated. No disc quality grade.\n";
         std::cout << report.str();
+        DrawJitterGraphs(r);
         return;
     }
     report << "\n--- Jitter / Beta Report (experimental raw values) ---\n"
@@ -189,4 +278,5 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
            << " (average magnitude " << r.avgAbsBeta << ")\n"
            << "  Field interpretation is provisional. No disc quality grade is assigned.\n";
     std::cout << report.str();
+    DrawJitterGraphs(r);
 }

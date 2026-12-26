@@ -6,11 +6,13 @@ struct Cl9pJitterDevice {
                    Busy, WrongEnd, Cancel, Change, SpeedChanged, OtherRate, LostMarker, FailLater,
                    CancelLater, CancelWrongSpeed, PeakWrap, BadWrappedPeak, LateOnce, LateReread,
                    PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange, BetaWrong, BetaStale, BetaSetup, BetaCancel,
-                   BetaBadIdle, BetaRestore, BetaTorn, BetaChange };
+                   BetaBadIdle, BetaRestore, BetaTorn, BetaChange, EmptyOnce, EmptyAlways,
+                   EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
+                   LateBusyCancel, FarBusy, LateBusyThenEmpty };
     S scenario=S::None;
     DWORD start=0,end=0;
     int starts=0, summaries=0, details=0, polls=0;
-    bool running=false, aborted=false;
+    bool running=false, aborted=false, overrun=false;
     BYTE registers[6]{0x19,0xf0};
     int writes=0,triggers=0,bytesRead=0;
     bool Restored() const { return !memcmp(registers,"\x19\xf0\0\0\0\0",6); }
@@ -28,6 +30,7 @@ struct Cl9pJitterDevice {
             end=c[9]*60u+c[10]+1;
             expect(start>=2 && end>start && c[5]==c[9] && c[9]<80 && c[6]<60 && c[10]<60);
             ++starts;
+            overrun=false;
             running=true;
             aborted=false;
             if (scenario==S::Cancel ||
@@ -39,6 +42,18 @@ struct Cl9pJitterDevice {
         if (c[0]==0xff && c[2]==2) {
             expect(!c[1] && len==6);
             ++polls;
+            if (running && !overrun && (scenario==S::LateBusyAlways || (starts==1 &&
+                (scenario==S::LateBusy || scenario==S::LateBusySpeed || scenario==S::LateBusyCancel ||
+                 scenario==S::FarBusy || scenario==S::LateBusyThenEmpty)))) {
+                overrun=true;
+                const DWORD position=end+(scenario==S::FarBusy ? 2 : 1);
+                p[0]=3;
+                p[3]=BYTE(position/60);
+                p[4]=BYTE(position%60);
+                if (scenario==S::LateBusyCancel) g_interrupt.SetInterrupted(true);
+                if (scenario==S::LateBusySpeed) read=3520;
+                return true;
+            }
             if (scenario==S::Busy) p[0]=3;
             else if (aborted || (scenario==S::PreviousAbort && !starts)) {
                 p[0]=5;
@@ -53,9 +68,10 @@ struct Cl9pJitterDevice {
             }
             else if (running || starts) {
                 p[0]=1;
-                p[3]=BYTE(end/60);
-                p[4]=BYTE(end%60+(scenario==S::WrongEnd || (scenario==S::LateOnce && starts==1) ||
-                                  (scenario==S::LateReread && starts==2)));
+                const DWORD position=end+(overrun || scenario==S::WrongEnd ||
+                    (scenario==S::LateOnce && starts==1) || (scenario==S::LateReread && starts==2));
+                p[3]=BYTE(position/60);
+                p[4]=BYTE(position%60);
                 running=false;
                 if (scenario==S::SpeedChanged || (scenario==S::CancelWrongSpeed && starts==2)) read=3520;
             }
@@ -110,13 +126,22 @@ struct Cl9pJitterDevice {
             }
             return true;
         }
-        const bool skip=(scenario==S::Hole || scenario==S::LostMarker || scenario==S::LateReread) && starts==1;
+        const bool skip=(scenario==S::Hole || scenario==S::LostMarker || scenario==S::LateReread ||
+                         scenario==S::EmptyRecovery) && starts==1;
         const bool wrapped=scenario==S::PeakWrap || scenario==S::BadWrappedPeak;
         const DWORD count=end-start-skip;
         expect(starts && !running && count);
         if (c[0]==0xff && c[2]==3) {
             expect(!c[1] && c[3]==start/120 && len==22);
             ++summaries;
+            if (scenario==S::EmptyAlways || scenario==S::LateBusyThenEmpty ||
+                (scenario==S::EmptyOnce && starts==3) || (scenario==S::EmptyRecovery && starts==2) ||
+                scenario==S::EmptyChange || scenario==S::EmptyCancel) {
+                expect(count==1);
+                if (scenario==S::EmptyCancel) g_interrupt.SetInterrupted(true);
+                if (scenario==S::EmptyChange) changed=true;
+                return true;
+            }
             p[1]=BYTE(count+(scenario==S::BadCount));
             p[2]=BYTE(11+(scenario==S::BadMean));
             p[3]=BYTE(11+(scenario==S::BadPeak));

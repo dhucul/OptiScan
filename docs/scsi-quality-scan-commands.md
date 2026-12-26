@@ -240,6 +240,10 @@ calculation below were tested on CL9P with an audio CD.
   the scan. A clean completion ending exactly one second early or late
   may be retried twice after speed and medium checks. Each retry discards
   the previous result and requires an exact end second before reading data.
+  A busy position one second beyond the target can precede a late
+  completion. Continue polling only FF status until a confirmed stop.
+  Discard the overrun even if the final position moves back to the target.
+  Reject larger jumps, backwards busy movement and malformed status.
 * In CL99 the path at `11:D8D9`, `11:5F7F` and `11:6388` can leave state 5
   latched after abort and restoration. CL9P also retained this status across
   polls. Menu 31 requires two identical stopped replies 200 ms apart with
@@ -251,6 +255,11 @@ calculation below were tested on CL9P with an audio CD.
   (rounded down) returns a 22-byte summary. The first four bytes are a
   big-endian count, integer mean code and peak code. Each new start clears
   the summaries. Read the matching summary before another start.
+  If a one-second request returns a full summary with a zero count,
+  skip detail and beta and repeat that second. The same rule covers
+  recovery reads in minute mode. Empty markers, clean endpoint mismatches
+  and confirmed aborts share three attempts per request. Other invalid
+  counts and short transfers fail immediately.
 * The CL99 routine at `11:5A48` uses the two settings of X5225 bit 0 and
   combines two X5227–X5228 readings. At `11:5BF1` it writes ten-byte records.
   CL9P exposes these at `0x06E66C` via a read-only `F1 06` transfer. Bytes
@@ -274,6 +283,25 @@ calculation below were tested on CL9P with an audio CD.
 The channel is an **uncalibrated jitter candidate**. Agreement with the
 firmware verifies decoding and arithmetic. It does not establish physical
 units, a quality threshold or a beta measurement.
+
+#### Console graphs
+
+The report plots jitter and, when selected, beta on a common disc-time
+axis. Each column shows the mean as a solid block and the observed range
+as a vertical line. Unmeasured columns stay blank. Each graph uses its own
+scale and retains signed beta values. The colours identify the series and
+carry no grade. Screen-reader mode reports time, count and extrema in text.
+A safe partial report ends at the last verified window. Media changes and
+unverified cleanup suppress the final graphs. Long per-second scans also
+preview the verified readings after a minute and at each quarter.
+
+For 20 or more CL9P readings the typical range excludes the lowest and
+highest 5% of the readings (rounded down to whole samples). The report
+locates the highest jitter reading and the beta reading furthest from its
+median. A lower raw value suggests steadier timing. Beta near zero means
+balanced peaks. The limits describe this scan only. Recheck unusual
+changes for repeatability and use C2 and AccurateRip to investigate
+possible read errors.
 
 #### Optional CL9P beta snapshots
 

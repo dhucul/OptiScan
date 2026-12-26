@@ -1,9 +1,10 @@
 // ============================================================================
 // ConsoleGraph.h - Unified graph renderer for the OptiScan GUI
 //
-// All graphs in the app route through this header.  Three primitives are
+// All graphs in the app route through this header.  Four primitives are
 // exposed:
 //
+//   DrawRangeGraph       - Signed min, mean and max by disc time.
 //   DrawBarGraph         - Single-series bar chart with optional reference
 //                          line, severity-coloured bars, smart Y-axis labels
 //                          (top / reference / midpoint / zero), and time-
@@ -358,6 +359,83 @@ namespace detail {
 	}
 
 } // namespace detail
+
+// Signed series use an observed range rather than a zero-based severity scale.
+// An empty column is distinct from a measured zero.
+struct RangeColumn {
+    double low=0,high=0,sum=0;
+    unsigned count=0;
+    void Add(double value) {
+        low=count ? (std::min)(low,value) : value;
+        high=count ? (std::max)(high,value) : value;
+        sum+=value;
+        ++count;
+    }
+};
+
+inline void DrawRangeGraph(const std::vector<RangeColumn>& columns,const GraphOptions& opts,
+                           Color color,int decimals) {
+    if (columns.empty() || !opts.sectorCount) return;
+    RangeColumn bounds;
+    unsigned count=0;
+    for (const auto& c:columns) if (c.count) {
+        bounds.Add(c.low);
+        bounds.Add(c.high);
+        count+=c.count;
+    }
+    auto label=[&](double value) {
+        std::ostringstream s;
+        s << std::fixed << std::setprecision(decimals) << value << opts.unitSuffix;
+        return s.str();
+    };
+    auto time=[&](size_t col) {
+        return detail::FormatDiscTime(opts.firstLba+opts.sectorCount*col/columns.size());
+    };
+    if (!count) {
+        std::cout << "\n  " << opts.title << " - no verified samples.\n";
+        return;
+    }
+    if (Accessibility::IsEnabled()) {
+        std::cout << "\n  " << opts.title << ", " << time(0) << " to " << time(columns.size())
+                  << ", " << count << " samples, range " << label(bounds.low) << " to "
+                  << label(bounds.high) << ". " << opts.subtitle << '\n';
+        return;
+    }
+    constexpr int pad=12;
+    const int height=(std::max)(4,opts.height);
+    const int width=int(columns.size());
+    detail::DrawHeader(opts.title,opts.subtitle,width+pad);
+    const double span=bounds.high-bounds.low;
+    // Centre a flat trace and keep labels distinct at the chosen precision.
+    const double scale=(std::max)(span,decimals==0 ? 2.0 : 0.02);
+    const double bottom=bounds.low-(scale-span)/2;
+    auto row=[&](double v) { return int((v-bottom)*height/scale+0.5); };
+    for (int y=height;y>=0;--y) {
+        const bool tick=y==0 || y==height || y==height/2;
+        SetColorRGB(Theme::DimR,Theme::DimG,Theme::DimB);
+        std::cout << std::setw(pad-2) << (tick ? label(bottom+y*scale/height) : "")
+                  << ' ' << (tick ? Sym::TeeRight : Sym::Vertical);
+        SetColor(color);
+        for (const auto& c:columns) {
+            if (!c.count || y<row(c.low) || y>row(c.high)) std::cout << ' ';
+            else std::cout << (y==row(c.sum/c.count) ? Sym::BlockFull : Sym::Vertical);
+        }
+        Reset();
+        std::cout << '\n';
+    }
+    SetColorRGB(Theme::DimR,Theme::DimG,Theme::DimB);
+    std::cout << std::string(pad-1,' ') << Sym::BottomLeft;
+    for (int i=0;i<width;++i) std::cout << Sym::Horizontal;
+    std::string axis(width,' ');
+    for (int tick=0;tick<=4;++tick) {
+        const auto col=columns.size()*tick/4;
+        const auto text=time(col);
+        const size_t left=tick==0 ? 0 : tick==4 ? columns.size()-text.size() : col-text.size()/2;
+        if (left<=axis.size() && text.size()<=axis.size()-left) axis.replace(left,text.size(),text);
+    }
+    std::cout << '\n' << std::string(pad,' ') << axis << '\n';
+    Reset();
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Single-series bar graph

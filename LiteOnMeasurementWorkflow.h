@@ -275,6 +275,8 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
         const auto path=folder/(sweep ? L"fete_sweep_partial.csv" : Mode::partial);
         const bool saved=Save<Mode>(result,path.wstring(),unchanged,replace);
         if (!result.mediumChanged) {
+            if constexpr (requires { Mode::PlotPartial(result); })
+                Mode::PlotPartial(result);
             Console::Warning(saved ? "Incomplete measurements saved separately.\n" :
                                      Mode::partialFailure);
             std::wcout << L"  " << path.wstring() << L"\n";

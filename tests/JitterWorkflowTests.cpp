@@ -70,6 +70,67 @@ int main() {
           live.normal.find(",4,3584,400,50,-400,-12.5000")!=std::string::npos &&
           live.normal.find(",5,4667,443,-63,-445,13.9404")!=std::string::npos,
           "each full CD second owns a verified jitter record and one separate beta measurement");
+    check(live.has("Jitter - raw readings") && live.has("Beta - experimental estimate (%)") &&
+          live.has("range -12.50% to 13.94%"),"accessible reports include both series and signed beta extrema");
+
+    Accessibility::enabled=false;
+    live=seconds(S::EmptyOnce,plain(5*75));
+    check(live.complete() && live.has("returned no jitter marker") && dev.cl9p.starts==6 &&
+          dev.cl9p.summaries==6 && dev.cl9p.details==5 && dev.cl9p.triggers==5 && dev.cl9p.Restored() &&
+          live.normal.find("150,908,0,5,2,2,4,1,1,11,11,")!=std::string::npos,
+          "empty third second is remeasured with no stale detail or extra beta trigger");
+    check(live.has("Jitter - raw readings") && live.has("Beta - experimental estimate (%)") &&
+          live.has("-12.50%") && live.has("13.94%") && live.has("0:05") && live.has("\xe2\x96\x88"),
+          "console graphs include the time axis, mean glyph and positive and negative levels");
+    live=seconds(S::Good,plain(21*75));
+    check(live.complete() && live.has("Typical here (middle ~90%)  908 to 908") &&
+          live.has("Highest jitter  913 near 0:01") && live.has("Furthest from median  -12.50% near 0:01") &&
+          live.has("Lower suggests steadier timing") && live.has("Zero means balanced peaks") &&
+          live.has("No pass/fail limits") && live.has("C2 and an AccurateRip comparison"),
+          "guidance compares signed estimates and jitter with this scan and locates the extremes");
+    live=seconds(S::Good,plain(240*75));
+    check(live.complete() && live.has("Scan in progress") && dev.cl9p.triggers==240 &&
+          dev.cl9p.Restored(),"long per-second scans preview verified results without extra triggers");
+    live=seconds(S::BetaStale,plain(75));
+    check(live.complete() && live.has("Jitter - raw readings") &&
+          live.has("Beta - experimental estimate (%) - no verified samples."),
+          "missing beta is labelled instead of drawing a zero trace");
+    live=cl9p(S::Good);
+    check(live.complete() && live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
+          "jitter-only mode draws only the requested series");
+    live=seconds(S::CancelLater);
+    check(live.status==2 && live.has("Partial scan - verified disc time") &&
+          live.has("Jitter - raw readings") && live.has("Beta - experimental estimate") &&
+          live.has("0:01") && !live.has("100.0%"),"partial plots stop at the last verified pair");
+    live=seconds(S::BetaRestore);
+    check(live.status==1 && !live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
+          "failed cleanup cannot display measurements");
+    Accessibility::enabled=true;
+    live=beta(S::EmptyRecovery);
+    check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==3 &&
+          dev.cl9p.details==2 && dev.cl9p.triggers==1 && dev.cl9p.Restored(),
+          "an empty single-second recovery in minute mode is retried without extra beta");
+    for (S s:{S::EmptyAlways,S::LateBusyAlways,S::LateBusyThenEmpty}) {
+        live=seconds(s);
+        check(live.status==1 && live.preserved() && dev.cl9p.starts==3 && !dev.cl9p.details &&
+              !dev.cl9p.triggers && !dev.cl9p.running && !live.has("100.0%"),
+              "three-attempt budget is shared across endpoint and empty retries "+std::to_string(int(s)));
+    }
+    for (S s:{S::EmptyCancel,S::EmptyChange,S::LateBusySpeed,S::LateBusyCancel,S::FarBusy}) {
+        live=seconds(s);
+        check(live.status==((s==S::EmptyCancel || s==S::LateBusyCancel) ? 2 : 1) &&
+              live.preserved() && !dev.cl9p.running && !dev.cl9p.triggers && !dev.cl9p.details &&
+              dev.cl9p.starts==1 && (s!=S::EmptyChange || !live.hasTOC),
+              "cancel, media or speed changes and large overruns veto retries "+std::to_string(int(s)));
+    }
+    live=seconds(S::LateBusy);
+    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.summaries==3 && dev.cl9p.details==3 &&
+          dev.cl9p.triggers==3 && dev.cl9p.Restored() && live.has("Discarded. Retrying"),
+          "one-second overrun observed while busy drains before fresh measurement");
+    live=beta(S::LateBusy,plain(58*75));
+    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.triggers==1 &&
+          dev.cl9p.summaries==1 && dev.cl9p.details==1 && dev.cl9p.Restored(),
+          "busy overrun across absolute minute rolls back before beta or progress");
     live=seconds(S::LateOnce);
     check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==3 && dev.cl9p.details==3 &&
           dev.cl9p.Restored(),"discard a late interval before beta and repeat only its requested second");

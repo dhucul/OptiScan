@@ -16,7 +16,7 @@
 #include <algorithm>
 
 namespace fs=std::filesystem;
-namespace Accessibility { bool IsEnabled(){return true;} }
+namespace Accessibility { inline bool enabled=true; bool IsEnabled(){return enabled;} }
 
 enum class Case {
     Control, Legacy, Reject, Gate, Transient, ShortTrial, Short0, Short6, Short11,
