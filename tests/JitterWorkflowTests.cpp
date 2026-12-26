@@ -24,7 +24,7 @@ int main() {
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
     check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
     auto beta=[](S scenario,DiscInfo d=plain()) {
-        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,true);
+        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,Cl9pBetaCadence::PerMinute);
     };
     live=beta(S::Good,plain(70*75));
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 && dev.cl9p.writes==24 &&
@@ -52,6 +52,40 @@ int main() {
     live=beta(S::BetaChange);
     check(live.status==1 && live.preserved() && !live.hasTOC && dev.cl9p.writes==6,
           "never send restore commands to replacement media");
+    auto seconds=[](S scenario,DiscInfo d=plain(3*75+10)) {
+        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,
+                                                    scenario,Cl9pBetaCadence::PerSecond);
+    };
+    live=seconds(S::Good);
+    check(live.complete() && live.has("3/3 verified after individual CD seconds") &&
+          live.has("Beta 13.94%") && live.has("Beta -12.50%") && dev.cl9p.Restored() &&
+          dev.cl9p.starts==3 && dev.cl9p.details==3 && dev.cl9p.summaries==3 &&
+          dev.cl9p.triggers==3 && dev.cl9p.writes==36 &&
+          live.normal.find("# beta_cadence=per_cd_second")!=std::string::npos &&
+          live.normal.find("# trailing_sectors_excluded=10")!=std::string::npos &&
+          live.normal.find("0,908,0,3,2,0,2,1,1,11,11,")!=std::string::npos &&
+          live.normal.find("75,913,0,4,2,1,3,1,1,11,11,")!=std::string::npos &&
+          live.normal.find("150,908,0,5,2,2,4,1,1,11,11,")!=std::string::npos &&
+          live.normal.find(",3,4667,443,-63,-445,13.9404")!=std::string::npos &&
+          live.normal.find(",4,3584,400,50,-400,-12.5000")!=std::string::npos &&
+          live.normal.find(",5,4667,443,-63,-445,13.9404")!=std::string::npos,
+          "each full CD second owns a verified jitter record and one separate beta measurement");
+    live=seconds(S::LateOnce);
+    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==3 && dev.cl9p.details==3 &&
+          dev.cl9p.Restored(),"discard a late interval before beta and repeat only its requested second");
+    live=seconds(S::BetaStale,plain(75));
+    check(live.complete() && live.has("Beta n/a") && live.has("0/1 verified") &&
+          live.normal.find(",,,,,,\n")!=std::string::npos && dev.cl9p.Restored(),
+          "a stale snapshot stays blank in per-second mode");
+    live=seconds(S::CancelLater);
+    check(live.status==2 && live.preserved() && dev.cl9p.triggers==1 && dev.cl9p.Restored() &&
+          live.partial.find("# samples=1\n")!=std::string::npos &&
+          live.partial.find(",3,4667,443,-63,-445,13.9404")!=std::string::npos &&
+          live.partial.find("75,913,")==std::string::npos,
+          "cancelling the next CD second saves only the previous verified pair");
+    live=seconds(S::BetaRestore);
+    check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
+          live.has("beta control restoration"),"stop on a failed per-second beta restore");
     live=cl9p(S::Hole);
     check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==2 &&
           live.normal.find("150,913,0,5,2,1,4,1,1,11,11,")!=std::string::npos,

@@ -58,6 +58,13 @@ inline void Progress(const JitterResult& r,DWORD seconds) {
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << seconds << '/' << r.totalSeconds
          << " CD seconds  Verified samples " << r.samples.size();
     if (!r.samples.empty()) line << "  Raw " << r.samples.back().jitter;
+    if (r.BetaPerSecond() && !r.cl9pBlocks.empty()) {
+        const auto& beta=r.cl9pBlocks.back().beta;
+        line << "  Beta ";
+        if (beta) line << std::fixed << std::setprecision(2) << beta->Percent() << '%';
+        else line << "n/a";
+        line << "     ";
+    }
     std::cout << line.str() << std::flush;
 }
 
@@ -224,12 +231,12 @@ class Reader {
         return true;
     }
 
-    bool ReadMinute(DWORD first,DWORD count) {
+    bool ReadInterval(DWORD first,DWORD count) {
         std::vector<JitterSample> rows;
         if (!Measure(first,first+count) || !Collect(first,count,rows)) return false;
         // Keep the snapshot with the original interval. Recovery reads
         // reposition the head, and must never create extra beta samples.
-        if (r.betaRequested) {
+        if (r.BetaEnabled()) {
             const auto endpoint=status;
             if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
                 return Fail("Drive state changed before beta measurement.");
@@ -263,7 +270,7 @@ public:
         :drive(d),r(result),unchanged(same) {}
 
     bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
-              const std::function<bool()>& requestBeta={}) {
+              const Cl9pBetaPrompt& requestBeta={}) {
         r.format=JitterFormat::Cl9pRaw;
         // SameMedium can learn a counter later for legacy scans. It cannot
         // retroactively bind the original TOC to that insertion.
@@ -283,12 +290,14 @@ public:
             read!=defaultRate || write || !unchanged())
             return Fail("CL9P needs the verified default CD speed setting (8468 KB/s read, 0 write).");
         r.measuredSpeedKB=read;
-        r.betaRequested=requestBeta && requestBeta();
+        r.betaCadence=requestBeta ? requestBeta() : Cl9pBetaCadence::Off;
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
-        if (r.betaRequested && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))
+        if (r.BetaEnabled() && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))
             return Fail("Drive state changed during beta confirmation.");
         std::cout << "  CL9P experimental jitter candidate, raw units. "
-                  << (r.betaRequested ? "Beta estimates after each interval.\n" : "Beta unavailable in jitter-only mode.\n")
+                  << (r.BetaPerSecond() ? "Beta snapshot after every CD second.\n" :
+                      r.BetaEnabled() ? "Beta snapshot after each minute interval.\n" :
+                      "Beta unavailable in jitter-only mode.\n")
                   << "  Firmware controls speed. Use Cancel to stop after the current interval.\n"
                   << "  Scanning " << scanSeconds << " whole CD seconds, omitting "
                   << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";
@@ -296,9 +305,12 @@ public:
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
         Progress(r,0);
         for (DWORD done=0;done<scanSeconds;) {
-            const DWORD first=offset+done, count=BlockSize(first,scanSeconds-done);
+            const DWORD first=offset+done;
+            // CL99 04:7B1D/7BB8 and 11:5EA0 use an inclusive end. A
+            // one-second request uses the same second at both ends.
+            const DWORD count=r.BetaPerSecond() ? 1 : BlockSize(first,scanSeconds-done);
             const auto checkpoint=r.cl9pBlocks.size();
-            if (!unchanged() || g_interrupt.IsInterrupted() || !ReadMinute(first,count)) {
+            if (!unchanged() || g_interrupt.IsInterrupted() || !ReadInterval(first,count)) {
                 r.cl9pBlocks.resize(checkpoint);
                 std::cout << "\n";
                 return false;

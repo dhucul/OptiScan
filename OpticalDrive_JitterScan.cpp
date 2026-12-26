@@ -38,7 +38,7 @@ struct JitterMode {
 
     static bool ScanCl9p(ScsiDrive& drive,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                          Result& r,const std::function<bool()>& unchanged,
-                         const std::function<bool()>& requestBeta) {
+                         const Cl9pBetaPrompt& requestBeta) {
         return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges,requestBeta);
     }
 
@@ -48,6 +48,7 @@ struct JitterMode {
             r.samples.size()>Cl9pJitter::maxSeconds ||
             r.totalSeconds!=r.totalSectors/75 || r.samples.size()>r.totalSeconds ||
             r.covered!=r.samples.size()*75 ||
+            (r.BetaPerSecond() && r.cl9pBlocks.size()!=r.samples.size()) ||
             (r.completed && (r.samples.size()!=r.totalSeconds || g_interrupt.IsInterrupted()))) return false;
         ArtifactTransaction stage(filename);
         const auto temp=stage.Stage(filename);
@@ -57,18 +58,19 @@ struct JitterMode {
         file << "# completed=" << (r.completed ? "true" : "false")
              << "\n# experimental=true\n# drive=ATAPI iHAS124 F CL9P\n# format=" << Format(r)
              << "\n# units=uncalibrated jitter candidate, "
-             << (r.betaRequested ? "experimental beta estimate in percent" : "beta unavailable")
+             << (r.BetaEnabled() ? "experimental beta estimate in percent" : "beta unavailable")
              << "\n# lba=nominal window start, marker=firmware end timestamp in absolute binary MSF"
              << "\n# whole_seconds_planned=" << r.totalSeconds << "\n# samples=" << r.samples.size()
              << "\n# trailing_sectors_excluded=" << r.totalSectors-r.covered
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
-        if (r.betaRequested)
-            file << "# beta=separate snapshot after the primary interval, no exact LBA or time alignment\n"
+        if (r.BetaEnabled())
+            file << "# beta_cadence=" << (r.BetaPerSecond() ? "per_cd_second" : "per_minute_interval") << '\n'
+                 << "# beta=separate snapshot after the primary interval, no exact LBA or time alignment\n"
                     "# beta_after_second=exclusive end in absolute CD seconds. Blank values mean no verified estimate.\n";
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
                 "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex";
-        if (r.betaRequested)
+        if (r.BetaEnabled())
             file << ",beta_after_second,beta_code,beta_high,beta_reference,beta_low,beta_estimate_pct";
         file << '\n';
         std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
@@ -76,6 +78,8 @@ struct JitterMode {
         for (const auto& row:r.samples) {
             if (row.lba!=index*75 || row.blockIndex>=blocks.size()) return false;
             const auto& block=r.cl9pBlocks[row.blockIndex];
+            if (r.BetaPerSecond() && (row.blockIndex!=index || block.seconds!=1 ||
+                block.first!=index+Cl9pJitter::offset || block.Count()!=1)) return false;
             blocks[row.blockIndex].push_back(row);
             file << row.lba << ',' << row.jitter << ',' << (index+Cl9pJitter::offset+1)/60
                  << ',' << int(row.packet[0]) << ',' << int(row.packet[1]) << ',' << row.blockIndex
@@ -85,8 +89,8 @@ struct JitterMode {
             if (row.bytes!=10) return false;
             for (DWORD i=0;i<row.bytes;++i) file << std::setw(2) << int(row.packet[i]);
             file << std::dec;
-            if (block.beta && (!r.betaRequested || !block.beta->Valid())) return false;
-            if (r.betaRequested) {
+            if (block.beta && (!r.BetaEnabled() || !block.beta->Valid())) return false;
+            if (r.BetaEnabled()) {
                 if (block.beta && blocks[row.blockIndex].size()==block.Count()) {
                     const auto& b=*block.beta;
                     file << ',' << block.first+block.seconds << ',' << b.code << ',' << b.high << ','
@@ -134,7 +138,7 @@ bool OpticalDrive::SaveJitterLog(const JitterResult& result, const std::wstring&
 }
 
 int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
-                                  MeasurementReplace replace,const std::function<bool()>& requestBeta) {
+                                  MeasurementReplace replace,const Cl9pBetaPrompt& requestBeta) {
     return LiteOnMeasurement::Run<JitterMode>(*this,disc,hasTOC,workDir,replace,requestBeta);
 }
 
@@ -149,7 +153,7 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
         if (r.maxJitterSampleIndex>=0)
             report << " near LBA " << r.samples[r.maxJitterSampleIndex].lba;
         report << "\n  Excluded tail      " << r.totalSectors%75 << " sectors\n";
-        if (r.betaRequested) {
+        if (r.BetaEnabled()) {
             size_t count=0;
             double sum=0,lowest=100,highest=-100;
             for (const auto& block:r.cl9pBlocks) {
@@ -160,8 +164,12 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
                 sum+=pct;
                 ++count;
             }
-            report << "  Beta snapshots     " << count << '/' << (r.totalSeconds+Cl9pJitter::offset+59)/60
-                   << " verified after scan intervals, separate from jitter samples\n";
+            const DWORD expected=r.BetaPerSecond() ? r.totalSeconds : (r.totalSeconds+Cl9pJitter::offset+59)/60;
+            report << "  Beta snapshots     " << count << '/' << expected
+                   << (r.BetaPerSecond() ? " verified after individual CD seconds\n" :
+                                           " verified after minute intervals\n");
+            if (count<expected)
+                report << "  Missing estimates  " << expected-count << " (blank in CSV)\n";
             if (count)
                 report << "  Beta estimate      " << std::setprecision(2) << sum/count
                        << "% mean, range " << lowest << "% to " << highest << "%\n";

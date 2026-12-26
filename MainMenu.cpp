@@ -974,11 +974,19 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		// Button 31 validates audio and device identity before any speed request.
 		case JitterMenuOperation:
 			dispatchStatus = copier.RunJitterWorkflow(disc,hasTOC,workDir,MoveFileExW,[] {
-				return GuiInput::PromptYesNo("Experimental CL9P beta",
-					"Include a beta estimate after each jitter interval (about once per CD minute)?\n\n"
+				if (!GuiInput::PromptYesNo("Experimental CL9P beta",
+					"Include beta estimates with jitter? You can choose the frequency next.\n\n"
 					"This temporarily changes undocumented measurement controls. OptiScan checks "
 					"restoration after every snapshot. A failed cleanup may require a drive power cycle.\n\n"
-					"Choose No for jitter only.",true);
+					"Choose No for jitter only.",true)) return Cl9pBetaCadence::Off;
+				const int choice=GuiInput::PromptYesNoCancel("Beta sampling frequency",
+					"Measure beta after every CD second?\n\n"
+					"Yes scans each second separately. It takes much longer.\n"
+					"No takes one snapshot per CD minute.\n"
+					"Cancel stops the scan.\n\n"
+					"Beta is measured just after jitter. Its exact sector is unknown.");
+				if (choice<0) return Cl9pBetaCadence::Off;
+				return choice ? Cl9pBetaCadence::PerSecond : Cl9pBetaCadence::PerMinute;
 			});
 			break;
 

@@ -92,7 +92,7 @@ struct Cl9pJitterDevice {
                 constexpr BYTE sample[]{0x12,0x3b,0x01,0xbb,0xff,0xc1,0xfe,0x43};
                 constexpr BYTE negative[]{0x0e,0x00,0x01,0x90,0x00,0x32,0xfe,0x70};
                 if (triggers || scenario==S::BetaStale) {
-                    p[3]=(triggers>=2 ? negative : sample)[reg-0x5234];
+                    p[3]=(triggers && triggers%2==0 ? negative : sample)[reg-0x5234];
                     if (scenario==S::BetaWrong && reg==0x5235) ++p[3];
                     if (scenario==S::BetaTorn && ++bytesRead>8) ++p[3];
                 }

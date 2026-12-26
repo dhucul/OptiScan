@@ -277,13 +277,35 @@ units, a quality threshold or a beta measurement.
 
 #### Optional CL9P beta snapshots
 
-The CL9P prompt defaults to jitter only. Opting in adds one separate
-measurement after each primary interval has finished and its jitter records
-have been validated, before any missing-second retries. A snapshot has no
-reported sector address. The CSV carries it on the last verified jitter row
-of the primary block for convenience. `beta_after_second` is the exclusive
-interval end in absolute CD seconds, including the two-second lead-in.
-Leave all six beta fields blank for other rows and rejected measurements.
+The first CL9P prompt defaults to jitter only. Enable beta and choose
+**Yes** in the frequency prompt to take a snapshot after **every CD second**.
+**No** in the frequency prompt keeps the faster minute intervals. Cancel
+stops before the first interval. The CSV records `beta_cadence` as
+`per_cd_second` or `per_minute_interval`.
+
+* In CL99, `04:7B1D` copies the start and end fields. The CD path at
+  `04:7C8E` clears frame offsets, stores the inclusive end at X867A and
+  calls `11:560E`. The loop at `11:5EA0` compares the updated position
+  with that end. Equal start and end seconds request a single CD second.
+  The CL9P common dump has a matching bank entry at `0F05`.
+* Per-second mode requests one such interval per 75 sectors. It requires
+  a fresh count of one, one ten-byte record with the expected end marker,
+  and matching summary codes before the beta trigger. Endpoint retries
+  discard the failed request. No additional beta sample is taken for a
+  discarded interval. Each second requires its own positioning, status
+  polling, register changes and cleanup. Wall-clock time can exceed the
+  playing time of the CD.
+* Minute mode triggers once after validating the original interval, before
+  any missing-second retries. The CSV places the snapshot on the last
+  verified jitter row of that interval.
+* `beta_after_second` is the exclusive end of the preceding interval in
+  absolute CD seconds, including the two-second lead-in. For LBA 0 this
+  value is 3 in per-second mode. Jitter and beta are measured in sequence.
+  Beta has no sector timestamp. Missing estimates stay blank, including
+  repeated tuples that cannot be distinguished from retained data.
+* On a CL9P audio CD, the bounded 64-second test verified 64 pairs across
+  the minute rollover. An interval ending one second late was retried
+  before the snapshot. This test covered the first 4,800 program sectors.
 
 * The CL99 two-pass mode (`FF 18 01`, bank `11:5AB0` onward) fills the
   other jitter record fields with counters and a weighted score. CL9P

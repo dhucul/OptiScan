@@ -321,7 +321,7 @@ BOOL WINAPI replaceWithCancel(LPCWSTR from,LPCWSTR to,DWORD flags){
 }
 template<int Operation>
 Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None,
-                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,bool beta=false) {
+                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,Cl9pBetaCadence beta=Cl9pBetaCadence::Off) {
     constexpr bool servo=Operation==FeTeMenuOperation;
     static int number=0;
     auto folder=root/std::to_wstring(++number);

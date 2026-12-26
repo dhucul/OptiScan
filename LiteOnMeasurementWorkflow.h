@@ -27,7 +27,7 @@ inline bool SameMedium(ScsiDrive& drive, LiteOnMeasurementResult& result, Balanc
 
 template<class Mode>
 bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result, int scanSpeed,
-          const std::function<bool()>& requestBeta={}) {
+          const Cl9pBetaPrompt& requestBeta={}) {
     result={};
     result.session=drive.OpenSession();
     result.identity=disc.mediaIdentity;
@@ -232,7 +232,7 @@ bool Save(const typename Mode::Result& r, const std::wstring& filename,
 
 template<class Mode>
 int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
-        OpticalDrive::MeasurementReplace replace, const std::function<bool()>& requestBeta={}) {
+        OpticalDrive::MeasurementReplace replace, const Cl9pBetaPrompt& requestBeta={}) {
     auto& drive=optical.GetDriveRef();
     typename Mode::Result result;
     Scan<Mode>(drive,disc,result,1,requestBeta);

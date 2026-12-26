@@ -665,7 +665,9 @@ struct LiteOnMeasurementResult {
 
 struct JitterResult : LiteOnMeasurementResult {
     JitterFormat format=JitterFormat::Unknown;
-    bool betaRequested=false;
+    Cl9pBetaCadence betaCadence=Cl9pBetaCadence::Off;
+    bool BetaEnabled() const { return betaCadence!=Cl9pBetaCadence::Off; }
+    bool BetaPerSecond() const { return betaCadence==Cl9pBetaCadence::PerSecond; }
 	// Aggregate jitter statistics
 	long long totalJitter = 0;
 	double    avgJitter = 0.0;
