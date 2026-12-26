@@ -8,6 +8,19 @@
 namespace Cl9pJitter {
 constexpr DWORD leadIn=150, frames=75, offset=leadIn/frames;
 constexpr WORD defaultRate=8468;
+// CL99 04:7A6B/7B09 requires each absolute minute / 2 to be below 0x28.
+// 79:59 is a legal inclusive end. The lead-in consumes two CD seconds.
+constexpr DWORD absoluteLimit=80*60, maxSeconds=absoluteLimit-offset;
+
+constexpr bool Addressable(DWORD first,DWORD seconds) {
+    return first>=offset && first<absoluteLimit && seconds && seconds<=60-first%60;
+}
+
+// CL99 11:5FCE takes bits 11..15 of a 16-bit product. Only the
+// summary code wraps. Retain the entire unsigned raw peak for reporting.
+constexpr BYTE PeakCode(DWORD raw) {
+    return BYTE(WORD(raw*25u)>>11);
+}
 
 // The firmware keeps the details for only one absolute minute. After
 // 00:59 it reuses row zero. FF 00 03 groups two minutes under one index.
@@ -18,7 +31,7 @@ inline DWORD BlockSize(DWORD second,DWORD remaining) {
 inline bool ValidBlock(const Cl9pJitterBlock& block,std::span<const JitterSample> rows) {
     const auto& h=block.summary;
     if (rows.empty() || rows.size()!=block.Count() || rows.size()>block.seconds ||
-        block.first<offset || block.seconds>60-block.first%60) return false;
+        !Addressable(block.first,block.seconds)) return false;
     DWORD sum=0,peak=0, next=block.first;
     for (const auto& row:rows) {
         const auto& p=row.packet;
@@ -34,7 +47,8 @@ inline bool ValidBlock(const Cl9pJitterBlock& block,std::span<const JitterSample
         peak=(std::max)(peak,raw);
         next=second+1;
     }
-    return h[2]==sum*25/(2048*rows.size()) && h[3]==peak*25/2048;
+    // 11:6179 exports the low byte of the full-width mean quotient.
+    return h[2]==BYTE(sum*25/(2048*rows.size())) && h[3]==PeakCode(peak);
 }
 
 inline void Progress(const JitterResult& r,DWORD seconds) {
@@ -59,8 +73,8 @@ class Reader {
     }
 
     template<size_t N>
-    bool Send(BYTE (&cmd)[N],BYTE* data,DWORD length,const char* name) {
-        if (!unchanged()) return false;
+    bool Send(BYTE (&cmd)[N],BYTE* data,DWORD length,const char* name,bool draining=false) {
+        if (!unchanged() || (!draining && g_interrupt.IsInterrupted())) return false;
         DWORD got=0;
         ScsiCommandSense sense{};
         const bool ok=drive.SendSCSIWithDetails(cmd,BYTE(N),data,length,sense,length!=0,20,&got);
@@ -74,22 +88,33 @@ class Reader {
         return Fail(why.str()+").");
     }
 
-    bool Poll() {
+    bool Poll(bool draining=false) {
         BYTE cmd[12]{0xff,0,2};
         alignas(64) BYTE data[6]{};
-        if (!Send(cmd,data,6,"FF status")) return false;
+        if (!Send(cmd,data,6,"FF status",draining)) return false;
         std::copy_n(data,6,status.begin());
         return true;
     }
     bool Finished() const { return status[0]==1 && !status[1] && !status[2]; }
     DWORD Position() const { return 60u*status[3]+status[4]; }
+    // CL99 11:D8D9 / 5F7F / 6388 leaves state 5 latched after abort
+    // and restoration. This is never a successful measurement. Confirm a
+    // stable stopped state before checking speeds or issuing a new start.
+    bool ConfirmAbort() {
+        if (status[0]!=5 || status[1] || status[2] || status[4]>=60 || status[5]>=frames) return false;
+        const auto before=status;
+        Sleep(200);
+        return Poll(true) && status==before;
+    }
 
     bool SameSpeed() {
         WORD now=0,w=0;
-        return unchanged() && drive.GetActualSpeed(now,w) && unchanged() && now==read && w==write;
+        return unchanged() && drive.ReadCleanupSpeed(now,w) && unchanged() && now==read && w==write;
     }
 
-    bool Measure(DWORD first,DWORD until,bool recovery=false) {
+    bool MeasureOnce(DWORD first,DWORD until,bool recovery,bool& retryable) {
+        if (until<=first || !Addressable(first,until-first))
+            return Fail("Outside the supported CL9P CD address range.");
         // Once started, issue only FF status until the firmware has finished
         // restoring its controls. A user cancellation stops the next interval.
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(45);
@@ -97,8 +122,8 @@ class Reader {
         DriveSettingsGuard restore([&] {
             while (!terminal && unchanged() && std::chrono::steady_clock::now()<deadline) {
                 Sleep(120);
-                if (!Poll()) break;
-                terminal=Finished() || status[0]==0 || status[0]==2;
+                if (!Poll(true)) break;
+                terminal=Finished() || status[0]==0 || status[0]==2 || ConfirmAbort();
             }
             return terminal && SameSpeed();
         });
@@ -109,11 +134,21 @@ class Reader {
             DWORD previous=first;
             do {
                 Sleep(120);
-                if (!Poll()) return false;
+                if (!Poll(true)) return false;
                 if (status[0]!=3) {
+                    if (status[0]==5) {
+                        terminal=ConfirmAbort();
+                        retryable=terminal;
+                        if (!terminal) return Fail("Could not confirm a stable CL9P abort.");
+                        return false;
+                    }
                     terminal=Finished() || status[0]==2 || status[0]==0;
-                    if (!Finished() || Position()!=until || status[4]>=60 || status[5]>=frames)
-                        return Fail("Unexpected CL9P completion status or end position.");
+                    if (!Finished() || status[4]>=60 || status[5]>=frames)
+                        return Fail("Unexpected CL9P completion status.");
+                    if (Position()!=until) {
+                        retryable=Position()+1==until || Position()==until+1;
+                        return false;
+                    }
                     return true;
                 }
                 const DWORD position=Position();
@@ -131,6 +166,23 @@ class Reader {
             return false;
         }
         return measured && !g_interrupt.IsInterrupted();
+    }
+
+    bool Measure(DWORD first,DWORD until,bool recovery=false) {
+        // Retry only a confirmed abort or a clean one-second end mismatch.
+        // Never collect a failed attempt. Every retry needs fresh validation.
+        for (unsigned attempt=0;;++attempt) {
+            bool retryable=false;
+            if (MeasureOnce(first,until,recovery || attempt!=0,retryable)) return true;
+            if (r.cleanupFailed || r.mediumChanged || g_interrupt.IsInterrupted() || !r.reason.empty())
+                return false;
+            std::ostringstream message;
+            message << "CL9P interval [" << first << ", " << until << ") "
+                    << (status[0]==5 ? "aborted" : "ended") << " at CD second " << Position() << ".";
+            if (!retryable || attempt==2) return Fail(message.str());
+            if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+            std::cout << "\n  " << message.str() << " Discarded. Retrying interval.\n";
+        }
     }
 
     bool Collect(DWORD first,DWORD requested,std::vector<JitterSample>& rows) {
@@ -196,24 +248,33 @@ public:
 
     bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges) {
         r.format=JitterFormat::Cl9pRaw;
-        if (!r.identity || ranges.size()!=1 || ranges.front().first!=0 ||
+        // SameMedium can learn a counter later for legacy scans. It cannot
+        // retroactively bind the original TOC to that insertion.
+        if (!disc.mediaIdentity || disc.mediaIdentity!=r.identity)
+            return Fail("CL9P requires a media counter recorded with the TOC. Rescan the disc.");
+        if (ranges.size()!=1 || ranges.front().first!=0 ||
             ranges.front().second+1!=disc.leadOutLBA || disc.sessionCount>1 ||
             disc.leadOutLBA<frames || disc.leadOutLBA>80*60*frames)
-            return Fail("CL9P needs a stable media identity and a single all-audio CD of up to 80 minutes.");
+            return Fail("CL9P needs a single all-audio CD of up to 80 minutes.");
         r.totalSeconds=disc.leadOutLBA/frames;
-        if (!unchanged() || g_interrupt.IsInterrupted() || !Poll() || (status[0] && !Finished()))
+        const DWORD scanSeconds=(std::min)(r.totalSeconds,maxSeconds);
+        if (!unchanged() || g_interrupt.IsInterrupted() || !Poll() ||
+            (status[0] && !Finished() && !ConfirmAbort()))
             return Fail("CL9P measurement engine unavailable or already busy.");
+        if (status[0]==5) std::cout << "  Previous interval aborted. Verified stable stopped status.\n";
         if (!unchanged() || g_interrupt.IsInterrupted() || !drive.GetActualSpeed(read,write) ||
             read!=defaultRate || write || !unchanged())
             return Fail("CL9P needs the verified default CD speed setting (8468 KB/s read, 0 write).");
         r.measuredSpeedKB=read;
         std::cout << "  CL9P experimental jitter candidate, raw units. Beta unavailable.\n"
                   << "  Firmware controls speed. Use Cancel to stop after the current interval.\n"
-                  << "  Scanning " << r.totalSeconds << " whole CD seconds, omitting "
-                  << r.totalSectors%frames << " trailing sectors.\n";
+                  << "  Scanning " << scanSeconds << " whole CD seconds, omitting "
+                  << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";
+        if (scanSeconds<r.totalSeconds)
+            std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
         Progress(r,0);
-        for (DWORD done=0;done<r.totalSeconds;) {
-            const DWORD first=offset+done, count=BlockSize(first,r.totalSeconds-done);
+        for (DWORD done=0;done<scanSeconds;) {
+            const DWORD first=offset+done, count=BlockSize(first,scanSeconds-done);
             const auto checkpoint=r.cl9pBlocks.size();
             if (!unchanged() || g_interrupt.IsInterrupted() || !ReadMinute(first,count)) {
                 r.cl9pBlocks.resize(checkpoint);
@@ -224,6 +285,11 @@ public:
             if (done<r.totalSeconds) Progress(r,done);
         }
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        if (scanSeconds<r.totalSeconds) {
+            std::cout << "\n";
+            return Fail("Reached the CL9P limit at absolute 79:59. Unscanned trailing sectors = "+
+                        std::to_string(r.totalSectors-r.covered)+".");
+        }
         for (size_t i=0;i<r.samples.size();++i) {
             const int raw=r.samples[i].jitter;
             if (raw>r.maxJitter) {

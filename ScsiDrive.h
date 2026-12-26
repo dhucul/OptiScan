@@ -228,6 +228,11 @@ public:
 		if (m_rateMedia == media) m_readRequests.erase(reported);
 	}
 	bool GetActualSpeed(WORD& readSpeed, WORD& writeSpeed);
+	// A started firmware scan must verify both rates even after Cancel.
+	// This is a read-only check. It never requests a speed change.
+	bool ReadCleanupSpeed(WORD& readSpeed, WORD& writeSpeed) {
+		return ReadCurrentSpeed(readSpeed, writeSpeed, true);
+	}
 
 	// Discovers the lowest read speed the drive will actually honor. Requests 1x
 	// and reads back what the drive clamped to via MODE SENSE 0x2A; many drives

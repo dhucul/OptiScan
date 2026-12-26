@@ -40,7 +40,10 @@ bool ScsiDrive::ReadCapabilitiesPage(std::vector<BYTE>& pageData, bool restoring
 	// Validate both the transport and the response header. Padding in the
 	// receive buffer must never supply a missing byte of a speed field.
 	for (bool ten : {true, false}) {
-		if (!restoring && BalanceReadStopped()) return false;
+		// A cleanup read can outlive cancellation. Never issue a fallback
+		// MODE SENSE after detecting a change of medium.
+		if (m_balanceReads && (m_balanceReads->mediumChanged ||
+			(!restoring && g_interrupt.IsInterrupted()))) return false;
 		const DWORD size = ten ? 512 : 255;
 		const size_t header = ten ? 8 : 4;
 		std::vector<BYTE> response(size, 0);

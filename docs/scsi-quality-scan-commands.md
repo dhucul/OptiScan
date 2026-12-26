@@ -222,13 +222,31 @@ calculation below were tested on CL9P with an audio CD.
 * The CD branch at `04:79F3` dispatches the low nibble of CDB byte 2.
   `FF 10 01` starts a bounded measurement. Bytes 5–6 and 9–10 are inclusive
   binary minute and second pairs, offset by 150 frames from program LBA 0.
-  This path requires one continuous all-audio session, a stable media counter
-  and the tested default read/write speed report of 8468/0 KB/s. The firmware
-  controls speed during the measurement. Menu 31 checks the rates on return.
+  This path requires one continuous all-audio session, a media counter that
+  matches the original TOC and the tested default read/write speed report of
+  8468/0 KB/s. A counter that only appears after reading the TOC cannot bind
+  the scan to the disc. Firmware controls speed during the measurement.
+  Menu 31 checks both rates on return, including after cancellation.
+* CL99 at `04:7A6B` and `04:7B09` limits each absolute CD minute divided
+  by two to less than 40. The last inclusive second is 79:59. This leaves
+  4,798 whole seconds after the 150-frame offset. A disc of up to 80
+  program minutes with additional whole seconds produces a partial CSV
+  with the unscanned sector count. No request addresses minute 80.
 * Poll only `FF 00 02` while running. The six-byte result has state 3 while
   busy and 1 on completion. Verify the end position in bytes 3–5 before
   reading results. Cancel waits for the current interval to finish. No new
-  interval is started. A changed drive or disc invalidates the scan.
+  interval is started. Verified earlier intervals remain eligible for a
+  partial CSV after successful cleanup. A changed drive or disc invalidates
+  the scan. A clean completion ending exactly one second early or late
+  may be retried twice after speed and medium checks. Each retry discards
+  the previous result and requires an exact end second before reading data.
+* In CL99 the path at `11:D8D9`, `11:5F7F` and `11:6388` can leave state 5
+  latched after abort and restoration. CL9P also retained this status across
+  polls. Menu 31 requires two identical stopped replies 200 ms apart with
+  state 5 and both error bytes clear. It checks the insertion and speeds
+  before any further start. Aborted attempts never supply data and share
+  the two-retry limit with end-position mismatches. Cancellation, media
+  changes, failed cleanup and transport failures prevent retries.
 * `FF 00 03` with byte 3 equal to the absolute minute divided by two
   (rounded down) returns a 22-byte summary. The first four bytes are a
   big-endian count, integer mean code and peak code. Each new start clears
@@ -239,7 +257,12 @@ calculation below were tested on CL9P with an audio CD.
   0–1 mark the ending second and frame. Bytes 2–3 hold the unsigned
   big-endian raw value. Bytes 4–9 have no assigned meaning in OptiScan.
   CL99 at `11:5FBF` scales the summary. The checks are integer truncation
-  of `25 * sum / (2048 * count)` and `25 * peak / 2048`.
+  of `25 * sum / (2048 * count)` followed by low-byte extraction for the
+  mean, and `((25 * peak) & 0xffff) >> 11` for the peak. The latter is
+  a 16-bit product at `11:5FCE`. The peak code wraps at 2,622 raw units.
+  Raw values in the report and CSV retain their full width. The extreme
+  values and address limit are covered by CL99 analysis and simulated
+  cases. Live CL9P validation covered the observed disc and value range.
 * The detail area is reused on a minute boundary and can retain stale
   rows. Split at each absolute minute, use only the reported count and
   require ordered, unique markers. Retry up to five skipped seconds per

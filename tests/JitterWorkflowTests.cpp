@@ -1,4 +1,5 @@
 #include "LiteOnMeasurementChecks.h"
+#include "../Cl9pJitter.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -32,14 +33,49 @@ int main() {
               !live.has("100.0%") && ((scenario!=S::Busy && scenario!=S::OtherRate) || !dev.cl9p.starts),
               "CL9P fails closed on invalid state or evidence "+std::to_string(int(scenario)));
     }
+    live=cl9p(S::PreviousAbort);
+    check(live.complete() && dev.cl9p.polls==3 && dev.cl9p.starts==1 && live.has("stable stopped"),
+          "CL9P can start after a confirmed previous abort");
+    live=cl9p(S::AbortOnce);
+    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==1 && dev.cl9p.summaries==1 &&
+          live.has("aborted") && live.normal.find("0,913,")!=std::string::npos,
+          "CL9P retries a stable abort with fresh data only");
+    for (auto scenario:{S::AbortAlways,S::AbortChange,S::AbortSpeed}) {
+        live=cl9p(scenario);
+        check(live.status==1 && live.preserved() && live.partial.empty() && !dev.cl9p.summaries &&
+              !dev.cl9p.details && dev.cl9p.starts==(scenario==S::AbortAlways ? 3 : 1) &&
+              (scenario!=S::AbortChange || !live.hasTOC),
+              "persistent aborts, changed media or rates cannot yield CL9P data "+std::to_string(int(scenario)));
+    }
+    live=cl9p(S::LateOnce);
+    check(live.complete() && live.has("Discarded. Retrying") && dev.cl9p.starts==2 &&
+          dev.cl9p.summaries==1 && dev.cl9p.details==1 && live.normal.find("0,913,")!=std::string::npos,
+          "a clean one-second end mismatch is discarded before fetching fresh CL9P data");
+    live=cl9p(S::LateReread);
+    check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==2 && dev.cl9p.details==2 &&
+          live.normal.find("150,908,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
+          "a late isolated recovery must pass its own fresh end, count and summary checks");
+    live=cl9p(S::WrongEnd);
+    check(live.status==1 && dev.cl9p.starts==3 && !dev.cl9p.summaries && !dev.cl9p.details &&
+          live.preserved() && live.partial.empty(),"persistent wrong endpoints stop after two retries");
     live=cl9p(S::FailLater,plain(70*75));
     check(live.status==1 && live.preserved() && live.partial.starts_with("# completed=false") &&
           live.partial.find("# samples=58\n")!=std::string::npos && !live.has("100.0%"),
           "a failed CL9P interval preserves the previous file and publishes only validated minutes");
     live=cl9p(S::Cancel);
     check(live.status==2 && live.preserved() && dev.cl9p.polls==2 && !dev.cl9p.running &&
-          !dev.cl9p.summaries && !dev.cl9p.details,
-          "CL9P cancellation drains status, verifies speed and starts no further commands");
+          !dev.cl9p.summaries && !dev.cl9p.details && !live.has("Could not verify CL9P"),
+          "CL9P cancellation drains status and verifies speed without collecting cancelled data");
+    live=cl9p(S::CancelLater,plain(130*75));
+    check(live.status==2 && live.preserved() && dev.cl9p.starts==2 && !dev.cl9p.running &&
+          dev.cl9p.summaries==1 && dev.cl9p.details==1 && !dev.sets && !live.has("Could not verify CL9P") &&
+          live.partial.starts_with("# completed=false") && live.partial.find("# samples=58\n")!=std::string::npos &&
+          live.partial.find("# reason=Cancelled.")!=std::string::npos && !live.has("100.0%"),
+          "CL9P cancellation during the second interval saves only the 58 verified samples");
+    live=cl9p(S::CancelWrongSpeed,plain(130*75));
+    check(live.status==2 && live.preserved() && live.partial.empty() && live.has("Could not verify CL9P") &&
+          !dev.sets && dev.cl9p.starts==2 && dev.cl9p.details==1,
+          "cancellation still verifies actual rates and withholds partial data on a mismatch");
     live=cl9p(S::Change);
     check(live.status==1 && !live.hasTOC && live.preserved() && dev.cl9p.polls==1 &&
           !dev.cl9p.details,"a media change vetoes CL9P cleanup commands and data publication");
@@ -48,6 +84,31 @@ int main() {
     check(live.status==1 && live.preserved() && !dev.cl9p.polls,"mixed CDs never start FF");
     live=cl9p(S::Good,plain(),Case::NoIdentity);
     check(live.status==1 && live.preserved() && !dev.cl9p.polls,"CL9P requires a media counter");
+    auto unstamped=plain();
+    unstamped.mediaIdentity.reset();
+    live=cl9p(S::Good,unstamped);
+    check(live.status==1 && live.preserved() && !dev.cl9p.polls && !dev.cl9p.starts &&
+          live.has("recorded with the TOC"),"a newly available counter cannot certify an unstamped CL9P TOC");
+    live=cl9p(S::Good,plain(),Case::Stale);
+    check(live.status==1 && !live.hasTOC && live.preserved() && !dev.cl9p.polls,"a stale CL9P TOC is invalidated");
+    check(Cl9pJitter::PeakCode(2621)==31 && Cl9pJitter::PeakCode(2622)==0 &&
+          Cl9pJitter::PeakCode(3000)==4 && Cl9pJitter::PeakCode(65535)==31,
+          "CL99 peak extraction uses bits 11 to 15 of the product");
+    live=cl9p(S::PeakWrap);
+    check(live.complete() && live.has("2622 near LBA 0") &&
+          live.normal.find("0,2622,0,3,2,0,2,5,5,32,0,")!=std::string::npos,
+          "CL9P keeps the raw maximum when the summary peak code wraps");
+    live=cl9p(S::BadWrappedPeak);
+    check(live.status==1 && live.preserved() && live.partial.empty(),"reject an inconsistent high peak code");
+    check(Cl9pJitter::Addressable(4799,1) && !Cl9pJitter::Addressable(4799,2) &&
+          !Cl9pJitter::Addressable(4800,1),"absolute 79:59 is the final inclusive CD command second");
+    live=cl9p(S::Good,plain(80*60*75));
+    check(live.status==1 && live.preserved() && !live.has("100.0%") && dev.cl9p.end==4800 &&
+          dev.cl9p.starts==80 && live.partial.starts_with("# completed=false") &&
+          live.partial.find("# samples=4798\n")!=std::string::npos &&
+          live.partial.find("# trailing_sectors_excluded=150\n")!=std::string::npos &&
+          live.partial.find("359775,")!=std::string::npos && live.partial.find("absolute 79:59")!=std::string::npos,
+          "80-minute media save a verified partial scan and never request minute 80");
 
     auto r=run(Case::Control);
     check(r.complete() && dev.trials==1 && dev.polls==5 && dev.probes==1 &&

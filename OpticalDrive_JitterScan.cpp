@@ -43,7 +43,8 @@ struct JitterMode {
 
     static bool SaveCl9p(const Result& r,const std::wstring& filename,
                          const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
-        if (r.samples.empty() || r.cleanupFailed || r.mediumChanged || !r.totalSeconds ||
+        if (r.samples.empty() || r.cleanupFailed || r.mediumChanged || !r.totalSeconds || !r.identity ||
+            r.samples.size()>Cl9pJitter::maxSeconds ||
             r.totalSeconds!=r.totalSectors/75 || r.samples.size()>r.totalSeconds ||
             r.covered!=r.samples.size()*75 ||
             (r.completed && (r.samples.size()!=r.totalSeconds || g_interrupt.IsInterrupted()))) return false;
@@ -57,7 +58,7 @@ struct JitterMode {
              << "\n# units=uncalibrated jitter candidate, beta unavailable"
              << "\n# lba=nominal window start, marker=firmware end timestamp in absolute binary MSF"
              << "\n# whole_seconds_planned=" << r.totalSeconds << "\n# samples=" << r.samples.size()
-             << "\n# trailing_sectors_excluded=" << r.totalSectors%75
+             << "\n# trailing_sectors_excluded=" << r.totalSectors-r.covered
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
