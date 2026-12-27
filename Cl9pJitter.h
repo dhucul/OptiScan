@@ -1,5 +1,5 @@
 #pragma once
-// Private to the CD jitter workflow. See docs/scsi-quality-scan-commands.md.
+// CL9P CD jitter reader for menus 31 and 33. See docs/scsi-quality-scan-commands.md.
 #include "LiteOnMeasurementWorkflow.h"
 #include "ScsiFieldPointer.h"
 #include "Cl9pBeta.h"
@@ -70,11 +70,30 @@ inline void Progress(const JitterResult& r,DWORD seconds) {
     std::cout << line.str() << std::flush;
 }
 
+// Half-open disc seconds, without the absolute MSF lead-in.
+struct Window { DWORD first,end; };
+inline std::vector<Window> PlanWindows(const std::vector<Cl99Servo::Rescan>& groups,DWORD sectors) {
+    std::vector<Window> plan;
+    const DWORD limit=(std::min)(sectors/frames,maxSeconds);
+    for (const auto& g:groups) {
+        if (g.seconds.empty()) continue;
+        const DWORD start=g.seconds.front().lba/frames;
+        if (start>=limit) break;
+        const DWORD first=start>referenceSeconds ? start-referenceSeconds : 0;
+        const DWORD end=(std::min)(limit,g.seconds.back().lba/frames+1+referenceSeconds);
+        if (!plan.empty() && first<=plan.back().end) plan.back().end=(std::max)(plan.back().end,end);
+        else plan.push_back({first,end});
+    }
+    return plan;
+}
+
 class Reader {
     ScsiDrive& drive;
     JitterResult& r;
     const std::function<bool()>& unchanged;
     WORD read=0,write=0;
+    bool targeted=false;
+    DWORD intervalStart=offset;
     std::array<BYTE,6> status{};
 
     bool Fail(const std::string& why) {
@@ -91,7 +110,7 @@ class Reader {
         if (!unchanged()) return false;
         if (ok && !sense.response && got==length) return true;
         std::ostringstream why;
-        why << name << " failed at CD second " << offset+r.covered/frames << " (" << got << '/' << length << " bytes";
+        why << name << " failed at CD second " << intervalStart << " (" << got << '/' << length << " bytes";
         if (sense.hasCodes) why << ", sense " << std::hex << std::uppercase << std::setfill('0')
             << std::setw(2) << int(sense.key) << '/' << std::setw(2) << int(sense.asc) << '/'
             << std::setw(2) << int(sense.ascq);
@@ -170,7 +189,7 @@ class Reader {
                 // A one-second overrun can be visible while FF is still busy.
                 // Keep polling. Only the terminal path can authorize a retry.
                 previous=position;
-                if (!recovery && position>first && position<until) Progress(r,position-offset);
+                if (!targeted && !recovery && position>first && position<until) Progress(r,position-offset);
             } while (std::chrono::steady_clock::now()<deadline);
             return Fail("Timed out waiting for CL9P completion.");
         };
@@ -188,6 +207,7 @@ class Reader {
         // and missing one-second markers. MeasureOnce drains FF and checks
         // the original speed before a summary read or another start.
         const DWORD until=first+count;
+        intervalStart=first;
         for (unsigned attempt=0;;++attempt) {
             bool retryable=false;
             const bool finished=MeasureOnce(first,until,recovery || attempt!=0,retryable);
@@ -283,13 +303,7 @@ class Reader {
         r.supported=true;
         return true;
     }
-public:
-    Reader(ScsiDrive& d,JitterResult& result,const std::function<bool()>& same)
-        :drive(d),r(result),unchanged(same) {}
-
-    bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
-              const Cl9pBetaPrompt& requestBeta={},
-              void (*preview)(const JitterResult&)=nullptr) {
+    bool Prepare(const DiscInfo& disc,const DiscRot::AudioRanges& ranges) {
         r.format=JitterFormat::Cl9pRaw;
         // SameMedium can learn a counter later for legacy scans. It cannot
         // retroactively bind the original TOC to that insertion.
@@ -300,7 +314,6 @@ public:
             disc.leadOutLBA<frames || disc.leadOutLBA>80*60*frames)
             return Fail("CL9P needs a single all-audio CD of up to 80 minutes.");
         r.totalSeconds=disc.leadOutLBA/frames;
-        const DWORD scanSeconds=(std::min)(r.totalSeconds,maxSeconds);
         if (!unchanged() || g_interrupt.IsInterrupted() || !Poll() ||
             (status[0] && !Finished() && !ConfirmAbort()))
             return Fail("CL9P measurement engine unavailable or already busy.");
@@ -309,6 +322,45 @@ public:
             read!=defaultRate || write || !unchanged())
             return Fail("CL9P needs the verified default CD speed setting (8468 KB/s read, 0 write).");
         r.measuredSpeedKB=read;
+        return true;
+    }
+public:
+    Reader(ScsiDrive& d,JitterResult& result,const std::function<bool()>& same)
+        :drive(d),r(result),unchanged(same) {}
+
+    bool ScanWindows(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+                     const std::vector<Cl99Servo::Rescan>& groups) {
+        targeted=true;
+        r.betaCadence=Cl9pBetaCadence::Off;
+        const auto plan=PlanWindows(groups,disc.leadOutLBA);
+        if (plan.empty()) return Fail("Rescans outside the CL9P jitter range.");
+        if (!Prepare(disc,ranges)) return false;
+        DWORD total=0;
+        for (const auto& w:plan) total+=w.end-w.first;
+        auto progress=[&] {
+            const DWORD done=r.covered/frames,tenths=970+29*done/total;
+            std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Jitter rescans  "
+                      << done << '/' << total << " CD seconds including reference    " << std::flush;
+        };
+        progress();
+        for (const auto& w:plan) {
+            for (DWORD second=w.first;second<w.end;) {
+                const DWORD first=second+offset,count=BlockSize(first,w.end-second);
+                if (!unchanged() || g_interrupt.IsInterrupted() || !ReadInterval(first,count)) return false;
+                second+=count;
+                progress();
+            }
+        }
+        if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        r.completed=true;
+        return true;
+    }
+
+    bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+              const Cl9pBetaPrompt& requestBeta={},
+              void (*preview)(const JitterResult&)=nullptr) {
+        if (!Prepare(disc,ranges)) return false;
+        const DWORD scanSeconds=(std::min)(r.totalSeconds,maxSeconds);
         r.betaCadence=requestBeta ? requestBeta() : Cl9pBetaCadence::Off;
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
         if (r.BetaEnabled() && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))

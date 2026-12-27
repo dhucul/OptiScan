@@ -695,6 +695,8 @@ struct ServoRegion {
 struct FeTeResult : LiteOnMeasurementResult {
     std::vector<ServoRegion> regions;
     std::vector<Cl9pTrackCheck> trackChecks;
+    // Sparse CD-second ranges, including the local jitter reference margins.
+    JitterResult rescanJitter;
     // Snapshot success never sets completed or contributes to interval statistics.
     std::optional<Cl99Servo::Snapshot> servoSnapshot;
     std::optional<Cl99Servo::Sweep> servoSweep;

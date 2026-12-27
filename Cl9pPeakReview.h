@@ -10,22 +10,28 @@ namespace Cl9pJitter {
 // Use the same neighbourhood as the four-scan comparison. Excluding +/-5 s
 // keeps longer silent passages out of their own local reference.
 constexpr int peakRise=20;
+constexpr DWORD referenceSeconds=30;
+// Menu 33 can have gaps between rescan groups. Never join distant
+// seconds across a gap when computing the reference.
+inline std::optional<double> LocalRise(const std::vector<JitterSample>& rows,size_t i) {
+    std::array<int,2*(referenceSeconds-5)> ref{};
+    size_t n=0;
+    for (DWORD d=6;d<=referenceSeconds;++d) {
+        if (d<=i && rows[i-d].lba+75*d==rows[i].lba) ref[n++]=rows[i-d].jitter;
+        if (i+d<rows.size() && rows[i].lba+75*d==rows[i+d].lba) ref[n++]=rows[i+d].jitter;
+    }
+    if (n<8) return {};
+    std::sort(ref.begin(),ref.begin()+n);
+    return rows[i].jitter-(ref[(n-1)/2]+ref[n/2])/2.0;
+}
 inline size_t SelectPeaks(std::vector<JitterSample>& rows) {
     size_t count=0;
     for (size_t i=0;i<rows.size();++i) {
         auto& row=rows[i];
         row.peak.reset();
-        std::array<int,50> ref{};
-        size_t n=0;
-        for (size_t distance=6;distance<=30;++distance) {
-            if (distance<=i) ref[n++]=rows[i-distance].jitter;
-            if (i+distance<rows.size()) ref[n++]=rows[i+distance].jitter;
-        }
-        if (n<8) continue;
-        std::sort(ref.begin(),ref.begin()+n);
-        const double rise=row.jitter-(ref[(n-1)/2]+ref[n/2])/2.0;
-        if (rise>=peakRise) {
-            row.peak.emplace().rise=rise;
+        const auto rise=LocalRise(rows,i);
+        if (rise && *rise>=peakRise) {
+            row.peak.emplace().rise=*rise;
             ++count;
         }
     }

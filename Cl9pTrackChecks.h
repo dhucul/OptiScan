@@ -91,11 +91,12 @@ struct TrackAudio {
     }
 };
 
-using SectorObserver=std::function<void(DWORD,const Cl9pPeakReview&)>;
+// The PCM view is valid only for this visit. Both C2 formats have been compared.
+using SectorObserver=std::function<void(DWORD,const BYTE*,const Cl9pPeakReview&)>;
 inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
                                 std::vector<Cl9pTrackCheck>& checks,
                                 const std::function<bool()>& unchanged,
-                                const SectorObserver& observe={}) {
+                                const SectorObserver& observe={},DWORD progressEnd=999) {
     if (checks.empty()) return true;
     PairedReader reader{drive,disc.leadOutLBA,unchanged,{}};
     if (!reader.Current()) return false;
@@ -126,13 +127,13 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
             }
         }
         auto progress=[&](DWORD count) {
-            const DWORD tenths=900+99*(done+count)/total;
+            const DWORD tenths=900+(progressEnd-900)*(done+count)/total;
             std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Track " << t.number
                       << "  C2 / AccurateRip  " << count << '/' << length << " sectors    " << std::flush;
         };
         progress(0);
         const bool full=reader.Visit(t.first,length,[&](DWORD n,const BYTE* pcm,const Cl9pPeakReview& sector) {
-            if (observe) observe(t.first+n,sector);
+            if (observe) observe(t.first+n,pcm,sector);
             ++t.paired;
             t.c2+=sector.c2;
             t.changed+=sector.different;

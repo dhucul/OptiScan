@@ -13,8 +13,8 @@ namespace {
 // the native 0..1000 meter. Truncate so even the last partial step stays
 // below 100% until the scan has finished and the drive has been restored.
 void ReportSweepProgress(DWORD done,DWORD total,size_t samples,const Cl99Servo::Window* row) {
-    // The final tenth is reserved for C2 and AccurateRip after PLDS cleanup.
-    const auto tenths=900ULL*done/total;
+    // Reserve 80-90% for localized rescans and 90-100% for audio verification.
+    const auto tenths=800ULL*done/total;
     std::ostringstream line;
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << done << '/' << total
          << " Q sectors  Samples " << samples;
@@ -149,6 +149,166 @@ bool SignalRoute(Read& read,std::string& detail,Cl99Servo::Signal6C& signal) {
     return true;
 }
 
+// This runs inside the existing CL9P PLDS session, before audio checks.
+// No speed setup, calibration, manual result selection or audio reads.
+template<class Read,class Control,class CleanupRead,class Current>
+bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
+                    Read& read,Control& control,CleanupRead& cleanupRead,Current& current) {
+    using namespace Cl99Servo;
+    auto& detail=status.detail;
+    constexpr unsigned addresses[]={0x57f8,0x57f9,0x57fa,0x57fc,0x57fd,0x5756,0x55db,0x55dc,
+        0x5967,0x5968,0x5969,0x596a,0x5906,0x59c0,0x55e0,0x5741,0x5743,0x5745,0x5746,0x5748};
+    using State=std::array<BYTE,std::size(addresses)>;
+    auto reg=[](auto& io,unsigned addr,BYTE& v) {
+        BYTE cmd[10]{0xf1,2,0,0,BYTE(addr>>8),BYTE(addr),1};
+        alignas(16) std::array<BYTE,4> b{};
+        if (!io(cmd,b,"Monitor readback") || b[0] || b[1] || b[2]) return false;
+        v=b[3];
+        return true;
+    };
+    auto state=[&](auto& io,State& s) {
+        for (size_t k=0;k<s.size();++k) if (!reg(io,addresses[k],s[k])) return false;
+        return true;
+    };
+    BYTE cfg[10]{0xf1,6,0,7,0x40,0,0,0,0x20,0};
+    alignas(16) std::array<BYTE,8192> saved{},check{};
+    State original{};
+    if (!read(cfg,saved,"Rescan configuration") || !CanRead(saved) || !state(read,original) ||
+        original[0]!=0x24 || original[1]!=0x6c || original[2]!=0x75 || original[3] || original[4] ||
+        original[8]!=0x20 || original[9]!=0x20 || original[10]!=0x20 ||
+        (original[12]&128) || (original[13]&4)) {
+        if (!current()) return false;
+        sweep.rescans.clear();
+        sweep.rescanNote="Per-second scan skipped. Could not verify the default monitor settings.";
+        detail.clear();
+        return true;
+    }
+    auto verify=[&](auto& io,bool focus) {
+        State actual{},expected=original;
+        if (focus) expected[2]=0x24;
+        return state(io,actual) && actual==expected && io(cfg,check,"Rescan configuration") && check==saved;
+    };
+    auto select=[&](bool focus) {
+        BYTE cmd[12]{0xdf,0,9,0x59,2,0x24,0x6c,BYTE(focus?0x24:0x75),0,0,0,0};
+        return control(cmd);
+    };
+    bool switched=false;
+    auto restore=[&]() {
+        if (!switched) return true;
+        // An interrupted read must not bypass restoration on the original handle.
+        for (int retry=0;retry<2;++retry) {
+            if (select(false) && verify(cleanupRead,false)) {
+                switched=false;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto position=[&](DWORD at,bool& matched) {
+        Window w;
+        std::uint32_t bad=0;
+        std::string qDetail;
+        matched=ReadQInterval(read,at,32,w,qDetail,bad);
+        // Poor Q checksums may prevent positioning on a damaged section.
+        // Transport failures and medium changes must stop the rescan.
+        return matched || (!qDetail.empty() && current());
+    };
+    auto visit=[&](RescanSecond& sec,unsigned ch,unsigned pass,int& lead) {
+        const int start=int(sec.lba),limit=int(sweep.total);
+        const bool focus=ch==FocusSpan,level=ch==SignalLevel;
+        for (int retry=0;retry<4;++retry) {
+            bool matched=false;
+            if (retry) {
+                // A cache hit may leave the head at the last measurement.
+                const int reset=start<limit/2 ? (std::min)(limit-32,start+3000) : (std::max)(0,start-3000);
+                if (!position(reset,matched)) return false;
+            }
+            const int anchor=std::clamp(start-lead,0,limit-32);
+            if (!position(anchor,matched)) return false;
+            if (!matched) continue;
+            Signal6C signal;
+            BYTE slot=0,route=0;
+            if (!SignalRoute(read,detail,signal) || !reg(read,0x57fa,slot) ||
+                !reg(read,0x5969,route) || slot!=(focus?0x24:0x75) || route!=0x20) return false;
+            std::uint32_t before=0,after=0;
+            BYTE track=0;
+            bool audio=false;
+            if (!CurrentPosition(read,before,track,audio,detail)) return false;
+            if (!audio || before<sec.lba || before>=sec.lba+75) {
+                if (audio && int(before)-anchor>20 && int(before)-anchor<105)
+                    lead=std::clamp(int(before)-anchor-6,0,96);
+                continue;
+            }
+            BYTE cmd[12]{0xdf,0,9,0x59,0xa0,BYTE(ch<SignalSpan?0x23:0x22),BYTE(level?0x89:0x88),5,1};
+            alignas(16) std::array<BYTE,2> data{};
+            if (!read(cmd,data,"Per-second monitor") || !CurrentPosition(read,after,track,audio,detail)) return false;
+            int value=data[0]*256+data[1];
+            if (level) value=512+(value>=32768 ? value-65536 : value);
+            if (value<0 || value>1023) return false;
+            if (!audio || after<=before || after-before>=100) continue;
+            // Center the first pass. Offset the other two only when the
+            // measured advance leaves room within this same CD second.
+            const int slack=(std::max)(0,32-int(after-before+1)/2);
+            const int center=37+(pass==1?-slack:pass==2?slack:0);
+            lead=std::clamp(lead+int((before+after)/2)-start-center,-15,96);
+            if (after<sec.lba+75) {
+                sec.channels[ch][pass]={value,before,after};
+                return true;
+            }
+        }
+        return true; // no valid bracket: keep the explicit missing value
+    };
+
+    size_t total=0,done=0;
+    for (const auto& group:sweep.rescans) total+=group.seconds.size()*Visits*MonitorCount;
+    constexpr const char* labels[]={"FE","TE","0x6C span","0x6C level"};
+    std::cout << "\n  Per-second rescans of " << sweep.rescans.size()
+              << " areas. Three passes with temporary monitor selection.\n";
+    auto run=[&] {
+        for (auto& group:sweep.rescans) {
+            for (unsigned pass=0;pass<Visits;++pass) {
+                for (auto ch:{SignalSpan,TrackingSpan,FocusSpan,SignalLevel}) {
+                    if (!verify(read,false) || !current()) return false;
+                    const bool focus=ch==FocusSpan;
+                    if (focus) {
+                        switched=true;
+                        if (!select(true) || !verify(read,true)) return false;
+                    }
+                    int lead=54;
+                    for (size_t i=0;i<group.seconds.size();++i) {
+                        // Descending visits reduce stale read-ahead positions.
+                        auto& sec=group.seconds[group.seconds.size()-1-i];
+                        if (!visit(sec,ch,pass,lead)) return false;
+                        ++done;
+                        const auto tenths=800+100*done/total;
+                        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Rescan " << done << '/'
+                                  << total << "  Pass " << pass+1 << "/3  " << labels[ch]
+                                  << "  LBA " << sec.lba << "    " << std::flush;
+                        if (i%8==7 && !verify(read,focus)) return false;
+                    }
+                    if (!restore() || !verify(read,false)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    DriveSettingsGuard guard(restore);
+    const bool ok=run();
+    if (!guard.Finish() || !verify(cleanupRead,false)) {
+        status.cleanupFailed=true;
+        detail="Could not verify original servo settings. Power cycle the drive before further use.";
+        return false;
+    }
+    if (!current()) return false;
+    if (!ok) {
+        sweep.rescans.clear();
+        sweep.rescanNote="Per-second scan stopped. "+(detail.empty()?std::string("Monitor check failed."):detail);
+        detail.clear();
+    }
+    std::cout << "\n  Original monitor settings and configuration verified.\n";
+    return true;
+}
+
 }
 
 // Menu 20 and CL99 use one observation. Menu 33 on CL9P uses a single
@@ -165,6 +325,8 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
     }
     if (sweep) {
         sweep->windows.clear();
+        sweep->rescans.clear();
+        sweep->rescanNote.clear();
         sweep->total=sweep->covered=0;
         DWORD next=0;
         for (const auto& [first,last]:sweep->ranges) {
@@ -389,14 +551,38 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         }
         return sweep->covered==sweep->total;
     };
-    const bool ok=scan();
+    bool ok=scan();
+    if (ok && sweep && valid()) {
+        Cl99Servo::AnalyzeSpans(*sweep);
+        if (sweep->requestRescan && sweep->ranges.size()==1 && sweep->ranges.front().first==0 &&
+            sweep->ranges.front().second+1==sweep->total) Cl99Servo::PlanRescans(*sweep);
+        if (!sweep->rescans.empty()) {
+            if (!result.temporaryMode) {
+                sweep->rescans.clear();
+                sweep->rescanNote="Rescans require an OptiScan-owned PLDS session.";
+            } else {
+                auto control=[&](auto& cmd) {
+                    ScsiCommandSense st{};
+                    return IsOpen() && OpenSession()==session &&
+                        SendSCSIWithDetails(cmd,sizeof(cmd),nullptr,0,st,false,10,nullptr) && !st.response;
+                };
+                auto cleanupRead=[&](auto& cmd,auto& data,const char*) {
+                    ScsiCommandSense st{};
+                    DWORD got=0;
+                    return IsOpen() && OpenSession()==session &&
+                        SendSCSIWithDetails(cmd,sizeof(cmd),data.data(),DWORD(data.size()),st,true,10,&got) &&
+                        !st.response && got==data.size();
+                };
+                ok=RescanMonitors(*sweep,result,read,control,cleanupRead,valid);
+            }
+        }
+    }
     if (!restore.Finish()) {
         result.cleanupFailed=true;
         result.detail="Could not restore PLDS mode. Power cycle the drive before further use.";
     }
     if (!ok || result.cleanupFailed || !valid()) result.reply.reset();
-    else if (sweep) {
-        Cl99Servo::AnalyzeSpans(*sweep);
+    else if (sweep && sweep->rescans.empty() && sweep->rescanNote.empty()) {
         ReportSweepProgress(sweep->covered,sweep->total,sweep->windows.size(),&sweep->windows.back());
     }
     return result;

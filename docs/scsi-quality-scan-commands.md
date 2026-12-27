@@ -80,8 +80,8 @@ is requested by this loop. Check the LT mirror before each sample group.
 Bracket the group with `READ SUB-CHANNEL` (`42`, SubQ set, format 1, LBA units).
 
 * Verify route `0x22` using ten-byte `F1 02` register reads. Require
-  `X57F9=6C` and `X5968=20`. Stop if the route differs. OptiScan leaves
-  the monitor selections untouched. Record the packed 12-bit gain settings
+  `X57F9=6C` and `X5968=20`. Stop if the route differs. The initial sweep
+  leaves the monitor selections untouched. Record the packed 12-bit gain settings
   from X576A, X5733 and X577B with their high bits from X58D2 and X5734.
 * Read two bytes with `DF 00 09 59 A0 22 89 05 01 00 00 00` and add 512
   to the signed big-endian midpoint offset. Repeat with mode `88` for the
@@ -150,7 +150,7 @@ lead-out reports at either end. A failed command
 stops the sweep. A successful but inconsistent extra position report
 makes that interval unavailable for assessment.
 
-After completion and successful cleanup, compare each positioned span to
+After completing the Q traversal, compare each positioned span to
 other positioned spans within 6,000 sectors on either side on the same
 reported track and in the same audio range. Each of the three gain
 settings must differ by at most 2% of the smaller value. Require at least
@@ -181,9 +181,134 @@ sweeps retain the observed values and omit all assessments. A flag
 identifies a location to recheck. The signal source is unconfirmed and
 the readings cannot establish a physical defect or an audio error.
 
+##### Per-second CL9P rescans
+
+On an iHAS124 F running CL9P with a stable, single-session audio CD,
+menu 33 revisits each full CD second touched by an original flag. It
+adds eight seconds of context on each side where available and merges
+overlapping ranges. It preserves the original flags and track selection
+for the audio checks. No separate rescan command is needed.
+
+The servo measurements use three passes. Each reads four quantities separately
+with window setting 5. Route 22 hex supplies the 0x6C span and midpoint.
+Route 23 hex supplies the likely tracking span with X57FA at 75 hex
+and the likely focus span with X57FA temporarily set to 24 hex.
+These short spans have a different scale from the main FE/TE readings.
+Rescans require OptiScan's own temporary PLDS session, the expected
+monitor layout and a valid LT configuration. The drive can change
+speed during reads. The servo passes send no speed or calibration command.
+
+The drive must return a majority of valid Q positions for the positioning
+block, with increasing audio positions inside the same 75-sector second
+before and after the measurement. Retry a missed position up to three
+times, then leave a gap. Pregap track numbers can change inside a second.
+These observations do not establish simultaneous or sector-exact capture.
+OptiScan restores the third monitor after each focus pass, including on
+interruption, and compares the routing, correction bytes and configuration
+with their original values. Unverified cleanup blocks publication and
+audio checks. A safely stopped rescan leaves the original audio checks
+in place. A failed restoration may require power cycling the drive.
+
+Each close-up column represents one second. Divide each visit by the
+median of its unflagged neighbors in the same area and pass, requiring at
+least four reference seconds and a positive median. Plot the median of
+at least two usable visits, or `?` when there are too few. Bar heights
+increase at 0.60, 0.80, 0.95, 1.05, 1.25, 1.50 and 4 times the reference.
+These are display steps. No failure threshold has been calibrated. If a
+channel lacks adequate reference data, the area uses raw medians, scaled
+independently per row. The Audio row repeats the existing region verdicts.
+
+Completed `fete_sweep.csv` files include `# rescan=` records before the CSV
+header. Each line contains the area number, start LBA, original flag (0/1),
+then FE span, TE span, 0x6C span and 0x6C midpoint. Each quantity has three
+pipe-separated visits in the form `value:before:after` with positions in
+LBAs. A dash marks a missing reading.
+
+##### Jitter in the per-second graph
+
+After restoring the monitors, exiting PLDS mode and checking the affected
+tracks, menu 33 reads jitter for the same seconds in a separate pass. The
+purple Jitter row shares the FE, TE, Span and Level time axis. Each column
+uses the nominal start LBA of a full CD second. The firmware timestamp
+marks the end of that interval and includes the two-second lead-in.
+The measurements can be compared by second but are acquired at different
+times. No beta snapshot, saved menu 31 scan or extra audio read is used.
+
+The Jitter row shows the change in raw units from the local median.
+As in menu 31, reference seconds lie 6–30 seconds away on either side.
+At least eight are needed. The fourth bar is typical (−5 to below +5).
+Bar heights increase at −15, −10, −5, +5, +10, +15 and +20. A full bar
+meets the menu 31 review threshold. The PCM row identifies silence
+in the same second. Jitter and silence leave the Audio mark intact. The
+numbers below the graph give the largest change across the displayed
+seconds, including context, and the servo readings at that time. They
+also give jitter at the largest flagged span. A question mark in the
+Jitter row means the reading or its reference is unavailable.
+
+OptiScan merges overlapping reference margins and splits requests at
+absolute minute boundaries. The same CL9P reader as menu 31 verifies
+default speed (8468/0 KB/s), completion, restoration, detail markers
+and summary codes. The firmware controls speed during a measurement.
+Cancel waits for the interval to finish. No request exceeds absolute
+79:59. A media change or unverified cleanup prevents publication.
+After a safe measurement failure OptiScan keeps the servo and audio
+results and reports jitter as unavailable for the sweep.
+
+In `fete_sweep.csv`, `# jitter=` records contain start LBA, raw value,
+end marker LBA, block ID and the original ten bytes, including reference
+seconds. Each `# jitter_block=` records the ID, absolute first second,
+requested duration and 22-byte summary. A failed pass instead records
+`# jitter_unavailable=` and its reason.
+
+##### Digital silence in the per-second graph
+
+Menu 33 checks the audio already returned by the paired 296- and
+294-byte C2 reads on affected tracks. It requires 76 consecutive
+paired sectors for each displayed second. The first six stereo frames
+of sector 0 are skipped and the first six of sector 75 included, giving
+44,100 stereo frames at the CL9P +6 offset. Both samples of a stereo
+frame must be exactly zero. Low-level audio and a pregap alone cannot
+qualify. No extra audio reads or saved audio are needed.
+
+The PCM row aligns with FE, TE, 0x6C and jitter. The text under the
+graph describes silence at the largest flagged span and jitter change,
+and at any other jitter rises of at least 20 raw units.
+
+| PCM | Interpretation |
+|---|---|
+| S | All 44,100 stereo frames are zero. |
+| P | A run of at least 588 consecutive zero frames (13.3 ms) occurs within part of the second. |
+| . | No run that long was found in this second. |
+| ? | Missing paired sectors, disputed evidence or incomplete track verification. |
+| ! | C2 indication or audio disagreement on a contributing track. |
+| X | AccurateRip checksum mismatch on a contributing track. |
+
+Menu 31 checks for a run through the final frame of a second. Menu 33
+checks the entire second, including a return to audio before it ends.
+Runs are clipped at the second boundaries. A close-up margin extending
+outside the paired track reads can appear as unknown. The extra sector
+used for an AccurateRip checksum alone cannot establish silence.
+An isolated CL9P 0x20 trailer remains a separate count. If a track has
+a warning, mismatch or incomplete check, that takes priority over a
+silence label. Where no AccurateRip reference exists, paired audio can
+still show silence and the Audio row retains its review mark.
+
+The PCM row shows coincidence, with separate passes for servo and
+jitter. Even a fully silent second cannot rule out a physical defect.
+A peak outside detected silence does not prove damage. Use the track
+and region checks to assess audio integrity.
+
+Each `# silence=` line in a completed `fete_sweep.csv` stores the
+start LBA, displayed mark, consecutive paired sector count from that
+LBA, and the start and length of the longest zero run in stereo frames
+relative to the corrected second. Unverified or conflicting measurements
+use dashes for start and length.
+
 ##### Automatic verification of CL9P servo flags
 
-Menu 33 reserves 90% of progress for the servo sweep. Only after it
+Menu 33 reserves 80% for the main sweep and 10% for servo rescans.
+With close-ups, audio checks reach 97% and jitter fills the remaining
+progress before the final media check. Only after the servo scan
 finishes and temporary PLDS mode is restored does the program check the
 audio at flagged host intervals. Each track overlapping a flagged interval
 is checked once. A transition can select both tracks. If there are no

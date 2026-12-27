@@ -1,5 +1,6 @@
 #include "LiteOnMeasurementChecks.h"
 #include "../AccurateRip.h"
+#include "../Cl9pJitter.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -12,11 +13,73 @@ int main() {
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
     using S=IhasServoDevice::S;
+    {
+        auto runAt=[](unsigned start,unsigned length,int skip=-1) {
+            Cl99Servo::SilenceWindow s;
+            for (int sector=0;sector<=75;++sector) {
+                if (sector==skip) continue;
+                std::array<BYTE,AUDIO_SECTOR_SIZE> audio{};
+                for (unsigned i=0;i<588;++i) {
+                    const auto frame=sector*588+i;
+                    // A single low bit in just one channel breaks the zero run.
+                    if (frame<start+6 || frame>=start+6+length) audio[i*4+i%4]=1;
+                }
+                s.Add(sector,audio);
+            }
+            return s;
+        };
+        const auto all=runAt(0,44100);
+        check(all.paired==76 && all.start==0 && all.longest==44100,
+              "exact digital silence uses +6 frames and includes the last six from the next sector");
+        const auto ending=runAt(43512,588);
+        check(ending.start==43512 && ending.longest==588 && runAt(43513,587).longest==587 &&
+              runAt(0,588).longest==588 && runAt(17321,588).start==17321 && !runAt(0,0).longest,
+              "partial silence can start or end anywhere while even one nonzero stereo byte breaks it");
+        const auto hole=runAt(0,44100,30);
+        check(hole.paired==30 && hole.longest==30*588-6 && runAt(0,44100,75).paired==75,
+              "missing sectors and a missing offset tail cannot certify silence");
+    }
     auto sweep=[](S s,DiscInfo disc=plain(2300)){
         disc.accurateRipLookupAttempted=true;
         return runMeasurement<FeTeMenuOperation>(Case::Control,std::move(disc),s);
     };
     auto r=sweep(S::Live);
+    check(!dev.ihas.switched && !dev.cl9p.polls && r.sweep.find("# rescan=")==std::string::npos,
+          "a clean sweep never reprograms a monitor or schedules a rescan");
+    {
+        Cl99Servo::Sweep plan;
+        plan.total=10001;
+        auto& points=plan.windows.emplace_back().points;
+        for (auto start:{0u,75u,2620u,2770u,9790u}) {
+            auto& point=points.emplace_back();
+            point.start=start;
+            point.sectors=start==9790?211:150;
+            point.flagged=true;
+        }
+        Cl99Servo::PlanRescans(plan);
+        check(plan.rescans.size()==3 && plan.rescans.front().seconds.front().lba==0 &&
+              plan.rescans.back().seconds.back().lba==9900 && !plan.rescanNote.empty() &&
+              plan.rescans[1].seconds.size()==21 &&
+              std::count_if(plan.rescans[1].seconds.begin(),plan.rescans[1].seconds.end(),
+                            [](const auto& s){return s.flagged;})==5,
+              "merge adjacent track flags, include partial overlaps and clip padding at both ends");
+        const auto windows=Cl9pJitter::PlanWindows(plan.rescans,plan.total);
+        check(windows.size()==2 && windows[0].first==0 && windows[0].end==77 &&
+              windows[1].first==92 && windows[1].end==133,
+              "merge overlapping jitter references without reading across a gap or into the trailing partial second");
+        std::vector<Cl99Servo::Rescan> edge(1);
+        edge[0].seconds={{4795*75},{4799*75}};
+        const auto last=Cl9pJitter::PlanWindows(edge,4800*75);
+        check(last.size()==1 && last.front().first==4765 && last.front().end==4798,
+              "clip at absolute 79:59 after allowing for the two-second MSF offset");
+        std::vector<JitterSample> sparse(55);
+        for (DWORD i=0;i<sparse.size();++i) {
+            sparse[i].lba=(i+(i>=25 ? 300 : 0))*75;
+            sparse[i].jitter=i<25 ? 500 : i==25 ? 910 : 890;
+        }
+        check(Cl9pJitter::LocalRise(sparse,25)==20 && Cl9pJitter::LocalRise(sparse,24)==0,
+              "a distant reference cannot bias either side of a gap in the jitter graph");
+    }
     check(r.status==0 && r.preserved() && r.partial.empty() && r.snapshot=="prior" &&
           r.has("CL9P servo sweep") && r.has("0x75 (likely tracking) range 39") &&
           r.has("0x24 (likely focus) range    0") && !r.has("Average FE") &&
@@ -25,8 +88,8 @@ int main() {
           dev.ihas.enables==1 && dev.ihas.disables==1 && !dev.ihas.enabled,
           "CL9P traverses multiple intervals within one temporary session");
     const auto initial=r.text.find("\r  0.0%  0/2300 Q sectors");
-    const auto first=r.text.find("\r  5.8%  150/2300 Q sectors  Samples 1");
-    const auto second=r.text.find("\r  11.7%  300/2300 Q sectors  Samples 1");
+    const auto first=r.text.find("\r  5.2%  150/2300 Q sectors  Samples 1");
+    const auto second=r.text.find("\r  10.4%  300/2300 Q sectors  Samples 1");
     const auto full=r.text.find("\r  100.0%  2300/2300 Q sectors  Samples 3");
     check(initial<first && first<second && second<full && full!=std::string::npos &&
           r.text.rfind("100.0%")==full+3,
@@ -86,12 +149,21 @@ int main() {
     check(!r.status && r.sweep.find("0:150:90:1:")!=std::string::npos,
           "a completely blank Q slot still counts as a failure");
     r=sweep(S::AdjacentGains,plain(6000));
+    check(!r.status && dev.ihas.switched==3 && dev.ihas.restored==3 && !dev.ihas.focus &&
+          r.sweep.find("# rescan=2 ")==std::string::npos,
+          "overlapping rescan margins are captured only once across two primary flags");
     check(!r.status && r.has("Inspect track 1 at host LBAs 2600-2999. Peak span 140") &&
           r.has("Inspect track 1 at host LBAs 3000-3449. Peak span 200") &&
           r.has("local median 60, threshold 105") && r.has("local median 90, threshold 158") &&
           r.has("Regions to inspect 2.") && dev.ihas.compactSectors==6000 && !dev.ihas.boundary,
           "adjacent elevated runs with incompatible gains keep separate peaks and thresholds");
     r=sweep(S::SpanRun,plain(6000));
+    check(r.has("Per-second rescans") && r.has("Span peak in flag") && r.has("288/288 positioned") &&
+          r.sweep.find("# rescan=1 1800 1 40:")!=std::string::npos &&
+          r.sweep.find(" 60:")!=std::string::npos && r.sweep.find(" 210:")!=std::string::npos &&
+          r.sweep.find(" 712:")!=std::string::npos && r.has("4.20x") &&
+          !dev.sets && !dev.ihas.focus && dev.ihas.switched==3 && dev.ihas.restored==3,
+          "all four channels have per-second positions, three visits and baseline-relative summaries");
     check(r.status==0 && r.has("Inspect track 1 at host LBAs 1750-2299") &&
           r.has("local median 90, threshold 158") && r.has("Q CRC failures 0/550") &&
           r.sweep.find(",180,7,2,inspect,")!=std::string::npos && dev.ihas.measurements==6,
@@ -177,6 +249,107 @@ int main() {
               r.sweep.find("result review tracks none")!=std::string::npos,
               "mixed discs do not trigger audio verification across data boundaries");
     }
+    Accessibility::enabled=false;
+    {
+        auto quiet=[](S scenario,bool badReference=false) {
+            DiscInfo disc=plain(2000);
+            track(disc,2,2000,3999);
+            track(disc,3,4000,5999);
+            disc.accurateRipLookupAttempted=true;
+            if (badReference) {
+                disc.accurateRipPressings.assign(1,AccurateRipPressing(3));
+                disc.accurateRipPressings[0][0]={1,1,0,false};
+            }
+            return runMeasurement<FeTeMenuOperation>(Case::Control,disc,scenario,Cl9pJitterDevice::S::Good);
+        };
+        r=quiet(S::SilentRun);
+        check(!r.status && dev.ihas.compactSectors==4000 && !dev.ihas.boundary &&
+              r.sweep.find("# silence=1725 P 76 42337 1763")!=std::string::npos &&
+              r.sweep.find("# silence=1800 S 76 0 44100")!=std::string::npos &&
+              r.sweep.find("# silence=1950 S 76 0 44100")!=std::string::npos &&
+              r.sweep.find("# silence=2025 P 76 0 1758")!=std::string::npos &&
+              r.sweep.find("# silence=2100 . 76")!=std::string::npos &&
+              r.has("Unconfirmed 0x20") && r.has("  PCM    ") && r.has("outside detected silence"),
+              "the paired read supplies silence across a TOC boundary with no extra audio or AR reference");
+        auto pos=r.text.find("\n  PCM    ");
+        auto line=pos==std::string::npos ? std::string() : r.text.substr(pos+10,r.text.find('\n',pos+1)-(pos+10));
+        for (auto at=line.find("\x1b[");at!=std::string::npos;at=line.find("\x1b[")) {
+            const auto end=line.find('m',at);
+            if (end==std::string::npos) break;
+            line.erase(at,end-at+1);
+        }
+        check(line=="........PSSSP...........", "the PCM graph has one mark in every corresponding servo and jitter column");
+        for (S scenario:{S::SilentC2,S::SilentDifferent,S::SilentDisputed}) {
+            r=quiet(scenario);
+            const auto expected=scenario==S::SilentDisputed ? "# silence=1800 ? 76 - -" : "# silence=1800 ! 76 - -";
+            check(!r.status && r.sweep.find(expected)!=std::string::npos &&
+                  r.sweep.find("# silence=1800 S")==std::string::npos,
+                  "silent audio cannot hide C2, conflicting PCM or disputed data "+std::to_string(int(scenario)));
+        }
+        r=quiet(S::SilentRun,true);
+        check(!r.status && r.sweep.find("# silence=1800 X 76 - -")!=std::string::npos &&
+              r.has("AR no match at +6"),"a checksum mismatch takes priority over silence");
+    }
+    {
+        using J=Cl9pJitterDevice::S;
+        auto rescan=[](J scenario) {
+            auto disc=plain(6000);
+            disc.accurateRipLookupAttempted=true;
+            return runMeasurement<FeTeMenuOperation>(Case::Control,disc,S::SpanRun,scenario);
+        };
+        r=rescan(J::Good);
+        check(!r.status && dev.cl9p.starts==2 && dev.cl9p.details==2 && !dev.cl9p.writes &&
+              dev.cl9p.start==60 && dev.cl9p.end==71 && !dev.sets && r.has("  Jitter ") &&
+              r.has("Jitter max change") && r.has("69/69 CD seconds including reference") &&
+              r.sweep.find("# jitter=1800 908 1877 0 ")!=std::string::npos &&
+              r.sweep.find("# jitter_block=1 60 11 ")!=std::string::npos,
+              "jitter aligns by LBA across absolute minute boundaries after PLDS and C2 with no beta");
+        check(r.text.find("97.0%  Track")<r.text.find("97.0%  Jitter rescans") &&
+              r.text.find("97.0%  Jitter rescans")<r.text.find("99.9%  Jitter rescans") &&
+              r.text.find("99.9%  Jitter rescans")<r.text.find("100.0%") &&
+              r.text.find("100.0%")==r.text.rfind("100.0%"),
+              "progress advances through the new phase and reaches 100 percent only after jitter");
+        check(r.has("  Jitter ") && r.has("908 raw (+0)") && r.has("  Audio  ") &&
+              r.text.find("  Level  ")<r.text.find("\n  Jitter ",r.text.find("  Level  ")) && r.text.find("\n  Jitter ",r.text.find("  Level  "))<r.text.find("  Audio  "),
+              "console includes aligned jitter bars and numeric values before independent audio results");
+        r=rescan(J::Hole);
+        check(!r.status && dev.cl9p.starts==3 && r.sweep.find("# jitter=150 913 227 1 ")!=std::string::npos,
+              "missing jitter timestamp gets its own validated one-second recovery block");
+        for (auto s:{J::OtherRate,J::FailLater,J::BadMean}) {
+            r=rescan(s);
+            check(!r.status && r.has("Jitter unavailable") && r.has("Span peak in flag") &&
+                  r.sweep.find("# jitter=")==std::string::npos && r.sweep.find("# jitter_unavailable=")!=std::string::npos &&
+                  (s!=J::OtherRate || !dev.cl9p.starts),
+                  "bad interval or wrong speed retains servo and audio but no jitter "+std::to_string(int(s)));
+        }
+        for (auto s:{J::Cancel,J::Change,J::SpeedChanged}) {
+            r=rescan(s);
+            check(r.status && r.sweep=="prior" && !r.has("100.0%") && dev.cl9p.starts==1 &&
+                  (s!=J::Cancel || (!dev.cl9p.running && r.stopped)) && (s!=J::Change || !r.hasTOC),
+                  "interruption, media change or unverified FF cleanup prevents publication "+std::to_string(int(s)));
+        }
+    }
+    r=sweep(S::RescanStale,plain(6000));
+    check(!r.status && r.has("0/288 positioned") && r.has("  FE     ") && r.text.find(std::string(24,'?'))!=std::string::npos &&
+          r.sweep.find(" 1 -|-|- -|-|- -|-|- -|-|-")!=std::string::npos &&
+          dev.ihas.compactSectors==6000, "stale positions create graph gaps while audio checks still run");
+    r=sweep(S::RescanGuard,plain(6000));
+    check(!r.status && !dev.ihas.switched && r.has("Could not verify the default monitor") &&
+          dev.ihas.compactSectors==6000, "unknown monitor state blocks automatic selection");
+    r=sweep(S::RescanShort,plain(6000));
+    check(!r.status && !dev.ihas.focus && !dev.ihas.enabled && dev.ihas.restored==1 &&
+          r.has("Per-second scan stopped") && r.sweep.find("# rescan=")==std::string::npos &&
+          dev.ihas.compactSectors==6000, "short focus response restores routing and retains audio verification");
+    for (auto s:{S::RescanCancel,S::RescanSwap,S::RescanRestore}) {
+        r=sweep(s,plain(6000));
+        check(r.status==(s==S::RescanCancel ? 2 : 1) && r.sweep=="prior" &&
+              !r.has("100.0%") && !dev.ihas.enabled && !dev.ihas.audioCommands &&
+              (s==S::RescanRestore ? dev.ihas.restored>=2 && r.sweepPartial.empty() :
+                                      !dev.ihas.focus && dev.ihas.restored==1) &&
+              (s!=S::RescanSwap || !r.hasTOC),
+              "cancellation, media change and restoration failure cannot certify a rescan "+std::to_string(int(s)));
+    }
+    Accessibility::enabled=true;
     for (auto s:{S::SpanSpike,S::SpanGain,S::SpanPosition,S::SpanZero}) {
         r=sweep(s,plain(6000));
         check(!r.status && !r.has("Inspect track") && r.sweep.find(",inspect,")==std::string::npos &&
@@ -223,7 +396,7 @@ int main() {
     r=sweep(S::Live,mixed);
     check(!r.status && r.sweep.find("# q_sectors_traversed=1600")!=std::string::npos &&
         r.sweep.find("2200,400,400")!=std::string::npos &&
-        r.has("\r  67.5%  1200/1600 Q sectors") && r.has("\r  100.0%  1600/1600 Q sectors") &&
+        r.has("\r  60.0%  1200/1600 Q sectors") && r.has("\r  100.0%  1600/1600 Q sectors") &&
         std::all_of(dev.ihas.qReads.begin(),dev.ihas.qReads.end(),[](auto pair){
             return pair.first+pair.second<=1200 || pair.first>=2200;
         }),"CL9P skips data ranges without pretending to measure the gap");
@@ -251,7 +424,7 @@ int main() {
     for(auto s:{S::LateReject,S::LateCancel,S::LateSwap,S::LateRestore}){
         r=sweep(s);
         const bool discard=s==S::LateSwap || s==S::LateRestore;
-        check(r.has("\r  39.1%  1000/2300 Q sectors") && !r.has("100.0%"),
+        check(r.has("\r  34.7%  1000/2300 Q sectors") && !r.has("100.0%"),
               "an interrupted scan or failed cleanup cannot finish the meter "+std::to_string(int(s)));
         check(r.status==(s==S::LateCancel?2:1) && r.sweep=="prior" &&
             dev.ihas.enables==1 && dev.ihas.disables==1 &&

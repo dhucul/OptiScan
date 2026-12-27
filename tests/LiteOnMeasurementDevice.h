@@ -155,7 +155,13 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
 
 bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& sense,
                                     bool in,DWORD,DWORD* got){
-    if(dev.cl9p.scenario!=Cl9pJitterDevice::S::None)
+    auto* command=static_cast<BYTE*>(arg);
+    const bool ihas=dev.ihas.scenario!=IhasServoDevice::S::None;
+    const bool timing=command[0]==0xff || !memcmp(command,"\xf1\x06\0\x06\xe6\x6c",6);
+    if(ihas && timing && (dev.ihas.enabled || dev.ihas.focus || dev.ihas.disables!=1 ||
+                           !dev.ihas.audioCommands || dev.ihas.restored!=3))
+        throw std::runtime_error("jitter before monitor restoration, PLDS cleanup or audio checks");
+    if((!ihas && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) || (ihas && timing))
         return dev.cl9p.Send(static_cast<BYTE*>(arg),size,static_cast<BYTE*>(data),len,sense,
                              in,got,dev.read,dev.changed);
     if(dev.ihas.scenario!=IhasServoDevice::S::None){

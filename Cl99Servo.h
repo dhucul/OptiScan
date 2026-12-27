@@ -79,11 +79,78 @@ struct Window {
     }
 };
 
+// Short route 23/22 readings have a different scale from DF 08 02.
+// Each visit must fit between the same two whole-second boundaries.
+enum Monitor : unsigned { FocusSpan, TrackingSpan, SignalSpan, SignalLevel, MonitorCount };
+inline constexpr unsigned Visits=3;
+struct MonitorSample {
+    int value=-1;
+    std::uint32_t before=0, after=0;
+};
+
+// One nominal audio second, corrected for the iHAS124 F's +6 stereo
+// frame offset. Keep only the longest run of exact two-channel zeros.
+struct SilenceWindow {
+    static constexpr unsigned perSector=588, perSecond=75*perSector, shift=6;
+    unsigned paired=0, run=0, start=0, longest=0;
+    void Add(unsigned sector,Bytes pcm) {
+        // A hole must not splice two short runs into apparent silence.
+        if (sector!=paired || sector>75 || pcm.size()!=4*perSector) return;
+        ++paired;
+        const auto end=sector==75 ? shift : perSector;
+        for (unsigned i=sector ? 0 : shift;i<end;++i) {
+            const auto* sample=pcm.data()+4*i;
+            if (sample[0] || sample[1] || sample[2] || sample[3]) run=0;
+            else if (++run>longest) {
+                longest=run;
+                start=sector*perSector+i+1-shift-run;
+            }
+        }
+    }
+};
+struct RescanSecond {
+    std::uint32_t lba=0;
+    bool flagged=false;
+    std::array<std::array<MonitorSample,Visits>,MonitorCount> channels{};
+    SilenceWindow silence;
+};
+struct Rescan {
+    std::vector<RescanSecond> seconds;
+};
+
 struct Sweep {
     std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
     std::vector<Window> windows;
     std::uint32_t covered=0, total=0;
+    bool requestRescan=false;
+    std::vector<Rescan> rescans;
+    std::string rescanNote;
 };
+
+// Include eight whole seconds of context on each side. Merge overlapping
+// padding, including two adjacent flags on opposite sides of a pregap.
+inline void PlanRescans(Sweep& sweep) {
+    sweep.rescans.clear();
+    const auto seconds=sweep.total/75;
+    if (!seconds) return;
+    std::vector<bool> flags(seconds);
+    for (const auto& row:sweep.windows) for (const auto& p:row.points) {
+        if (!p.flagged) continue;
+        for (auto i=p.start/75;i<seconds && i*75<p.start+p.sectors;++i) flags[i]=true;
+        if (p.start+p.sectors>seconds*75)
+            sweep.rescanNote="Trailing partial second excluded from rescans.";
+    }
+    for (std::uint32_t i=0;i<seconds;++i) {
+        if (!flags[i]) continue;
+        auto first=i>8 ? i-8 : 0;
+        auto end=(std::min)(i+9,seconds);
+        if (sweep.rescans.empty() || sweep.rescans.back().seconds.back().lba+75<first*75)
+            sweep.rescans.emplace_back();
+        auto& group=sweep.rescans.back().seconds;
+        if (!group.empty()) first=group.back().lba/75+1;
+        for (auto j=first;j<end;++j) group.push_back({j*75,flags[j]});
+    }
+}
 
 // Experimental screen for sustained, local changes. Q failures are
 // reported separately and never enter the span calculation.

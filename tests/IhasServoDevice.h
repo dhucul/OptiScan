@@ -17,12 +17,16 @@ struct IhasServoDevice {
         SignalCancelled, LateSignal, LowLevel, MaxLevel,
         SpanRun, SpanSpike, SpanZero, ShortSpan, SpanCancel, SpanSwap, SpanGain, SpanPosition, FirstPositionOld,
         BeforeRange, DataStart, DataAfterSpan, DataExtra, SpanRewind, ServoRewind, ZeroCRC, BlankQ, AdjacentGains,
-        AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail
+        AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail,
+        SilentRun, SilentC2, SilentDifferent, SilentDisputed,
+        RescanStale, RescanShort, RescanCancel, RescanRestore, RescanGuard, RescanSwap
     };
     using S=Scenario;
     S scenario=S::None;
     int config=0, traces=0, probes=0, enables=0, disables=0;
     bool enabled=false, changed=false;
+    bool rescan=false,focus=false;
+    int switched=0,restored=0;
     int positions=0, measurements=0, levels=0, spans=0, regs=0;
     DWORD head=0, audioCommands=0, compactSectors=0, boundary=0;
     std::vector<std::pair<DWORD,DWORD>> qReads;
@@ -49,7 +53,23 @@ struct IhasServoDevice {
             enabled=false;
             return scenario!=S::RestoreFailure && scenario!=S::LateRestore;
         }
-        if (!got || !data || !in || g_interrupt.IsInterrupted() || changed)
+        if (size==12 && c[0]==0xdf && c[4]==2) {
+            if (!enabled || !rescan || data || len || in ||
+                memcmp(c,"\xdf\0\x09\x59\x02\x24\x6c",7) || (c[7]!=0x24 && c[7]!=0x75) ||
+                c[8] || c[9] || c[10] || c[11]) throw std::runtime_error("unexpected monitor command");
+            if (c[7]==0x24) {
+                if (focus || g_interrupt.IsInterrupted() || changed) throw std::runtime_error("unsafe focus selection");
+                ++switched;
+                focus=true;
+            } else {
+                ++restored;
+                if (scenario==S::RescanRestore) return false;
+                focus=false;
+            }
+            return true;
+        }
+        const bool cleanup=rescan && !focus && c[0]==0xf1;
+        if (!got || !data || !in || (!cleanup && (g_interrupt.IsInterrupted() || changed)))
             throw std::runtime_error("unexpected servo read");
         memset(data,0,len);
         *got=len;
@@ -57,7 +77,7 @@ struct IhasServoDevice {
             DWORD at=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
             if (c[1]==4) {
                 const DWORD stride=c[9]==0x14 ? 2648 : c[9]==0x12 ? 2646 : 2352;
-                if (enabled || disables!=1 || !c[8] || c[8]>16 || at+c[8]>6000 ||
+                if (focus || enabled || disables!=1 || !c[8] || c[8]>16 || at+c[8]>6000 ||
                     (stride==2352 && c[9]!=0x10) || len!=stride*c[8] || c[10])
                     throw std::runtime_error("unsafe audio check before cleanup or outside disc");
                 ++audioCommands;
@@ -67,6 +87,16 @@ struct IhasServoDevice {
                     auto* q=data+i*stride;
                     q[0]=BYTE(1+(at+i)%193);
                     q[27]=BYTE(1+(at+i)%173);
+                    if (scenario>=S::SilentRun && scenario<=S::SilentDisputed) {
+                        // Both edges fall inside a second. The silent run crosses track 2.
+                        if (at+i>=1798 && at+i<2028) memset(q,0,2352);
+                        if (stride==2648) q[2647]=0x20;
+                        if (at+i==1850) {
+                            if (scenario==S::SilentC2 && stride==2646) q[2645]=0x20;
+                            if (scenario==S::SilentDifferent && stride==2646) q[12]=1;
+                            if (scenario==S::SilentDisputed && stride==2648) q[2647]=0x10;
+                        }
+                    }
                     if (stride==2648 && scenario==S::AudioTail) q[2647]=0x20;
                     if (stride==2646 && at+i==1850) {
                         if (scenario==S::AudioC2) q[2645]=0x20;
@@ -143,6 +173,12 @@ struct IhasServoDevice {
                 throw std::runtime_error("bad register request");
             ++regs;
             switch ((c[4]<<8)|c[5]) {
+            case 0x57f8: rescan=true; data[3]=scenario==S::RescanGuard?0:0x24; break;
+            case 0x57fa: data[3]=focus?0x24:0x75; break;
+            case 0x5967: case 0x5969: data[3]=0x20; break;
+            case 0x57fc: case 0x57fd: case 0x5756: case 0x55db: case 0x55dc: case 0x596a:
+            case 0x5906: case 0x59c0: case 0x55e0: case 0x5741: case 0x5743: case 0x5745:
+            case 0x5746: case 0x5748: break;
             case 0x57f9: data[3]=scenario==S::WrongSlot ? 0x24 : 0x6c; break;
             case 0x5968: data[3]=scenario==S::WrongRoute ? 0x21 : 0x20; break;
             case 0x58d2: data[3]=0x32; break;
@@ -157,6 +193,19 @@ struct IhasServoDevice {
             }
             if (scenario==S::BadRegister) data[2]=1;
             if (scenario==S::ShortRegister) --*got;
+            return true;
+        }
+        if (rescan && enabled && size==12 && len==2 && c[0]==0xdf) {
+            const BYTE expected[12]{0xdf,0,9,0x59,0xa0,c[5],c[6],5,1};
+            if (memcmp(c,expected,12) || (c[5]!=0x22 && c[5]!=0x23) ||
+                (c[6]!=0x88 && c[6]!=0x89) || (c[5]==0x23 && c[6]!=0x88) ||
+                (focus && c[5]!=0x23)) throw std::runtime_error("wrong rescan channel");
+            const bool high=head>=1750 && head<2300;
+            data[1]=c[5]==0x23 ? (focus?40:60) : c[6]==0x89 ? 200 : high?210:50;
+            if (scenario!=S::RescanStale) head+=24;
+            if (focus && scenario==S::RescanCancel) g_interrupt.SetInterrupted(true);
+            if (focus && scenario==S::RescanSwap) changed=true;
+            if (focus && scenario==S::RescanShort) --*got;
             return true;
         }
         const BYTE sample[12]{0xdf,8,2};

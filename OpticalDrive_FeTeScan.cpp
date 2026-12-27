@@ -3,6 +3,7 @@
 #include "LiteOnMeasurementWorkflow.h"
 #include "ConsoleGraph.h"
 #include "Cl9pCheckReport.h"
+#include "Cl9pJitter.h"
 
 namespace {
 // Use the host sectors that triggered the warning, not servo timestamps
@@ -46,10 +47,21 @@ bool VerifySpans(ScsiDrive& drive,const DiscInfo& disc,FeTeResult& r,
         std::cout << "  Audio checks skipped. A stable single-session audio TOC is required.\n";
         return true;
     }
-    // Tracks, sectors and regions are all in increasing LBA order.
-    size_t index=0;
+    // Reuse only paired reads, never the separate unpaired AR boundary
+    // read. Adjacent seconds share a sector but use disjoint PCM frames.
+    static_assert(Cl99Servo::SilenceWindow::perSector==Cl9pJitter::EndSilence::perSector);
+    static_assert(4*Cl99Servo::SilenceWindow::shift==Cl9pJitter::TrackAudio::shift);
+    std::vector<Cl99Servo::RescanSecond*> seconds;
+    for (auto& group:r.servoSweep->rescans)
+        for (auto& sec:group.seconds) seconds.push_back(&sec);
+    if (!seconds.empty()) std::cout << "\n  Checking digital silence during paired C2 reads (+6 stereo frames).\n";
+    // Tracks, sectors, close-ups and regions are all in increasing LBA order.
+    size_t index=0,next=0;
     return Cl9pJitter::CheckSelectedTracks(drive,disc,r.trackChecks,current,
-        [&](DWORD lba,const Cl9pPeakReview& sector) {
+        [&](DWORD lba,const BYTE* pcm,const Cl9pPeakReview& sector) {
+            while (next<seconds.size() && seconds[next]->lba+75<lba) ++next;
+            for (size_t j=next;j<seconds.size() && seconds[j]->lba<=lba;++j)
+                seconds[j]->silence.Add(lba-seconds[j]->lba,{pcm,AUDIO_SECTOR_SIZE});
             while (index<r.regions.size() && r.regions[index].end<=lba) ++index;
             if (index>=r.regions.size() || lba<r.regions[index].first) return;
             auto& region=r.regions[index];
@@ -58,12 +70,48 @@ bool VerifySpans(ScsiDrive& drive,const DiscInfo& disc,FeTeResult& r,
             region.changed+=sector.different;
             region.disputed+=sector.disputed;
             region.tail20+=sector.tail20;
-        });
+        },sweep.rescans.empty() ? 999 : 970);
+}
+
+// Keep all original region marks. A clean run of zeros cannot overrule
+// an adverse track check, including a warning outside the peak itself.
+char SilenceMark(const FeTeResult& r,const Cl99Servo::RescanSecond& sec) {
+    auto worst=PeakMark::None;
+    for (const auto& track:r.trackChecks)
+        if (track.first<sec.lba+76 && sec.lba<track.end) worst=std::max(worst,track.Mark());
+    if (worst==PeakMark::Warning) return '!';
+    if (worst==PeakMark::NoMatch) return 'X';
+    const auto& s=sec.silence;
+    if (worst==PeakMark::Unknown || worst==PeakMark::None || s.paired!=76) return '?';
+    if (s.longest==s.perSecond) return 'S';
+    return s.longest>=s.perSector ? 'P' : '.';
+}
+
+const char* SilenceName(char code) {
+    switch (code) {
+    case 'S': return "full digital silence";
+    case 'P': return "partial digital silence";
+    case '.': return "outside detected silence";
+    case '!': return "track read warning";
+    case 'X': return "track AR mismatch";
+    default: return "silence unverified";
+    }
 }
 
 void WriteChecks(std::ostream& file,const FeTeResult& r) {
     if (!r.completed) return;
     Cl9pReport::WriteTracks(file,r.trackChecks);
+    if (!r.servoSweep->rescans.empty()) {
+        file << "# silence_format=first_lba mark paired_prefix longest_start longest_frames"
+                " (+6, stereo frames in second, S full, P partial >=588, . none, ? incomplete, ! read warning, X AR mismatch)\n";
+        for (const auto& group:r.servoSweep->rescans) for (const auto& sec:group.seconds) {
+            const char mark=SilenceMark(r,sec);
+            file << "# silence=" << sec.lba << ' ' << mark << ' ' << sec.silence.paired;
+            if (mark=='S' || mark=='P' || mark=='.') file << ' ' << sec.silence.start << ' ' << sec.silence.longest;
+            else file << " - -";
+            file << '\n';
+        }
+    }
     for (const auto& region:r.regions) {
         file << "# region_" << region.first << "=end_exclusive " << region.end
              << " paired " << region.paired << " c2 " << region.c2 << " pcm_diff " << region.changed
@@ -237,6 +285,262 @@ bool WriteSpanProfile(std::ostream& file,const Cl99Servo::Window& row,bool compl
     return true;
 }
 
+// Preserve the existing one-row-per-sweep-interval CSV. Per-second
+// observations travel in the same atomic file as the original flags.
+void WriteRescans(std::ostream& file,const Cl99Servo::Sweep& sweep) {
+    if (!sweep.rescanNote.empty()) file << "# rescan_note=" << sweep.rescanNote << '\n';
+    if (sweep.rescans.empty()) return;
+    file << "# rescan_format=group first_lba flagged FE_span TE_span 6C_span 6C_level"
+            " (3 visits each, value:before:after separated by |, - for missing)\n"
+         << "# rescan_source=CL9P window 5, route 23 slots 24/75, route 22 slot 6C."
+            " Separate acquisitions in each CD second. Uncalibrated counts.\n";
+    unsigned id=0;
+    for (const auto& group:sweep.rescans) {
+        ++id;
+        for (const auto& sec:group.seconds) {
+            file << "# rescan=" << id << ' ' << sec.lba << ' ' << int(sec.flagged);
+            for (const auto& channel:sec.channels) {
+                char separator=' ';
+                for (const auto& v:channel) {
+                    file << separator;
+                    if (v.value<0) file << '-';
+                    else file << v.value << ':' << v.before << ':' << v.after;
+                    separator='|';
+                }
+            }
+            file << '\n';
+        }
+    }
+}
+
+bool WriteJitter(std::ostream& file,const JitterResult& jitter) {
+    if (!jitter.completed) {
+        if (!jitter.reason.empty()) file << "# jitter_unavailable=" << jitter.reason << '\n';
+        return true;
+    }
+    file << "# jitter_format=first_lba raw reported_lba block packet_hex (includes local references)\n"
+         << "# jitter_block_format=index absolute_first_second requested_seconds summary_hex\n"
+         << "# jitter_source=CL9P FF separate pass. Raw candidate, uncalibrated. Read KB/s "
+         << jitter.measuredSpeedKB << '\n';
+    auto hex=[&](const auto& bytes,size_t count) {
+        file << std::hex << std::setfill('0');
+        for (size_t i=0;i<count;++i) file << std::setw(2) << int(bytes[i]);
+        file << std::dec << std::setfill(' ') << '\n';
+    };
+    std::vector<std::vector<JitterSample>> blocks(jitter.cl9pBlocks.size());
+    DWORD next=0;
+    for (const auto& s:jitter.samples) {
+        if (s.lba<next || s.bytes!=10 || s.blockIndex>=blocks.size()) return false;
+        next=s.lba+75;
+        blocks[s.blockIndex].push_back(s);
+        file << "# jitter=" << s.lba << ' ' << s.jitter << ' ' << s.reportedLBA << ' ' << s.blockIndex << ' ';
+        hex(s.packet,s.bytes);
+    }
+    for (size_t i=0;i<blocks.size();++i) {
+        const auto& b=jitter.cl9pBlocks[i];
+        if (!Cl9pJitter::ValidBlock(b,blocks[i])) return false;
+        file << "# jitter_block=" << i << ' ' << b.first << ' ' << b.seconds << ' ';
+        hex(b.summary,b.summary.size());
+    }
+    return !blocks.empty();
+}
+
+struct JitterPoint {
+    int raw=0;
+    std::optional<double> rise;
+    std::string Text() const {
+        if (!raw) return "?";
+        std::ostringstream out;
+        out << raw << " raw";
+        if (rise) out << " (" << std::showpos << *rise << ')';
+        return out.str();
+    }
+};
+
+JitterPoint JitterAt(const JitterResult& jitter,DWORD lba) {
+    if (!jitter.completed) return {};
+    const auto& rows=jitter.samples;
+    const auto at=std::lower_bound(rows.begin(),rows.end(),lba,
+        [](const auto& row,DWORD address){return row.lba<address;});
+    if (at==rows.end() || at->lba!=lba) return {};
+    return {at->jitter,Cl9pJitter::LocalRise(rows,at-rows.begin())};
+}
+
+double Median(std::vector<double> v) {
+    if (v.empty()) return -1;
+    std::sort(v.begin(),v.end());
+    return (v[(v.size()-1)/2]+v[v.size()/2])/2;
+}
+
+void DrawRescans(const FeTeResult& r) {
+    using namespace Cl99Servo;
+    const auto& sweep=*r.servoSweep;
+    if (!sweep.rescanNote.empty()) std::cout << "  " << sweep.rescanNote << '\n';
+    if (sweep.rescans.empty()) return;
+    const auto& jitter=r.rescanJitter;
+    std::cout << "\n  Per-second rescans | one column per CD second | three servo visits (median)\n"
+              << "  FE and TE use short monitor spans. Level and span use 0x6C.\n"
+              << "  Compare with nearby unflagged seconds. 1x = typical, taller = higher.\n"
+              << "  Tallest servo bar = 4x or more. ? = missing reading or reference.\n"
+              << "  Audio marks apply to the original flags. V = clear C2 and an AR match.\n"
+              << "  PCM compares the audio in each second with exact digital zero in both channels.\n"
+              << "  S = silent second, P = partial silence (at least 588 frames), . = no such run.\n"
+              << "  ! = track read warning, X = AR mismatch, ? = missing or disputed evidence.\n"
+              << "  Silence can coincide with a peak. A peak outside silence still needs audio evidence.\n";
+    if (jitter.completed)
+        std::cout << "  Jitter (separate pass) is relative to the median 6-30 s away.\n"
+                  << "  Middle = typical. Full bar = +" << Cl9pJitter::peakRise << " raw or more, as in menu 31.\n"
+                  << "  Silence can raise jitter. Raw values are uncalibrated and do not prove damage.\n";
+    else if (!jitter.reason.empty()) std::cout << "  Jitter unavailable. " << jitter.reason << '\n';
+    constexpr const char* names[]={"FE","TE","Span","Level"};
+    using namespace Console::Sym;
+    constexpr const char* bars[]={Bar1,Bar2,Bar3,Bar4,Bar5,Bar6,Bar7,Bar8};
+    constexpr double edges[]={0.60,0.80,0.95,1.05,1.25,1.5,4.0};
+    auto time=[](std::uint32_t lba){return Console::detail::FormatDiscTime(lba);};
+    size_t region=0;
+    for (const auto& group:sweep.rescans) {
+        const auto& seconds=group.seconds;
+        size_t count=0,missing=0;
+        // Compare like visits, since the drive can change speed by itself.
+        // A missing bracket never contributes a zero or a positive verdict.
+        double baseline[MonitorCount][Visits]{};
+        bool relative=true;
+        for (unsigned ch=0;ch<MonitorCount;++ch) {
+            unsigned available=0;
+            for (unsigned pass=0;pass<Visits;++pass) {
+                std::vector<double> reference;
+                for (const auto& sec:seconds) {
+                    const auto v=sec.channels[ch][pass].value;
+                    ++count;
+                    if (v<0) ++missing;
+                    else if (!sec.flagged) reference.push_back(v);
+                }
+                if (reference.size()>=4) baseline[ch][pass]=Median(reference);
+                if (baseline[ch][pass]>0) ++available;
+            }
+            if (available<2) relative=false;
+        }
+        std::vector<std::array<double,MonitorCount>> values(seconds.size());
+        std::vector<PeakMark> marks(seconds.size());
+        std::vector<char> pcm(seconds.size());
+        std::vector<JitterPoint> timing(seconds.size());
+        double maximum[MonitorCount]{};
+        for (size_t i=0;i<seconds.size();++i) {
+            const auto& sec=seconds[i];
+            timing[i]=JitterAt(jitter,sec.lba);
+            pcm[i]=SilenceMark(r,sec);
+            while (region<r.regions.size() && r.regions[region].end<=sec.lba) ++region;
+            for (size_t j=region;j<r.regions.size() && r.regions[j].first<sec.lba+75;++j)
+                marks[i]=std::max(marks[i],RegionMark(r,r.regions[j]));
+            for (unsigned ch=0;ch<MonitorCount;++ch) {
+                std::vector<double> visits;
+                for (unsigned pass=0;pass<Visits;++pass) {
+                    const int v=sec.channels[ch][pass].value;
+                    const double ref=relative ? baseline[ch][pass] : 1;
+                    if (v>=0 && ref>0) visits.push_back(v/ref);
+                }
+                values[i][ch]=visits.size()<2 ? -1 : Median(visits);
+                maximum[ch]=std::max(maximum[ch],values[i][ch]);
+            }
+        }
+        std::cout << "\n  " << time(seconds.front().lba) << " - " << time(seconds.back().lba)
+                  << "   " << count-missing << "/" << count << " positioned readings\n";
+        if (!relative) std::cout << "  Insufficient baseline. Raw counts scaled to each row's maximum.\n";
+        auto number=[&](double v) {
+            std::ostringstream out;
+            if (v<0) return std::string("?");
+            out << std::fixed << std::setprecision(relative?2:1) << v << (relative?"x":"");
+            return out.str();
+        };
+        for (size_t begin=0;begin<seconds.size();begin+=60) {
+            const size_t end=std::min(begin+60,seconds.size());
+            if (!Accessibility::IsEnabled()) {
+                const auto first=time(seconds[begin].lba),last=time(seconds[end-1].lba);
+                std::cout << "  Time   " << first;
+                if (end-begin>first.size()+last.size())
+                    std::cout << std::string(end-begin-first.size()-last.size(),' ') << last;
+                std::cout << '\n';
+                for (unsigned ch=0;ch<MonitorCount;++ch) {
+                    std::cout << "  " << names[ch] << std::string(7-std::strlen(names[ch]),' ');
+                    Console::SetColor(ch<SignalSpan ? Console::Color::Cyan : Console::Color::Yellow);
+                    for (size_t i=begin;i<end;++i) {
+                        const double v=values[i][ch];
+                        if (v<0) std::cout << '?';
+                        else if (relative) std::cout << bars[std::upper_bound(std::begin(edges),std::end(edges),v)-edges];
+                        else std::cout << bars[int(v*7/std::max(1.0,maximum[ch]))];
+                    }
+                    Console::Reset();
+                    std::cout << '\n';
+                }
+                std::cout << "  Jitter ";
+                Console::SetColor(Console::Color::Magenta);
+                constexpr double steps[]={-15,-10,-5,5,10,15,Cl9pJitter::peakRise};
+                for (size_t i=begin;i<end;++i) {
+                    const auto& rise=timing[i].rise;
+                    if (rise) std::cout << bars[std::upper_bound(std::begin(steps),std::end(steps),*rise)-steps];
+                    else std::cout << '?';
+                }
+                Console::Reset();
+                std::cout << "\n  PCM    ";
+                for (size_t i=begin;i<end;++i) {
+                    const char mark=pcm[i];
+                    if (mark=='!' || mark=='X') Console::SetColor(Console::Color::Red);
+                    else if (mark=='S' || mark=='P') Console::SetColor(Console::Color::Green);
+                    else if (mark=='?') Console::SetColor(Console::Color::Yellow);
+                    else Console::Reset();
+                    std::cout << mark;
+                }
+                Console::Reset();
+                std::cout << "\n  Audio  ";
+                Cl9pReport::Markers(std::vector<PeakMark>(marks.begin()+begin,marks.begin()+end));
+                std::cout << '\n';
+            }
+            // Numeric peaks and coincident readings also work with screen readers.
+            auto context=[&](size_t i) {
+                std::cout << "  " << SilenceName(pcm[i]);
+                if (pcm[i]=='P') std::cout << " (" << seconds[i].silence.longest << " frames)";
+            };
+            for (unsigned ch:{FocusSpan,TrackingSpan,SignalSpan}) {
+                size_t best=end;
+                for (size_t i=begin;i<end;++i)
+                    if (seconds[i].flagged && values[i][ch]>=0 &&
+                        (best==end || values[i][ch]>values[best][ch])) best=i;
+                if (best==end) continue;
+                std::cout << "  " << names[ch] << " peak in flag " << time(seconds[best].lba)
+                          << "  " << number(values[best][ch]);
+                if (ch==SignalSpan) {
+                    context(best);
+                    std::cout << "\n    FE " << number(values[best][FocusSpan])
+                        << "  TE " << number(values[best][TrackingSpan]) << "  Level " << number(values[best][SignalLevel])
+                        << "  Jitter " << timing[best].Text();
+                }
+                std::cout << '\n';
+            }
+            size_t peak=end;
+            for (size_t i=begin;i<end;++i)
+                if (timing[i].raw && (peak==end || timing[i].rise>timing[peak].rise ||
+                    (timing[i].rise==timing[peak].rise && timing[i].raw>timing[peak].raw))) peak=i;
+            if (peak!=end) {
+                std::cout << "  Jitter " << (timing[peak].rise ? "max change " : "max raw ")
+                          << time(seconds[peak].lba) << "  " << timing[peak].Text()
+                          << (seconds[peak].flagged ? "  in flag" : "  nearby");
+                context(peak);
+                std::cout << "\n    FE " << number(values[peak][FocusSpan]) << "  TE " << number(values[peak][TrackingSpan])
+                          << "  Span " << number(values[peak][SignalSpan]) << "  Level " << number(values[peak][SignalLevel]) << '\n';
+            }
+            for (size_t i=begin;i<end;++i) {
+                if (i==peak || !timing[i].rise || *timing[i].rise<Cl9pJitter::peakRise) continue;
+                std::cout << "  Jitter rise " << time(seconds[i].lba) << "  " << timing[i].Text();
+                context(i);
+                std::cout << '\n';
+            }
+        }
+    }
+    std::cout << "  PCM    S silent   P partly silent   . outside silence   ? unknown\n"
+              << "  Audio  V verified   ! C2 or audio difference   X AR mismatch   R review   ? unknown\n"
+              << "  Sequential measurements. A higher span alone cannot confirm audio damage.\n";
+}
+
 struct ServoMode {
     using Result=FeTeResult;
     using Sample=FeTeSample;
@@ -264,12 +568,24 @@ struct ServoMode {
 
     static bool ScanIhas(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,
                          const DiscRot::AudioRanges& audio,
-                         Result& r,const std::function<bool()>& current) {
+                         Result& r,const std::function<bool()>& current,
+                         const std::function<bool()>& unchanged) {
         auto& sweep=r.servoSweep.emplace();
         sweep.ranges.assign(audio.begin(),audio.end());
+        if (disc.mediaIdentity && r.identity==disc.mediaIdentity && disc.sessionCount==1 &&
+            sweep.ranges.size()==1 && sweep.ranges.front().first==0 &&
+            sweep.ranges.front().second+1==disc.leadOutLBA) {
+            std::vector<Cl9pTrackCheck> validated;
+            Cl9pJitter::SelectAudioTracks(disc,r.totalSectors,validated,[](const auto&){return true;});
+            sweep.requestRescan=!validated.empty();
+        }
         std::cout << "  CL9P disc-wide servo sampling. Reading Q positions across "
                   << r.totalSectors << " audio sectors.\n"
                   << "  FE, TE, signal level and span (0x6C) are sampled sequentially.\n"
+                  << (sweep.requestRescan ?
+                      "  Suspected defects trigger per-second rescans with temporary focus monitor selection.\n"
+                      "  Jitter follows audio checks in a separate pass at firmware-controlled speed.\n" :
+                      "  Per-second rescans require a stable single-session audio disc.\n")
                   << "  After servo cleanup, flagged regions trigger full-track C2 and AccurateRip checks.\n"
                   << "  Temporary PLDS mode may be used. Use Cancel to stop.\n";
         const auto status=drive.ReadIhasServo(caps,current,&sweep);
@@ -281,6 +597,23 @@ struct ServoMode {
         r.supported=!sweep.windows.empty();
         if (!current() || !status.reply || r.cleanupFailed || !r.supported ||
             r.totalSectors!=r.covered || !VerifySpans(drive,disc,r,current) || !current()) return false;
+        if (!sweep.rescans.empty()) {
+            auto& jitter=r.rescanJitter;
+            jitter.identity=r.identity;
+            jitter.totalSectors=r.totalSectors;
+            std::cout << "\n  Rescanning jitter. Cancel stops after the current interval.\n";
+            if (!Cl9pJitter::Reader(drive,jitter,unchanged).ScanWindows(disc,audio,sweep.rescans)) {
+                r.cleanupFailed=jitter.cleanupFailed;
+                if (r.cleanupFailed) r.reason="Could not verify jitter completion and original speeds.";
+                if (r.cleanupFailed || !current()) return false;
+                // Do not mix incomplete reference windows with validated servo evidence.
+                jitter.samples.clear();
+                jitter.cl9pBlocks.clear();
+                if (jitter.reason.empty()) jitter.reason="Incomplete jitter intervals.";
+            }
+            std::cout << '\n';
+            if (!current()) return false;
+        }
         r.completed=true;
         std::cout << "\r  100.0%  " << r.covered << '/' << r.totalSectors << " Q sectors  Samples "
                   << sweep.windows.size() << "  Tracks checked " << r.trackChecks.size() << "\n";
@@ -312,6 +645,8 @@ struct ServoMode {
              << "# q_sectors_traversed=" << r.covered << "\n# q_sectors_planned=" << r.totalSectors << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
         WriteChecks(file,r);
+        if (r.completed) WriteRescans(file,sweep);
+        if (r.completed && !WriteJitter(file,r.rescanJitter)) return false;
         file << "host_start_lba,q_sectors,q_matches,first_q_lba,last_q_lba,position_before_lba,"
                 "position_after_lba,track_before,track_after,boundary,command_ms,selector_75,selector_24,raw_packet_hex,"
                 "selector_6c,span_6c,gain_576a,gain_5733,gain_577b,"
@@ -441,6 +776,7 @@ void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
         DrawSweepGraph(r,"TE - Tracking error (0x75, inferred)",Chart::Tracking);
         DrawSweepGraph(r,"Signal level (0x6C) - midpoint in counts",Chart::Level);
         DrawSweepGraph(r,"Signal span (0x6C) - variation in counts",Chart::Span);
+        if (r.completed) DrawRescans(r);
         return;
     }
     if (r.servoSnapshot) {
