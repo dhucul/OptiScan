@@ -2,17 +2,136 @@
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
 #include "ConsoleGraph.h"
+#include "Cl9pCheckReport.h"
 
 namespace {
+// Use the host sectors that triggered the warning, not servo timestamps
+// or a Q track number that may refer to the next track's pregap.
+bool Overlaps(const ServoRegion& region,const Cl9pTrackCheck& t) {
+    return region.first<t.end && region.end>t.first;
+}
+
+PeakMark RegionMark(const FeTeResult& r,const ServoRegion& region) {
+    PeakMark mark=PeakMark::None;
+    for (const auto& t:r.trackChecks)
+        if (Overlaps(region,t)) mark=std::max(mark,t.Mark());
+    if (mark==PeakMark::None) return PeakMark::Review;
+    if (region.c2 || region.changed) return PeakMark::Warning;
+    if (region.disputed || region.paired!=region.end-region.first)
+        mark=std::max(mark,PeakMark::Unknown);
+    return mark;
+}
+
+bool VerifySpans(ScsiDrive& drive,const DiscInfo& disc,FeTeResult& r,
+                 const std::function<bool()>& current) {
+    const auto& sweep=*r.servoSweep;
+    for (const auto& row:sweep.windows) {
+        for (const auto& point:row.points) {
+            if (!point.flagged) continue;
+            if (point.startsRun || r.regions.empty() || r.regions.back().end!=point.start)
+                r.regions.push_back({point.start,point.start+point.sectors});
+            else r.regions.back().end+=point.sectors;
+        }
+    }
+    if (r.regions.empty()) return true;
+    if (disc.mediaIdentity && disc.mediaIdentity==r.identity && disc.sessionCount==1 &&
+        sweep.ranges.size()==1 && sweep.ranges.front().first==0 &&
+        sweep.ranges.front().second+1==disc.leadOutLBA) {
+        Cl9pJitter::SelectAudioTracks(disc,r.totalSectors,r.trackChecks,[&](const auto& t) {
+            return std::any_of(r.regions.begin(),r.regions.end(),
+                [&](const auto& region){ return Overlaps(region,t); });
+        });
+    }
+    if (r.trackChecks.empty()) {
+        std::cout << "  Audio checks skipped. A stable single-session audio TOC is required.\n";
+        return true;
+    }
+    // Tracks, sectors and regions are all in increasing LBA order.
+    size_t index=0;
+    return Cl9pJitter::CheckSelectedTracks(drive,disc,r.trackChecks,current,
+        [&](DWORD lba,const Cl9pPeakReview& sector) {
+            while (index<r.regions.size() && r.regions[index].end<=lba) ++index;
+            if (index>=r.regions.size() || lba<r.regions[index].first) return;
+            auto& region=r.regions[index];
+            ++region.paired;
+            region.c2+=sector.c2;
+            region.changed+=sector.different;
+            region.disputed+=sector.disputed;
+            region.tail20+=sector.tail20;
+        });
+}
+
+void WriteChecks(std::ostream& file,const FeTeResult& r) {
+    if (!r.completed) return;
+    Cl9pReport::WriteTracks(file,r.trackChecks);
+    for (const auto& region:r.regions) {
+        file << "# region_" << region.first << "=end_exclusive " << region.end
+             << " paired " << region.paired << " c2 " << region.c2 << " pcm_diff " << region.changed
+             << " disputed " << region.disputed << " tail20 " << region.tail20
+             << " result " << Cl9pReport::PeakName(RegionMark(r,region)) << " tracks ";
+        bool printed=false;
+        for (const auto& t:r.trackChecks) if (Overlaps(region,t)) {
+            if (printed) file << '|';
+            file << t.number;
+            printed=true;
+        }
+        if (!printed) file << "none";
+        file << '\n';
+    }
+}
+
+void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maximum) {
+    if (!r.completed) return;
+    if (r.regions.empty()) {
+        std::cout << "  No flagged regions. No C2 or AccurateRip checks requested.\n";
+        return;
+    }
+    if (!Accessibility::IsEnabled()) {
+        std::vector<PeakMark> marks(opts.width,PeakMark::None);
+        // Mark the same sample-start columns used by the 0x6C span bars.
+        size_t index=0;
+        for (const auto& row:r.servoSweep->windows) for (const auto& p:row.points) {
+            if (!p.flagged) continue;
+            while (index<r.regions.size() && r.regions[index].end<=p.start) ++index;
+            if (index==r.regions.size() || p.start<r.regions[index].first) continue;
+            const auto col=(std::uint64_t{p.start}-opts.firstLba)*marks.size()/opts.sectorCount;
+            if (col<marks.size()) marks[col]=std::max(marks[col],RegionMark(r,r.regions[index]));
+        }
+        // Match DrawBarGraph's minimum three-digit vertical scale.
+        std::cout << " Check " << (maximum>=1000 ? " " : "");
+        Cl9pReport::Markers(marks);
+        std::cout << "\n  V clear C2 + AR match   ! C2 or audio difference   X no AR match\n"
+                  << "  ? incomplete or disputed   R review only   Priority  ! > X > ? > R > V\n";
+    }
+    if (r.trackChecks.empty()) {
+        std::cout << "  Review only. No whole-track audio verification available.\n";
+        return;
+    }
+    std::cout << "  Whole tracks    C2 flagged / checked sectors    AR = AccurateRip confidence at +6\n";
+    for (const auto& t:r.trackChecks) {
+        std::ostringstream line;
+        line << "  Track " << t.number << "  ";
+        size_t count=0;
+        for (const auto& region:r.regions) if (Overlaps(region,t)) {
+            if (++count<=3) line << Console::detail::FormatDiscTime(region.first) << ' ';
+        }
+        if (count>3) line << "+" << count-3 << " more ";
+        Cl9pReport::TrackEvidence(line,t);
+        std::cout << line.str() << '\n';
+    }
+    std::cout << "  Times mark region starts. A track warning may come from outside the region.\n";
+}
+
 // All four charts share the requested disc-time axis. Keep the largest
 // observation in each column and leave unobserved columns empty.
 enum class Chart { Focus, Tracking, Level, Span };
-void DrawSweepGraph(const Cl99Servo::Sweep& sweep,const char* title,Chart chart) {
+void DrawSweepGraph(const FeTeResult& r,const char* title,Chart chart) {
+    const auto& sweep=*r.servoSweep;
     if (sweep.windows.empty() || sweep.ranges.empty()) return;
     Console::GraphOptions opts;
     opts.title=title;
     opts.subtitle="Highest sample per column by host position";
-    opts.height=10;
+    opts.height=chart==Chart::Span ? 7 : 5;
     opts.colorize=false;
     opts.timedIntervals=true;
     opts.firstLba=sweep.ranges.front().first;
@@ -38,9 +157,11 @@ void DrawSweepGraph(const Cl99Servo::Sweep& sweep,const char* title,Chart chart)
         }
     }
     if (peak>=0) Console::DrawBarGraph(columns,std::max(1,peak),opts);
+    if (chart==Chart::Span) PrintChecks(r,opts,peak);
 }
 
-void PrintSpanIndicators(const Cl99Servo::Sweep& sweep) {
+void PrintSpanIndicators(const FeTeResult& r) {
+    const auto& sweep=*r.servoSweep;
     using Point=Cl99Servo::SpanPoint;
     const Point *first=nullptr,*peak=nullptr;
     unsigned end=0,failures=0,count=0,assessed=0,regions=0;
@@ -53,7 +174,15 @@ void PrintSpanIndicators(const Cl99Servo::Sweep& sweep) {
                   << first->start << "-" << end-1 << ". Peak span " << peak->span
                   << " at " << peak->start << ", local median " << peak->baseline
                   << ", threshold " << peak->threshold << ". Q CRC failures "
-                  << failures << "/" << end-first->start << ".\n";
+                  << failures << "/" << end-first->start << ".";
+        if (regions<=r.regions.size()) {
+            const auto& region=r.regions[regions-1];
+            if (!r.trackChecks.empty()) std::cout << " Region C2 " << region.c2 << '/' << region.paired
+                << ", audio differences " << region.changed
+                << (region.paired!=region.end-region.first ? " (incomplete)" : "");
+            std::cout << "  " << Cl9pReport::PeakName(RegionMark(r,region));
+        }
+        std::cout << '\n';
         first=nullptr;
         failures=0;
     };
@@ -133,13 +262,15 @@ struct ServoMode {
     static constexpr auto partialFailure="Could not save the partial FE/TE log.\n";
     static constexpr auto cancelled="FE/TE scan cancelled.\n";
 
-    static bool ScanIhas(ScsiDrive& drive,const DriveCapabilities& caps,const DiscRot::AudioRanges& audio,
+    static bool ScanIhas(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,
+                         const DiscRot::AudioRanges& audio,
                          Result& r,const std::function<bool()>& current) {
         auto& sweep=r.servoSweep.emplace();
         sweep.ranges.assign(audio.begin(),audio.end());
         std::cout << "  CL9P disc-wide servo sampling. Reading Q positions across "
                   << r.totalSectors << " audio sectors.\n"
                   << "  FE, TE, signal level and span (0x6C) are sampled sequentially.\n"
+                  << "  After servo cleanup, flagged regions trigger full-track C2 and AccurateRip checks.\n"
                   << "  Temporary PLDS mode may be used. Use Cancel to stop.\n";
         const auto status=drive.ReadIhasServo(caps,current,&sweep);
         std::cout << "\n";
@@ -148,9 +279,12 @@ struct ServoMode {
         if (r.cleanupFailed) Console::Error((r.reason+"\n").c_str());
         r.covered=sweep.covered;
         r.supported=!sweep.windows.empty();
-        r.completed=current() && status.reply.has_value() && !r.cleanupFailed &&
-            r.supported && r.totalSectors==r.covered;
-        return r.completed;
+        if (!current() || !status.reply || r.cleanupFailed || !r.supported ||
+            r.totalSectors!=r.covered || !VerifySpans(drive,disc,r,current) || !current()) return false;
+        r.completed=true;
+        std::cout << "\r  100.0%  " << r.covered << '/' << r.totalSectors << " Q sectors  Samples "
+                  << sweep.windows.size() << "  Tracks checked " << r.trackChecks.size() << "\n";
+        return true;
     }
 
     static bool SaveSweep(const Result& r,const std::wstring& filename,
@@ -177,6 +311,7 @@ struct ServoMode {
                 "gain_576a:gain_5733:gain_577b:positioned:median:threshold:flag. -1 means unavailable.\n"
              << "# q_sectors_traversed=" << r.covered << "\n# q_sectors_planned=" << r.totalSectors << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
+        WriteChecks(file,r);
         file << "host_start_lba,q_sectors,q_matches,first_q_lba,last_q_lba,position_before_lba,"
                 "position_after_lba,track_before,track_after,boundary,command_ms,selector_75,selector_24,raw_packet_hex,"
                 "selector_6c,span_6c,gain_576a,gain_5733,gain_577b,"
@@ -301,11 +436,11 @@ void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
                       << "  0x6C signal level range      " << lo6c << " to " << hi6c << " counts\n";
         std::cout << "  Positions bracket each measurement. Exact servo locations and units are unknown.\n"
                   << "  No disc grade or hardware failure verdict.\n";
-        if (r.completed) PrintSpanIndicators(sweep);
-        DrawSweepGraph(sweep,"FE - Focus error (0x24, inferred)",Chart::Focus);
-        DrawSweepGraph(sweep,"TE - Tracking error (0x75, inferred)",Chart::Tracking);
-        DrawSweepGraph(sweep,"Signal level (0x6C) - midpoint in counts",Chart::Level);
-        DrawSweepGraph(sweep,"Signal span (0x6C) - variation in counts",Chart::Span);
+        if (r.completed) PrintSpanIndicators(r);
+        DrawSweepGraph(r,"FE - Focus error (0x24, inferred)",Chart::Focus);
+        DrawSweepGraph(r,"TE - Tracking error (0x75, inferred)",Chart::Tracking);
+        DrawSweepGraph(r,"Signal level (0x6C) - midpoint in counts",Chart::Level);
+        DrawSweepGraph(r,"Signal span (0x6C) - variation in counts",Chart::Span);
         return;
     }
     if (r.servoSnapshot) {

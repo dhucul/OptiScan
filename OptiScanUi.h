@@ -48,8 +48,9 @@ void LayoutMainControls(HWND hWnd);
 enum class SurfaceMapMode { None, Inline, Expanded };
 SurfaceMapMode GetSurfaceMapMode();
 void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode);
-void ShowCompletedPlot(HWND hWnd, bool jitter);
-bool ShowingJitterGraphs();
+enum class PlotKind { Surface, Jitter, Servo };
+void ShowCompletedPlot(HWND hWnd, PlotKind kind);
+const wchar_t* ExpandedPlotTitle();
 void ApplyAccessibleVisibility();
 void BuildOperationsMenu(HWND hWnd);
 

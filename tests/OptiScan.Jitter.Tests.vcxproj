@@ -28,6 +28,7 @@
     <ClInclude Include="IhasServoDevice.h" />
     <ClInclude Include="Cl9pJitterDevice.h" />
     <ClCompile Include="JitterWorkflowTests.cpp" />
+    <ClCompile Include="..\AccurateRip.cpp" />
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\DriveCharacterization.cpp" />
     <ClCompile Include="..\ScsiDrive.Capabilities.cpp" />

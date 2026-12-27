@@ -68,7 +68,7 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
     }
     if constexpr (requires { result.servoSnapshot; }) {
         if (Cl99Servo::IsIhas124F(caps.model)) {
-            if (caps.firmware=="CL9P") return Mode::ScanIhas(drive,caps,audio,result,current);
+            if (caps.firmware=="CL9P") return Mode::ScanIhas(drive,caps,disc,audio,result,current);
             auto snapshot=drive.ReadIhasServo(caps,current);
             result.cleanupFailed=snapshot.cleanupFailed;
             if (snapshot.cleanupFailed) Console::Error((snapshot.detail+"\n").c_str());

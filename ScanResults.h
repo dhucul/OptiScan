@@ -681,10 +681,20 @@ struct JitterResult : LiteOnMeasurementResult {
 
 	std::vector<JitterSample> samples;
     std::vector<Cl9pJitterBlock> cl9pBlocks;
+    std::vector<Cl9pTrackCheck> trackChecks;
 };
 
 // Provisional raw FE/TE values. See docs/scsi-quality-scan-commands.md.
+// Host LBA interval of a sustained 0x6C change. These counts are scoped
+// to the requested interval, separate from the whole-track checks.
+struct ServoRegion {
+    DWORD first=0, end=0;
+    unsigned paired=0, c2=0, changed=0, disputed=0, tail20=0;
+};
+
 struct FeTeResult : LiteOnMeasurementResult {
+    std::vector<ServoRegion> regions;
+    std::vector<Cl9pTrackCheck> trackChecks;
     // Snapshot success never sets completed or contributes to interval statistics.
     std::optional<Cl99Servo::Snapshot> servoSnapshot;
     std::optional<Cl99Servo::Sweep> servoSweep;

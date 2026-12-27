@@ -71,11 +71,11 @@ inline void ComparePeakSector(Cl9pPeakReview& peak,const BYTE* extended,const BY
 
 // Only after FF has stopped and beta controls and speed are restored.
 // Each paired read includes at most 16 sectors. Never cross the lead-out.
-inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool()>& unchanged) {
-    const size_t total=SelectPeaks(r.samples);
-    if (!total) return true;
-    std::cout << "\n  Checking " << total << " peak seconds for digital silence and C2. No audio saved.\n";
-    constexpr DWORD batch=16, ext=AUDIO_SECTOR_SIZE+C2_ERROR_SIZE, compactStride=AUDIO_SECTOR_SIZE+C2_POINTER_BYTES;
+struct PairedReader {
+    ScsiDrive& drive;
+    DWORD limit;
+    const std::function<bool()>& unchanged;
+    static constexpr DWORD batch=16, ext=AUDIO_SECTOR_SIZE+C2_ERROR_SIZE, compactStride=AUDIO_SECTOR_SIZE+C2_POINTER_BYTES;
     struct Buffers {
         alignas(64) BYTE plain[2*AUDIO_SECTOR_SIZE];
         alignas(64) BYTE extended[batch*ext];
@@ -86,9 +86,9 @@ inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool
             SecureZeroMemory(compact,sizeof compact);
         }
     } buffers;
-    auto current=[&]{ return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); };
-    auto read=[&](DWORD lba,DWORD count,BYTE field,BYTE* data,DWORD size) {
-        if (!current()) return false;
+    bool Current() const { return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); }
+    bool Read(DWORD lba,DWORD count,BYTE field,BYTE* data,DWORD size) {
+        if (!count || count>batch || lba>=limit || count>limit-lba || !Current()) return false;
         BYTE cmd[12]{0xbe,4,0,BYTE(lba>>16),BYTE(lba>>8),BYTE(lba),0,0,BYTE(count),field};
         DWORD got=0;
         ScsiCommandSense sense{};
@@ -96,49 +96,62 @@ inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
         if (ok && got==size && !sense.response) return true;
         std::ostringstream reason;
-        reason << "\n  Incomplete peak check at LBA " << lba << " (" << got << '/' << size
+        reason << "\n  Incomplete audio check at LBA " << lba << " (" << got << '/' << size
                << " bytes, READ CD " << std::hex << unsigned(field);
         if (sense.hasCodes) reason << ", sense " << unsigned(sense.key) << '/'
                                   << unsigned(sense.asc) << '/' << unsigned(sense.ascq);
         std::cout << reason.str() << ").\n";
         return false;
-    };
-    size_t done=0;
-    for (auto& row:r.samples) {
-        if (!row.peak) continue;
-        if (!current()) return false;
-        const auto tenths=950+50*done/total;
-        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Silence / C2 check "
-                  << ++done << '/' << total << "  LBA " << row.lba << "    " << std::flush;
-        auto& peak=*row.peak;
-        // A first compact C2 request after a seek can fail on CL9P.
-        // Position with an ordinary read and retain it as a third check.
-        if (!read(row.lba,2,0x10,buffers.plain,sizeof buffers.plain)) {
-            if (!current()) return false;
-            continue;
-        }
-        EndSilence zeros;
-        // Even if the offset sector is unavailable, retain any warning
-        // from the track itself. A short check cannot certify silence.
-        const DWORD length=(std::min)(76UL,r.totalSectors-row.lba);
+    }
+    // Position with plain audio to avoid CL9P cold compact reads. Retain
+    // both sectors as an additional PCM cross-check.
+    template<class Consume>
+    bool Visit(DWORD first,DWORD length,Consume consume) {
+        const DWORD pre=(std::min)(length,2UL);
+        if (!Read(first,pre,0x10,buffers.plain,pre*AUDIO_SECTOR_SIZE)) return false;
         for (DWORD pos=0;pos<length;) {
             const DWORD count=(std::min)(batch,length-pos);
-            if (!read(row.lba+pos,count,0x14,buffers.extended,count*ext) ||
-                !read(row.lba+pos,count,0x12,buffers.compact,count*compactStride)) {
-                if (!current()) return false;
-                break;
-            }
+            if (!Read(first+pos,count,0x14,buffers.extended,count*ext) ||
+                !Read(first+pos,count,0x12,buffers.compact,count*compactStride)) return false;
             for (DWORD k=0;k<count;++k) {
                 const auto* pcm=buffers.compact+k*compactStride;
-                if (pos+k<2 && std::memcmp(buffers.plain+(pos+k)*AUDIO_SECTOR_SIZE,pcm,AUDIO_SECTOR_SIZE))
-                    peak.different=true;
-                ComparePeakSector(peak,buffers.extended+k*ext,pcm);
-                zeros.Add(pcm,pos+k);
+                Cl9pPeakReview sector;
+                if (pos+k<pre && std::memcmp(buffers.plain+(pos+k)*AUDIO_SECTOR_SIZE,pcm,AUDIO_SECTOR_SIZE))
+                    sector.different=true;
+                ComparePeakSector(sector,buffers.extended+k*ext,pcm);
+                consume(pos+k,pcm,sector);
             }
             pos+=count;
         }
+        return true;
+    }
+};
+
+inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool()>& unchanged) {
+    const size_t total=SelectPeaks(r.samples);
+    if (!total) return true;
+    std::cout << "\n  Checking " << total << " peak seconds for digital silence and C2. No audio saved.\n";
+    PairedReader reader{drive,r.totalSectors,unchanged,{}};
+    size_t done=0;
+    for (auto& row:r.samples) {
+        if (!row.peak) continue;
+        if (!reader.Current()) return false;
+        const auto tenths=880+20*done/total;
+        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Silence / C2 check "
+                  << ++done << '/' << total << "  LBA " << row.lba << "    " << std::flush;
+        auto& peak=*row.peak;
+        EndSilence zeros;
+        const DWORD length=(std::min)(76UL,r.totalSectors-row.lba);
+        reader.Visit(row.lba,length,[&](DWORD pos,const BYTE* pcm,const Cl9pPeakReview& sector) {
+            peak.c2|=sector.c2;
+            peak.different|=sector.different;
+            peak.disputed|=sector.disputed;
+            peak.tail20+=sector.tail20;
+            ++peak.pairedSectors;
+            zeros.Add(pcm,pos);
+        });
         peak.silentEnd=peak.pairedSectors==76 && !peak.different && zeros.found;
     }
-    return current();
+    return reader.Current();
 }
 } // namespace Cl9pJitter

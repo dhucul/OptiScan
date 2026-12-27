@@ -133,6 +133,8 @@
     <ClInclude Include="LiteOnJitter.h" />
     <ClInclude Include="Cl9pJitter.h" />
     <ClInclude Include="Cl9pPeakReview.h" />
+    <ClInclude Include="Cl9pTrackChecks.h" />
+    <ClInclude Include="Cl9pCheckReport.h" />
     <ClInclude Include="Cl9pBeta.h" />
     <ClInclude Include="LiteOnMeasurement.h" />
     <ClInclude Include="Cl99Servo.h" />

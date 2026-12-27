@@ -27,6 +27,7 @@
     <ClInclude Include="LiteOnMeasurementChecks.h" />
     <ClInclude Include="IhasServoDevice.h" />
     <ClCompile Include="FeTeWorkflowTests.cpp" />
+    <ClCompile Include="..\AccurateRip.cpp" />
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\DriveCharacterization.cpp" />
     <ClCompile Include="..\ScsiDrive.Capabilities.cpp" />

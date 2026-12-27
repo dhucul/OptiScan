@@ -1,4 +1,5 @@
 #include "LiteOnMeasurementChecks.h"
+#include "../AccurateRip.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -12,6 +13,7 @@ int main() {
     if(!fs::create_directory(root))return 2;
     using S=IhasServoDevice::S;
     auto sweep=[](S s,DiscInfo disc=plain(2300)){
+        disc.accurateRipLookupAttempted=true;
         return runMeasurement<FeTeMenuOperation>(Case::Control,std::move(disc),s);
     };
     auto r=sweep(S::Live);
@@ -23,8 +25,8 @@ int main() {
           dev.ihas.enables==1 && dev.ihas.disables==1 && !dev.ihas.enabled,
           "CL9P traverses multiple intervals within one temporary session");
     const auto initial=r.text.find("\r  0.0%  0/2300 Q sectors");
-    const auto first=r.text.find("\r  6.5%  150/2300 Q sectors  Samples 1");
-    const auto second=r.text.find("\r  13.0%  300/2300 Q sectors  Samples 1");
+    const auto first=r.text.find("\r  5.8%  150/2300 Q sectors  Samples 1");
+    const auto second=r.text.find("\r  11.7%  300/2300 Q sectors  Samples 1");
     const auto full=r.text.find("\r  100.0%  2300/2300 Q sectors  Samples 3");
     check(initial<first && first<second && second<full && full!=std::string::npos &&
           r.text.rfind("100.0%")==full+3,
@@ -43,7 +45,7 @@ int main() {
     bool contiguous=true;
     for(auto [at,count]:dev.ihas.qReads){contiguous&=at==nextQ;nextQ+=count;}
     check(contiguous && nextQ==2300,"Q reads traverse every sector including the partial end");
-    check(r.has("Signal span (0x6C)") && r.has("No sustained span increase") &&
+    check(r.has("Signal span (0x6C)") && r.has("No sustained span increase") && !dev.ihas.audioCommands &&
           r.sweep.find("span_peak,span_assessed,span_flags,span_indicator,span_profile")!=std::string::npos &&
           r.sweep.find(",90,7,0,no_flag,")!=std::string::npos,
           "stable spans are graphed and exported without a warning");
@@ -87,13 +89,94 @@ int main() {
     check(!r.status && r.has("Inspect track 1 at host LBAs 2600-2999. Peak span 140") &&
           r.has("Inspect track 1 at host LBAs 3000-3449. Peak span 200") &&
           r.has("local median 60, threshold 105") && r.has("local median 90, threshold 158") &&
-          r.has("Regions to inspect 2."),
+          r.has("Regions to inspect 2.") && dev.ihas.compactSectors==6000 && !dev.ihas.boundary,
           "adjacent elevated runs with incompatible gains keep separate peaks and thresholds");
     r=sweep(S::SpanRun,plain(6000));
     check(r.status==0 && r.has("Inspect track 1 at host LBAs 1750-2299") &&
           r.has("local median 90, threshold 158") && r.has("Q CRC failures 0/550") &&
           r.sweep.find(",180,7,2,inspect,")!=std::string::npos && dev.ihas.measurements==6,
           "a span run crosses two FE/TE windows and does not require Q errors");
+    {
+        DiscInfo disc=plain(2000);
+        track(disc,2,2000,3999);
+        track(disc,3,4000,5999);
+        disc.accurateRipLookupAttempted=true;
+        disc.accurateRipPressings.assign(2,AccurateRipPressing(3));
+        for (int number=1;number<=2;++number) {
+            std::vector<std::vector<BYTE>> audio(2000,std::vector<BYTE>(2352));
+            for (DWORD i=0;i<2000;++i) {
+                const DWORD at=(number-1)*2000+i;
+                audio[i][3]=BYTE(1+at%173);
+                audio[i][2328]=BYTE(1+(at+1)%193);
+            }
+            uint32_t v1=0,v2=0;
+            check(AccurateRip::CalculateCRCs(audio,number,3,v1,v2) && v1 && v2,"valid servo track references");
+            disc.accurateRipPressings[0][number-1]={15,v1,0,false};
+            disc.accurateRipPressings[1][number-1]={29,v2,0,false};
+        }
+        Accessibility::enabled=false;
+        auto markerAtFirstFlag=[](const Report& report,char expected) {
+            const auto start=report.text.find(" Check ");
+            if (start==std::string::npos) return false;
+            auto line=report.text.substr(start,report.text.find('\n',start)-start);
+            // Color escapes have no display width in the native Output panel.
+            for (auto at=line.find("\x1b[");at!=std::string::npos;at=line.find("\x1b[")) {
+                const auto end=line.find('m',at);
+                if (end==std::string::npos) return false;
+                line.erase(at,end-at+1);
+            }
+            return line.size()==67 && line.find(expected,7)==7+1750*60/6000;
+        };
+        r=sweep(S::SpanRun,disc);
+        check(!r.status && r.has("Region C2 0/550, audio differences 0  verified") &&
+              r.has("C2 0/2000  AR match  v1 15  v2 29") && dev.ihas.compactSectors==4000 &&
+              dev.ihas.boundary==4000 && r.sweep.find("result verified tracks 1|2")!=std::string::npos &&
+              r.sweep.find("# track_3=")==std::string::npos && markerAtFirstFlag(r,'V') &&
+              r.text.find("100.0%")>r.text.find("Track 2  C2 / AccurateRip"),
+              "a TOC crossing checks both tracks after PLDS cleanup and marks the actual span columns");
+        r=sweep(S::AudioC2,disc);
+        check(!r.status && r.has("Region C2 1/550") && r.has("C2 1/2000  AR match") &&
+              markerAtFirstFlag(r,'!') && r.sweep.find("result read_warning tracks 1|2")!=std::string::npos,
+              "a real compact tail pointer overrides matching checksums and labels the region");
+        r=sweep(S::AudioElsewhere,disc);
+        check(!r.status && r.has("Region C2 0/550") && r.has("C2 1/2000  AR match") &&
+              r.sweep.find("result read_warning tracks 1|2")!=std::string::npos,
+              "track evidence outside the region does not inflate local C2 counts");
+        r=sweep(S::AudioTail,disc);
+        check(!r.status && r.has("Unconfirmed 0x20 2000") && r.has("C2 0/2000") &&
+              r.sweep.find("tail20 550 result verified")!=std::string::npos,
+              "an extended-only trailer is counted separately from confirmed pointers");
+        r=sweep(S::AudioDifferent,disc);
+        check(!r.status && r.has("audio differences 1") && r.has("AR incomplete") &&
+              r.sweep.find("result read_warning tracks 1|2")!=std::string::npos,
+              "inconsistent audio prevents track certification");
+        r=sweep(S::AudioShort,disc);
+        check(!r.status && r.has("AR incomplete") && r.sweep.find("result unverified tracks 1|2")!=std::string::npos,
+              "incomplete compact C2 transfer never earns a verified marker");
+        r=sweep(S::AudioCancel,disc);
+        check(r.status==2 && r.sweep=="prior" && !r.has("100.0%") &&
+              r.sweepPartial.find("# region_")==std::string::npos && r.sweepPartial.find("# track_")==std::string::npos,
+              "cancellation during audio reads leaves the previous sweep intact and no partial verdict");
+        r=sweep(S::AudioChange,disc);
+        check(r.status==1 && !r.hasTOC && r.sweep=="prior" && r.sweepPartial.empty() && !r.has("100.0%"),
+              "media change during the C2 pass vetoes publication");
+        disc.accurateRipPressings[0][0].checksum++;
+        disc.accurateRipPressings[1][0].confidence=0;
+        r=sweep(S::SpanRun,disc);
+        check(!r.status && r.has("AR no match at +6") && r.sweep.find("result ar_no_match tracks 1|2")!=std::string::npos,
+              "a mismatching first track overrides the second track match");
+        Accessibility::enabled=true;
+        disc.accurateRipPressings.clear();
+        r=sweep(S::SpanRun,disc);
+        check(!r.status && r.has("Region C2 0/550") && r.has("AR unavailable") &&
+              r.has("C2 0/2000") && !dev.ihas.boundary && !r.has(" Check   "),
+              "accessible reports include counts without claiming absent AccurateRip evidence");
+        disc.tracks[2].isAudio=false;
+        r=sweep(S::SpanRun,disc);
+        check(!r.status && !dev.ihas.audioCommands && r.has("Review only") &&
+              r.sweep.find("result review tracks none")!=std::string::npos,
+              "mixed discs do not trigger audio verification across data boundaries");
+    }
     for (auto s:{S::SpanSpike,S::SpanGain,S::SpanPosition,S::SpanZero}) {
         r=sweep(s,plain(6000));
         check(!r.status && !r.has("Inspect track") && r.sweep.find(",inspect,")==std::string::npos &&
@@ -140,7 +223,7 @@ int main() {
     r=sweep(S::Live,mixed);
     check(!r.status && r.sweep.find("# q_sectors_traversed=1600")!=std::string::npos &&
         r.sweep.find("2200,400,400")!=std::string::npos &&
-        r.has("\r  75.0%  1200/1600 Q sectors") && r.has("\r  100.0%  1600/1600 Q sectors") &&
+        r.has("\r  67.5%  1200/1600 Q sectors") && r.has("\r  100.0%  1600/1600 Q sectors") &&
         std::all_of(dev.ihas.qReads.begin(),dev.ihas.qReads.end(),[](auto pair){
             return pair.first+pair.second<=1200 || pair.first>=2200;
         }),"CL9P skips data ranges without pretending to measure the gap");
@@ -168,7 +251,7 @@ int main() {
     for(auto s:{S::LateReject,S::LateCancel,S::LateSwap,S::LateRestore}){
         r=sweep(s);
         const bool discard=s==S::LateSwap || s==S::LateRestore;
-        check(r.has("\r  43.4%  1000/2300 Q sectors") && !r.has("100.0%"),
+        check(r.has("\r  39.1%  1000/2300 Q sectors") && !r.has("100.0%"),
               "an interrupted scan or failed cleanup cannot finish the meter "+std::to_string(int(s)));
         check(r.status==(s==S::LateCancel?2:1) && r.sweep=="prior" &&
             dev.ihas.enables==1 && dev.ihas.disables==1 &&

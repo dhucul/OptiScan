@@ -150,7 +150,11 @@ int main() {
     check(live.status==1 && !live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
           "failed cleanup cannot display measurements");
     Accessibility::enabled=true;
-    auto review=[&](S s){return cl9p(s,plain(20*75));};
+    auto review=[&](S s){
+        auto disc=plain(20*75);
+        disc.accurateRipLookupAttempted=true;
+        return cl9p(s,disc);
+    };
     live=review(S::PeakQuiet);
     check(live.complete() && live.has("Silent end (1)  0:12") && dev.cl9p.audioReads==10 &&
           live.normal.find(",silence,24.0,76,1,0,0,0,76")!=std::string::npos &&
@@ -161,6 +165,80 @@ int main() {
     check(live.complete() && live.has("S silent end") && live.has("Recheck outside silence (1)  0:12") &&
           live.normal.find(",review,24.0,76,0,0,0,0,76")!=std::string::npos,
           "one nonzero channel at the +6 corrected endpoint prevents the silence label");
+    {
+        DiscInfo d=plain(1200);
+        track(d,2,1200,1499);
+        d.accurateRipLookupAttempted=true;
+        // Independently construct the expected +6 aligned PCM. The last
+        // sector of track one needs bytes from track two.
+        std::vector<std::vector<BYTE>> pcm(1200,std::vector<BYTE>(2352));
+        for (DWORD i=0;i<1200;++i) {
+            if (i<900 || i>=976) pcm[i][3]=BYTE(1+i%173);
+            pcm[i][2328]=i+1<900 || i+1>=976 ? BYTE(1+(i+1)%193) : (i+1<973 ? 17 : 0);
+            if (i+1==975) pcm[i][2348+3]=1;
+        }
+        uint32_t a=0,b=0;
+        check(AccurateRip::CalculateCRCs(pcm,1,2,a,b) && a && b && a!=b,"two independent track reference variants");
+        d.accurateRipPressings={{{15,a,0,false},{}},{{27,b,0,false},{}}};
+        auto ok=cl9p(S::PeakAudio,d);
+        check(ok.complete() && ok.has("AR match  v1 15  v2 27") && ok.has("C2 0/1200") &&
+              ok.has("C2 clear and AccurateRip verified (1)  0:12") &&
+              ok.normal.find(",verified,1\n")!=std::string::npos && dev.cl9p.offsetLba==1200 &&
+              dev.cl9p.compactSectors==1200,"full affected track only, +6 offset boundary and both checksum matches");
+        auto warning=cl9p(S::TrackC2,d);
+        check(warning.complete() && warning.has("C2 1/1200") && warning.has("AR match") &&
+              warning.has("C2 or audio mismatch (1)") && warning.normal.find(",read_warning,1\n")!=std::string::npos,
+              "one real compact pointer anywhere on track overrides both matching checksums");
+        auto tail=cl9p(S::TrackTail,d);
+        check(tail.complete() && tail.has("Unconfirmed 0x20 1200") && tail.has("C2 0/1200") &&
+              tail.has("AR match"),"isolated extended trailer remains visible without a false warning");
+        auto diff=cl9p(S::TrackDifferent,d);
+        check(diff.complete() && diff.has("Audio differences 1") && diff.has("AR incomplete") &&
+              diff.has("C2 or audio mismatch (1)"),"contradictory audio vetoes track verification");
+        auto dispute=cl9p(S::TrackDispute,d);
+        check(dispute.complete() && dispute.has("Disputed 1") && dispute.has("AR match") &&
+              dispute.has("Unverified (1)"),"unresolved extended evidence cannot earn a verified marker");
+        for (auto scenario:{S::TrackShort,S::TrackBoundary}) {
+            auto shortRead=cl9p(scenario,d);
+            check(shortRead.complete() && shortRead.has("AR incomplete") && shortRead.has("Unverified (1)") &&
+                  shortRead.normal.find(",unverified,1\n")!=std::string::npos &&
+                  !shortRead.has("AR match  v"),"short paired or offset read leaves the track unverified");
+        }
+        auto cancel=cl9p(S::TrackCancel,d);
+        check(cancel.status==2 && cancel.preserved() && !cancel.has("100.0%"),"cancel during full track read prevents publication");
+        auto change=cl9p(S::TrackChange,d);
+        check(change.status==1 && change.preserved() && !change.hasTOC && change.partial.empty(),
+              "media change during track check invalidates all results");
+        d.accurateRipPressings={{{12,a+1,b,true},{}}};
+        auto bad=cl9p(S::PeakAudio,d);
+        check(bad.complete() && bad.has("AR no match at +6") && bad.has("No AccurateRip match (1)") &&
+              bad.normal.find(",ar_no_match,1\n")!=std::string::npos,"sector 450 cannot verify audio");
+        d.accurateRipPressings={{{0,a,b,true},{}},{{11,0,a,true},{}},{{22,b,0,false}}};
+        auto none=cl9p(S::PeakAudio,d);
+        check(none.complete() && none.has("AR unavailable") && none.has("C2 0/1200") &&
+              !dev.cl9p.offsetLba,"no usable references still permits complete C2 checking");
+        d.accurateRipPressings={{{24,b,0,false},{}}};
+        auto one=cl9p(S::PeakAudio,d);
+        check(one.complete() && one.has("AR match  v2 24") && one.has("C2 clear and AccurateRip verified"),
+              "a single version match verifies with its own confidence");
+        JitterResult r;
+        r.totalSectors=1500;
+        for (DWORD lba:{1050UL,1125UL,1175UL}) {
+            auto& row=r.samples.emplace_back();
+            row.lba=lba;
+            row.sectors=75;
+            row.peak.emplace().pairedSectors=76;
+        }
+        Cl9pJitter::SelectTracks(d,r);
+        check(r.trackChecks.size()==2 && r.trackChecks.front().number==1 && r.trackChecks.back().number==2,
+              "overlapping peaks deduplicate tracks and include both sides of a TOC crossing");
+        auto& t=r.trackChecks[0];
+        t.paired=1200; t.reference=t.calculated=true; t.confidence1=4;
+        r.trackChecks[1].c2=1;
+        check(Cl9pJitter::ResultMark(r,r.samples[1])==PeakMark::Verified &&
+              Cl9pJitter::ResultMark(r,r.samples[2])==PeakMark::Warning,
+              "a crossing peak inherits the worse track, the adjacent peak does not");
+    }
     live=review(S::PeakC2);
     check(live.complete() && live.has("C2 or audio mismatch (1)") && !live.has("Silent end (1)") &&
           live.normal.find(",read_warning,24.0,76,1,1,0,0,75")!=std::string::npos,

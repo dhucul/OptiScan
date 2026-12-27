@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
 #include "Cl9pJitter.h"
+#include "Cl9pCheckReport.h"
 #include "ConsoleGraph.h"
 
 namespace {
@@ -33,13 +34,21 @@ void PrintScanRange(const std::vector<Reading>& readings,bool beta) {
     std::cout << line.str() << '\n';
 }
 
-const char* PeakName(PeakMark m) {
-    switch (m) {
-    case PeakMark::Silence: return "silence";
-    case PeakMark::Review: return "review";
-    case PeakMark::Unknown: return "unverified";
-    case PeakMark::Warning: return "read_warning";
-    default: return "";
+using Cl9pReport::PeakName;
+
+void PrintTrackChecks(const JitterResult& r) {
+    if (r.trackChecks.empty()) return;
+    std::cout << "  Full tracks    C2 counts flagged sectors. AR = AccurateRip confidence.\n";
+    for (const auto& t:r.trackChecks) {
+        std::ostringstream line;
+        line << "  Track " << t.number << "  ";
+        size_t n=0;
+        for (const auto& row:r.samples)
+            if (Cl9pJitter::OutsideSilence(row) && Cl9pJitter::Intersects(t,row) && ++n<=3)
+                line << Console::detail::FormatDiscTime(row.lba) << ' ';
+        if (n>3) line << "+" << n-3 << " more ";
+        Cl9pReport::TrackEvidence(line,t);
+        std::cout << line.str() << '\n';
     }
 }
 
@@ -51,7 +60,7 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
         if (!row.peak) continue;
         const auto col=(std::uint64_t{row.lba}+row.sectors/2-opts.firstLba)*marks.size()/opts.sectorCount;
         if (col>=marks.size()) continue;
-        marks[col]=(std::max)(marks[col],row.peak->Mark());
+        marks[col]=(std::max)(marks[col],Cl9pJitter::ResultMark(r,row));
         peaks.push_back(&row);
         tails+=row.peak->tail20;
     }
@@ -63,18 +72,9 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
     }
     if (!Accessibility::IsEnabled()) {
         std::cout << "     Peaks  ";
-        for (PeakMark mark:marks) {
-            switch (mark) {
-            case PeakMark::Warning: Console::SetColor(Console::Color::Red); std::cout << '!'; break;
-            case PeakMark::Unknown: Console::SetColor(Console::Color::White); std::cout << '?'; break;
-            case PeakMark::Review: Console::SetColor(Console::Color::Yellow); std::cout << 'R'; break;
-            case PeakMark::Silence: Console::SetColor(Console::Color::Green); std::cout << 'S'; break;
-            default: std::cout << ' '; break;
-            }
-        }
-        Console::Reset();
-        std::cout << "\n  S silent end   R recheck audio   ! C2 or read mismatch   ? unverified\n"
-                  << "  Highest priority per column    ! > ? > R > S\n";
+        Cl9pReport::Markers(marks);
+        std::cout << "\n  S silent end   V clear C2 + AR match   R needs review   ? incomplete or disputed\n"
+                  << "  ! C2 or audio difference   X no AR match   Priority  ! > X > ? > R > V > S\n";
     }
     std::cout << "  Checked local rises of " << Cl9pJitter::peakRise
               << "+ raw units. Times are disc minutes and seconds.\n";
@@ -84,16 +84,19 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
     auto list=[&](PeakMark mark,const char* label) {
         size_t count=0;
         std::ostringstream times;
-        for (const auto* row:peaks) if (row->peak->Mark()==mark) {
+        for (const auto* row:peaks) if (Cl9pJitter::ResultMark(r,*row)==mark) {
             if (++count<=6) times << ' ' << Console::detail::FormatDiscTime(row->lba);
         }
         if (count) std::cout << "  " << label << " (" << count << ") " << times.str()
                              << (count>6 ? " ...\n" : "\n");
     };
     list(PeakMark::Warning,"C2 or audio mismatch");
+    list(PeakMark::NoMatch,"No AccurateRip match");
     list(PeakMark::Unknown,"Unverified");
+    list(PeakMark::Verified,"C2 clear and AccurateRip verified");
     list(PeakMark::Review,"Recheck outside silence");
     list(PeakMark::Silence,"Silent end");
+    PrintTrackChecks(r);
     if (tails) std::cout << "  Unconfirmed 0x20 on " << tails << " sector reads. Compact C2 was clear there.\n";
     std::cout << "  Silence can raise this reading. No marker proves or rules out damage.\n";
 }
@@ -138,7 +141,7 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
                         "Uncalibrated controller values by disc time";
     Console::DrawRangeGraph(jitter,opts,Console::Color::Cyan,0);
     if (cl9p) {
-        if (preview) std::cout << "  Silence and C2 checks follow the last jitter interval.\n";
+        if (preview) std::cout << "  Silence, C2 and AccurateRip checks follow the last jitter interval.\n";
         else PrintPeakGuide(r,opts);
         PrintScanRange(timings,false);
     }
@@ -153,7 +156,7 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
         std::cout << (r.BetaPerSecond() ? "  Beta follows each CD second." : "  Beta follows each minute interval.")
                   << " Times are approximate.\n"
                   << "  These ranges describe this scan only. No pass/fail limits.\n"
-                  << "  Recheck repeatable spikes with C2 and an AccurateRip comparison.\n";
+                  << "  Track checks use C2 and an AccurateRip comparison.\n";
     }
 }
 
@@ -229,11 +232,13 @@ struct JitterMode {
              << " raw. Median of available seconds 6-30 away on either side. Blank means unchecked.\n"
                 "# peak_audio=paired 296/294 READ CD over 75 sectors plus one for +6 stereo frames. "
                 "Silent end requires 588 consecutive zero frames spanning the nominal last frame.\n";
+        file << "# peak_result=local plus full track checks. AR v1/v2 at +6 stereo frames. Zero confidence means no match for that version.\n";
+        Cl9pReport::WriteTracks(file,r.trackChecks);
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
                 "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex";
         if (r.BetaEnabled())
             file << ",beta_after_second,beta_code,beta_high,beta_reference,beta_low,beta_estimate_pct";
-        file << ",peak_class,local_rise,paired_sectors,silent_end,c2_flag,pcm_diff,disputed_c2,tail20_unconfirmed\n";
+        file << ",peak_class,local_rise,paired_sectors,silent_end,c2_flag,pcm_diff,disputed_c2,tail20_unconfirmed,peak_result,checked_tracks\n";
         std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
         DWORD index=0;
         for (const auto& row:r.samples) {
@@ -265,7 +270,16 @@ struct JitterMode {
                      << p.rise << ',' << p.pairedSectors << ',';
                 if (p.pairedSectors==76 && !p.different) file << p.silentEnd;
                 file << ',' << p.c2 << ',' << p.different << ',' << p.disputed << ',' << p.tail20;
-            } else file << ",,,,,,,,";
+                file << ',' << PeakName(Cl9pJitter::ResultMark(r,row)) << ',';
+                if (Cl9pJitter::OutsideSilence(row)) {
+                    bool printed=false;
+                    for (const auto& t:r.trackChecks) if (Cl9pJitter::Intersects(t,row)) {
+                        if (printed) file << '|';
+                        file << t.number;
+                        printed=true;
+                    }
+                }
+            } else file << ",,,,,,,,,,";
             file << '\n';
             ++index;
         }

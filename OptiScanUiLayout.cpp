@@ -26,9 +26,13 @@
 
 static HWND hMapSize = nullptr;
 static SurfaceMapMode mapMode = SurfaceMapMode::None;
-static bool jitterGraphs = false;
+static PlotKind plotKind = PlotKind::Surface;
 
-bool ShowingJitterGraphs() { return jitterGraphs; }
+const wchar_t* ExpandedPlotTitle() {
+    if (plotKind == PlotKind::Servo) return L"FE/TE servo scan";
+    if (plotKind == PlotKind::Jitter) return L"Jitter / beta scan";
+    return L"Surface map";
+}
 
 SurfaceMapMode GetSurfaceMapMode() { return mapMode; }
 
@@ -38,9 +42,9 @@ void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode)
     const bool wasExpanded = mapMode == SurfaceMapMode::Expanded;
     mapMode = mode;
     const bool expanded = mode == SurfaceMapMode::Expanded;
-    if (mode == SurfaceMapMode::None) jitterGraphs = false;
+    if (mode == SurfaceMapMode::None) plotKind = PlotKind::Surface;
     SetWindowTextW(hMapSize, expanded ? L"Show controls" :
-        jitterGraphs ? L"Enlarge graphs" : L"Enlarge map");
+        plotKind != PlotKind::Surface ? L"Enlarge graphs" : L"Enlarge map");
     LayoutMainControls(hWnd);
     if (expanded) {
         SendMessageW(hInfoEdit, WM_VSCROLL, SB_BOTTOM, 0);
@@ -51,13 +55,13 @@ void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode)
     InvalidateRect(hWnd, nullptr, TRUE);
 }
 
-void ShowCompletedPlot(HWND hWnd, bool jitter)
+void ShowCompletedPlot(HWND hWnd, PlotKind kind)
 {
     if (g_accessibleMode) return;
     bool following = false;
     const bool map = OutputControl::EndsWithSurfaceMap(hInfoEdit, following);
-    if (!map && !jitter) return;
-    jitterGraphs = jitter;
+    if (!map && kind == PlotKind::Surface) return;
+    plotKind = kind;
     // Use the same output control and preserve the user's scroll position.
     SetSurfaceMapMode(hWnd, following ? SurfaceMapMode::Expanded : SurfaceMapMode::Inline);
 }

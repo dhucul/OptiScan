@@ -10,8 +10,10 @@ struct Cl9pJitterDevice {
                    EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
                    LateBusyCancel, FarBusy, LateBusyThenEmpty,
                    PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
-                   PeakChange, PeakCancel, PeakPlainMismatch, PeakLast };
-    int audioReads=0;
+                   PeakChange, PeakCancel, PeakPlainMismatch, PeakLast, TrackC2, TrackDifferent, TrackShort,
+                   TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute };
+    int audioReads=0, trackReads=0;
+    DWORD compactSectors=0, offsetLba=0;
     S scenario=S::None;
     DWORD start=0,end=0;
     int starts=0, summaries=0, details=0, polls=0;
@@ -31,6 +33,34 @@ struct Cl9pJitterDevice {
             const DWORD lba=(c[3]<<16)|(c[4]<<8)|c[5];
             const DWORD base=(scenario==S::PeakLast ? 19u : 12u)*75;
             const DWORD length=scenario==S::PeakLast ? 75 : 76;
+            if (audioReads>=10) {
+                expect(!running && Restored() && lba+c[8]<=1500 && c[8] && c[8]<=16);
+                const DWORD step=c[9]==0x10 ? 2352 : c[9]==0x14 ? 2648 : 2646;
+                expect(in && len==step*c[8] && (c[9]==0x10 || c[9]==0x12 || c[9]==0x14));
+                ++trackReads;
+                if (c[9]==0x12) compactSectors+=c[8];
+                if (c[9]==0x10 && c[8]==1) offsetLba=lba;
+                for (DWORD k=0;k<c[8];++k) {
+                    auto q=p+k*step;
+                    auto address=lba+k;
+                    if (address<base || address>=base+length) {
+                        q[0]=BYTE(1+address%193);
+                        q[27]=BYTE(1+address%173);
+                    } else if (address<base+73) q[0]=17;
+                    else if (address==base+75) q[5*4+3]=1;
+                    if (address==100 && c[9]==0x12) {
+                        if (scenario==S::TrackC2) q[2645]=0x20;
+                        if (scenario==S::TrackDifferent) ++q[22];
+                        if (scenario==S::TrackShort) --*got;
+                        if (scenario==S::TrackChange) changed=true;
+                        if (scenario==S::TrackCancel) g_interrupt.SetInterrupted(true);
+                    }
+                    if (c[9]==0x14 && scenario==S::TrackTail) q[2647]=0x20;
+                    if (c[9]==0x14 && address==100 && scenario==S::TrackDispute) q[2360]=1;
+                }
+                if (c[8]==1 && c[9]==0x10 && scenario==S::TrackBoundary) --*got;
+                return true;
+            }
             if (c[9]==0x10) {
                 expect(!running && Restored() && in && !audioReads && lba==base && c[8]==2 && len==4704);
                 p[0]=p[2352]=17;
@@ -49,7 +79,7 @@ struct Cl9pJitterDevice {
                 // offset-corrected last frame must veto a silence label.
                 const auto pos=lba+sector-base;
                 if (pos<73) q[0]=17;
-                if (scenario==S::PeakAudio && pos==75) q[5*4+3]=1;
+                if ((scenario==S::PeakAudio || scenario>=S::TrackC2) && pos==75) q[5*4+3]=1;
                 if (stride==2648) {
                     q[2647]=0x20;
                     if (scenario==S::PeakDisputed && !pos) q[2354]=1;

@@ -16,14 +16,15 @@ struct IhasServoDevice {
         WrongSlot, WrongRoute, BadRegister, ShortRegister, ShortLevel, InvalidLevel, InvalidSpan,
         SignalCancelled, LateSignal, LowLevel, MaxLevel,
         SpanRun, SpanSpike, SpanZero, ShortSpan, SpanCancel, SpanSwap, SpanGain, SpanPosition, FirstPositionOld,
-        BeforeRange, DataStart, DataAfterSpan, DataExtra, SpanRewind, ServoRewind, ZeroCRC, BlankQ, AdjacentGains
+        BeforeRange, DataStart, DataAfterSpan, DataExtra, SpanRewind, ServoRewind, ZeroCRC, BlankQ, AdjacentGains,
+        AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail
     };
     using S=Scenario;
     S scenario=S::None;
     int config=0, traces=0, probes=0, enables=0, disables=0;
     bool enabled=false, changed=false;
     int positions=0, measurements=0, levels=0, spans=0, regs=0;
-    DWORD head=0;
+    DWORD head=0, audioCommands=0, compactSectors=0, boundary=0;
     std::vector<std::pair<DWORD,DWORD>> qReads;
 
     void Inquiry(BYTE* data) const {
@@ -54,6 +55,30 @@ struct IhasServoDevice {
         *got=len;
         if (size==12 && c[0]==0xbe) {
             DWORD at=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
+            if (c[1]==4) {
+                const DWORD stride=c[9]==0x14 ? 2648 : c[9]==0x12 ? 2646 : 2352;
+                if (enabled || disables!=1 || !c[8] || c[8]>16 || at+c[8]>6000 ||
+                    (stride==2352 && c[9]!=0x10) || len!=stride*c[8] || c[10])
+                    throw std::runtime_error("unsafe audio check before cleanup or outside disc");
+                ++audioCommands;
+                if (stride==2646) compactSectors+=c[8];
+                if (c[9]==0x10 && c[8]==1) boundary=at;
+                for (unsigned i=0;i<c[8];++i) {
+                    auto* q=data+i*stride;
+                    q[0]=BYTE(1+(at+i)%193);
+                    q[27]=BYTE(1+(at+i)%173);
+                    if (stride==2648 && scenario==S::AudioTail) q[2647]=0x20;
+                    if (stride==2646 && at+i==1850) {
+                        if (scenario==S::AudioC2) q[2645]=0x20;
+                        if (scenario==S::AudioDifferent) ++q[50];
+                        if (scenario==S::AudioShort) --*got;
+                        if (scenario==S::AudioChange) changed=true;
+                        if (scenario==S::AudioCancel) g_interrupt.SetInterrupted(true);
+                    }
+                    if (stride==2646 && at+i==100 && scenario==S::AudioElsewhere) q[2352]=2;
+                }
+                return true;
+            }
             if (c[1] || c[2] || c[6] || c[7] || !c[8] || c[8]>150 || c[9] || c[10]!=2 || c[11] ||
                 len!=c[8]*16u) throw std::runtime_error("expected Q-only metadata");
             qReads.emplace_back(at,c[8]);
@@ -158,7 +183,7 @@ struct IhasServoDevice {
             } else {
                 ++spans;
                 data[0]=scenario==S::InvalidSpan ? 4 : 0;
-                const bool elevated=(scenario==S::SpanRun || scenario==S::SpanGain ||
+                const bool elevated=(scenario>=S::AudioC2 || scenario==S::SpanRun || scenario==S::SpanGain ||
                     scenario==S::SpanPosition) && head>=1750 && head<2300;
                 data[1]=scenario==S::SpanZero ? 0 :
                     (elevated || (scenario==S::SpanSpike && head==1932)) ? 180 : 90;

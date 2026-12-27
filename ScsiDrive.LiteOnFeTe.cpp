@@ -13,7 +13,8 @@ namespace {
 // the native 0..1000 meter. Truncate so even the last partial step stays
 // below 100% until the scan has finished and the drive has been restored.
 void ReportSweepProgress(DWORD done,DWORD total,size_t samples,const Cl99Servo::Window* row) {
-    const auto tenths=1000ULL*done/total;
+    // The final tenth is reserved for C2 and AccurateRip after PLDS cleanup.
+    const auto tenths=900ULL*done/total;
     std::ostringstream line;
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << done << '/' << total
          << " Q sectors  Samples " << samples;

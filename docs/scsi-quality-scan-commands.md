@@ -181,6 +181,42 @@ sweeps retain the observed values and omit all assessments. A flag
 identifies a location to recheck. The signal source is unconfirmed and
 the readings cannot establish a physical defect or an audio error.
 
+##### Automatic verification of CL9P servo flags
+
+Menu 33 reserves 90% of progress for the servo sweep. Only after it
+finishes and temporary PLDS mode is restored does the program check the
+audio at flagged host intervals. Each track overlapping a flagged interval
+is checked once. A transition can select both tracks. If there are no
+flags, it skips these audio reads. The comparison requires a stable,
+single-session all-audio TOC with unmodified track starts, a matching
+media identity and full coverage. Otherwise the graph keeps the flags for
+manual review. The sweep skips any data tracks.
+
+The C2 and AccurateRip procedure is shared with [menu 31](#cl9p-peak-checks).
+It reads paired 296- and 294-byte C2 sectors, compares the audio, and
+reports the isolated extended trailer separately. Audio stays in memory.
+AccurateRip uses the existing disc records or requests them using the disc
+ID if needed. When references are unavailable, the C2 check still runs.
+Region C2 counts cover only the requested LBAs. Whole-track counts under
+the span graph also include sectors outside these regions. Q checksum
+failures do not count as C2. Host positions can differ from the actual
+instant sampled by the controller.
+
+| Marker | Highest priority first when regions share a column |
+|---|---|
+| ! | C2 indication or audio disagreement on at least one affected track |
+| X | No full-track checksum match at +6 among usable references |
+| ? | Incomplete or disputed verification |
+| R | Review only, for example when no reference was available |
+| V | C2 clear and at least one AccurateRip version matched for every affected track |
+
+A blank column has no flagged span samples. Use **Show controls** to leave
+the expanded graph view. The original span observations remain visible
+even when verification succeeds. In completed sweep files, `# region_LBA`
+records the exclusive end, associated tracks and local evidence.
+`# track_N` records full-track counts, checksums and confidence values.
+Interrupted sweeps publish no region or track verdicts.
+
 #### Other models
 
 Menu 33 uses the following experimental command sequence. The drive must
@@ -307,8 +343,9 @@ possible read errors.
 
 Standalone menu 31 expands the completed graph in the Output panel if it
 was following the latest output. Use **Show controls** to return to the
-menu. The graph and CSV retain every raw jitter reading. The final 5% of
-progress covers local peak checks. Previews show raw data only.
+menu. The graph and CSV retain every raw jitter reading. Jitter uses the first 88% of progress. Peak checks use the next 2%
+and full-track checks use the remaining 10% when needed. Previews show raw
+data only.
 
 For the iHAS124 F on CL9P, each one-second reading is compared with the
 median of the available readings 6 through 30 seconds away in either
@@ -331,8 +368,10 @@ not qualify. The drive's internal sampling instant is unknown.
 | Mark | Meaning |
 |---|---|
 | ! | A compact pointer, a nonzero extended bitmap with nonzero summary, or a difference between audio reads needs investigation, even during silence. |
+| X | The computed track checksums have no match at +6 among usable references. A different pressing or offset could account for this. |
 | ? | A short or failed read, unavailable offset data, or an unresolved extended C2 result prevents classification. |
-| R | The checked peak did not end in sustained digital silence. Recheck for repeatability. |
+| R | The peak is outside silence. There is no usable reference or the track could not be selected safely. |
+| V | Full paired C2 coverage was clear and at least one full-track AccurateRip checksum matched for every affected track. |
 | S | The window ended in measured digital silence with matching audio and no higher priority evidence. |
 | Blank | No local peak selected in this column. |
 
@@ -340,14 +379,37 @@ When several seconds share a column the highest priority symbol wins,
 in the order above. A lone extended 0x20 in the final byte with zero
 summary, pad and other bytes, paired with an empty compact bitmap, is
 reported separately as unconfirmed. No flag establishes audible damage.
-Use menu 8 for wider C2 coverage and menu 34 for AccurateRip verification.
+Use menu 8 for wider C2 coverage and menu 34 for a disc-wide AccurateRip
+comparison with offset search.
+
+For each fully read peak without a confirmed silent end, menu 31 selects
+all tracks intersecting that nominal second. It uses the TOC starts and
+lead-out, even when a following pregap is present. Multiple peaks on the
+same track share one check. Both C2 formats are compared sector by sector
+over the full track. An inconsistent pair vetoes the checksum. Any C2
+warning takes priority over matching audio checksums. A track-level
+warning can originate away from the peak.
+
+The scan reuses the disc's AccurateRip records, requesting them by disc ID
+if needed. If no reference is available, C2 scanning still runs. OptiScan
+holds one track at a time in memory for its existing AccurateRip v1 and v2
+calculations, applies a +6 stereo-frame offset, and reads one extra sector
+at the next track start when needed. It never reads past the final track.
+The last five sectors are excluded by the final-track checksum, but remain
+in the C2 scan. Both checksums use the full-track reference field. Confidence
+is the highest matching vote count per version and is never summed. A
+match supports accurate recovery, without ruling out physical damage.
 
 The CL9P CSV appends `peak_class`, `local_rise`, `paired_sectors`,
 `silent_end`, `c2_flag`, `pcm_diff`, `disputed_c2` and `tail20_unconfirmed`.
 Counts cover paired sector reads, including the offset sector, so adjacent
 checks can overlap. Unchecked rows have empty fields. Check paired coverage
 before interpreting a zero flag. An incomplete or inconsistent audio
-comparison leaves the silence field blank.
+comparison leaves the silence field blank. `peak_class` is the local
+observation. `peak_result` includes track evidence and `checked_tracks`
+lists the associated track numbers separated by a vertical bar. Each
+`# track_N` header records sector counts, read disagreements, unconfirmed
+trailers and available checksum results with confidence values.
 
 #### Optional CL9P beta snapshots
 

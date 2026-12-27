@@ -16,7 +16,22 @@ inline const char* JitterFormatName(JitterFormat format) {
 
 // A CL9P peak is a reason to inspect a window, never a quality grade.
 // Larger values take precedence when several seconds share a graph column.
-enum class PeakMark { None, Silence, Review, Unknown, Warning };
+enum class PeakMark { None, Silence, Verified, Review, Unknown, NoMatch, Warning };
+struct Cl9pTrackCheck {
+    int number=0;
+    DWORD first=0, end=0; // TOC index 01 to next index 01, exclusive
+    unsigned paired=0, c2=0, changed=0, disputed=0, tail20=0;
+    bool reference=false, calculated=false;
+    uint32_t v1=0, v2=0;
+    unsigned confidence1=0, confidence2=0;
+    bool Matched() const { return confidence1 || confidence2; }
+    PeakMark Mark() const {
+        if (c2 || changed) return PeakMark::Warning;
+        if (reference && calculated && !Matched()) return PeakMark::NoMatch;
+        if (paired!=end-first || disputed || (reference && !calculated)) return PeakMark::Unknown;
+        return Matched() ? PeakMark::Verified : PeakMark::Review;
+    }
+};
 struct Cl9pPeakReview {
     double rise=0;
     unsigned pairedSectors=0,tail20=0;
