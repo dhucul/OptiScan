@@ -26,6 +26,9 @@
 
 static HWND hMapSize = nullptr;
 static SurfaceMapMode mapMode = SurfaceMapMode::None;
+static bool jitterGraphs = false;
+
+bool ShowingJitterGraphs() { return jitterGraphs; }
 
 SurfaceMapMode GetSurfaceMapMode() { return mapMode; }
 
@@ -35,7 +38,9 @@ void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode)
     const bool wasExpanded = mapMode == SurfaceMapMode::Expanded;
     mapMode = mode;
     const bool expanded = mode == SurfaceMapMode::Expanded;
-    SetWindowTextW(hMapSize, expanded ? L"Show controls" : L"Enlarge map");
+    if (mode == SurfaceMapMode::None) jitterGraphs = false;
+    SetWindowTextW(hMapSize, expanded ? L"Show controls" :
+        jitterGraphs ? L"Enlarge graphs" : L"Enlarge map");
     LayoutMainControls(hWnd);
     if (expanded) {
         SendMessageW(hInfoEdit, WM_VSCROLL, SB_BOTTOM, 0);
@@ -46,11 +51,15 @@ void SetSurfaceMapMode(HWND hWnd, SurfaceMapMode mode)
     InvalidateRect(hWnd, nullptr, TRUE);
 }
 
-void ShowCompletedSurfaceMap(HWND hWnd)
+void ShowCompletedPlot(HWND hWnd, bool jitter)
 {
+    if (g_accessibleMode) return;
     bool following = false;
-    if (!g_accessibleMode && OutputControl::EndsWithSurfaceMap(hInfoEdit, following))
-        SetSurfaceMapMode(hWnd, following ? SurfaceMapMode::Expanded : SurfaceMapMode::Inline);
+    const bool map = OutputControl::EndsWithSurfaceMap(hInfoEdit, following);
+    if (!map && !jitter) return;
+    jitterGraphs = jitter;
+    // Use the same output control and preserve the user's scroll position.
+    SetSurfaceMapMode(hWnd, following ? SurfaceMapMode::Expanded : SurfaceMapMode::Inline);
 }
 
 void CreateUiFonts()

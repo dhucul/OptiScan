@@ -48,13 +48,14 @@ static std::mutex g_completionMutex;
 struct CompletedJob {
     uint64_t id = 0;
     int outcome = 1;
+    bool jitter = false;
 };
 static CompletedJob g_completed;
 
-static void NotifyCompletion(HWND window, uint64_t id, int outcome) {
+static void NotifyCompletion(HWND window, uint64_t id, int outcome, bool jitter = false) {
     {
         std::lock_guard<std::mutex> lock(g_completionMutex);
-        g_completed = {id, outcome};
+        g_completed = {id, outcome, jitter};
     }
     // The UI timer also checks the mailbox if the queue rejects this wakeup.
     PostMessageW(window, WM_APP_WORKER_DONE, 0, 0);
@@ -862,8 +863,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                                            g_audioDrive, g_hasTOC, choice);
                                         GuiWorker::SetOutcome(status, MenuOutcome::Published(choice,status));
                                     }
-                                }, [hWndCopy](uint64_t id, int outcome) {
-                                    NotifyCompletion(hWndCopy, id, outcome);
+                                }, [hWndCopy, choice](uint64_t id, int outcome) {
+                                    NotifyCompletion(hWndCopy, id, outcome, choice == JitterMenuOperation);
                                 });
                             if (!started) {
                                 // Couldn't claim the worker (shouldn't happen on the
@@ -960,7 +961,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         SetMenuButtonsEnabled(true);
-        if (MenuOutcome::Completed(completed.outcome)) ShowCompletedSurfaceMap(hWnd);
+        if (MenuOutcome::Completed(completed.outcome)) ShowCompletedPlot(hWnd, completed.jitter);
         AccessibleAnnounce::Announce(completed.outcome == 0 ? L"Operation completed." :
             completed.outcome == MenuOutcome::CompletedWithWarnings ? L"Operation completed with warnings. See the output." :
             completed.outcome == 2 ? L"Operation cancelled." :

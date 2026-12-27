@@ -8,7 +8,10 @@ struct Cl9pJitterDevice {
                    PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange, BetaWrong, BetaStale, BetaSetup, BetaCancel,
                    BetaBadIdle, BetaRestore, BetaTorn, BetaChange, EmptyOnce, EmptyAlways,
                    EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
-                   LateBusyCancel, FarBusy, LateBusyThenEmpty };
+                   LateBusyCancel, FarBusy, LateBusyThenEmpty,
+                   PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
+                   PeakChange, PeakCancel, PeakPlainMismatch, PeakLast };
+    int audioReads=0;
     S scenario=S::None;
     DWORD start=0,end=0;
     int starts=0, summaries=0, details=0, polls=0;
@@ -20,10 +23,46 @@ struct Cl9pJitterDevice {
     bool Send(const BYTE* c,BYTE size,BYTE* p,DWORD len,ScsiCommandSense& sense,
               bool in,DWORD* got,WORD& read,bool& changed) {
         auto expect=[](bool ok) { if (!ok) throw std::runtime_error("unexpected CL9P command"); };
-        expect(got && in==bool(len) && bool(p)==in && size==((c[0]==0xff || c[1]==1) ? 12 : 10));
+        expect(got && in==bool(len) && bool(p)==in && size==((c[0]==0xff || c[0]==0xbe || c[1]==1) ? 12 : 10));
         sense={};sense.key=0;
         if (p) memset(p,0,len);
         *got=len;
+        if (c[0]==0xbe) {
+            const DWORD lba=(c[3]<<16)|(c[4]<<8)|c[5];
+            const DWORD base=(scenario==S::PeakLast ? 19u : 12u)*75;
+            const DWORD length=scenario==S::PeakLast ? 75 : 76;
+            if (c[9]==0x10) {
+                expect(!running && Restored() && in && !audioReads && lba==base && c[8]==2 && len==4704);
+                p[0]=p[2352]=17;
+                if (scenario==S::PeakPlainMismatch) p[2353]=1;
+                return true;
+            }
+            const DWORD stride=audioReads%2==0 ? 2648 : 2646;
+            expect(!running && Restored() && starts==1 && in && scenario>=S::PeakQuiet);
+            expect(c[1]==4 && !c[2] && !c[6] && !c[7] && !c[10] && !c[11]);
+            expect(lba==base+16*(audioReads/2) && c[8]==(std::min)(16UL,base+length-lba));
+            expect(c[9]==(audioReads%2==0 ? 0x14 : 0x12) && len==stride*c[8]);
+            ++audioReads;
+            for (int sector=0;sector<c[8];++sector) {
+                auto* q=p+sector*stride;
+                // Quiet at the end only. One nonzero channel at the
+                // offset-corrected last frame must veto a silence label.
+                const auto pos=lba+sector-base;
+                if (pos<73) q[0]=17;
+                if (scenario==S::PeakAudio && pos==75) q[5*4+3]=1;
+                if (stride==2648) {
+                    q[2647]=0x20;
+                    if (scenario==S::PeakDisputed && !pos) q[2354]=1;
+                } else if (!pos) {
+                    if (scenario==S::PeakC2) q[2645]=0x20;
+                    if (scenario==S::PeakMismatch) q[3]=1;
+                }
+            }
+            if (scenario==S::PeakShort && audioReads==10) --*got;
+            if (scenario==S::PeakChange) changed=true;
+            if (scenario==S::PeakCancel) g_interrupt.SetInterrupted(true);
+            return true;
+        }
         if (c[0]==0xff && c[2]==1) {
             expect(!running && !len && c[1]==0x10 && !c[3] && !c[4] && !c[7] && !c[8] && !c[11]);
             start=c[5]*60u+c[6];
@@ -164,6 +203,8 @@ struct Cl9pJitterDevice {
             p[i*10+1]=BYTE(scenario==S::BadFrame ? 75 : 2);
             p[i*10+2]=3;
             p[i*10+3]=BYTE(starts==2 ? 145 : 140); // raw 913 or 908
+            if (scenario>=S::PeakQuiet && i==(scenario==S::PeakLast ? 19u : 12u))
+                p[i*10+3]=164; // 932, +24 above the local baseline
             if (wrapped) { p[i*10+2]=0x0a; p[i*10+3]=0x3e; }
         }
         return true;

@@ -11,6 +11,50 @@ int main() {
     root=fs::temp_directory_path()/(L"OptiScan-jitter-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
+    {
+        // The endpoint can lie in a run that crosses the offset sector.
+        auto endRun=[](int length) {
+            std::array<BYTE,AUDIO_SECTOR_SIZE> a{},b{};
+            a.fill(1); b.fill(1);
+            std::fill_n(a.end()-(length-6)*4,(length-6)*4,BYTE{0});
+            std::fill_n(b.begin(),6*4,BYTE{0});
+            Cl9pJitter::EndSilence e;
+            e.Add(a.data(),74); e.Add(b.data(),75);
+            return e.found;
+        };
+        check(!endRun(587) && endRun(588),"silence requires 588 contiguous stereo frames at the aligned endpoint");
+        JitterResult r;
+        r.format=JitterFormat::Cl9pRaw;
+        r.completed=true;
+        r.totalSeconds=120;
+        r.samples.resize(r.totalSeconds);
+        for (DWORD i=0;i<r.totalSeconds;++i) {
+            auto& sample=r.samples[i];
+            sample.lba=i*75;
+            sample.sectors=75;
+            sample.jitter=900+(i<2 ? 20 : i==2 ? 19 : 0);
+        }
+        check(Cl9pJitter::SelectPeaks(r.samples)==2 && r.samples[0].peak && r.samples[1].peak &&
+              !r.samples[2].peak,"local threshold includes an exact 20-unit rise at the edge of a disc");
+        for (int i:{0,1}) {
+            auto& peak=r.samples[i].peak.value();
+            peak.pairedSectors=76;
+            peak.silentEnd=true;
+        }
+        r.samples[0].peak->c2=true;
+        Accessibility::enabled=false;
+        std::ostringstream out;
+        auto* old=std::cout.rdbuf(out.rdbuf());
+        OpticalDrive().PrintJitterReport(r);
+        std::cout.rdbuf(old);
+        Accessibility::enabled=true;
+        const auto txt=out.str();
+        const auto start=txt.find("     Peaks  ");
+        const auto markers=start==std::string::npos ? "" : txt.substr(start,txt.find('\n',start)-start);
+        check(markers.find('!')!=std::string::npos && markers.find('S')==std::string::npos &&
+              txt.find("Silent end (1)  0:01")!=std::string::npos,
+              "a shared graph column shows the warning and still lists the separate silent peak");
+    }
     using S=Cl9pJitterDevice::S;
     auto cl9p=[](S scenario,DiscInfo d=plain(),Case test=Case::Control) {
         return runMeasurement<JitterMenuOperation>(test,std::move(d),IhasServoDevice::S::None,scenario);
@@ -105,6 +149,48 @@ int main() {
     live=seconds(S::BetaRestore);
     check(live.status==1 && !live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
           "failed cleanup cannot display measurements");
+    Accessibility::enabled=true;
+    auto review=[&](S s){return cl9p(s,plain(20*75));};
+    live=review(S::PeakQuiet);
+    check(live.complete() && live.has("Silent end (1)  0:12") && dev.cl9p.audioReads==10 &&
+          live.normal.find(",silence,24.0,76,1,0,0,0,76")!=std::string::npos &&
+          live.has("Unconfirmed 0x20") && live.has("Silence / C2 check"),
+          "exact silence and the isolated 296-byte tail are accessible and recorded");
+    Accessibility::enabled=false;
+    live=review(S::PeakAudio);
+    check(live.complete() && live.has("S silent end") && live.has("Recheck outside silence (1)  0:12") &&
+          live.normal.find(",review,24.0,76,0,0,0,0,76")!=std::string::npos,
+          "one nonzero channel at the +6 corrected endpoint prevents the silence label");
+    live=review(S::PeakC2);
+    check(live.complete() && live.has("C2 or audio mismatch (1)") && !live.has("Silent end (1)") &&
+          live.normal.find(",read_warning,24.0,76,1,1,0,0,75")!=std::string::npos,
+          "a compact 0x20 C2 pointer overrides the quiet audio at the peak");
+    live=review(S::PeakMismatch);
+    check(live.complete() && live.has("C2 or audio mismatch (1)") &&
+          live.normal.find(",read_warning,24.0,76,,0,1,0,76")!=std::string::npos,
+          "inconsistent PCM cannot qualify a peak as silent");
+    live=review(S::PeakPlainMismatch);
+    check(live.complete() && live.has("C2 or audio mismatch (1)") &&
+          live.normal.find(",read_warning,24.0,76,,0,1,0,76")!=std::string::npos,
+          "the positioning read must also agree with both C2 audio reads");
+    live=review(S::PeakDisputed);
+    check(live.complete() && live.has("Unverified (1)") &&
+          live.normal.find(",unverified,24.0,76,1,0,0,1,75")!=std::string::npos,
+          "other extended bitmap disagreements remain unverified");
+    live=review(S::PeakShort);
+    check(live.complete() && live.has("Unverified (1)") &&
+          live.normal.find(",unverified,24.0,64,")!=std::string::npos,
+          "short C2 read cannot classify a window as silent");
+    live=review(S::PeakLast);
+    check(live.complete() && live.has("Unverified (1)") &&
+          live.normal.find(",unverified,24.0,75,")!=std::string::npos,
+          "offset inspection never reads into the lead-out");
+    live=review(S::PeakChange);
+    check(live.status==1 && !live.hasTOC && live.preserved() && live.partial.empty() &&
+          !live.has("100.0%") && dev.cl9p.audioReads==1,"medium change vetoes peak publication");
+    live=review(S::PeakCancel);
+    check(live.status==2 && live.preserved() && !live.partial.empty() && !live.has("100.0%") &&
+          dev.cl9p.audioReads==1,"cancellation during peak read keeps the previous complete report");
     Accessibility::enabled=true;
     live=beta(S::EmptyRecovery);
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==3 &&

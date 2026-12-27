@@ -369,7 +369,7 @@ static void DrawUnifiedBackground(Gdiplus::Graphics& graphics, const RECT& rc)
 
     if (GetSurfaceMapMode() == SurfaceMapMode::Expanded)
     {
-        graphics.DrawString(L"Surface map", -1, &pageTitle,
+        graphics.DrawString(ShowingJitterGraphs() ? L"Jitter / beta scan" : L"Surface map", -1, &pageTitle,
             Gdiplus::PointF((Gdiplus::REAL)contentLeft, ScaleReal(38)), &mainInk);
         Gdiplus::SolidBrush outputBg(ThemeArgb(255, p.outputBg));
         Gdiplus::GraphicsPath panel;

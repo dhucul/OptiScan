@@ -3,6 +3,7 @@
 #include "LiteOnMeasurementWorkflow.h"
 #include "ScsiFieldPointer.h"
 #include "Cl9pBeta.h"
+#include "Cl9pPeakReview.h"
 #include <algorithm>
 #include <span>
 
@@ -53,7 +54,8 @@ inline bool ValidBlock(const Cl9pJitterBlock& block,std::span<const JitterSample
 }
 
 inline void Progress(const JitterResult& r,DWORD seconds) {
-    const auto tenths=1000ULL*seconds/r.totalSeconds;
+    // Reserve the final 5% for targeted READ CD checks.
+    const auto tenths=r.completed ? 1000ULL : 950ULL*seconds/r.totalSeconds;
     std::ostringstream line;
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << seconds << '/' << r.totalSeconds
          << " CD seconds  Verified samples " << r.samples.size();
@@ -320,6 +322,7 @@ public:
                   << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";
         if (scanSeconds<r.totalSeconds)
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
+        std::cout << "  Final 5% checks local peaks for silence and C2 using read-only audio.\n";
         Progress(r,0);
         for (DWORD done=0;done<scanSeconds;) {
             const DWORD first=offset+done;
@@ -355,6 +358,10 @@ public:
             r.totalJitter+=raw;
         }
         r.avgJitter=double(r.totalJitter)/r.samples.size();
+        if (!CheckPeaks(drive,r,unchanged) || !unchanged() || g_interrupt.IsInterrupted()) {
+            std::cout << "\n";
+            return false;
+        }
         r.completed=true;
         Progress(r,r.totalSeconds);
         std::cout << "\n";

@@ -33,6 +33,71 @@ void PrintScanRange(const std::vector<Reading>& readings,bool beta) {
     std::cout << line.str() << '\n';
 }
 
+const char* PeakName(PeakMark m) {
+    switch (m) {
+    case PeakMark::Silence: return "silence";
+    case PeakMark::Review: return "review";
+    case PeakMark::Unknown: return "unverified";
+    case PeakMark::Warning: return "read_warning";
+    default: return "";
+    }
+}
+
+void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
+    std::vector<PeakMark> marks(opts.width,PeakMark::None);
+    std::vector<const JitterSample*> peaks;
+    unsigned tails=0;
+    for (const auto& row:r.samples) {
+        if (!row.peak) continue;
+        const auto col=(std::uint64_t{row.lba}+row.sectors/2-opts.firstLba)*marks.size()/opts.sectorCount;
+        if (col>=marks.size()) continue;
+        marks[col]=(std::max)(marks[col],row.peak->Mark());
+        peaks.push_back(&row);
+        tails+=row.peak->tail20;
+    }
+    if (peaks.empty()) {
+        if (r.completed) std::cout << (r.samples.size()<14 ?
+            "  Too few seconds for a local peak comparison.\n" :
+            "  No local rises reached the peak screening threshold.\n");
+        return;
+    }
+    if (!Accessibility::IsEnabled()) {
+        std::cout << "     Peaks  ";
+        for (PeakMark mark:marks) {
+            switch (mark) {
+            case PeakMark::Warning: Console::SetColor(Console::Color::Red); std::cout << '!'; break;
+            case PeakMark::Unknown: Console::SetColor(Console::Color::White); std::cout << '?'; break;
+            case PeakMark::Review: Console::SetColor(Console::Color::Yellow); std::cout << 'R'; break;
+            case PeakMark::Silence: Console::SetColor(Console::Color::Green); std::cout << 'S'; break;
+            default: std::cout << ' '; break;
+            }
+        }
+        Console::Reset();
+        std::cout << "\n  S silent end   R recheck audio   ! C2 or read mismatch   ? unverified\n"
+                  << "  Highest priority per column    ! > ? > R > S\n";
+    }
+    std::cout << "  Checked local rises of " << Cl9pJitter::peakRise
+              << "+ raw units. Times are disc minutes and seconds.\n";
+    std::stable_sort(peaks.begin(),peaks.end(),[](const auto* a,const auto* b) {
+        return a->jitter>b->jitter;
+    });
+    auto list=[&](PeakMark mark,const char* label) {
+        size_t count=0;
+        std::ostringstream times;
+        for (const auto* row:peaks) if (row->peak->Mark()==mark) {
+            if (++count<=6) times << ' ' << Console::detail::FormatDiscTime(row->lba);
+        }
+        if (count) std::cout << "  " << label << " (" << count << ") " << times.str()
+                             << (count>6 ? " ...\n" : "\n");
+    };
+    list(PeakMark::Warning,"C2 or audio mismatch");
+    list(PeakMark::Unknown,"Unverified");
+    list(PeakMark::Review,"Recheck outside silence");
+    list(PeakMark::Silence,"Silent end");
+    if (tails) std::cout << "  Unconfirmed 0x20 on " << tails << " sector reads. Compact C2 was clear there.\n";
+    std::cout << "  Silence can raise this reading. No marker proves or rules out damage.\n";
+}
+
 void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
     if (r.samples.empty() || r.cleanupFailed || r.mediumChanged) return;
     const bool cl9p=r.format==JitterFormat::Cl9pRaw;
@@ -72,7 +137,11 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
     opts.subtitle=cl9p ? "Lower suggests steadier timing. Look for repeated high spikes." :
                         "Uncalibrated controller values by disc time";
     Console::DrawRangeGraph(jitter,opts,Console::Color::Cyan,0);
-    if (cl9p) PrintScanRange(timings,false);
+    if (cl9p) {
+        if (preview) std::cout << "  Silence and C2 checks follow the last jitter interval.\n";
+        else PrintPeakGuide(r,opts);
+        PrintScanRange(timings,false);
+    }
     if (cl9p && !r.BetaEnabled()) return;
     opts.title=cl9p ? "Beta - experimental estimate (%)" : "Beta - signed raw readings";
     opts.subtitle=!cl9p ? "Uncalibrated controller values by disc time" :
@@ -156,11 +225,15 @@ struct JitterMode {
             file << "# beta_cadence=" << (r.BetaPerSecond() ? "per_cd_second" : "per_minute_interval") << '\n'
                  << "# beta=separate snapshot after the primary interval, no exact LBA or time alignment\n"
                     "# beta_after_second=exclusive end in absolute CD seconds. Blank values mean no verified estimate.\n";
+        file << "# peak_check=CL9P local rise >= " << Cl9pJitter::peakRise
+             << " raw. Median of available seconds 6-30 away on either side. Blank means unchecked.\n"
+                "# peak_audio=paired 296/294 READ CD over 75 sectors plus one for +6 stereo frames. "
+                "Silent end requires 588 consecutive zero frames spanning the nominal last frame.\n";
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
                 "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex";
         if (r.BetaEnabled())
             file << ",beta_after_second,beta_code,beta_high,beta_reference,beta_low,beta_estimate_pct";
-        file << '\n';
+        file << ",peak_class,local_rise,paired_sectors,silent_end,c2_flag,pcm_diff,disputed_c2,tail20_unconfirmed\n";
         std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
         DWORD index=0;
         for (const auto& row:r.samples) {
@@ -186,6 +259,13 @@ struct JitterMode {
                          << b.Percent();
                 } else file << ",,,,,,";
             }
+            if (row.peak) {
+                const auto& p=*row.peak;
+                file << ',' << PeakName(p.Mark()) << ',' << std::fixed << std::setprecision(1)
+                     << p.rise << ',' << p.pairedSectors << ',';
+                if (p.pairedSectors==76 && !p.different) file << p.silentEnd;
+                file << ',' << p.c2 << ',' << p.different << ',' << p.disputed << ',' << p.tail20;
+            } else file << ",,,,,,,,";
             file << '\n';
             ++index;
         }

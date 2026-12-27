@@ -303,6 +303,52 @@ balanced peaks. The limits describe this scan only. Recheck unusual
 changes for repeatability and use C2 and AccurateRip to investigate
 possible read errors.
 
+#### CL9P peak checks
+
+Standalone menu 31 expands the completed graph in the Output panel if it
+was following the latest output. Use **Show controls** to return to the
+menu. The graph and CSV retain every raw jitter reading. The final 5% of
+progress covers local peak checks. Previews show raw data only.
+
+For the iHAS124 F on CL9P, each one-second reading is compared with the
+median of the available readings 6 through 30 seconds away in either
+direction. At least eight reference readings are needed. A rise of 20
+raw units or more selects that second for additional reads. This is an
+experimental screening threshold chosen from the observed CD. A smaller
+rise can still accompany read problems.
+
+After FF and beta cleanup, OptiScan positions the drive with a two-sector
+plain audio read and checks its bytes against the paired audio. This avoids
+compact read failures after seeks on CL9P. It pairs extended and compact READ CD
+commands (0x14 and 0x12) for each selected window, in groups of at most
+16 sectors. The check includes one additional sector for the drive's
++6 stereo sample offset when available. It never reads into the lead-out.
+Audio stays in memory. A silent ending requires both channels to be
+exactly zero for a continuous run of at least 588 stereo frames containing
+the last offset-corrected frame of the nominal second. Pregaps alone do
+not qualify. The drive's internal sampling instant is unknown.
+
+| Mark | Meaning |
+|---|---|
+| ! | A compact pointer, a nonzero extended bitmap with nonzero summary, or a difference between audio reads needs investigation, even during silence. |
+| ? | A short or failed read, unavailable offset data, or an unresolved extended C2 result prevents classification. |
+| R | The checked peak did not end in sustained digital silence. Recheck for repeatability. |
+| S | The window ended in measured digital silence with matching audio and no higher priority evidence. |
+| Blank | No local peak selected in this column. |
+
+When several seconds share a column the highest priority symbol wins,
+in the order above. A lone extended 0x20 in the final byte with zero
+summary, pad and other bytes, paired with an empty compact bitmap, is
+reported separately as unconfirmed. No flag establishes audible damage.
+Use menu 8 for wider C2 coverage and menu 34 for AccurateRip verification.
+
+The CL9P CSV appends `peak_class`, `local_rise`, `paired_sectors`,
+`silent_end`, `c2_flag`, `pcm_diff`, `disputed_c2` and `tail20_unconfirmed`.
+Counts cover paired sector reads, including the offset sector, so adjacent
+checks can overlap. Unchecked rows have empty fields. Check paired coverage
+before interpreting a zero flag. An incomplete or inconsistent audio
+comparison leaves the silence field blank.
+
 #### Optional CL9P beta snapshots
 
 The first CL9P prompt defaults to jitter only. Enable beta and choose

@@ -14,7 +14,22 @@ inline const char* JitterFormatName(JitterFormat format) {
     }
 }
 
+// A CL9P peak is a reason to inspect a window, never a quality grade.
+// Larger values take precedence when several seconds share a graph column.
+enum class PeakMark { None, Silence, Review, Unknown, Warning };
+struct Cl9pPeakReview {
+    double rise=0;
+    unsigned pairedSectors=0,tail20=0;
+    bool silentEnd=false,c2=false,different=false,disputed=false;
+    PeakMark Mark() const {
+        if (c2 || different) return PeakMark::Warning;
+        if (pairedSectors!=76 || disputed) return PeakMark::Unknown;
+        return silentEnd ? PeakMark::Silence : PeakMark::Review;
+    }
+};
+
 struct JitterSample : LiteOnPacket {
+    std::optional<Cl9pPeakReview> peak;
     int jitter=0, beta=0; // CL9P beta is separate from the one-second packets
     DWORD blockIndex=0;    // CL9P summary that verified this row
 };
