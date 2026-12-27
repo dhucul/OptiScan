@@ -142,7 +142,7 @@ inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool
     for (auto& row:r.samples) {
         if (!row.peak) continue;
         if (!reader.Current()) return false;
-        const auto tenths=880+20*done/total;
+        const auto tenths=830+20*done/total;
         std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Silence / C2 check "
                   << ++done << '/' << total << "  LBA " << row.lba << "    " << std::flush;
         auto& peak=*row.peak;

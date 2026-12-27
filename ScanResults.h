@@ -682,6 +682,8 @@ struct JitterResult : LiteOnMeasurementResult {
 	std::vector<JitterSample> samples;
     std::vector<Cl9pJitterBlock> cl9pBlocks;
     std::vector<Cl9pTrackCheck> trackChecks;
+    std::vector<Cl99Servo::Rescan> optical;
+    std::string opticalNote;
 };
 
 // Provisional raw FE/TE values. See docs/scsi-quality-scan-commands.md.

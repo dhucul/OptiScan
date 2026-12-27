@@ -14,6 +14,59 @@ int main() {
     if(!fs::create_directory(root))return 2;
     using S=IhasServoDevice::S;
     {
+        using namespace Cl99Servo;
+        Rescan area;
+        for (unsigned i=0;i<11;++i) {
+            auto& s=area.seconds.emplace_back();
+            s.lba=i*75;
+            s.flagged=i>=3 && i<=6;
+            for (unsigned p=0;p<Visits;++p)
+                s.channels[SignalSpan][p]={int(40+40*p),s.lba+1,s.lba+51};
+        }
+        auto& a=area.seconds;
+        for (unsigned i=3;i<=6;++i) a[i].channels[SignalSpan][0].value=200;
+        a[3].channels[SignalSpan][1].value=140;
+        a[4].channels[SignalSpan][2].value=210;
+        a[5].channels[SignalSpan][1].value=140;
+        AnalyzeOptical(area);
+        check(a[3].optical.Mark()=='+' && a[4].optical.Mark()=='+' &&
+              a[5].optical.Mark()=='+' && a[6].optical.Mark()=='.',
+              "alternating pairs of visits and a lone high pass cannot establish sustained repetition");
+        a[4].channels[SignalSpan][1].value=140;
+        a[5].channels[SignalSpan][2]={};
+        AnalyzeOptical(area);
+        check(a[3].optical.Mark()=='D' && a[4].optical.high==7 && a[5].optical.Mark()=='D' &&
+              a[5].optical.usable==3 && a[6].optical.Mark()=='.',
+              "the same two passes at the inclusive 1.75x threshold suffice with one missing visit");
+        a[5].channels[SignalSpan][1].after=a[5].lba+75;
+        AnalyzeOptical(area);
+        check(a[5].optical.Mark()=='?' && !a[3].optical.repeated,
+              "a stale or out-of-second bracket breaks the run and recomputation clears old marks");
+        for (auto& s:a) s.flagged=true;
+        AnalyzeOptical(area);
+        check(a[4].optical.Mark()=='?', "no local reference cannot produce an optical warning");
+        for (unsigned i=0;i<a.size();++i) {
+            a[i].flagged=i==4;
+            for (auto& v:a[i].channels[SignalSpan])
+                v={i>=3 && i<=5 ? 100 : 50,a[i].lba+1,a[i].lba+30};
+        }
+        AnalyzeOptical(area);
+        check(a[3].optical.Mark()=='D' && a[4].optical.Mark()=='D' && a[5].optical.Mark()=='D',
+              "a sustained warning spans both sides of the original flagged second");
+        a[4].flagged=false;
+        a[8].flagged=true;
+        AnalyzeOptical(area);
+        check(a[4].optical.Mark()=='+' && a[8].optical.Mark()=='.',
+              "a disconnected rise in the margin cannot certify an unrelated original flag");
+        for (unsigned i=0;i<a.size();++i) {
+            a[i].flagged=i>=4 && i<=6;
+            for (auto& v:a[i].channels[SignalSpan]) v.value=a[i].flagged ? 90 : i<4 ? 30 : 70;
+        }
+        AnalyzeOptical(area);
+        check(a[4].optical.Mark()=='.' && !a[4].optical.high,
+              "a noisy reference can raise the detection threshold above the 1.75x minimum");
+    }
+    {
         auto runAt=[](unsigned start,unsigned length,int skip=-1) {
             Cl99Servo::SilenceWindow s;
             for (int sector=0;sector<=75;++sector) {
@@ -279,16 +332,23 @@ int main() {
             line.erase(at,end-at+1);
         }
         check(line=="........PSSSP...........", "the PCM graph has one mark in every corresponding servo and jitter column");
+        check(r.has("  Optic  ") && r.has("  Q CRC  ") && r.has("Repeatable optical disturbance") &&
+              r.has("D - repeatable 0x6C warning") && r.sweep.find("# optical=1800 D 7 7 3 2 1807 1826\n")!=std::string::npos &&
+              r.sweep.find("# optical=1875 D 7 7 0 -1")!=std::string::npos &&
+              r.sweep.find("# optical=1950 D 7 7 3 0")!=std::string::npos,
+              "0x6C remains visible during silence, with only recurring populated Q failures at the same address");
         for (S scenario:{S::SilentC2,S::SilentDifferent,S::SilentDisputed}) {
             r=quiet(scenario);
             const auto expected=scenario==S::SilentDisputed ? "# silence=1800 ? 76 - -" : "# silence=1800 ! 76 - -";
             check(!r.status && r.sweep.find(expected)!=std::string::npos &&
-                  r.sweep.find("# silence=1800 S")==std::string::npos,
+                  r.sweep.find("# silence=1800 S")==std::string::npos &&
+                  r.sweep.find("# optical=1800 D ")!=std::string::npos,
                   "silent audio cannot hide C2, conflicting PCM or disputed data "+std::to_string(int(scenario)));
         }
         r=quiet(S::SilentRun,true);
         check(!r.status && r.sweep.find("# silence=1800 X 76 - -")!=std::string::npos &&
-              r.has("AR no match at +6"),"a checksum mismatch takes priority over silence");
+              r.has("AR no match at +6") && r.sweep.find("# optical=1800 D ")!=std::string::npos,
+              "a checksum mismatch takes priority over silence independently of the optical warning");
     }
     {
         using J=Cl9pJitterDevice::S;
@@ -333,6 +393,16 @@ int main() {
     check(!r.status && r.has("0/288 positioned") && r.has("  FE     ") && r.text.find(std::string(24,'?'))!=std::string::npos &&
           r.sweep.find(" 1 -|-|- -|-|- -|-|- -|-|-")!=std::string::npos &&
           dev.ihas.compactSectors==6000, "stale positions create graph gaps while audio checks still run");
+    r=sweep(S::RepeatQRetry,plain(6000));
+    check(!r.status && r.sweep.find("# optical=1800 D 7 7 3 1 1807")!=std::string::npos,
+          "a rejected Q attempt contributes no votes, only a validated retry counts");
+    for (auto s:{S::RepeatQCancel,S::RepeatQSwap}) {
+        r=sweep(s,plain(6000));
+        check(r.status==(s==S::RepeatQCancel ? 2 : 1) && r.sweep=="prior" &&
+              !r.has("100.0%") && !dev.ihas.enabled && !dev.ihas.focus && !dev.ihas.audioCommands &&
+              (s!=S::RepeatQSwap || !r.hasTOC),
+              "interruption during a Q repeat check closes the gate and prevents publication "+std::to_string(int(s)));
+    }
     r=sweep(S::RescanGuard,plain(6000));
     check(!r.status && !dev.ihas.switched && r.has("Could not verify the default monitor") &&
           dev.ihas.compactSectors==6000, "unknown monitor state blocks automatic selection");

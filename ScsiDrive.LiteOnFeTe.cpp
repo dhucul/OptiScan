@@ -70,8 +70,10 @@ bool MatchQ(const BYTE* q,DWORD requested,DWORD& absolute) {
 }
 
 template<class Read>
-bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::string& detail,std::uint32_t& badCrc) {
+bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::string& detail,
+                   std::uint32_t& badCrc,Cl99Servo::OpticalCheck* optical=nullptr) {
     constexpr DWORD block=150;
+    if (optical && count!=optical->qFailures.size()) return false;
     alignas(16) std::array<BYTE,block*16> buffer{};
     while (count) {
         // Balance the final two transfers to avoid tiny trailing blocks.
@@ -96,6 +98,17 @@ bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::s
             detail="Too few valid Q positions at LBA "+std::to_string(at)+" ("+
                 std::to_string(hits)+" of "+std::to_string(size)+").";
             return false;
+        }
+        // Only the final accepted block can vote for this visit. Blank slots
+        // mean missing data, not a reproducible checksum failure.
+        if (optical) {
+            for (DWORD i=0;i<size;++i) {
+                const BYTE* q=buffer.data()+16*i;
+                if (std::all_of(q,q+12,[](BYTE b){return b==0;})) return true;
+            }
+            ++optical->qVisits;
+            for (DWORD i=0;i<size;++i)
+                if (!ValidQChecksum(buffer.data()+16*i)) ++optical->qFailures[i];
         }
         if (!row.qMatches) row.firstQ=first;
         row.lastQ=last;
@@ -156,6 +169,7 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
                     Read& read,Control& control,CleanupRead& cleanupRead,Current& current) {
     using namespace Cl99Servo;
     auto& detail=status.detail;
+    const bool opticalOnly=!sweep.jitterPeaks.empty();
     constexpr unsigned addresses[]={0x57f8,0x57f9,0x57fa,0x57fc,0x57fd,0x5756,0x55db,0x55dc,
         0x5967,0x5968,0x5969,0x596a,0x5906,0x59c0,0x55e0,0x5741,0x5743,0x5745,0x5746,0x5748};
     using State=std::array<BYTE,std::size(addresses)>;
@@ -260,14 +274,23 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
     };
 
     size_t total=0,done=0;
-    for (const auto& group:sweep.rescans) total+=group.seconds.size()*Visits*MonitorCount;
+    for (const auto& group:sweep.rescans) total+=group.seconds.size()*Visits*(opticalOnly ? 2 : MonitorCount+1);
+    auto progress=[&](unsigned pass,const char* label,std::uint32_t lba) {
+        const size_t start=opticalOnly ? 850 : 800;
+        const auto tenths=start+(900-start)*++done/total;
+        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Rescan " << done << '/'
+                  << total << "  Pass " << pass+1 << "/3  " << label
+                  << "  LBA " << lba << "    " << std::flush;
+    };
     constexpr const char* labels[]={"FE","TE","0x6C span","0x6C level"};
     std::cout << "\n  Per-second rescans of " << sweep.rescans.size()
-              << " areas. Three passes with temporary monitor selection.\n";
+              << (opticalOnly ? " areas. Three 0x6C and Q CRC passes, original routing.\n" :
+                                " areas. Three passes with temporary monitor selection.\n");
     auto run=[&] {
         for (auto& group:sweep.rescans) {
             for (unsigned pass=0;pass<Visits;++pass) {
                 for (auto ch:{SignalSpan,TrackingSpan,FocusSpan,SignalLevel}) {
+                    if (opticalOnly && ch!=SignalSpan) continue;
                     if (!verify(read,false) || !current()) return false;
                     const bool focus=ch==FocusSpan;
                     if (focus) {
@@ -279,16 +302,23 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
                         // Descending visits reduce stale read-ahead positions.
                         auto& sec=group.seconds[group.seconds.size()-1-i];
                         if (!visit(sec,ch,pass,lead)) return false;
-                        ++done;
-                        const auto tenths=800+100*done/total;
-                        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Rescan " << done << '/'
-                                  << total << "  Pass " << pass+1 << "/3  " << labels[ch]
-                                  << "  LBA " << sec.lba << "    " << std::flush;
+                        progress(pass,labels[ch],sec.lba);
                         if (i%8==7 && !verify(read,focus)) return false;
                     }
                     if (!restore() || !verify(read,false)) return false;
                 }
+                // Check the same requested Q slots once per pass. The regular
+                // 32-sector positioning reads use different, adaptive anchors.
+                for (auto& sec:group.seconds) {
+                    Window w;
+                    std::uint32_t bad=0;
+                    std::string qDetail;
+                    if (!ReadQInterval(read,sec.lba,75,w,qDetail,bad,&sec.optical) &&
+                        (qDetail.empty() || !current())) return false;
+                    progress(pass,"Q CRC",sec.lba);
+                }
             }
+            AnalyzeOptical(group);
         }
         return true;
     };
@@ -318,6 +348,7 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
                                             Cl99Servo::Sweep* sweep) {
     Cl99Servo::Snapshot result;
     result.firmware=caps.firmware;
+    const bool opticalOnly=sweep && !sweep->jitterPeaks.empty();
     if (!Cl99Servo::IsIhas124F(caps.model) || caps.vendor!="ATAPI" ||
         (caps.firmware!="CL99" && caps.firmware!="CL9P")) {
         result.detail="Unverified iHAS124 F identity or firmware. Servo commands skipped.";
@@ -340,6 +371,23 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         if (!sweep->total || caps.firmware!="CL9P") {
             result.detail="A CL9P drive and a valid audio range are required.";
             return result;
+        }
+        if (opticalOnly) {
+            if (sweep->ranges.size()!=1 || sweep->ranges.front().first || sweep->total<75) {
+                result.detail="Optical peak checks require one continuous audio range.";
+                return result;
+            }
+            std::vector<bool> flags(sweep->total/75);
+            for (auto lba:sweep->jitterPeaks) {
+                if (lba%75 || lba/75>=flags.size()) {
+                    result.detail="Jitter peak outside whole audio seconds.";
+                    return result;
+                }
+                flags[lba/75]=true;
+            }
+            // A one-second jitter peak can sit inside a wider span rise.
+            // Leave enough context for unflagged reference readings.
+            Cl99Servo::PlanSeconds(*sweep,flags,16);
         }
     }
     if (m_feTe.active || m_jitter.active || m_liteonScanActive) {
@@ -496,6 +544,25 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
     };
     auto scan=[&]() {
         if (!sweep) return sample(nullptr,0,0);
+        if (opticalOnly) {
+            // Establish ownership with the same first observation as menu 33.
+            // No full DF 08 scan, FE/TE selector changes or trace reads.
+            Cl99Servo::Signal6C signal;
+            if (!read(configCmd,config,"Configuration check") || !Cl99Servo::CanRead(config)) {
+                if (result.detail.empty()) result.detail="Configuration guard failed.";
+                return false;
+            }
+            if (!SignalRoute(read,result.detail,signal)) return false;
+            BYTE cmd[12]{0xdf,0,9,0x59,0xa0,0x22,0x89,5,1};
+            alignas(16) std::array<BYTE,2> data{};
+            if (!vendorRead(cmd,data,"0x6C midpoint")) return false;
+            const int value=data[0]*256+data[1];
+            if (value>=512 && value<65536-512) {
+                result.detail="Invalid initial 0x6C midpoint.";
+                return false;
+            }
+            return true;
+        }
         ReportSweepProgress(0,sweep->total,0,nullptr);
         for (const auto& [first,last]:sweep->ranges) {
             for (DWORD at=first;at<=last;) {
@@ -553,8 +620,8 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
     };
     bool ok=scan();
     if (ok && sweep && valid()) {
-        Cl99Servo::AnalyzeSpans(*sweep);
-        if (sweep->requestRescan && sweep->ranges.size()==1 && sweep->ranges.front().first==0 &&
+        if (!opticalOnly) Cl99Servo::AnalyzeSpans(*sweep);
+        if (!opticalOnly && sweep->requestRescan && sweep->ranges.size()==1 && sweep->ranges.front().first==0 &&
             sweep->ranges.front().second+1==sweep->total) Cl99Servo::PlanRescans(*sweep);
         if (!sweep->rescans.empty()) {
             if (!result.temporaryMode) {
@@ -580,6 +647,10 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
     if (!restore.Finish()) {
         result.cleanupFailed=true;
         result.detail="Could not restore PLDS mode. Power cycle the drive before further use.";
+    }
+    if (opticalOnly) {
+        if (!ok || result.cleanupFailed || !valid()) sweep->rescans.clear();
+        return result;
     }
     if (!ok || result.cleanupFailed || !valid()) result.reply.reset();
     else if (sweep && sweep->rescans.empty() && sweep->rescanNote.empty()) {

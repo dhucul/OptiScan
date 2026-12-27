@@ -108,31 +108,132 @@ struct SilenceWindow {
         }
     }
 };
+// Separate the servo observation from both audio verification and Q metadata.
+// Each bit identifies a pass, so a lone spike cannot vote more than once.
+struct OpticalCheck {
+    unsigned usable=0, high=0;
+    bool repeated=false;
+    unsigned qVisits=0;
+    std::array<Byte,75> qFailures{};
+
+    static bool Two(unsigned mask) { return (mask & (mask-1))!=0; }
+    char Mark() const {
+        if (repeated) return 'D';
+        if (!Two(usable)) return '?';
+        return Two(high) ? '+' : '.';
+    }
+    int RepeatedQ() const {
+        if (qVisits!=Visits) return -1;
+        return int(std::count(qFailures.begin(),qFailures.end(),Byte(Visits)));
+    }
+};
 struct RescanSecond {
     std::uint32_t lba=0;
     bool flagged=false;
     std::array<std::array<MonitorSample,Visits>,MonitorCount> channels{};
     SilenceWindow silence;
+    OpticalCheck optical;
 };
 struct Rescan {
     std::vector<RescanSecond> seconds;
+    std::array<double,Visits> spanReference{};
 };
+
+inline void WriteOptical(std::ostream& file,const RescanSecond& sec) {
+    const auto& o=sec.optical;
+    file << "# optical=" << sec.lba << ' ' << o.Mark() << ' ' << o.usable << ' ' << o.high
+         << ' ' << o.qVisits << ' ' << o.RepeatedQ();
+    if (o.qVisits==Visits)
+        for (size_t i=0;i<o.qFailures.size();++i)
+            if (o.qFailures[i]==Visits) file << ' ' << sec.lba+i;
+    file << '\n';
+}
+
+inline double Median(std::vector<double> v) {
+    if (v.empty()) return -1;
+    std::sort(v.begin(),v.end());
+    return (v[(v.size()-1)/2]+v[v.size()/2])/2;
+}
+
+// Compare short spans only with unflagged short spans from the same pass.
+// The sweep's threshold rule is experimental, not a calibrated defect limit.
+inline void AnalyzeOptical(Rescan& group) {
+    auto& seconds=group.seconds;
+    group.spanReference={};
+    for (auto& s:seconds) {
+        s.optical.usable=s.optical.high=0;
+        s.optical.repeated=false;
+    }
+    for (unsigned pass=0;pass<Visits;++pass) {
+        auto span=[pass](const RescanSecond& s) {
+            const auto& v=s.channels[SignalSpan][pass];
+            return v.before>=s.lba && v.before<v.after && v.after<s.lba+75 &&
+                   v.value<=1023 ? v.value : -1;
+        };
+        std::vector<double> reference;
+        for (const auto& s:seconds)
+            if (!s.flagged && span(s)>=0) reference.push_back(span(s));
+        if (reference.size()<4) continue;
+        const double baseline=Median(reference);
+        if (baseline<=0) continue;
+        group.spanReference[pass]=baseline;
+        for (double& v:reference) v=v>baseline ? v-baseline : baseline-v;
+        const double threshold=(std::max)(1.75*baseline,baseline+4*Median(reference));
+        for (auto& s:seconds) {
+            const int value=span(s);
+            if (value<0) continue;
+            s.optical.usable|=1u<<pass;
+            if (value>=threshold) s.optical.high|=1u<<pass;
+        }
+    }
+    // The same two or more passes must be high across three consecutive
+    // seconds. Keep the warning in the margins if the run reaches a flag.
+    for (size_t i=2;i<seconds.size();++i) {
+        auto& a=seconds[i-2]; auto& b=seconds[i-1]; auto& c=seconds[i];
+        if (a.lba+75==b.lba && b.lba+75==c.lba &&
+            OpticalCheck::Two(a.optical.high & b.optical.high & c.optical.high))
+            a.optical.repeated=b.optical.repeated=c.optical.repeated=true;
+    }
+    for (size_t i=0;i<seconds.size();) {
+        if (!seconds[i].optical.repeated) { ++i; continue; }
+        const auto first=i;
+        bool flagged=false;
+        do {
+            flagged|=seconds[i++].flagged;
+        } while (i<seconds.size() && seconds[i].optical.repeated && seconds[i-1].lba+75==seconds[i].lba);
+        if (!flagged) for (auto j=first;j<i;++j) seconds[j].optical.repeated=false;
+    }
+}
 
 struct Sweep {
     std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
     std::vector<Window> windows;
     std::uint32_t covered=0, total=0;
     bool requestRescan=false;
+    // Menu 31 supplies nominal peak LBAs in place of a full servo sweep.
+    std::vector<std::uint32_t> jitterPeaks;
     std::vector<Rescan> rescans;
     std::string rescanNote;
 };
 
-// Include eight whole seconds of context on each side. Merge overlapping
-// padding, including two adjacent flags on opposite sides of a pregap.
-inline void PlanRescans(Sweep& sweep) {
+// Merge overlapping context, including flags on opposite sides of a pregap.
+inline void PlanSeconds(Sweep& sweep,const std::vector<bool>& flags,std::uint32_t padding) {
     sweep.rescans.clear();
+    const auto seconds=std::uint32_t(flags.size());
+    for (std::uint32_t i=0;i<seconds;++i) {
+        if (!flags[i]) continue;
+        auto first=i>padding ? i-padding : 0;
+        auto end=(std::min)(i+padding+1,seconds);
+        if (sweep.rescans.empty() || sweep.rescans.back().seconds.back().lba+75<first*75)
+            sweep.rescans.emplace_back();
+        auto& group=sweep.rescans.back().seconds;
+        if (!group.empty()) first=group.back().lba/75+1;
+        for (auto j=first;j<end;++j) group.push_back({j*75,flags[j]});
+    }
+}
+
+inline void PlanRescans(Sweep& sweep) {
     const auto seconds=sweep.total/75;
-    if (!seconds) return;
     std::vector<bool> flags(seconds);
     for (const auto& row:sweep.windows) for (const auto& p:row.points) {
         if (!p.flagged) continue;
@@ -140,16 +241,7 @@ inline void PlanRescans(Sweep& sweep) {
         if (p.start+p.sectors>seconds*75)
             sweep.rescanNote="Trailing partial second excluded from rescans.";
     }
-    for (std::uint32_t i=0;i<seconds;++i) {
-        if (!flags[i]) continue;
-        auto first=i>8 ? i-8 : 0;
-        auto end=(std::min)(i+9,seconds);
-        if (sweep.rescans.empty() || sweep.rescans.back().seconds.back().lba+75<first*75)
-            sweep.rescans.emplace_back();
-        auto& group=sweep.rescans.back().seconds;
-        if (!group.empty()) first=group.back().lba/75+1;
-        for (auto j=first;j<end;++j) group.push_back({j*75,flags[j]});
-    }
+    PlanSeconds(sweep,flags,8);
 }
 
 // Experimental screen for sustained, local changes. Q failures are

@@ -136,6 +136,12 @@ void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maxim
     }
     if (!Accessibility::IsEnabled()) {
         std::vector<PeakMark> marks(opts.width,PeakMark::None);
+        std::string optical(opts.width,' ');
+        for (const auto& group:r.servoSweep->rescans) for (const auto& sec:group.seconds) {
+            if (!sec.optical.repeated || sec.lba<opts.firstLba) continue;
+            const auto col=(std::uint64_t{sec.lba}-opts.firstLba)*optical.size()/opts.sectorCount;
+            if (col<optical.size()) optical[col]='D';
+        }
         // Mark the same sample-start columns used by the 0x6C span bars.
         size_t index=0;
         for (const auto& row:r.servoSweep->windows) for (const auto& p:row.points) {
@@ -146,8 +152,17 @@ void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maxim
             if (col<marks.size()) marks[col]=std::max(marks[col],RegionMark(r,r.regions[index]));
         }
         // Match DrawBarGraph's minimum three-digit vertical scale.
+        if (optical.find('D')!=std::string::npos) {
+            std::cout << " Optic " << (maximum>=1000 ? " " : "");
+            Console::SetColor(Console::Color::Yellow);
+            std::cout << optical;
+            Console::Reset();
+            std::cout << "\n";
+        }
         std::cout << " Check " << (maximum>=1000 ? " " : "");
         Cl9pReport::Markers(marks);
+        if (optical.find('D')!=std::string::npos)
+            std::cout << "\n  D = repeatable 0x6C disturbance. Check shows audio results separately.";
         std::cout << "\n  V clear C2 + AR match   ! C2 or audio difference   X no AR match\n"
                   << "  ? incomplete or disputed   R review only   Priority  ! > X > ? > R > V\n";
     }
@@ -290,6 +305,8 @@ bool WriteSpanProfile(std::ostream& file,const Cl99Servo::Window& row,bool compl
 void WriteRescans(std::ostream& file,const Cl99Servo::Sweep& sweep) {
     if (!sweep.rescanNote.empty()) file << "# rescan_note=" << sweep.rescanNote << '\n';
     if (sweep.rescans.empty()) return;
+    file << "# optical_format=first_lba mark usable_pass_mask high_pass_mask valid_Q_visits repeated_Q_count"
+            " repeated_Q_LBAs (D sustained, + repeated high, . no repeat, ? insufficient, -1 Q unknown)\n";
     file << "# rescan_format=group first_lba flagged FE_span TE_span 6C_span 6C_level"
             " (3 visits each, value:before:after separated by |, - for missing)\n"
          << "# rescan_source=CL9P window 5, route 23 slots 24/75, route 22 slot 6C."
@@ -309,6 +326,7 @@ void WriteRescans(std::ostream& file,const Cl99Servo::Sweep& sweep) {
                 }
             }
             file << '\n';
+            Cl99Servo::WriteOptical(file,sec);
         }
     }
 }
@@ -366,12 +384,6 @@ JitterPoint JitterAt(const JitterResult& jitter,DWORD lba) {
     return {at->jitter,Cl9pJitter::LocalRise(rows,at-rows.begin())};
 }
 
-double Median(std::vector<double> v) {
-    if (v.empty()) return -1;
-    std::sort(v.begin(),v.end());
-    return (v[(v.size()-1)/2]+v[v.size()/2])/2;
-}
-
 void DrawRescans(const FeTeResult& r) {
     using namespace Cl99Servo;
     const auto& sweep=*r.servoSweep;
@@ -386,7 +398,10 @@ void DrawRescans(const FeTeResult& r) {
               << "  PCM compares the audio in each second with exact digital zero in both channels.\n"
               << "  S = silent second, P = partial silence (at least 588 frames), . = no such run.\n"
               << "  ! = track read warning, X = AR mismatch, ? = missing or disputed evidence.\n"
-              << "  Silence can coincide with a peak. A peak outside silence still needs audio evidence.\n";
+              << "  Optic  D = repeatable 0x6C disturbance, even during silence or verified audio.\n"
+              << "         + high on 2+ visits only, . no repeat, ? insufficient readings.\n"
+              << "  Q CRC  Sectors failing at the same address on all 3 passes (9 = 9+, ? incomplete).\n"
+              << "  Q failures concern position data. They do not establish audio damage.\n";
     if (jitter.completed)
         std::cout << "  Jitter (separate pass) is relative to the median 6-30 s away.\n"
                   << "  Middle = typical. Full bar = +" << Cl9pJitter::peakRise << " raw or more, as in menu 31.\n"
@@ -446,6 +461,29 @@ void DrawRescans(const FeTeResult& r) {
         std::cout << "\n  " << time(seconds.front().lba) << " - " << time(seconds.back().lba)
                   << "   " << count-missing << "/" << count << " positioned readings\n";
         if (!relative) std::cout << "  Insufficient baseline. Raw counts scaled to each row's maximum.\n";
+        for (size_t i=0;i<seconds.size();) {
+            if (!seconds[i].optical.repeated) { ++i; continue; }
+            const auto first=i;
+            unsigned silent=0,partial=0,outside=0,checked=0,failures=0;
+            while (i<seconds.size() && seconds[i].optical.repeated) {
+                silent+=pcm[i]=='S';
+                partial+=pcm[i]=='P';
+                outside+=pcm[i]=='.';
+                const int q=seconds[i].optical.RepeatedQ();
+                if (q>=0) { ++checked; failures+=q; }
+                ++i;
+            }
+            Console::SetColor(Console::Color::Yellow);
+            std::cout << "  0x6C warning " << time(seconds[first].lba) << " - " << time(seconds[i-1].lba)
+                      << "  Repeatable optical disturbance (" << i-first << " s).\n";
+            Console::Reset();
+            std::cout << "    Silent " << silent << " s, partly silent " << partial
+                      << " s, outside silence " << outside << " s, unverified " << i-first-silent-partial-outside << " s.\n"
+                      << "    Repeated Q failures ";
+            if (checked) std::cout << failures << " sectors";
+            else std::cout << "unknown";
+            std::cout << " (" << checked << "/" << i-first << " seconds checked).\n";
+        }
         auto number=[&](double v) {
             std::ostringstream out;
             if (v<0) return std::string("?");
@@ -481,6 +519,15 @@ void DrawRescans(const FeTeResult& r) {
                     else std::cout << '?';
                 }
                 Console::Reset();
+                std::cout << "\n  Optic  ";
+                Console::SetColor(Console::Color::Yellow);
+                for (size_t i=begin;i<end;++i) std::cout << seconds[i].optical.Mark();
+                Console::Reset();
+                std::cout << "\n  Q CRC  ";
+                for (size_t i=begin;i<end;++i) {
+                    const int q=seconds[i].optical.RepeatedQ();
+                    std::cout << (q<0 ? '?' : char('0'+std::min(q,9)));
+                }
                 std::cout << "\n  PCM    ";
                 for (size_t i=begin;i<end;++i) {
                     const char mark=pcm[i];
@@ -499,6 +546,7 @@ void DrawRescans(const FeTeResult& r) {
             auto context=[&](size_t i) {
                 std::cout << "  " << SilenceName(pcm[i]);
                 if (pcm[i]=='P') std::cout << " (" << seconds[i].silence.longest << " frames)";
+                if (seconds[i].optical.repeated) std::cout << "  D - repeatable 0x6C warning";
             };
             for (unsigned ch:{FocusSpan,TrackingSpan,SignalSpan}) {
                 size_t best=end;
@@ -536,7 +584,8 @@ void DrawRescans(const FeTeResult& r) {
             }
         }
     }
-    std::cout << "  PCM    S silent   P partly silent   . outside silence   ? unknown\n"
+    std::cout << "  Optic  D sustained on 2+ passes for 3+ seconds across a flag   + shorter repeat\n"
+              << "  PCM    S silent   P partly silent   . outside silence   ? unknown\n"
               << "  Audio  V verified   ! C2 or audio difference   X AR mismatch   R review   ? unknown\n"
               << "  Sequential measurements. A higher span alone cannot confirm audio damage.\n";
 }
@@ -584,6 +633,7 @@ struct ServoMode {
                   << "  FE, TE, signal level and span (0x6C) are sampled sequentially.\n"
                   << (sweep.requestRescan ?
                       "  Suspected defects trigger per-second rescans with temporary focus monitor selection.\n"
+                      "  Checking for repeatable 0x6C disturbances and recurring Q checksum failures.\n"
                       "  Jitter follows audio checks in a separate pass at firmware-controlled speed.\n" :
                       "  Per-second rescans require a stable single-session audio disc.\n")
                   << "  After servo cleanup, flagged regions trigger full-track C2 and AccurateRip checks.\n"

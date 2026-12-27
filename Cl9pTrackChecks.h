@@ -15,14 +15,31 @@ inline bool Intersects(const Cl9pTrackCheck& t,const JitterSample& row) {
     return row.lba<t.end && row.lba+row.sectors>t.first;
 }
 
+inline bool DisturbanceIn(const JitterResult& r,DWORD first,DWORD end) {
+    for (const auto& area:r.optical) {
+        if (area.seconds.empty() || area.seconds.back().lba+75<=first) continue;
+        if (area.seconds.front().lba>=end) break;
+        for (const auto& sec:area.seconds)
+            if (sec.optical.repeated && sec.lba<end && sec.lba+75>first) return true;
+    }
+    return false;
+}
+
+inline bool ReviewTrack(const JitterResult& r,const JitterSample& row) {
+    return OutsideSilence(row) || (row.peak && DisturbanceIn(r,row.lba,row.lba+row.sectors));
+}
+
 inline PeakMark ResultMark(const JitterResult& r,const JitterSample& row) {
     if (!row.peak) return PeakMark::None;
     const auto local=row.peak->Mark();
-    if (!OutsideSilence(row)) return local;
+    if (!ReviewTrack(r,row)) return local;
     auto worst=PeakMark::None;
     for (const auto& t:r.trackChecks)
         if (Intersects(t,row)) worst=(std::max)(worst,t.Mark());
     if (worst==PeakMark::None) return local;
+    // Keep a silent endpoint visible next to D. Adverse or incomplete
+    // evidence still takes priority, even on an otherwise silent peak.
+    if (local==PeakMark::Silence && worst<PeakMark::Unknown) return local;
     return local==PeakMark::Review ? worst : (std::max)(worst,local);
 }
 
@@ -56,7 +73,7 @@ inline void SelectAudioTracks(const DiscInfo& disc,DWORD totalSectors,
 
 inline void SelectTracks(const DiscInfo& disc,JitterResult& r) {
     SelectAudioTracks(disc,r.totalSectors,r.trackChecks,[&](const Cl9pTrackCheck& t) {
-        return std::any_of(r.samples.begin(),r.samples.end(),[&](const auto& row) {
+        return DisturbanceIn(r,t.first,t.end) || std::any_of(r.samples.begin(),r.samples.end(),[&](const auto& row) {
             return OutsideSilence(row) && Intersects(t,row);
         });
     });

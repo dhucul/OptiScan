@@ -35,6 +35,7 @@ enum class Case {
 };
 struct Device {
     IhasServoDevice ihas;
+    bool jitterMenu=false;
     Cl9pJitterDevice cl9p;
     Case test=Case::Control;
     WORD read=3520,write=5280;
@@ -156,7 +157,24 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
 bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,ScsiCommandSense& sense,
                                     bool in,DWORD,DWORD* got){
     auto* command=static_cast<BYTE*>(arg);
-    const bool ihas=dev.ihas.scenario!=IhasServoDevice::S::None;
+    const bool ihas=!dev.jitterMenu && dev.ihas.scenario!=IhasServoDevice::S::None;
+    if (dev.jitterMenu && dev.cl9p.audioReads && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) {
+        if (command[0]==0xbe && command[9]) {
+            if (dev.ihas.enabled) throw std::runtime_error("audio read in PLDS mode");
+        } else {
+            if (dev.cl9p.running || !dev.cl9p.Restored() || !dev.cl9p.details ||
+                (command[0]==0xdf && (command[4]!=0xa0 || command[5]!=0x22)))
+                throw std::runtime_error("unsafe menu 31 optical command");
+            const auto at=dev.ihas.head;
+            auto bytes=static_cast<BYTE*>(data);
+            const bool ok=dev.ihas.Send(command,size,bytes,len,sense,in,got);
+            if (ok && dev.ihas.rescan && dev.ihas.scenario==IhasServoDevice::S::SilentRun) {
+                if (command[0]==0xdf && command[6]==0x88 && at>=825 && at<1050) bytes[1]=210;
+                if (command[0]==0xbe && command[8]==75 && dev.ihas.head==975) bytes[10]^=1;
+            }
+            return ok;
+        }
+    }
     const bool timing=command[0]==0xff || !memcmp(command,"\xf1\x06\0\x06\xe6\x6c",6);
     if(ihas && timing && (dev.ihas.enabled || dev.ihas.focus || dev.ihas.disables!=1 ||
                            !dev.ihas.audioCommands || dev.ihas.restored!=3))
@@ -340,6 +358,7 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     if(test==Case::NoIdentity)disc.mediaIdentity.reset();
     if(test==Case::Stale)disc.mediaIdentity=MediaIdentity{1,0};
     dev=Device(test);
+    dev.jitterMenu=!servo;
     dev.ihas.scenario=scenario;
     dev.cl9p.scenario=jitter;
     if(jitter!=Cl9pJitterDevice::S::None && jitter!=Cl9pJitterDevice::S::OtherRate){

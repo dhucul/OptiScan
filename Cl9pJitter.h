@@ -55,7 +55,7 @@ inline bool ValidBlock(const Cl9pJitterBlock& block,std::span<const JitterSample
 
 inline void Progress(const JitterResult& r,DWORD seconds) {
     // Reserve progress for peak checks and full-track verification.
-    const auto tenths=r.completed ? 1000ULL : 880ULL*seconds/r.totalSeconds;
+    const auto tenths=r.completed ? 1000ULL : 830ULL*seconds/r.totalSeconds;
     std::ostringstream line;
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << seconds << '/' << r.totalSeconds
          << " CD seconds  Verified samples " << r.samples.size();
@@ -356,7 +356,35 @@ public:
         return true;
     }
 
-    bool Scan(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+    bool CheckOptical(const DriveCapabilities& caps,const DiscInfo& disc) {
+        Cl99Servo::Sweep plan;
+        for (const auto& row:r.samples)
+            if (row.peak) plan.jitterPeaks.push_back(row.lba);
+        if (plan.jitterPeaks.empty()) return true;
+        std::vector<Cl9pTrackCheck> validated;
+        SelectAudioTracks(disc,r.totalSectors,validated,[](const auto&){return true;});
+        if (disc.sessionCount!=1 || validated.empty()) {
+            r.opticalNote="Optical checks require a verified single-session audio TOC.";
+            return true;
+        }
+        auto current=[&] { return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); };
+        if (!current()) return false;
+        plan.ranges.emplace_back(0,r.totalSectors-1);
+        const auto opticalStatus=drive.ReadIhasServo(caps,current,&plan);
+        if (opticalStatus.cleanupFailed) {
+            r.cleanupFailed=true;
+            Console::Error((opticalStatus.detail+"\n").c_str());
+            return Fail(opticalStatus.detail);
+        }
+        if (!current()) return false;
+        if (!opticalStatus.temporaryMode || plan.rescans.empty() || !opticalStatus.detail.empty()) {
+            r.opticalNote=!plan.rescanNote.empty() ? plan.rescanNote :
+                !opticalStatus.detail.empty() ? opticalStatus.detail : "No verified 0x6C readings.";
+        } else r.optical=std::move(plan.rescans);
+        return true;
+    }
+
+    bool Scan(const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
               const Cl9pBetaPrompt& requestBeta={},
               void (*preview)(const JitterResult&)=nullptr) {
         if (!Prepare(disc,ranges)) return false;
@@ -374,7 +402,8 @@ public:
                   << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";
         if (scanSeconds<r.totalSeconds)
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
-        std::cout << "  After jitter, check peaks for silence, then scan affected tracks for C2 and AccurateRip.\n";
+        std::cout << "  All jitter peaks trigger silence, 0x6C and Q CRC checks, including silent peaks.\n"
+                  << "  Temporary PLDS mode may be used. Affected tracks get C2 and AccurateRip checks.\n";
         Progress(r,0);
         for (DWORD done=0;done<scanSeconds;) {
             const DWORD first=offset+done;
@@ -410,7 +439,7 @@ public:
             r.totalJitter+=raw;
         }
         r.avgJitter=double(r.totalJitter)/r.samples.size();
-        if (!CheckPeaks(drive,r,unchanged) ||
+        if (!CheckPeaks(drive,r,unchanged) || !CheckOptical(caps,disc) ||
             !CheckTracks(drive,disc,r,unchanged) || !unchanged() || g_interrupt.IsInterrupted()) {
             std::cout << "\n";
             return false;

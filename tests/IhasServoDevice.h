@@ -19,7 +19,8 @@ struct IhasServoDevice {
         BeforeRange, DataStart, DataAfterSpan, DataExtra, SpanRewind, ServoRewind, ZeroCRC, BlankQ, AdjacentGains,
         AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail,
         SilentRun, SilentC2, SilentDifferent, SilentDisputed,
-        RescanStale, RescanShort, RescanCancel, RescanRestore, RescanGuard, RescanSwap
+        RescanStale, RescanShort, RescanCancel, RescanRestore, RescanGuard, RescanSwap,
+        RepeatQCancel, RepeatQSwap, RepeatQRetry
     };
     using S=Scenario;
     S scenario=S::None;
@@ -112,6 +113,10 @@ struct IhasServoDevice {
             if (c[1] || c[2] || c[6] || c[7] || !c[8] || c[8]>150 || c[9] || c[10]!=2 || c[11] ||
                 len!=c[8]*16u) throw std::runtime_error("expected Q-only metadata");
             qReads.emplace_back(at,c[8]);
+            if (rescan && c[8]==75 && at==1800) {
+                if (scenario==S::RepeatQCancel) g_interrupt.SetInterrupted(true);
+                if (scenario==S::RepeatQSwap) changed=true;
+            }
             if (scenario==S::QShort) --*got;
             for (DWORD i=0;i<c[8];++i) {
                 DWORD frame=at+i+150+(scenario==S::QDisplaced ? 6 : 0);
@@ -120,6 +125,14 @@ struct IhasServoDevice {
                 if (scenario==S::ZeroCRC && at+i==76278)
                     BuildPositionQ(q,0,7,1,1,10,69,16,59,3); // inverted CRC = 0000
                 if (scenario==S::BlankQ && at+i==0) memset(q,0,12);
+                if (scenario==S::RepeatQRetry && rescan && c[8]==75 && at==1800 &&
+                    (i==7 || qReads.size()<2 || qReads[qReads.size()-2]!=qReads.back())) q[10]^=1;
+                if (scenario==S::SilentRun && rescan && c[8]==75) {
+                    if (focus || !enabled) throw std::runtime_error("unexpected Q check state");
+                    if (at==1800 && (i==7 || i==26 || i==35+unsigned(restored))) q[10]^=1;
+                    if (at==1875 && i==1) memset(q,0,12);
+                    if (at==1950 && i==8 && restored<3) q[10]^=1;
+                }
                 if (scenario==S::QDamaged || (scenario==S::QRetry && qReads.size()==1) ||
                     (scenario==S::QSparse && i%8==0)) q[10]^=1;
             }

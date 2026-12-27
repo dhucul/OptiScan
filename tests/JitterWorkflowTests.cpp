@@ -156,11 +156,51 @@ int main() {
         return cl9p(s,disc);
     };
     live=review(S::PeakQuiet);
+    check(live.complete() && live.normal.find("# optical=900 . 7 0 3 0")!=std::string::npos &&
+          !dev.cl9p.trackReads && !dev.ihas.enabled && dev.ihas.disables==1 && !dev.ihas.switched,
+          "a quiet peak gets all three 0x6C and Q visits without triggering a track check on flat spans");
     check(live.complete() && live.has("Silent end (1)  0:12") && dev.cl9p.audioReads==10 &&
           live.normal.find(",silence,24.0,76,1,0,0,0,76")!=std::string::npos &&
           live.has("Unconfirmed 0x20") && live.has("Silence / C2 check"),
           "exact silence and the isolated 296-byte tail are accessible and recorded");
     Accessibility::enabled=false;
+    {
+        using Servo=IhasServoDevice::S;
+        auto optical=[](Servo scenario,S jitter=S::PeakQuiet) {
+            auto d=plain(975);
+            track(d,2,975,1499);
+            d.accurateRipLookupAttempted=true;
+            return runMeasurement<JitterMenuOperation>(Case::Control,d,scenario,jitter);
+        };
+        auto o=optical(Servo::SilentRun);
+        check(o.complete() && o.has("Silent end (1)  0:12") && o.has("0x6C warning 0:11 - 0:13") &&
+              o.has("Silent-end peaks within warning 0:12") && o.has("  Optic  ") && o.has("  Q CRC  ") &&
+              o.normal.find("# optical=900 D 7 7 3 1 900")!=std::string::npos &&
+              o.normal.find("# span=1 900 1 210:")!=std::string::npos && !dev.ihas.switched && !dev.ihas.enabled,
+              "a silent jitter peak preserves D, the verified silent endpoint and same-address Q failures");
+        check(o.complete() && o.normal.find("# track_2=")!=std::string::npos && dev.cl9p.compactSectors==1500 &&
+              !dev.ihas.measurements && dev.ihas.enables==1 && dev.ihas.disables==1,
+              "a sustained disturbance reaching the next track checks both tracks once after PLDS cleanup");
+        o=optical(Servo::SilentRun,S::PeakC2);
+        check(o.complete() && o.has("C2 or audio mismatch (1)") && o.has("Repeatable optical disturbance") &&
+              !o.has("Silent end (1)") && o.normal.find(",read_warning,24.0,76,1,1")!=std::string::npos,
+              "the optical warning and a real compact C2 pointer remain independently visible");
+        o=optical(Servo::WrongSlot,S::PeakAudio);
+        check(o.complete() && !dev.ihas.enables && o.has("Optical checks unavailable") &&
+              o.normal.find("# optical=")==std::string::npos && dev.cl9p.compactSectors==975,
+              "an incompatible monitor skips only optical checks, leaving non-silent track verification intact");
+        o=optical(Servo::RescanStale);
+        check(o.complete() && o.normal.find("# optical=900 ? 0 0 3 0")!=std::string::npos &&
+              !dev.cl9p.trackReads && !o.has("Repeatable optical disturbance"),
+              "stale positions remain unverified even with all Q passes");
+        o=optical(Servo::Cancel);
+        check(o.status==2 && o.preserved() && !dev.ihas.enabled && dev.ihas.disables==1 &&
+              !o.has("100.0%") && o.partial.find("# optical=")==std::string::npos,
+              "cancellation during optical setup restores temporary mode and cannot publish optical results");
+        o=optical(Servo::RestoreFailure);
+        check(o.status==1 && o.preserved() && o.partial.empty() && !o.has("100.0%") && !dev.cl9p.trackReads,
+              "failed PLDS cleanup blocks publication and subsequent audio reads");
+    }
     live=review(S::PeakAudio);
     check(live.complete() && live.has("S silent end") && live.has("Recheck outside silence (1)  0:12") &&
           live.normal.find(",review,24.0,76,0,0,0,0,76")!=std::string::npos,

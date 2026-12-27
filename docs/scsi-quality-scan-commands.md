@@ -224,6 +224,44 @@ then FE span, TE span, 0x6C span and 0x6C midpoint. Each quantity has three
 pipe-separated visits in the form `value:before:after` with positions in
 LBAs. A dash marks a missing reading.
 
+##### Repeatable optical disturbances
+
+Menu 33 keeps the original span flags and audio checks. The **Optic**
+row adds a second assessment based on the three 0x6C span visits. It
+uses only valid position brackets within the same second. Each pass
+needs at least four unflagged reference seconds in the same close-up
+and a positive median. The high threshold is the greater of 1.75 times
+that median and the median plus four median absolute deviations.
+
+| Optic | Meaning |
+|---|---|
+| D | A sustained 0x6C disturbance. The same two or more passes were high across at least three consecutive seconds. The run overlaps an original flag and may continue into the margins. |
+| + | At least two high visits, without enough evidence for D. |
+| . | At least two usable visits with fewer than two high readings. |
+| ? | Fewer than two usable visits with references. |
+
+The full-disc span graph also marks columns containing D. The warning
+stays visible during full or partial digital silence, when AccurateRip
+matches, and when audio evidence is incomplete or conflicting. Each
+warning lists the first and last affected seconds, including both, and
+counts seconds by PCM status. The detection rule measures repeatability
+in disc time. It cannot identify a physical defect, establish once-per-turn
+timing or diagnose a hardware fault.
+
+After each servo pass with the original monitor selections restored,
+OptiScan reads the same 75 formatted Q slots for each close-up second.
+**Q CRC** counts addresses with a failed checksum on all three passes.
+Only one accepted block per pass counts. An accepted block requires a
+majority of matching positions and no blank Q slots. A question mark
+means incomplete coverage. The digit 9 includes larger counts, which
+the saved records give in full. Q describes subchannel metadata. Q
+failures alone never trigger D or an audio warning.
+
+Each completed `# optical=` record stores the first LBA, the Optic mark,
+usable and high pass masks (bits 0, 1 and 2), number of accepted Q blocks,
+repeated failure count (−1 if incomplete), and affected requested LBAs.
+These are separate from the original sweep's Q counts.
+
 ##### Jitter in the per-second graph
 
 After restoring the monitors, exiting PLDS mode and checking the affected
@@ -468,9 +506,10 @@ possible read errors.
 
 Standalone menu 31 expands the completed graph in the Output panel if it
 was following the latest output. Use **Show controls** to return to the
-menu. The graph and CSV retain every raw jitter reading. Jitter uses the first 88% of progress. Peak checks use the next 2%
-and full-track checks use the remaining 10% when needed. Previews show raw
-data only.
+menu. The graph and CSV retain every raw jitter reading. Jitter uses the
+first 83% of progress, peak audio checks the next 2%, optical checks the
+next 5% and full-track checks the remaining 10% when needed. Previews
+show raw data only.
 
 For the iHAS124 F on CL9P, each one-second reading is compared with the
 median of the available readings 6 through 30 seconds away in either
@@ -507,8 +546,36 @@ reported separately as unconfirmed. No flag establishes audible damage.
 Use menu 8 for wider C2 coverage and menu 34 for a disc-wide AccurateRip
 comparison with offset search.
 
+After checking the peak audio, menu 31 checks every jitter peak for
+[repeatable optical disturbances](#repeatable-optical-disturbances),
+including peaks marked S. This step requires a validated single-session
+audio TOC. A jitter peak can be much shorter than the optical disturbance,
+so each selected second gets 16 seconds of context on each side, clipped
+to whole CD seconds. Adjacent or overlapping windows share one scan.
+The three passes use the same position checks, 0x6C span measurement,
+threshold and Q checksum rule as menu 33. The original monitor selections
+stay in place. Temporary PLDS mode must close before whole-track checks.
+
+**Optic** shows D for a sustained disturbance crossing a jitter peak,
++ for shorter repeated rises, a dot for no repeat and ? for too few
+readings. **Q CRC** shows the largest per-second count of recurring
+checksum failures in each column, capped at 9. A missing Q pass makes
+the column unknown. Blank columns were outside the checks. The close-up
+for each sustained warning aligns jitter, 0x6C span, optical evidence,
+Q checks, peak status and track status at one second per column. S
+describes the audio ending. It can coexist with D and a verified track.
+The scan tests repeatability in disc time and cannot establish the
+physical cause or rotational phase.
+
+Completed jitter logs retain the existing columns. Each `# span=` line
+lists the group, first LBA, jitter peak flag and three 0x6C span visits
+in `value:before:after` form. The `# optical=` records use the same fields
+as menu 33. A skipped optical check has a separate reason.
+
 For each fully read peak without a confirmed silent end, menu 31 selects
-all tracks intersecting that nominal second. It uses the TOC starts and
+all tracks intersecting that nominal second. It also selects every track
+touched by a D warning, even across a boundary during silence.
+It uses the TOC starts and
 lead-out, even when a following pregap is present. Multiple peaks on the
 same track share one check. Both C2 formats are compared sector by sector
 over the full track. An inconsistent pair vetoes the checksum. Any C2

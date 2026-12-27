@@ -85,7 +85,7 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
     if constexpr (requires { result.cl9pBlocks; }) {
         if (caps.vendor=="ATAPI" && Cl99Servo::IsIhas124F(caps.model) && caps.firmware=="CL9P") {
             auto unchanged=[&] { return SameMedium(drive,result,evidence); };
-            return Mode::ScanCl9p(drive,disc,audio,result,unchanged,requestBeta);
+            return Mode::ScanCl9p(drive,caps,disc,audio,result,unchanged,requestBeta);
         }
     }
     const auto [first,last]=audio.front();

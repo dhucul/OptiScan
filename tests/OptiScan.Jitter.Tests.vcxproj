@@ -36,6 +36,7 @@
     <ClCompile Include="..\ScsiDrive.Read.cpp" />
     <ClCompile Include="..\OpticalDrive_JitterScan.cpp" />
     <ClCompile Include="..\ScsiDrive.LiteOnJitter.cpp" />
+    <ClCompile Include="..\ScsiDrive.LiteOnFeTe.cpp" />
     <ClCompile Include="..\ScsiDrive.LiteOnScan.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

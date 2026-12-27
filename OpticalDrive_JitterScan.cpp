@@ -44,12 +44,134 @@ void PrintTrackChecks(const JitterResult& r) {
         line << "  Track " << t.number << "  ";
         size_t n=0;
         for (const auto& row:r.samples)
-            if (Cl9pJitter::OutsideSilence(row) && Cl9pJitter::Intersects(t,row) && ++n<=3)
+            if (Cl9pJitter::ReviewTrack(r,row) && Cl9pJitter::Intersects(t,row) && ++n<=3)
                 line << Console::detail::FormatDiscTime(row.lba) << ' ';
         if (n>3) line << "+" << n-3 << " more ";
+        if (Cl9pJitter::DisturbanceIn(r,t.first,t.end)) line << "D ";
         Cl9pReport::TrackEvidence(line,t);
         std::cout << line.str() << '\n';
     }
+}
+
+void OpticalOverview(const JitterResult& r,const Console::GraphOptions& opts) {
+    if (!r.completed || r.optical.empty() || Accessibility::IsEnabled()) return;
+    std::string marks(opts.width,' '),q(opts.width,' ');
+    constexpr std::string_view priority=" .?+D";
+    for (const auto& group:r.optical) for (const auto& sec:group.seconds) {
+        const auto col=(std::uint64_t{sec.lba}+37-opts.firstLba)*marks.size()/opts.sectorCount;
+        if (col>=marks.size()) continue;
+        const auto mark=sec.optical.Mark();
+        if (priority.find(mark)>priority.find(marks[col])) marks[col]=mark;
+        const int count=sec.optical.RepeatedQ();
+        if (count<0) q[col]='?';
+        else if (q[col]!='?') q[col]=std::max(q[col],char('0'+std::min(9,count)));
+    }
+    std::cout << "\n     Optic  ";
+    Console::SetColor(Console::Color::Yellow);
+    std::cout << marks;
+    Console::Reset();
+    std::cout << "\n     Q CRC  " << q
+              << "\n  D sustained 0x6C rise   + repeated high   . no repeat   ? incomplete   blank unchecked"
+              << "\n  Q CRC = most sectors per second failing at the same address on all 3 visits (9 = 9+).";
+}
+
+// Only print close-ups for sustained events. Thousands of individual
+// one-second readings on a full CD would obscure the two main plots.
+void OpticalDetails(const JitterResult& r) {
+    using namespace Cl99Servo;
+    if (!r.completed || r.optical.empty()) return;
+    using namespace Console::Sym;
+    constexpr const char* bars[]={Bar1,Bar2,Bar3,Bar4,Bar5,Bar6,Bar7,Bar8};
+    constexpr double edges[]={0.60,0.80,0.95,1.05,1.25,1.5,4.0};
+    constexpr double steps[]={-15,-10,-5,5,10,15,Cl9pJitter::peakRise};
+    auto time=[](const RescanSecond& s){return Console::detail::FormatDiscTime(s.lba);};
+    size_t checked=0,missing=0,events=0;
+    for (const auto& group:r.optical) for (const auto& sec:group.seconds) {
+        if (sec.flagged) {
+            ++checked;
+            if (sec.optical.Mark()=='?') ++missing;
+        }
+    }
+    std::cout << "\n  0x6C and Q CRC checks around " << checked << " jitter peaks, including silent ends.\n"
+              << "  D requires the same 2+ high passes for 3+ seconds across a jitter peak.\n"
+              << "  Silence and verified audio do not clear D. Q failures are subchannel evidence only.\n";
+    if (missing) std::cout << "  Insufficient 0x6C evidence at " << missing << " peaks.\n";
+    for (const auto& group:r.optical) {
+        const auto& s=group.seconds;
+        bool show=false;
+        for (size_t i=0;i<s.size();) {
+            if (!s[i].optical.repeated) { ++i; continue; }
+            const size_t first=i;
+            int failures=0;
+            size_t complete=0;
+            std::ostringstream silent;
+            while (i<s.size() && s[i].optical.repeated) {
+                const int count=s[i].optical.RepeatedQ();
+                if (count>=0) { failures+=count; ++complete; }
+                const auto& sample=r.samples.at(s[i].lba/75);
+                if (sample.peak && sample.peak->Mark()==PeakMark::Silence) silent << ' ' << time(s[i]);
+                ++i;
+            }
+            ++events;
+            show=true;
+            Console::SetColor(Console::Color::Yellow);
+            std::cout << "  0x6C warning " << time(s[first]) << " - " << time(s[i-1])
+                      << "  Repeatable optical disturbance (" << i-first << " s).\n";
+            Console::Reset();
+            if (!silent.str().empty()) std::cout << "    Silent-end peaks within warning" << silent.str() << '\n';
+            std::cout << "    Repeated Q failures " << (complete ? std::to_string(failures) : "unknown")
+                      << " (" << complete << "/" << i-first << " seconds checked).\n";
+        }
+        if (!show || Accessibility::IsEnabled()) continue;
+        for (size_t begin=0;begin<s.size();begin+=60) {
+            const size_t end=std::min(begin+60,s.size());
+            if (std::none_of(s.begin()+begin,s.begin()+end,[](const auto& v){return v.optical.repeated;})) continue;
+            const auto first=time(s[begin]),last=time(s[end-1]);
+            std::cout << "  Time   " << first;
+            if (end-begin>first.size()+last.size())
+                std::cout << std::string(end-begin-first.size()-last.size(),' ') << last;
+            std::string span,jitter,optic,q;
+            std::vector<PeakMark> peaks,audio;
+            for (auto i=begin;i<end;++i) {
+                const auto& sec=s[i];
+                const auto at=sec.lba/75;
+                const auto& row=r.samples.at(at);
+                const auto rise=Cl9pJitter::LocalRise(r.samples,at);
+                jitter+=rise ? bars[std::upper_bound(std::begin(steps),std::end(steps),*rise)-steps] : "?";
+                std::vector<double> values;
+                for (unsigned p=0;p<Visits;++p)
+                    if (sec.optical.usable&(1u<<p))
+                        values.push_back(sec.channels[SignalSpan][p].value/group.spanReference[p]);
+                const auto ratio=Median(values);
+                span+=values.size()<2 ? "?" : bars[std::upper_bound(std::begin(edges),std::end(edges),ratio)-edges];
+                optic+=sec.optical.Mark();
+                int count=sec.optical.RepeatedQ();
+                q+=count<0 ? '?' : char('0'+std::min(9,count));
+                peaks.push_back(Cl9pJitter::ResultMark(r,row));
+                PeakMark mark=PeakMark::None;
+                for (const auto& track:r.trackChecks)
+                    if (Cl9pJitter::Intersects(track,row)) mark=std::max(mark,track.Mark());
+                audio.push_back(mark);
+            }
+            std::cout << "\n  Jitter ";
+            Console::SetColor(Console::Color::Cyan);
+            std::cout << jitter;
+            Console::Reset();
+            std::cout << "\n  Span   ";
+            Console::SetColor(Console::Color::Yellow);
+            std::cout << span << "\n  Optic  " << optic;
+            Console::Reset();
+            std::cout << "\n  Q CRC  " << q << "\n  Peaks  ";
+            Cl9pReport::Markers(peaks);
+            std::cout << "\n  Audio  ";
+            Cl9pReport::Markers(audio);
+            std::cout << '\n';
+        }
+    }
+    if (!events) std::cout << "  No sustained disturbance established at the tested peaks.\n";
+    else if (!Accessibility::IsEnabled())
+        std::cout << "  One column per second. Full bars = jitter +20 raw or more, 0x6C span 4x baseline or more.\n"
+                  << "  Peaks S silent end   Audio V verified track   ! read warning   X AR mismatch   ? incomplete\n";
 }
 
 void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
@@ -73,9 +195,11 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
     if (!Accessibility::IsEnabled()) {
         std::cout << "     Peaks  ";
         Cl9pReport::Markers(marks);
+        OpticalOverview(r,opts);
         std::cout << "\n  S silent end   V clear C2 + AR match   R needs review   ? incomplete or disputed\n"
                   << "  ! C2 or audio difference   X no AR match   Priority  ! > X > ? > R > V > S\n";
     }
+    if (r.completed && !r.opticalNote.empty()) std::cout << "  Optical checks unavailable. " << r.opticalNote << '\n';
     std::cout << "  Checked local rises of " << Cl9pJitter::peakRise
               << "+ raw units. Times are disc minutes and seconds.\n";
     std::stable_sort(peaks.begin(),peaks.end(),[](const auto* a,const auto* b) {
@@ -141,11 +265,11 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
                         "Uncalibrated controller values by disc time";
     Console::DrawRangeGraph(jitter,opts,Console::Color::Cyan,0);
     if (cl9p) {
-        if (preview) std::cout << "  Silence, C2 and AccurateRip checks follow the last jitter interval.\n";
+        if (preview) std::cout << "  Silence, 0x6C, Q CRC, C2 and AccurateRip checks follow the last jitter interval.\n";
         else PrintPeakGuide(r,opts);
         PrintScanRange(timings,false);
     }
-    if (cl9p && !r.BetaEnabled()) return;
+    if (cl9p && !r.BetaEnabled()) { OpticalDetails(r); return; }
     opts.title=cl9p ? "Beta - experimental estimate (%)" : "Beta - signed raw readings";
     opts.subtitle=!cl9p ? "Uncalibrated controller values by disc time" :
         "Zero means balanced peaks. Look for sudden shifts either way.";
@@ -157,6 +281,7 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
                   << " Times are approximate.\n"
                   << "  These ranges describe this scan only. No pass/fail limits.\n"
                   << "  Track checks use C2 and an AccurateRip comparison.\n";
+        OpticalDetails(r);
     }
 }
 
@@ -193,10 +318,10 @@ struct JitterMode {
         return r.format==JitterFormat::Addressed80 ? 16 : 12;
     }
 
-    static bool ScanCl9p(ScsiDrive& drive,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+    static bool ScanCl9p(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                          Result& r,const std::function<bool()>& unchanged,
                          const Cl9pBetaPrompt& requestBeta) {
-        return Cl9pJitter::Reader(drive,r,unchanged).Scan(disc,ranges,requestBeta,
+        return Cl9pJitter::Reader(drive,r,unchanged).Scan(caps,disc,ranges,requestBeta,
             [](const JitterResult& current) {
                 if (!Accessibility::IsEnabled()) DrawJitterGraphs(current,true);
             });
@@ -234,6 +359,27 @@ struct JitterMode {
                 "Silent end requires 588 consecutive zero frames spanning the nominal last frame.\n";
         file << "# peak_result=local plus full track checks. AR v1/v2 at +6 stereo frames. Zero confidence means no match for that version.\n";
         Cl9pReport::WriteTracks(file,r.trackChecks);
+        if (r.completed && !r.opticalNote.empty()) file << "# optical_unavailable=" << r.opticalNote << '\n';
+        if (r.completed && !r.optical.empty()) {
+            file << "# optical_format=first_lba mark usable_pass_mask high_pass_mask valid_Q_visits repeated_Q_count repeated_Q_LBAs\n"
+                 << "# span_format=area first_lba jitter_peak 6C_span (three value:before:after visits, - missing)\n";
+            unsigned id=0;
+            for (const auto& group:r.optical) {
+                ++id;
+                for (const auto& sec:group.seconds) {
+                    file << "# span=" << id << ' ' << sec.lba << ' ' << int(sec.flagged);
+                    char sep=' ';
+                    for (const auto& v:sec.channels[Cl99Servo::SignalSpan]) {
+                        file << sep;
+                        if (v.value<0) file << '-';
+                        else file << v.value << ':' << v.before << ':' << v.after;
+                        sep='|';
+                    }
+                    file << '\n';
+                    Cl99Servo::WriteOptical(file,sec);
+                }
+            }
+        }
         file << "lba,raw_jitter_candidate,marker_minute,marker_second,marker_frame,"
                 "block_id,block_first_second,block_seconds,block_count,block_mean_code,block_peak_code,raw_packet_hex";
         if (r.BetaEnabled())
@@ -271,7 +417,7 @@ struct JitterMode {
                 if (p.pairedSectors==76 && !p.different) file << p.silentEnd;
                 file << ',' << p.c2 << ',' << p.different << ',' << p.disputed << ',' << p.tail20;
                 file << ',' << PeakName(Cl9pJitter::ResultMark(r,row)) << ',';
-                if (Cl9pJitter::OutsideSilence(row)) {
+                if (Cl9pJitter::ReviewTrack(r,row)) {
                     bool printed=false;
                     for (const auto& t:r.trackChecks) if (Cl9pJitter::Intersects(t,row)) {
                         if (printed) file << '|';
