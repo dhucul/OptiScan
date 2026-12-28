@@ -37,6 +37,39 @@ struct Reply {
         return hex.str();
     }
 };
+// Blank CD-R/RW positions are pregroove addresses, independent of audio Q.
+struct BlankSample {
+    std::uint32_t target, before, after;
+    Reply reply;
+};
+struct BlankSweep {
+    bool rewritable=false;
+    std::uint32_t sectors=0;
+    std::vector<BlankSample> rows;
+
+    // Space observations about one disc minute apart. Leave room for
+    // the moving measurement at the outer edge and avoid the lead-in.
+    static constexpr unsigned first=375, margin=4500;
+    unsigned Count() const { return (sectors+4499)/4500; }
+    unsigned Target(unsigned index) const {
+        return first+(sectors-margin-first)*index/(Count()-1);
+    }
+};
+
+// DF 02 09 returns absolute BCD MSF. Only the first three bytes
+// represent the position. The remainder can contain previous DMA data.
+inline std::optional<std::uint32_t> BlankPosition(Bytes packet) {
+    if (packet.size()!=128) return {};
+    unsigned time[3]{};
+    for (unsigned i=0;i<3;++i) {
+        if ((packet[i]>>4)>9 || (packet[i]&15)>9) return {};
+        time[i]=10*(packet[i]>>4)+(packet[i]&15);
+    }
+    const unsigned frames=(time[0]*60+time[1])*75+time[2];
+    if (time[1]>=60 || time[2]>=75 || frames<150) return {};
+    return frames-150;
+}
+
 // CL9P route 22 exposes monitor 6C when the middle slot and mux match.
 // These are two separate controller windows, both in whole counts.
 struct Signal6C {

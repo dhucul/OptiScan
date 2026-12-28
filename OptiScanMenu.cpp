@@ -200,6 +200,9 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
     if (!EnsureDriveOpen(owner, &fresh, audio, audio, op) ||
         g_interrupt.IsInterrupted()) return false;
 
+    // Menu 33 always picks a drive afresh. Only a recorded disc has a TOC
+    // to cache. Never refresh a blank by switching to another audio source.
+    if (op == FeTeMenuOperation && !g_hasTOC) return fresh;
     if (ButtonNeedsPrescan(index)) {
         // The model lookup opens another handle. Do it before validation, but
         // only print the line if this scan survives. Refresh announces its own drive.
@@ -214,6 +217,13 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
                 ? std::optional<MediaIdentity>{}
                 : g_copier.GetDriveRef().ReadMediaIdentity(); },
             [&] {
+                // Menu 33 already opened the user's selection and certified its TOC.
+                // Losing that identity must not redirect this step to another disc.
+                if (op == FeTeMenuOperation) {
+                    if (!g_interrupt.IsInterrupted())
+                        Console::Error("The selected servo disc changed or became unavailable. Reselect it and retry.\n");
+                    return false;
+                }
                 if (g_interrupt.IsInterrupted() || !ReselectSourceDriveIfMultiple() ||
                     g_interrupt.IsInterrupted() || !RefreshDisc()) return false;
                 refreshedTOC = g_hasTOC;

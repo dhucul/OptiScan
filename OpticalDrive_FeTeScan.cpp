@@ -7,6 +7,108 @@
 #include "Cl9pJitter.h"
 
 namespace {
+void PrintBlank(const Cl99Servo::BlankSweep& plan) {
+    std::cout << "\n--- Blank CD FE/TE profile (experimental) ---\n"
+              << "  " << plan.rows.size() << " trace-matched observations across "
+              << plan.sectors << " writable sectors.\n"
+              << "  FE and TE are inferred, in raw units. A sample spans a moving position.\n"
+              << "  No burn speed or pass/fail rating can be inferred from this scan.\n";
+    for (bool focus:{true,false}) {
+        Console::GraphOptions opts;
+        opts.title=focus ? "FE - Focus error (0x24, inferred)" : "TE - Tracking error (0x75, inferred)";
+        opts.subtitle="Highest sample per column by requested position";
+        opts.timedIntervals=true;
+        opts.sectorCount=plan.sectors;
+        opts.height=6;
+        opts.colorize=false;
+        std::vector<int> columns(opts.width,-1);
+        int low=255,high=-1;
+        unsigned sum=0;
+        for (const auto& row:plan.rows) {
+            const int value=focus ? row.reply.reading.s24 : row.reply.reading.s75;
+            const auto column=row.target*columns.size()/plan.sectors;
+            columns[column]=std::max(columns[column],value);
+            sum+=value;
+            low=std::min(low,value);
+            if (value>high) { high=value; opts.peakLba=row.target; }
+        }
+        std::ostringstream summary;
+        summary << "  " << (focus ? "FE" : "TE") << " range " << low << " to " << high
+                << ", mean " << std::fixed << std::setprecision(1) << double(sum)/plan.rows.size()
+                << ", first maximum near requested LBA " << *opts.peakLba << '\n';
+        std::cout << summary.str();
+        Console::DrawBarGraph(columns,std::max(1,high),opts);
+    }
+}
+
+int RunBlank(ScsiDrive& drive,const std::wstring& folder,OpticalDrive::MeasurementReplace replace) {
+    std::cout << "\n=== Blank CD FE/TE servo scan ===\n";
+    BalanceProbeEvidence evidence;
+    ScopedBalanceReads monitor(drive,&evidence);
+    const auto id=drive.ReadMediaIdentity();
+    auto unchanged=[&] {
+        return id && !evidence.mediumChanged && drive.IsOpen() && drive.OpenSession()==id->openSession &&
+               drive.ReadMediaIdentity()==id;
+    };
+    auto current=[&] { return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); };
+    DriveCapabilities caps;
+    if (!current() || !drive.ReadDriveIdentity(caps) || !current()) {
+        Console::Error("Could not confirm the drive and a stable disc identity. Check the disc and retry.\n");
+        return g_interrupt.IsInterrupted() ? 2 : 1;
+    }
+    if (caps.vendor!="ATAPI" || !Cl99Servo::IsIhas124F(caps.model) || caps.firmware!="CL9P") {
+        Console::Error("Blank CD scanning is supported only on the ATAPI iHAS124 F with CL9P firmware.\n");
+        return 1;
+    }
+    Cl99Servo::BlankSweep plan;
+    const auto result=drive.ReadIhasServo(caps,current,nullptr,&plan);
+    std::cout << '\n';
+    if (result.cleanupFailed) {
+        Console::Error((result.detail+"\n").c_str());
+        return 1;
+    }
+    if (!unchanged()) {
+        Console::Error("Drive or disc changed or became unavailable. Discarding the blank scan.\n");
+        return 1;
+    }
+    const bool complete=result.reply && !g_interrupt.IsInterrupted() && plan.rows.size()==plan.Count();
+    if (!complete) {
+        if (g_interrupt.IsInterrupted()) Console::Warning("Blank FE/TE scan cancelled.\n");
+        else Console::Error((result.detail+"\n").c_str());
+        if (plan.rows.empty() || plan.rows.size()==plan.Count())
+            return g_interrupt.IsInterrupted() ? 2 : 1;
+    }
+    const auto path=std::filesystem::path(folder)/(complete ? L"fete_blank.csv" : L"fete_blank_partial.csv");
+    ArtifactTransaction stage(path);
+    const auto tmp=stage.Stage(path);
+    std::ofstream csv(tmp);
+    csv << "# completed=" << (complete ? "true" : "false")
+        << "\n# drive=ATAPI iHAS124 F CL9P\n# media=" << (plan.rewritable ? "CD-RW" : "CD-R")
+        << "\n# writable_sectors=" << plan.sectors << "\n# planned_samples=" << plan.Count()
+        << "\n# speed=drive controlled\n# units=raw, axis names inferred"
+        << "\n# DF 02 09 brackets each trace-matched DF 08 02 observation. No exact sample LBA.\n"
+        << "target_lba,before_lba,after_lba,focus_24,tracking_75,raw_packet_hex\n";
+    for (const auto& row:plan.rows)
+        csv << row.target << ',' << row.before << ',' << row.after << ',' << int(row.reply.reading.s24)
+            << ',' << int(row.reply.reading.s75) << ',' << row.reply.RawHex() << '\n';
+    csv.close();
+    if (!unchanged() || (complete && g_interrupt.IsInterrupted())) {
+        Console::Warning("Blank scan stopped before publication. Previous results preserved.\n");
+        return g_interrupt.IsInterrupted() ? 2 : 1;
+    }
+    const bool saved=csv.good() && replace && replace(tmp.c_str(),path.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+    if (complete) {
+        std::cout << "\r  100.0%  Blank CD sampling complete.\n";
+        PrintBlank(plan);
+    }
+    if (saved) Console::Info(complete ? "Blank FE/TE log saved.\n" : "Partial blank FE/TE log saved.\n");
+    else Console::Warning("Could not save the blank FE/TE log.\n");
+    std::wcout << L"  " << path.wstring() << L"\n";
+    if (!complete) return g_interrupt.IsInterrupted() ? 2 : 1;
+    return saved ? 0 : MenuOutcome::CompletedWithWarnings;
+}
+
 // Use the host sectors that triggered the warning, not servo timestamps
 // or a Q track number that may refer to the next track's pregap.
 bool Overlaps(const ServoRegion& region,const Cl9pTrackCheck& t) {
@@ -814,6 +916,10 @@ bool OpticalDrive::SaveFeTeLog(const FeTeResult& result, const std::wstring& fil
 
 int OpticalDrive::RunFeTeWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstring& workDir,
                                   MeasurementReplace replace) {
+    if (!hasTOC) {
+        disc={};
+        return RunBlank(m_drive,workDir,replace);
+    }
     return LiteOnMeasurement::Run<ServoMode>(*this,disc,hasTOC,workDir,replace);
 }
 

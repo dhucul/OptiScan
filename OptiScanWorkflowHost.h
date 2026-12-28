@@ -3,6 +3,7 @@
 #include "framework.h"
 #include "OpticalDrive.h"
 #include "DriveSelection.h"
+#include "LiteOnMeasurement.h"
 #include <string>
 #include <vector>
 
@@ -15,7 +16,8 @@ extern bool g_hasTOC;
 extern bool g_driveOpen;
 
 constexpr DriveInspection InspectionForOperation(int operation) {
-    // Stable dispatcher IDs for buttons 20 and 25.
+    // Stable dispatcher IDs for buttons 20, 25 and 33.
+    if (operation == FeTeMenuOperation) return DriveInspection::Servo;
     if (operation == 18) return DriveInspection::Capabilities;
     if (operation == 23) return DriveInspection::Chipset;
     return DriveInspection::None;

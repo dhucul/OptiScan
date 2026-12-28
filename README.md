@@ -247,7 +247,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Chipset identification** — shows the selected drive's identity, estimates its controller family from the model and reports the Windows bus type. Works with an empty tray.
 - **Disc balance check** — compares read stability at verified speed settings with three reads at each sampled location and suggests a ripping speed when measurements support one
 - **[Jitter / beta scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 31 plots timing peaks and optional beta estimates, then checks affected tracks on CL9P.
-- **[FE/TE servo scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 33 graphs focus and tracking readings. On CL9P, it also compares repeatable optical disturbances with menu 31 and checks the audio.
+- **[FE/TE servo scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 33 graphs focus and tracking readings. On the iHAS124 F with CL9P, it samples blank CDs or checks recorded audio for disturbances also seen in menu 31.
 
 ### Utility
 - **Rescan disc** — re-reads disc TOC and metadata; supports switching between multiple drives
@@ -309,7 +309,7 @@ The table lists each operation by its command number. The **Operations** menu sh
 
 Enter menu numbers 1–34 separated by spaces or commas, for example `15, 17, 34`. Batch Run keeps the first occurrence of each number in the order entered. If any entry is invalid, the whole list returns for correction before any operation starts.
 
-Audio checks share a pre-scan while OptiScan can confirm the same source disc. It refreshes after a drive or disc change or when a step invalidates the scan. Drives without a media-change counter require a fresh scan for each audio step. File-based writes (3 and 5) select their own destination. Cancel stops pending work at the next checkpoint. A completed step retains its result. Report save warnings remain visible in the final batch status.
+Audio checks share a pre-scan while OptiScan can confirm the same source disc. It refreshes after a drive or disc change or when a step invalidates the scan. Drives without a media-change counter require a fresh scan for each audio step. Menu 33 lets you choose the drive, waits for the disc to spin up and stops the batch if the selected disc changes after the prescan. File-based writes (3 and 5) select their own destination. Cancel stops pending work at the next checkpoint. A completed step retains its result. Report save warnings remain visible in the final batch status.
 
 **Clear info box** (card caption: *Clear output*) clears the console when idle and acts as a Cancel for the active workflow — or for the current step of a batch — while one is running.
 
@@ -573,7 +573,9 @@ OptiScan stages the CSV before replacing the previous log. Cancellation, a detec
 
 ### LiteOn scans in menus 31 and 33
 
-Use **31. Jitter / beta scan** to find timing peaks and **33. FE/TE servo scan** to locate changes in the optical signal. On an **iHAS124 F with CL9P**, run both on the same single-session audio CD in the same output folder, in either order. The second scan automatically compares the two completed scans. Read the graphs in the OptiScan console and select **Show controls** to return to the menu.
+**Blank CD-R or CD-RW** — Choose **33. FE/TE servo scan** and select the drive holding the blank. On an **ATAPI iHAS124 F with CL9P**, OptiScan automatically [samples focus and tracking](docs/scsi-quality-scan-commands.md#cl9p-blank-cd-sweep) at the drive's current speed without recording anything. An 80-minute CD takes about 3½ minutes. The two graphs show raw values by requested position. The scan does not grade the disc or recommend a burn speed. The complete report is `fete_blank.csv`. Cancel saves usable observations separately in `fete_blank_partial.csv`. Tested on CD-R hardware and simulated CD-RW media.
+
+**Recorded audio CD** — Use **31. Jitter / beta scan** to find timing peaks and **33. FE/TE servo scan** to locate changes in the optical signal. On an **iHAS124 F with CL9P**, run both on the same single-session audio CD in the same output folder, in either order. The second scan automatically compares the two completed scans. Read the graphs in the OptiScan console and select **Show controls** to return to the menu.
 
 #### Choosing a scan
 
@@ -609,7 +611,8 @@ Look at the track results to see whether a disturbance affected the audio. Menu 
 | Scan | Completed | Usable partial scan |
 |---|---|---|
 | 31 | `jitter_scan.csv` | `jitter_scan_partial.csv` |
-| 33 on CL9P | `fete_sweep.csv` | `fete_sweep_partial.csv` |
+| 33 on CL9P, blank CD | `fete_blank.csv` | `fete_blank_partial.csv` |
+| 33 on CL9P, audio CD | `fete_sweep.csv` | `fete_sweep_partial.csv` |
 | 33 on other supported models | `fete_scan.csv` | `fete_scan_partial.csv` |
 
 **Cancel** preserves the last completed log. Only completed scans contribute to **Match**. On the iHAS124 F, menu 20 takes a single servo snapshot. With CL99 firmware, menu 33 saves a single observation in `fete_snapshot.csv`. On other drives, support depends on the [jitter](docs/scsi-quality-scan-commands.md#other-drives) and [servo](docs/scsi-quality-scan-commands.md#other-models) probes. A rejected command leaves drive support unconfirmed.

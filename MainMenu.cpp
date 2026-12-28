@@ -156,7 +156,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 	auto requiresTOC = [](int operation) {
 		switch (operation) {
 		case 3: case 18: case 23: case 25: case 26: case 27: case 31:
-		case 33:
+		case 33: case FeTeMenuOperation:
 			return false;
 		default:
 			return true;

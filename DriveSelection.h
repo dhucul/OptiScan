@@ -1,7 +1,7 @@
 ﻿#pragma once
 #include <vector>
 
-enum class DriveInspection { None, Capabilities, Chipset };
+enum class DriveInspection { None, Capabilities, Chipset, Servo };
 wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives,
                          DriveInspection inspection = DriveInspection::None);
 

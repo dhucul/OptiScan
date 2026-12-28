@@ -366,7 +366,7 @@ public:
     // positioned trial is required for each scan, even on the same handle.
     // With a sweep plan, CL9P stays in one guarded session across all ranges.
     Cl99Servo::Snapshot ReadIhasServo(const DriveCapabilities& caps, const std::function<bool()>& current,
-                                     Cl99Servo::Sweep* sweep = nullptr);
+                                     Cl99Servo::Sweep* sweep = nullptr, Cl99Servo::BlankSweep* blank = nullptr);
     bool SupportsLiteOnFeTe(DWORD first, DWORD last, const std::function<bool()>& current = {});
     bool LiteOnFeTeStart(DWORD first, DWORD last, const std::function<bool()>& current = {});
     bool LiteOnFeTePoll(FeTeSample& sample, bool& done, const std::function<bool()>& current = {});

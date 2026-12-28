@@ -5,6 +5,7 @@
 #include "CdScanInterval.h"
 #include "LiteOnPacketChecks.h"
 #include "DriveSettingsGuard.h"
+#include "DriveCapabilityParsing.h"
 #include "Cl9pRawPW.h"
 #include <iostream>
 #include <sstream>
@@ -352,13 +353,108 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
     return true;
 }
 
+// READ DISC INFORMATION distinguishes an empty session from a partially
+// recorded disc. Cross-check track 1 and the binary last lead-out before
+// seeking. The CL9P CD-R reports two fewer free blocks than the lead-out.
+template<class Read>
+bool BlankGeometry(Read& read,Cl99Servo::BlankSweep& plan,std::string& detail) {
+    BYTE profileCmd[10]{0x46,2,0,0,0,0,0,0,8};
+    BYTE infoCmd[10]{0x51,0,0,0,0,0,0,0,34};
+    BYTE trackCmd[10]{0x52,1,0,0,0,1,0,0,36};
+    std::array<BYTE,8> profile{};
+    std::array<BYTE,34> info{};
+    std::array<BYTE,36> track{};
+    using DriveCapabilityParsing::ReadBE16;
+    using DriveCapabilityParsing::ReadBE32;
+    if (!read(profileCmd,profile,"GET CONFIGURATION")) return false;
+    const auto length=ReadBE32(profile.data());
+    const auto type=ReadBE16(profile.data()+6);
+    if (length<4 || length>65535 || length%4 || (type!=9 && type!=10)) {
+        detail="Blank FE/TE requires a CD-R or CD-RW.";
+        return false;
+    }
+    if (!read(infoCmd,info,"READ DISC INFORMATION")) return false;
+    if (ReadBE16(info.data())!=32+8*info[33] || info[2]!=(type==10 ? 0x10 : 0) ||
+        info[3]!=1 || info[4]!=1 || info[9]!=0 || info[20] || info[21]>=100 ||
+        info[22]>=60 || info[23]>=75) {
+        detail="The drive did not confirm an empty CD with a valid lead-out.";
+        return false;
+    }
+    const unsigned end=(info[21]*60+info[22])*75+info[23];
+    if (!read(trackCmd,track,"READ TRACK INFORMATION")) return false;
+    const auto sectors=ReadBE32(track.data()+24);
+    if (ReadBE16(track.data())<34 || track[2]!=1 || track[3]!=1 || track[32] || track[33] ||
+        !(track[6]&0x40) || (track[7]&3)!=1 || ReadBE32(track.data()+8) ||
+        ReadBE32(track.data()+12) || ReadBE32(track.data()+16)!=sectors ||
+        sectors<9000 || sectors>449850 || sectors+150>end || end-sectors-150>75) {
+        detail="Inconsistent blank-track status, free space or lead-out.";
+        return false;
+    }
+    if (plan.sectors && (plan.sectors!=sectors || plan.rewritable!=(type==10))) {
+        detail="Blank disc geometry changed during the servo scan.";
+        return false;
+    }
+    plan.rewritable=type==10;
+    plan.sectors=sectors;
+    return true;
 }
 
-// Menu 20 and CL99 use one observation. Menu 33 on CL9P uses a single
-// session and a separate Q-only traversal. No DF 08 01 or speed changes.
+template<class Read,class Sample,class Seek>
+bool ScanBlank(Cl99Servo::BlankSweep& plan,Cl99Servo::Snapshot& result,
+               Read& read,Sample& sample,Seek seek) {
+    if (!BlankGeometry(read,plan,result.detail)) return false;
+    std::cout << "  Blank " << (plan.rewritable ? "CD-RW" : "CD-R") << ", " << plan.sectors
+              << " free sectors. Sampling " << plan.Count() << " positions at drive-controlled speed.\n"
+              << "  Temporary PLDS mode may be used. Cancel stops after the current command.\n";
+    plan.rows.reserve(plan.Count());
+    // Negotiate the existing guarded readback before asking for position.
+    // The initial observation has no bracket, so it is never plotted.
+    if (!seek(0) || !sample(nullptr,0,0)) return false;
+    std::vector<BYTE> buffer(32768);
+    auto position=[&](unsigned& lba) {
+        BYTE cmd[12]{0xdf,2,9};
+        // CL9P transfers 128 bytes even though the useful MSF is only
+        // three bytes. A short request caused an I/O error on hardware.
+        if (!read(cmd,buffer,"DF 02 09 position",128)) return false;
+        auto decoded=Cl99Servo::BlankPosition({buffer.data(),128});
+        if (!decoded || *decoded>=plan.sectors) {
+            result.detail="Invalid or out-of-range blank CD position.";
+            return false;
+        }
+        lba=*decoded;
+        return true;
+    };
+    for (unsigned i=0;i<plan.Count();++i) {
+        const unsigned target=plan.Target(i);
+        unsigned start=0,end=0;
+        if (!seek(target) || !position(start)) return false;
+        if (start+75<target || start>target+75 || (i && start<=plan.rows.back().after)) {
+            result.detail="Blank CD position did not follow the seek to LBA "+std::to_string(target)+".";
+            return false;
+        }
+        if (!sample(nullptr,0,0) || !position(end)) return false;
+        if (end<=start || end-start>plan.margin) {
+            result.detail="No credible forward motion during blank CD measurement at LBA "+
+                          std::to_string(target)+".";
+            return false;
+        }
+        plan.rows.push_back({target,start,end,*result.reply});
+        const auto tenths=990*(i+1)/plan.Count();
+        std::cout << "\r  " << tenths/10 << '.' << tenths%10 << "%  Sample " << i+1 << '/'
+                  << plan.Count() << "  LBA " << start << '-' << end
+                  << "  FE " << int(result.reply->reading.s24) << "  TE " << int(result.reply->reading.s75)
+                  << "     " << std::flush;
+    }
+    return true;
+}
+
+}
+
+// Menu 20 and CL99 use one observation. Menu 33 on CL9P uses one
+// session for audio Q or for blank-disc seeks. Neither changes speed.
 Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
                                             const std::function<bool()>& current,
-                                            Cl99Servo::Sweep* sweep) {
+                                            Cl99Servo::Sweep* sweep,Cl99Servo::BlankSweep* blank) {
     Cl99Servo::Snapshot result;
     result.firmware=caps.firmware;
     const bool opticalOnly=sweep && !sweep->jitterPeaks.empty();
@@ -366,6 +462,13 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         (caps.firmware!="CL99" && caps.firmware!="CL9P")) {
         result.detail="Unverified iHAS124 F identity or firmware. Servo commands skipped.";
         return result;
+    }
+    if (blank) {
+        *blank={};
+        if (sweep || caps.firmware!="CL9P") {
+            result.detail="Blank CD sampling requires an iHAS124 F with CL9P firmware.";
+            return result;
+        }
     }
     if (sweep) {
         sweep->windows.clear();
@@ -418,7 +521,7 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         return false;
     };
     ScsiCommandSense sense;
-    auto read=[&](auto& cdb,auto& data,const char* label) {
+    auto read=[&](auto& cdb,auto& data,const char* label,DWORD expected=0) {
         if (!valid()) return false;
         sense={};
         DWORD bytes=0;
@@ -429,9 +532,10 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
             result.detail=std::string(label)+LiteOnReadback::CommandFailure(sense);
             return false;
         }
-        if (bytes==length) return true;
+        if (!expected) expected=length;
+        if (bytes==expected) return true;
         result.detail=std::string(label)+" returned "+std::to_string(bytes)+
-                      " of "+std::to_string(length)+" bytes.";
+                      " of "+std::to_string(expected)+" bytes.";
         return false;
     };
     auto mode=[&](bool enable) {
@@ -556,6 +660,20 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         return true;
     };
     auto scan=[&]() {
+        if (blank) {
+            auto seek=[&](unsigned target) {
+                if (!valid()) return false;
+                BYTE cmd[10]{0x2b,0,0,BYTE(target>>16),BYTE(target>>8),BYTE(target)};
+                ScsiCommandSense status{};
+                if (!SendSCSIWithDetails(cmd,10,nullptr,0,status,false,10,nullptr) || status.response) {
+                    result.detail="Blank CD seek failed at LBA "+std::to_string(target)+
+                                  LiteOnReadback::CommandFailure(status);
+                    return false;
+                }
+                return valid();
+            };
+            return ScanBlank(*blank,result,read,sample,seek);
+        }
         if (!sweep) return sample(nullptr,0,0);
         if (opticalOnly) {
             // Establish ownership with the same first observation as menu 33.
@@ -661,6 +779,7 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         result.cleanupFailed=true;
         result.detail="Could not restore PLDS mode. Power cycle the drive before further use.";
     }
+    if (ok && !result.cleanupFailed && blank) ok=BlankGeometry(read,*blank,result.detail);
     if (ok && !result.cleanupFailed && sweep && !sweep->rescans.empty() && valid()) {
         // Raw metadata is optional. Keep a transport failure separate from
         // servo status, but never continue across unit attention or a swap.

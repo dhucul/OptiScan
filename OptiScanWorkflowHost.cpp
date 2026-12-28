@@ -58,6 +58,60 @@ static bool WaitForRefresh(DWORD ms) {
     return !g_interrupt.IsInterrupted();
 }
 
+// Keep readiness polling and any TOC retry on the drive selected for menu 33.
+// A transient READ DISC INFORMATION failure says nothing about the disc type.
+static bool PrepareServoSource() {
+    auto& drive = g_copier.GetDriveRef();
+    constexpr int maxPolls = 12;
+    for (int attempt = 0; attempt < maxPolls; ++attempt) {
+        if (g_interrupt.IsInterrupted()) return false;
+        BYTE info[10]{0x51,0,0,0,0,0,0,0,34,0}, data[34]{};
+        BYTE key{}, asc{}, ascq{};
+        DWORD got = 0;
+        const bool ok = drive.SendSCSIWithSense(info, 10, data, sizeof(data),
+            &key, &asc, &ascq, true, 10, &got);
+        if (g_interrupt.IsInterrupted()) return false;
+        if (ok) {
+            // RunBlank independently validates the profile, recording state,
+            // geometry and media-change counter before issuing servo commands.
+            if (got == sizeof(data) && !(data[2] & 15)) return true;
+            break;
+        }
+        const bool spinningUp = key == 2 && asc == 4 && ascq == 1;
+        if (key == 2 && !spinningUp) {
+            Console::Error(asc == 0x3a ? "No disc in the selected drive.\n" :
+                                       "The selected drive is not ready for a servo scan.\n");
+            return false;
+        }
+        // Retry initial unit attention and spin-up. A drive without disc
+        // information support can still supply a recorded audio TOC.
+        if (key != 6 && !spinningUp) break;
+        if (attempt + 1 == maxPolls) {
+            Console::Error("The selected drive did not become ready for the servo scan. Retry when ready.\n");
+            return false;
+        }
+        if (!attempt) Console::Info("Waiting for the selected drive to become ready...\n");
+        if (!WaitForRefresh(spinningUp ? 1000 : 250)) return false;
+    }
+
+    // Some drives report the recording status before the TOC is readable.
+    // Retry failed reads only, never a changed or lost identity.
+    const auto selected = drive.ReadMediaIdentity();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt && !WaitForRefresh(1000)) return false;
+        if (attempt && selected && drive.ReadMediaIdentity() != selected) break;
+        const auto scan = ReadSource(g_disc, true);
+        if (g_interrupt.IsInterrupted()) return false;
+        if (scan == SourceScanResult::ReadFailed) continue;
+        if (scan == SourceScanResult::IdentityChanged || (selected && g_disc.mediaIdentity != selected)) break;
+        g_hasTOC = true;
+        return true;
+    }
+    g_disc = {};
+    Console::Error("Could not confirm an audio CD or blank CD-R/CD-RW in the selected drive.\n");
+    return false;
+}
+
 // Lazily open the first audio CD drive on first button press that needs one.
 // Returns true if the drive is open (TOC may or may not be available). When
 // `outFreshlyScanned` is provided, it is set to true if the call completed all
@@ -73,9 +127,10 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     if (outFreshlyScanned) *outFreshlyScanned = false;
     if (g_interrupt.IsInterrupted()) return false;
     const bool selectHardware = inspection != DriveInspection::None;
+    const bool servo = inspection == DriveInspection::Servo;
     const bool identify = inspection == DriveInspection::Chipset;
     if (selectHardware) {
-        // Both hardware reports can target an empty drive even when another holds audio.
+        // The servo scan must also offer a blank in a different drive from an audio CD.
         // Never hand the next operation a stale TOC or a structural-only scan.
         g_copier.Close();
         g_driveOpen = g_hasTOC = false;
@@ -97,7 +152,7 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     // Quiet scan — per-workflow drive pickers will show the list when needed.
     // For the auto-pick branches below, we print a single concise line below.
     if (g_interrupt.IsInterrupted()) return false;
-    std::vector<wchar_t> cdDrives = identify ? EnumerateOpticalDrives() : ScanDrives(audioDrives, false);
+    std::vector<wchar_t> cdDrives = (identify || servo) ? EnumerateOpticalDrives() : ScanDrives(audioDrives, false);
     if (g_interrupt.IsInterrupted()) return false;
     if (cdDrives.empty()) {
         MessageBoxW(ModalOwnerForCurrentThread(hOwner), L"No CD/DVD drives were found on this system.",
@@ -148,9 +203,13 @@ bool EnsureDriveOpen(HWND hOwner, bool* outFreshlyScanned,
     if (g_interrupt.IsInterrupted()) return false;
 
     g_disc = {};
-    // The standalone disc check validates the session map and locks the
-    // source before its own reference lookup, even on the first open.
-    g_hasTOC = readToc && ReadSource(g_disc, operation != 34) == SourceScanResult::Ready;
+    if (servo) {
+        if (!PrepareServoSource()) return false;
+    } else {
+        // The standalone disc check validates the session map and locks the
+        // source before its own reference lookup, even on the first open.
+        g_hasTOC = readToc && ReadSource(g_disc, operation != 34) == SourceScanResult::Ready;
+    }
     if (g_interrupt.IsInterrupted()) return false;
     if (outFreshlyScanned) *outFreshlyScanned = (!readToc || g_hasTOC);
     return true;

@@ -6,6 +6,67 @@
 #include "../Cl9pRawCompare.h"
 
 namespace {
+void checkBlankScan() {
+    using S=IhasServoDevice::S;
+    using Ihas=IhasServoDevice;
+    int iteration=0;
+    auto scan=[&](S scenario,BYTE profile=9,bool Ihas::*fault=nullptr,Case test=Case::Control) {
+        const auto folder=root/("blank"+std::to_string(++iteration));
+        fs::create_directory(folder);
+        const auto file=folder/L"fete_blank.csv";
+        if (test==Case::BlockLog) fs::create_directory(file);
+        else std::ofstream(file)<<"prior";
+        dev=Device(test);
+        dev.ihas.scenario=scenario;
+        dev.ihas.blankProfile=profile;
+        if (fault) dev.ihas.*fault=true;
+        OpticalDrive optical;
+        optical.Open(L'X');
+        Report r;
+        r.hasTOC=false;
+        auto stale=plain();
+        g_interrupt.SetInterrupted(false);
+        r.status=optical.RunFeTeWorkflow(stale,r.hasTOC,folder.wstring());
+        g_interrupt.SetInterrupted(false);
+        r.normal=contents(file);
+        r.partial=contents(folder/L"fete_blank_partial.csv");
+        check(!r.hasTOC && stale.tracks.empty() && dev.ihas.qReads.empty() &&
+              !dev.ihas.audioCommands && !dev.sets && !dev.ihas.enabled &&
+              dev.ihas.enables==dev.ihas.disables && !fs::exists(folder/L"fete_sweep.csv"),
+              "blank scan isolated from audio, settings and previous TOC");
+        return r;
+    };
+    const std::array<BYTE,128> pos{0x40,0x01,0x70};
+    check(Cl99Servo::BlankPosition(pos)==179995u,"observed CL9P BCD absolute MSF minus 150 frames");
+    for (BYTE profile:{BYTE{9},BYTE{10}}) {
+        const auto r=scan(profile==9 ? S::Live : S::Direct,profile);
+        check(r.complete() && r.normal.find(profile==9 ? "# media=CD-R\n" : "# media=CD-RW\n")!=r.normal.npos &&
+              r.normal.find("375,362,1362,0,39,27000113")!=r.normal.npos &&
+              r.normal.find("355343,355330,356330,0,39,27000113")!=r.normal.npos &&
+              dev.ihas.positions==160 && dev.ihas.measurements==81 && dev.ihas.seeks==81 &&
+              dev.ihas.enables==(profile==9 ? 1 : 0),"blank CD complete, warm-up excluded, validated brackets");
+    }
+    for (auto fault:{&Ihas::recorded,&Ihas::shortInfo,&Ihas::badSpace,&Ihas::badBcd,
+                     &Ihas::failSeek,&Ihas::recordedAfter}) {
+        const auto r=scan(S::Live,9,fault);
+        check(r.status==1 && r.normal=="prior" && r.partial.empty() &&
+              (fault==&Ihas::badBcd || fault==&Ihas::recordedAfter || !dev.ihas.probes),
+              "invalid blank or final media status never replaces the log");
+    }
+    for (auto scenario:{S::CL99,S::WrongVendor,S::BadChecksum,S::Stale,S::ShortReply,S::PositionShort,
+                        S::PositionStale,S::PositionJump,S::LateSwap,S::RestoreFailure}) {
+        const auto r=scan(scenario);
+        check(r.status==1 && r.normal=="prior" && r.partial.empty(),"blank drive, motion, trace or cleanup failure");
+    }
+    const auto cancel=scan(S::LateCancel);
+    check(cancel.status==2 && cancel.normal=="prior" && cancel.partial.starts_with("# completed=false") &&
+          cancel.partial.find("375,362,1362")!=cancel.partial.npos,"cancel saves only validated blank rows");
+    check(scan(S::Live,8).status==1 && !dev.ihas.seeks,"CD-ROM rejected before seeking");
+    check(scan(S::Live,9,nullptr,Case::NoIdentity).status==1 && !dev.ihas.probes,"require blank identity");
+    check(scan(S::Live,9,nullptr,Case::BlockLog).status==MenuOutcome::CompletedWithWarnings,
+          "blank log replacement failure reported separately");
+}
+
 Report run(Case test, DiscInfo disc=plain()) {
     return runMeasurement<FeTeMenuOperation>(test,std::move(disc));
 }
@@ -68,6 +129,7 @@ int main() {
     root=fs::temp_directory_path()/(L"OptiScan-fete-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
+    checkBlankScan();
     using S=IhasServoDevice::S;
     {
         using namespace Cl99Servo;

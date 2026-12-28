@@ -24,6 +24,9 @@ struct IhasServoDevice {
     };
     using S=Scenario;
     S scenario=S::None;
+    BYTE blankProfile=0;
+    int seeks=0;
+    bool recorded=false, recordedAfter=false, shortInfo=false, badSpace=false, badBcd=false, failSeek=false;
     int config=0, traces=0, probes=0, enables=0, disables=0;
     bool enabled=false, changed=false;
     bool rescan=false,focus=false;
@@ -70,11 +73,55 @@ struct IhasServoDevice {
             }
             return true;
         }
+        if (blankProfile && c[0]==0x2b) {
+            if (size!=10 || in || data || len || c[1] || c[2] || c[6] || c[7] || c[8] || c[9])
+                throw std::runtime_error("invalid blank CD seek");
+            head=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
+            if (head>=359843 || (!seeks && head)) throw std::runtime_error("seek outside blank CD");
+            ++seeks;
+            return !failSeek;
+        }
         const bool cleanup=rescan && !focus && c[0]==0xf1;
         if (!got || !data || !in || (!cleanup && (g_interrupt.IsInterrupted() || changed)))
             throw std::runtime_error("unexpected servo read");
         memset(data,0,len);
         *got=len;
+        if (blankProfile) {
+            if (c[0]==0x46 && size==10 && len==8 && c[1]==2 && c[8]==8) {
+                data[3]=56;data[7]=blankProfile;
+                return true;
+            }
+            if (c[0]==0x51 && size==10 && len==34 && c[8]==34) {
+                data[1]=32;data[2]=BYTE(blankProfile==10 ? 16 : 0);
+                if (recorded || (recordedAfter && measurements)) data[2]|=1;
+                data[3]=data[4]=data[5]=data[6]=1;
+                data[21]=79;data[22]=59;data[23]=70;
+                if (shortInfo) --*got;
+                return true;
+            }
+            if (c[0]==0x52 && size==10 && len==36 && c[1]==1 && c[5]==1 && c[8]==36) {
+                data[1]=46;data[2]=data[3]=1;data[6]=0x4f;data[7]=1;
+                data[17]=data[25]=5;data[18]=data[26]=0x7d;data[19]=data[27]=0xa3;
+                if (badSpace) data[19]=0;
+                return true;
+            }
+            if (c[0]==0xdf && c[1]==2) {
+                const BYTE pos[12]{0xdf,2,9};
+                if (size!=12 || len!=32768 || memcmp(c,pos,12) || !measurements)
+                    throw std::runtime_error("bad blank position command");
+                *got=scenario==S::PositionShort ? 127 : 128;
+                auto bcd=[](unsigned u){return BYTE(u/10*16+u%10);};
+                const DWORD msf=head+150-13;
+                data[0]=bcd(msf/4500);data[1]=bcd(msf/75%60);data[2]=bcd(msf%75);
+                if (scenario==S::PositionJump) data[0]=0x66;
+                if (badBcd) data[2]=0x0a;
+                if (++positions==5 && scenario==S::LateCancel) g_interrupt.SetInterrupted(true);
+                if (positions==5 && scenario==S::LateSwap) changed=true;
+                return true;
+            }
+            if (c[0]!=0xf1 && !(c[0]==0xdf && c[1]==8 && c[2]==2))
+                throw std::runtime_error("audio or unrecognized command on a blank");
+        }
         if (size==12 && c[0]==0xbe) {
             DWORD at=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
             if (c[10]==1) {
@@ -283,8 +330,8 @@ struct IhasServoDevice {
         if (measurements==2 && scenario==S::LateReject) {
             s.response=0x70;s.key=5;s.asc=0x20;s.hasCodes=true;*got=0;return false;
         }
-        if (measurements==2 && scenario==S::LateCancel) g_interrupt.SetInterrupted(true);
-        if (scenario==S::Swap || (measurements==2 && scenario==S::LateSwap)) changed=true;
+        if (!blankProfile && measurements==2 && scenario==S::LateCancel) g_interrupt.SetInterrupted(true);
+        if (scenario==S::Swap || (!blankProfile && measurements==2 && scenario==S::LateSwap)) changed=true;
         if (scenario==S::ShortReply) *got=3;
         if (scenario==S::Padded) *got=16;
         return true;

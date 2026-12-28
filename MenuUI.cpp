@@ -399,7 +399,13 @@ void PrintHelpMenu() {
 		"Preparing a CD-RW for reuse." });
 
 	PrintEntry({ "33. FE/TE Servo Scan (LiteOn)",
-		"On the iHAS124 F with CL9P, compare likely focus error (FE) and\n"
+		"On an iHAS124 F with CL9P, select a blank CD-R or CD-RW for a\n"
+		"   read-only focus and tracking profile at drive-controlled speed.\n"
+		"   Allow about 3.5 minutes for an 80-minute disc. Raw readings do\n"
+		"   not predict burn speed. See fete_blank.csv or, after Cancel,\n"
+		"   fete_blank_partial.csv if samples were collected.\n"
+		"\n"
+		"   On an audio CD, compare likely focus error (FE) and\n"
 		"   tracking error (TE) with the 0x6C signal level and span. Sustained\n"
 		"   increases in span trigger one-second close-ups with jitter and\n"
 		"   silence checks. Measurements are sequential and use temporary\n"
@@ -417,7 +423,7 @@ void PrintHelpMenu() {
 		"   sweeps go to fete_sweep_partial.csv. CL99 saves one observation\n"
 		"   in fete_snapshot.csv. Other models use fete_scan.csv or\n"
 		"   fete_scan_partial.csv when supported.",
-		"Locating repeatable disc disturbances and checking the audio." });
+		"Sampling a blank CD or locating disturbances on a recorded audio CD." });
 
 	PrintEntry({ "34. Check CD against AccurateRip",
 		"Reads the current CD and checks its audio against AccurateRip reference\n"

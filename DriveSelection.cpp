@@ -10,7 +10,9 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, DriveInspectio
 	if (audioDrives.empty()) return 0;
 	const bool selectHardware = inspection != DriveInspection::None;
 	const bool showTrackCounts = inspection != DriveInspection::Chipset;
-	if (selectHardware) Console::Heading("\nSelect an optical drive to inspect\n");
+	const bool servo = inspection == DriveInspection::Servo;
+	if (servo) Console::Heading("\nSelect the drive holding a blank or recorded audio CD\n");
+	else if (selectHardware) Console::Heading("\nSelect an optical drive to inspect\n");
 	else Console::Warning("\nMultiple audio CDs detected. Select drive:\n");
 	std::string msg;  // plain-text mirror of the list for the modal box
 	for (size_t i = 0; i < audioDrives.size(); i++) {
@@ -37,7 +39,9 @@ wchar_t SelectAudioDrive(const std::vector<wchar_t>& audioDrives, DriveInspectio
 	if (g_interrupt.IsInterrupted()) return 0;
 	std::cout << "Choice: ";
 	bool ok = false;
-	int pick = GetMenuChoice(selectHardware ? "Select Optical Drive" : "Select Audio Drive", msg.c_str(),
+	const char* title = servo ? "FE/TE - Select blank or audio CD" :
+		selectHardware ? "Select Optical Drive" : "Select Audio Drive";
+	int pick = GetMenuChoice(title, msg.c_str(),
 		1, static_cast<int>(audioDrives.size()), 1, &ok);
 	if (!ok) return 0;   // 0 = caller treats as "no drive selected"
 	return audioDrives[pick - 1];

@@ -23,7 +23,7 @@ struct Script {
     int starts = 0, ends = 0, maps = 0, endsAtMap = -1;
     std::wstring probes;
     int names = 0, trackQueries = 0;
-    int readyChecks = 0, blankPrompts = 0;
+    int readyChecks = 0, blankPrompts = 0, servoStatusReads = 0;
     int stopChecks = 0;
     DWORD readyTimeout = 0;
     unsigned medium = 1;
@@ -35,7 +35,7 @@ struct Script {
 } sim;
 
 void Stop() { GuiWorker::RequestCancel(); }
-void SimulatedWait(DWORD) { if (sim.Is("stop-wait")) Stop(); }
+void SimulatedWait(DWORD) { if (sim.Is("stop-wait") || sim.Is("servo-cancel-wait")) Stop(); }
 int SimulatedDialog(HWND, LPCWSTR, LPCWSTR, UINT) { ++sim.dialogs; return IDOK; }
 }
 
@@ -95,8 +95,31 @@ bool ScsiDrive::TestUnitReady() {
     }
     return !sim.Is("writer-spin-up") || sim.readyChecks >= 3;
 }
-bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE length, void*, DWORD bytes, BYTE* sense,
-    BYTE* asc, BYTE* ascq, bool, DWORD timeout, DWORD*) {
+bool ScsiDrive::SendSCSIWithSense(void* cdb, BYTE length, void* data, DWORD bytes, BYTE* sense,
+    BYTE* asc, BYTE* ascq, bool, DWORD timeout, DWORD* got) {
+    if (length==10 && *static_cast<BYTE*>(cdb)==0x51 && bytes==34 && data && got) {
+        ++sim.servoStatusReads;
+        if (sim.Is("servo-empty-tray") || sim.Is("servo-unsupported")) {
+            *got = 0;
+            *sense = sim.Is("servo-empty-tray") ? 2 : 5;
+            *asc = sim.Is("servo-empty-tray") ? 0x3a : 0x20;
+            *ascq = 0;
+            return false;
+        }
+        const bool attention = sim.Is("servo-attention") && sim.servoStatusReads == 1;
+        if (attention || sim.Is("servo-not-ready") || sim.Is("servo-cancel-wait") ||
+            (sim.Is("servo-spin-blank") && sim.servoStatusReads < 3)) {
+            *got = 0;
+            if (sense) *sense = attention ? 6 : 2;
+            if (asc) *asc = attention ? 0x28 : 4;
+            if (ascq) *ascq = attention ? 0 : 1;
+            return false;
+        }
+        *got=bytes;
+        static_cast<BYTE*>(data)[2]=(sim.Is("blank-servo") || sim.Is("servo-spin-blank") ||
+                                     sim.Is("servo-attention")) ? 0 : 14;
+        return true;
+    }
     if (length != 6 || *static_cast<BYTE*>(cdb) != 0 || bytes)
         throw std::runtime_error("Unexpected command during writer readiness");
     sim.readyTimeout = timeout;
@@ -113,6 +136,9 @@ void ScsiDrive::Close() { m_handle = INVALID_HANDLE_VALUE; }
 void ScsiDrive::SetSpeed(int, int) {}
 std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     ++sim.ids;
+    // The source was certified. Simulate removal or a new disc just before batch dispatch.
+    if (g_hasTOC && m_driveLetter==L'D' && sim.Is("servo-removed")) return {};
+    if (g_hasTOC && sim.Is("servo-replaced")) return MediaIdentity{m_openSession, sim.medium + 1};
     // Warm start queries once before refresh, then twice for each full scan.
     if (sim.Is("unstable-counter") && sim.ids > 1 && sim.ids % 2 == 1) return {};
     if (sim.Is("no-counter") || (sim.Is("first-missing") && sim.ids == 1) ||
@@ -123,7 +149,12 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
 }
 bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
     ++sim.reads;
-    if (sim.Is("no-toc") || (sim.Is("spin-up") && sim.reads < 3)) return false;
+    if (sim.Is("servo-swap-retry") && sim.reads == 1) {
+        ++sim.medium;
+        return false;
+    }
+    if (sim.Is("no-toc") || sim.Is("servo-spin-blank") || sim.Is("servo-attention") ||
+        (sim.Is("spin-up") && sim.reads < 3)) return false;
     disc.tracks.resize(sim.Is("mixed") ? 2 : 1);
     disc.tracks.front().isAudio = !sim.dataOnly && !sim.Is("mixed");
     if (sim.Is("mixed")) disc.tracks.back().isAudio = true;
@@ -153,7 +184,8 @@ std::vector<wchar_t> ScanDrives(std::vector<wchar_t>& audio, bool) {
     if (sim.Is("throw-setup")) throw std::runtime_error("simulated drive discovery failure");
     if (sim.Is("stop-scan")) Stop();
     if (sim.Is("multiple") || sim.Is("cancel-picker")) audio = {L'D', L'G'};
-    else if (sim.Is("warm-G") || (sim.Is("other-drive") && sim.scans > 1)) audio = {L'G'};
+    else if (sim.Is("servo-removed") || sim.Is("warm-G") ||
+             (sim.Is("other-drive") && sim.scans > 1)) audio = {L'G'};
     else if (!sim.dataOnly) audio = {L'D'};
     return EnumerateOpticalDrives();
 }
@@ -182,6 +214,11 @@ wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
                        wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     sim.operations.push_back(op);
+    if (op == FeTeMenuOperation && (sim.Is("blank-servo") || sim.Is("servo-spin-blank") ||
+                                    sim.Is("servo-attention"))) {
+        sim.wrongSource=hasTOC || !disc.tracks.empty();
+        return 0;
+    }
     if (op == 34 && sim.Is("stop-check-cleanup")) Stop();
     if (op == 27 || op == 26) return 0;
     if (op == 3 || op == 33) {
@@ -268,6 +305,40 @@ void Tests() {
           std::wstring(CommandLabels[32]) == L"33. FE/TE servo scan (LiteOn) *" &&
           ButtonNeedsPrescan(30) && ButtonNeedsPrescan(32),
           "LiteOn scan labels keep the source disc prescan marker");
+    Check(!ButtonNeedsAudioDisc(32) && Run("33","blank-servo",true)==0 && sim.reads==0 &&
+          sim.opens==1 && sim.picks==1 && sim.operations==std::vector<int>{FeTeMenuOperation},
+          "33 reselects hardware and dispatches a blank without an audio prescan");
+    Check(Run("33","blank-servo")==0 && !g_hasTOC && !sim.metadata,
+          "blank servo on a cold open never creates a reusable TOC");
+    Check(Run("33")==0 && sim.reads==1 && g_hasTOC && sim.metadata==3,
+          "recorded servo obtains fresh, verified metadata");
+    Check(Run("33","no-toc")==1 && sim.operations.empty(),
+          "a failed audio TOC cannot be mistaken for blank media");
+    for (const auto fault : {"servo-removed", "servo-replaced"}) {
+        Check(Run("33,17", fault)==1 && sim.operations.empty() && sim.picks==1 && sim.opens==1 &&
+              sim.scans==0 && sim.reads==1 && g_audioDrive==L'D' && !g_hasTOC && g_disc.tracks.empty(),
+              std::string(fault) + " stops the batch without selecting a different drive or disc");
+    }
+    Check(Run("33","servo-spin-blank")==0 && sim.servoStatusReads==3 && sim.reads==0 &&
+          !g_hasTOC && sim.operations==std::vector<int>{FeTeMenuOperation},
+          "33 waits for a spinning blank without probing an audio TOC");
+    Check(Run("33","servo-attention")==0 && sim.servoStatusReads==2 && !sim.reads,
+          "33 retries initial unit attention on the selected drive");
+    Check(Run("33","spin-up")==0 && sim.reads==3 && sim.opens==1 && !sim.scans && g_hasTOC,
+          "33 retries a recorded disc still spinning up without changing drives");
+    Check(Run("33","servo-not-ready")==1 && sim.servoStatusReads>1 && sim.servoStatusReads<=20 &&
+          !sim.reads && sim.operations.empty() && !g_hasTOC,
+          "33 bounds spin-up retries without treating a busy drive as audio");
+    Check(Run("33","servo-cancel-wait")==2 && sim.servoStatusReads==1 && !sim.reads &&
+          sim.operations.empty() && !g_hasTOC,"33 cancels during spin-up before another command");
+    Check(Run("33","change-in-text")==1 && sim.reads==1 && !sim.scans && sim.operations.empty(),
+          "33 does not retry a change of disc during the audio prescan");
+    Check(Run("33","servo-swap-retry")==1 && sim.reads==1 && !sim.scans && sim.operations.empty(),
+          "33 stops if the selected disc changes during TOC retry");
+    Check(Run("33","servo-empty-tray")==1 && sim.servoStatusReads==1 && !sim.reads &&
+          sim.operations.empty(),"33 immediately reports an empty tray");
+    Check(Run("33","servo-unsupported")==0 && sim.servoStatusReads==1 && sim.reads==1 && g_hasTOC,
+          "33 preserves audio support on drives without READ DISC INFORMATION");
     Check(Run("15,17,15,34") == 0 && sim.operations == std::vector<int>{13,15,34} && sim.reads == 1,
           "AccurateRip and earlier checks share one verified source scan");
     Check(Run("34", "stop-lookup") == 0 && sim.operations == std::vector<int>{34},

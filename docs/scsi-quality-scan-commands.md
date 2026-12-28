@@ -44,7 +44,7 @@ result observed on the PX-891SAF PLUS.
 
 Menus 20 and 33 select this model before the ordinary FE/TE probe. Only
 CL9P and CL99 are eligible. Menu 20 retains a single observation. On
-CL9P, menu 33 sweeps the audio ranges of the selected session. CL99
+CL9P, menu 33 samples a blank CD or sweeps the selected audio ranges. CL99
 retains the single observation in `fete_snapshot.csv`. Neither menu
 assigns an exact servo LBA, disc score or fault verdict.
 
@@ -52,8 +52,8 @@ assigns an exact servo LBA, disc score or fault verdict.
   Require both signatures, a valid additive checksum and byte `0x114` equal
   to `FF`. The CL99 readback can change a setting when this byte differs.
 * Read the 16 KiB diagnostic ring at `0x70000`, then request exactly four
-  bytes with `DF 08 02` and nine zero bytes. This path skips `DF 08 01`,
-  positioning and speed changes. Other menu 20 tests run separately.
+  bytes with `DF 08 02` and nine zero bytes. This path skips `DF 08 01`
+  and speed changes. Menu 20 does not position the servo observation.
 * On CL9P only, a complete current `05/20/00` permits one retry in temporary
   PLDS command mode for the first observation (the level request or
   `DF 08 02`). Keep the mode for the sweep. Release it even after
@@ -71,6 +71,48 @@ selector `0x24` (likely focus), in that order. The last two bytes are
 opaque. A new record confirms the exchange. The signal age, position,
 filter placement and units remain unknown. The limit in the separate
 four-pair firmware check does not apply here.
+
+##### CL9P blank CD sweep
+
+Menu 33 offers all optical drives and reads recording status before
+requesting an audio TOC. A missing TOC alone never identifies a blank.
+For a blank, require a stable media counter, the exact ATAPI iHAS124 F
+CL9P identity and three consistent MMC replies. Repeat the media checks
+after leaving temporary mode.
+
+| Request | Required evidence |
+|---|---|
+| GET CONFIGURATION, feature 0 | CD-R profile 0009 or CD-RW 000A |
+| READ DISC INFORMATION, standard | Empty disc, one empty session, expected erasable flag, valid binary lead-out MSF |
+| READ TRACK INFORMATION, track 1 | Blank, next writable address and start both zero, all blocks free. Free blocks must agree with the lead-out within 75 frames after subtracting 150. |
+
+Use SEEK(10) to LBA zero and take one guarded, trace-matched observation
+to establish the session. Exclude it from the results. Then take about
+one sample per minute of disc capacity, evenly spaced from LBA 375 to
+4,500 sectors before the end. The last margin allows for pickup motion.
+For each sample, seek to the target and bracket the usual four-byte
+`DF 08 02` observation with `DF 02 09` plus nine zero bytes. This is a
+read-only sweep at the drive's current setting. It sends no `DF 08 01`,
+write, simulation, speed selection, audio, Q or C2 command.
+
+* Request 32 KiB for each position read and require a 128-byte transfer.
+  A 32-byte request failed during testing and Windows logged a controller
+  reset. Do not shorten the request to the useful field length.
+* Decode only bytes 0–2 as absolute packed BCD minute, second and frame.
+  Subtract 150 frames to get LBA. For example, `40 01 70` means LBA
+  179,995. The reference for the position field and signal order was the
+  [QPxTool LiteOn driver](https://github.com/speed47/qpxtool/blob/master/plugins/liteon/qscan_cmd.cpp).
+* Require the start within 75 frames of the target and past the previous
+  window. The end must move forward by at most 4,500 frames and stay
+  inside the disc. A bracket describes motion during the observation.
+  It does not locate a particular defect.
+
+The CL9P hardware run on a blank CD-R returned 80 trace-matched pairs.
+The first bracket was LBA 368–1,123 with reply `1D 04 68 01`. The last
+was 355,338–357,078 with reply `11 09 63 01`. The disc still reported
+359,843 free sectors. CD-RW handling has simulated coverage only.
+`fete_blank.csv` and `fete_blank_partial.csv` contain completed and
+interrupted profiles respectively. Neither is used for audio comparison.
 
 ##### CL9P sweep
 
@@ -469,7 +511,7 @@ establish FE/TE support.
 
 Each step requests exactly 16 bytes. A current `05/24/00` identifies a
 rejected command field. It leaves drive support unconfirmed and says
-nothing about disc quality. Menu 33 does not issue `DF 02 09`.
+nothing about disc quality. Only the CL9P blank CD path issues `DF 02 09`.
 
 After a separate positioning trial the scan restarts at the first audio
 interval. If the interval starts at zero, the vendor command addresses
