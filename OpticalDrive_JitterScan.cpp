@@ -70,8 +70,10 @@ void OpticalOverview(const JitterResult& r,const Console::GraphOptions& opts) {
     Console::SetColor(Console::Color::Yellow);
     std::cout << marks;
     Console::Reset();
-    std::cout << "\n     Q CRC  " << q
-              << "\n  D sustained 0x6C rise   + repeated high   . no repeat   ? incomplete   blank unchecked"
+    std::cout << "\n     Q CRC  " << q;
+    const auto raw=Cl9pReport::RawOverview(r.optical,opts.firstLba,opts.sectorCount,opts.width,37);
+    if (!raw.empty()) std::cout << "\n     Raw    " << raw << Cl9pReport::RawLegend;
+    std::cout << "\n  D sustained 0x6C rise   + repeated high   . no repeat   ? incomplete   blank unchecked"
               << "\n  Q CRC = most sectors per second failing at the same address on all 3 visits (9 = 9+).";
 }
 
@@ -95,7 +97,7 @@ void OpticalDetails(const JitterResult& r) {
     std::cout << "\n  0x6C and Q CRC checks around " << checked << " jitter peaks, including silent ends.\n"
               << "  D requires the same 2+ high passes for 3+ seconds across a jitter peak.\n"
               << "  Silence and verified audio do not clear D. Q failures are subchannel evidence only.\n";
-    if (missing) std::cout << "  Insufficient 0x6C evidence at " << missing << " peaks.\n";
+    if (missing) std::cout << "  Peaks with insufficient 0x6C evidence  " << missing << "\n";
     for (const auto& group:r.optical) {
         const auto& s=group.seconds;
         bool show=false;
@@ -121,6 +123,7 @@ void OpticalDetails(const JitterResult& r) {
             if (!silent.str().empty()) std::cout << "    Silent-end peaks within warning" << silent.str() << '\n';
             std::cout << "    Repeated Q failures " << (complete ? std::to_string(failures) : "unknown")
                       << " (" << complete << "/" << i-first << " seconds checked).\n";
+            Cl9pReport::RawSummary(group,s[first].lba);
         }
         if (!show || Accessibility::IsEnabled()) continue;
         for (size_t begin=0;begin<s.size();begin+=60) {
@@ -161,7 +164,9 @@ void OpticalDetails(const JitterResult& r) {
             Console::SetColor(Console::Color::Yellow);
             std::cout << span << "\n  Optic  " << optic;
             Console::Reset();
-            std::cout << "\n  Q CRC  " << q << "\n  Peaks  ";
+            std::cout << "\n  Q CRC  " << q << "\n  Raw PW ";
+            for (auto i=begin;i<end;++i) std::cout << s[i].rawMark;
+            std::cout << "\n  Peaks  ";
             Cl9pReport::Markers(peaks);
             std::cout << "\n  Audio  ";
             Cl9pReport::Markers(audio);
@@ -171,6 +176,7 @@ void OpticalDetails(const JitterResult& r) {
     if (!events) std::cout << "  No sustained disturbance established at the tested peaks.\n";
     else if (!Accessibility::IsEnabled())
         std::cout << "  One column per second. Full bars = jitter +20 raw or more, 0x6C span 4x baseline or more.\n"
+                  << "  Raw PW = repeated Q/R-W sites per second (9 = 9+, ? unavailable, blank unchecked).\n"
                   << "  Peaks S silent end   Audio V verified track   ! read warning   X AR mismatch   ? incomplete\n";
 }
 
@@ -366,6 +372,7 @@ struct JitterMode {
             unsigned id=0;
             for (const auto& group:r.optical) {
                 ++id;
+                Cl9pReport::WriteRaw(file,group);
                 for (const auto& sec:group.seconds) {
                     file << "# span=" << id << ' ' << sec.lba << ' ' << int(sec.flagged);
                     char sep=' ';

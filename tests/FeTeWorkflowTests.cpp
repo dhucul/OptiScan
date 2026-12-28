@@ -1,6 +1,7 @@
 #include "LiteOnMeasurementChecks.h"
 #include "../AccurateRip.h"
 #include "../Cl9pJitter.h"
+#include "../Cl9pRawPW.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -13,6 +14,88 @@ int main() {
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
     using S=IhasServoDevice::S;
+    {
+        using namespace Cl99Servo;
+        enum class Raw { Local, Two, Moving, Broad, Blank, Shifted, Dense, Payload,
+                         Short, Cancel, NoFormatted, Tiny, Quiet, Retry };
+        for (auto scenario:{Raw::Local,Raw::Two,Raw::Moving,Raw::Broad,Raw::Blank,Raw::Shifted,
+                            Raw::Dense,Raw::Payload,Raw::Short,Raw::Cancel,Raw::NoFormatted,Raw::Tiny,Raw::Quiet,Raw::Retry}) {
+            Sweep test;
+            test.total=scenario==Raw::Tiny ? 225 : 75*60;
+            const DWORD first=scenario==Raw::Tiny ? 0 : 75*25;
+            auto& group=test.rescans.emplace_back();
+            for (unsigned j=0;j<3;++j) {
+                auto& sec=group.seconds.emplace_back();
+                sec.lba=first+75*j;
+                sec.optical.repeated=scenario!=Raw::Quiet;
+                sec.optical.qVisits=scenario==Raw::NoFormatted ? 0 : Visits;
+                sec.optical.qFailures[5]=sec.optical.qFailures[27]=Visits;
+            }
+            unsigned reads=0,pass=0;
+            bool stable=true;
+            bool shifted=false;
+            auto current=[&]{return stable;};
+            auto transport=[&](auto& c,auto& data,const char*) {
+                DWORD lba=DWORD(c[3])*65536+c[4]*256+c[5];
+                if (!stable || c[0]!=0xbe || c[1] || c[2] || c[6] || c[7] || !c[8] || c[9] ||
+                    c[10]!=1 || c[11] || data.size()!=c[8]*96u || lba+c[8]>test.total)
+                    throw std::runtime_error("unexpected raw P-W read");
+                ++reads;
+                if (c[8]==32) ++pass;
+                if (scenario==Raw::Short && reads==3) return false;
+                if (scenario==Raw::Cancel && reads==2) stable=false;
+                for (unsigned i=0;i<c[8];++i) {
+                    DWORD a=lba+i;
+                    const bool shiftOnce=scenario==Raw::Retry && a==first+60 && !shifted;
+                    shifted|=shiftOnce;
+                    const auto frame=a+150+(scenario==Raw::Shifted || shiftOnce);
+                    BYTE q[12]{};
+                    BuildPositionQ(q,0,1,1,0,0,0,BYTE(frame/4500),BYTE(frame/75%60),BYTE(frame%75));
+                    auto* pw=data.data()+96*i;
+                    for (unsigned j=0;j<96;++j) if (q[j/8]&(128>>(j%8))) pw[j]=64;
+                    if (scenario==Raw::Blank && i==0) memset(pw,0,96);
+                    if (scenario==Raw::Dense) for (unsigned j=0;j<96;++j) pw[j]|=1;
+                    if ((scenario==Raw::Broad || (a>=first && a<first+225)) &&
+                        (a%75==5 || a%75==27) && !(scenario==Raw::Two && pass>2)) {
+                        const unsigned j=scenario==Raw::Moving ? 40+pass : 40;
+                        pw[j]^=scenario==Raw::Payload ? 1 : 65;
+                        if (a%75==27 && scenario!=Raw::Payload) pw[j+1]^=65;
+                    }
+                }
+                return true;
+            };
+            const auto good=Cl9pRaw::Check(test,transport,current);
+            if (scenario==Raw::Quiet) {
+                check(good && !reads && group.raw.empty(),"no raw commands without a sustained warning");
+                continue;
+            }
+            if (scenario==Raw::Cancel) {
+                check(!good && reads==2,"a media change during a raw block prevents all further reads");
+                continue;
+            }
+            auto& result=group.raw.at(0);
+            if (scenario==Raw::Retry)
+                check(shifted && good && result.sites==6 && result.rows.at(3).badQ==8 &&
+                      result.rows.at(3).visits==4 && result.verdict=="disc_local",
+                      "discard the entire shifted packet before retrying without duplicate counts");
+            else if (scenario==Raw::Local)
+                check(good && result.verdict=="disc_local" && result.sites==6 && result.corroborated==6 &&
+                      result.controls==6 && group.seconds[1].rawMark=='2',"one- and two-symbol raw errors count once per address");
+            else if (scenario==Raw::Broad)
+                check(good && result.verdict=="widespread" && result.controlSites==12,
+                      "equally affected nearby sectors prevent a disc-local verdict");
+            else if (scenario==Raw::Two || scenario==Raw::Moving || scenario==Raw::Payload)
+                check(good && result.verdict=="inconclusive" && result.sites==0,
+                      "two visits, changing symbol or payload without Q damage cannot vote "+std::to_string(int(scenario)));
+            else if (scenario==Raw::NoFormatted || scenario==Raw::Tiny)
+                check(good && result.verdict!="disc_local" && result.sites==6,
+                      "incomplete corroboration or no controls cannot classify the drive or disc "+std::to_string(int(scenario)));
+            else
+                check(good && result.verdict=="unavailable" && result.rows.empty() &&
+                      group.seconds[0].rawMark=='?' && group.seconds[0].optical.repeated,
+                      "missing, shifted, dense or partial data preserve the original warning "+std::to_string(int(scenario)));
+        }
+    }
     {
         using namespace Cl99Servo;
         Rescan area;
@@ -337,6 +420,11 @@ int main() {
               r.sweep.find("# optical=1875 D 7 7 0 -1")!=std::string::npos &&
               r.sweep.find("# optical=1950 D 7 7 3 0")!=std::string::npos,
               "0x6C remains visible during silence, with only recurring populated Q failures at the same address");
+        check(!r.status && dev.ihas.rawReads && r.has("Likely disc-local disturbance") && r.has("  Raw PW ") &&
+              r.has("L likely disc-local") &&
+              r.sweep.find(" disc_local ")!=std::string::npos &&
+              r.sweep.find("1807:50:96:15")!=std::string::npos,
+              "menu 33 preserves matching raw positions separately from silence and audio checks");
         for (S scenario:{S::SilentC2,S::SilentDifferent,S::SilentDisputed}) {
             r=quiet(scenario);
             const auto expected=scenario==S::SilentDisputed ? "# silence=1800 ? 76 - -" : "# silence=1800 ! 76 - -";

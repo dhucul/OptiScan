@@ -262,6 +262,56 @@ usable and high pass masks (bits 0, 1 and 2), number of accepted Q blocks,
 repeated failure count (−1 if incomplete), and affected requested LBAs.
 These are separate from the original sweep's Q counts.
 
+##### Raw P-W comparison in menus 31 and 33
+
+On the iHAS124 F with CL9P, **D** triggers a separate comparison after
+the monitor and PLDS cleanup checks. This works even during silence.
+It changes neither C2 nor AccurateRip calculations. The overview's
+**Raw** row summarizes the evidence for each warning.
+
+| Mark | Interpretation |
+|---|---|
+| L | Likely localized to this part of the disc. Inspect the disc. |
+| B | Raw Q failures also occur nearby. Try another disc in the same drive before suspecting a drive problem. |
+| ? | Evidence incomplete or inconclusive. |
+| * | Different results share one graph column. |
+| Blank | No sustained warning tested here. |
+
+Each warning gets four READ CD visits with only byte 10 set to 01 for
+raw P-W. The main channel and C2 fields stay off. Each whole second uses
+75 sectors, split differently on each visit. A distant metadata read
+precedes each pass to reduce cache reuse. OptiScan also samples up to
+three comparison seconds per side with a five-second margin, skipping
+other D and + seconds. All reads stay inside the single audio range.
+
+Each transfer needs a majority of exact Q addresses with good checksums.
+A shifted valid position discards the whole block and permits one retry.
+A second shift, blank Q, short transfer or dense R-W data prevents
+classification. A cancelled read or changed disc stops the scan.
+Ordinary R-W content alone cannot count. For a failed Q checksum, the
+reader tests whether changing one or two bits on a temporary copy at
+nonzero R-W positions restores a valid position at the requested LBA.
+The original records and error counts remain unchanged. A site needs
+the same sector and symbol index or pair on at least three of the four
+visits. The **Raw PW** close-up counts those sectors per second, with
+9 meaning nine or more, ? unavailable and blank unchecked.
+
+These experimental rules require at least three comparison seconds.
+L needs at least four matching sectors across three or more seconds,
+with at least two also failing formatted Q on all three servo visits.
+The rate must reach three times the comparison rate and exceed its
+expected count by at least two sectors. Otherwise B requires raw Q
+failures on at least 1% of reads both inside and nearby with the inside
+rate below three times the nearby rate. Other results remain inconclusive.
+Neither mark diagnoses a hardware failure. The drive can cache reads.
+This test does not measure spindle angle or require rotating the disc.
+
+The two CSV logs keep the existing records and add `# raw_pw=` for the
+event and `# raw_second=` for each test and comparison second. Site
+records give LBA, zero-based symbol index, second index (96 for none)
+and pass bitmask (bits 0 through 3). The raw Q total counts failed reads
+across four visits. Each repeatable site counts once per sector.
+
 ##### Jitter in the per-second graph
 
 After restoring the monitors, exiting PLDS mode and checking the affected

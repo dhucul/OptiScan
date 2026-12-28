@@ -371,6 +371,7 @@ public:
         if (!current()) return false;
         plan.ranges.emplace_back(0,r.totalSectors-1);
         const auto opticalStatus=drive.ReadIhasServo(caps,current,&plan);
+        if (opticalStatus.rawInterrupted) return Fail(opticalStatus.detail);
         if (opticalStatus.cleanupFailed) {
             r.cleanupFailed=true;
             Console::Error((opticalStatus.detail+"\n").c_str());
@@ -403,6 +404,7 @@ public:
         if (scanSeconds<r.totalSeconds)
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
         std::cout << "  All jitter peaks trigger silence, 0x6C and Q CRC checks, including silent peaks.\n"
+                  << "  Sustained 0x6C warnings get four raw P-W comparisons after servo cleanup.\n"
                   << "  Temporary PLDS mode may be used. Affected tracks get C2 and AccurateRip checks.\n";
         Progress(r,0);
         for (DWORD done=0;done<scanSeconds;) {

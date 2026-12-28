@@ -30,6 +30,7 @@ struct IhasServoDevice {
     int switched=0,restored=0;
     int positions=0, measurements=0, levels=0, spans=0, regs=0;
     DWORD head=0, audioCommands=0, compactSectors=0, boundary=0;
+    unsigned rawReads=0;
     std::vector<std::pair<DWORD,DWORD>> qReads;
 
     void Inquiry(BYTE* data) const {
@@ -76,6 +77,22 @@ struct IhasServoDevice {
         *got=len;
         if (size==12 && c[0]==0xbe) {
             DWORD at=(DWORD(c[3])<<16)|(DWORD(c[4])<<8)|c[5];
+            if (c[10]==1) {
+                if (enabled || focus || disables!=1 || !rescan || c[1] || c[2] || c[6] || c[7] ||
+                    !c[8] || c[8]>75 || c[9] || c[11] || len!=96u*c[8])
+                    throw std::runtime_error("unexpected raw metadata read");
+                ++rawReads;
+                for (DWORD i=0;i<c[8];++i) {
+                    DWORD a=at+i,f=a+150;
+                    BYTE q[12]{};
+                    BuildPositionQ(q,0,1,1,0,0,0,BYTE(f/4500),BYTE(f/75%60),BYTE(f%75));
+                    auto pw=data+i*96;
+                    for (unsigned j=0;j<96;++j) if (q[j/8]&(128>>(j%8))) pw[j]=64;
+                    if (scenario==S::SilentRun && ((a>=825 && a<1050) || (a>=1800 && a<2100)) &&
+                        (a%75==7 || a%75==26 || a%75==0)) pw[50]^=65;
+                }
+                return true;
+            }
             if (c[1]==4) {
                 const DWORD stride=c[9]==0x14 ? 2648 : c[9]==0x12 ? 2646 : 2352;
                 if (focus || enabled || disables!=1 || !c[8] || c[8]>16 || at+c[8]>6000 ||

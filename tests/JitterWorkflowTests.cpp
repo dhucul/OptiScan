@@ -178,6 +178,10 @@ int main() {
               o.normal.find("# optical=900 D 7 7 3 1 900")!=std::string::npos &&
               o.normal.find("# span=1 900 1 210:")!=std::string::npos && !dev.ihas.switched && !dev.ihas.enabled,
               "a silent jitter peak preserves D, the verified silent endpoint and same-address Q failures");
+        check(o.complete() && dev.ihas.rawReads && o.has("Likely disc-local disturbance") && o.has("L likely disc-local") &&
+              o.has("  Raw PW ") && o.normal.find("# raw_pw=825 1050 disc_local 9 3 0 ")!=std::string::npos &&
+              o.normal.find("# raw_second=900 event 4 12 3 900:50:96:15")!=std::string::npos,
+              "menu 31 checks raw symbols after cleanup and reports disc evidence even during silence");
         check(o.complete() && o.normal.find("# track_2=")!=std::string::npos && dev.cl9p.compactSectors==1500 &&
               !dev.ihas.measurements && dev.ihas.enables==1 && dev.ihas.disables==1,
               "a sustained disturbance reaching the next track checks both tracks once after PLDS cleanup");

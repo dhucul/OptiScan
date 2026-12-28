@@ -152,6 +152,7 @@ void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maxim
             if (col<marks.size()) marks[col]=std::max(marks[col],RegionMark(r,r.regions[index]));
         }
         // Match DrawBarGraph's minimum three-digit vertical scale.
+        const auto raw=Cl9pReport::RawOverview(r.servoSweep->rescans,opts.firstLba,opts.sectorCount,opts.width,0);
         if (optical.find('D')!=std::string::npos) {
             std::cout << " Optic " << (maximum>=1000 ? " " : "");
             Console::SetColor(Console::Color::Yellow);
@@ -161,6 +162,7 @@ void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maxim
         }
         std::cout << " Check " << (maximum>=1000 ? " " : "");
         Cl9pReport::Markers(marks);
+        if (!raw.empty()) std::cout << "\n Raw   " << (maximum>=1000 ? " " : "") << raw << Cl9pReport::RawLegend;
         if (optical.find('D')!=std::string::npos)
             std::cout << "\n  D = repeatable 0x6C disturbance. Check shows audio results separately.";
         std::cout << "\n  V clear C2 + AR match   ! C2 or audio difference   X no AR match\n"
@@ -314,6 +316,7 @@ void WriteRescans(std::ostream& file,const Cl99Servo::Sweep& sweep) {
     unsigned id=0;
     for (const auto& group:sweep.rescans) {
         ++id;
+        Cl9pReport::WriteRaw(file,group);
         for (const auto& sec:group.seconds) {
             file << "# rescan=" << id << ' ' << sec.lba << ' ' << int(sec.flagged);
             for (const auto& channel:sec.channels) {
@@ -401,6 +404,7 @@ void DrawRescans(const FeTeResult& r) {
               << "  Optic  D = repeatable 0x6C disturbance, even during silence or verified audio.\n"
               << "         + high on 2+ visits only, . no repeat, ? insufficient readings.\n"
               << "  Q CRC  Sectors failing at the same address on all 3 passes (9 = 9+, ? incomplete).\n"
+              << "  Raw PW = repeated Q/R-W sites per second (9 = 9+, ? unavailable, blank unchecked).\n"
               << "  Q failures concern position data. They do not establish audio damage.\n";
     if (jitter.completed)
         std::cout << "  Jitter (separate pass) is relative to the median 6-30 s away.\n"
@@ -483,6 +487,7 @@ void DrawRescans(const FeTeResult& r) {
             if (checked) std::cout << failures << " sectors";
             else std::cout << "unknown";
             std::cout << " (" << checked << "/" << i-first << " seconds checked).\n";
+            Cl9pReport::RawSummary(group,seconds[first].lba);
         }
         auto number=[&](double v) {
             std::ostringstream out;
@@ -528,6 +533,8 @@ void DrawRescans(const FeTeResult& r) {
                     const int q=seconds[i].optical.RepeatedQ();
                     std::cout << (q<0 ? '?' : char('0'+std::min(q,9)));
                 }
+                std::cout << "\n  Raw PW ";
+                for (size_t i=begin;i<end;++i) std::cout << seconds[i].rawMark;
                 std::cout << "\n  PCM    ";
                 for (size_t i=begin;i<end;++i) {
                     const char mark=pcm[i];
@@ -637,6 +644,7 @@ struct ServoMode {
                       "  Jitter follows audio checks in a separate pass at firmware-controlled speed.\n" :
                       "  Per-second rescans require a stable single-session audio disc.\n")
                   << "  After servo cleanup, flagged regions trigger full-track C2 and AccurateRip checks.\n"
+                  << "  Sustained 0x6C warnings also get four raw P-W comparisons with nearby sectors.\n"
                   << "  Temporary PLDS mode may be used. Use Cancel to stop.\n";
         const auto status=drive.ReadIhasServo(caps,current,&sweep);
         std::cout << "\n";

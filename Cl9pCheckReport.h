@@ -3,6 +3,63 @@
 
 // Shared C2 and AccurateRip reporting for the two CL9P scan graphs.
 namespace Cl9pReport {
+inline std::string RawOverview(const std::vector<Cl99Servo::Rescan>& groups,
+                               std::uint32_t start,std::uint64_t sectors,size_t width,unsigned bias) {
+    if (!sectors) return {};
+    std::string row(width,' ');
+    for (const auto& group:groups) for (const auto& e:group.raw) {
+        const char mark=e.verdict=="disc_local" ? 'L' : e.verdict=="widespread" ? 'B' : '?';
+        for (auto at=e.first;at<e.end;at+=75) {
+            if (at<start) continue;
+            auto col=(std::uint64_t{at}+bias-start)*width/sectors;
+            if (col<width) row[col]=(row[col]==' ' || row[col]==mark) ? mark : '*';
+        }
+    }
+    return row.find_first_not_of(' ')==std::string::npos ? std::string{} : row;
+}
+inline constexpr const char* RawLegend=
+    "\n  Raw   L likely disc-local   B errors also nearby   ? inconclusive   * mixed";
+
+inline void RawSummary(const Cl99Servo::Rescan& group,std::uint32_t first) {
+    for (const auto& e:group.raw) if (e.first==first) {
+        std::cout << "    Raw P-W  ";
+        if (e.verdict=="unavailable") std::cout << "Inconclusive. ";
+        std::cout << e.note << '\n';
+        if (!e.rows.empty()) {
+            std::cout << "    Same Q/R-W positions on 3+ of 4 passes   "
+                      << e.sites << " in " << (e.end-e.first)/75 << " s vs "
+                      << e.controlSites << " in " << e.controls << " s nearby.\n"
+                      << "    Also flagged by formatted Q   " << e.corroborated
+                      << " sectors. Raw P-W counts are separate from audio errors.\n";
+            if (e.verdict=="widespread") {
+                unsigned bad=0,nearby=0;
+                for (const auto& row:e.rows) (row.control ? nearby : bad)+=row.badQ;
+                std::cout << "    Raw Q failures across four reads   " << bad << '/' << (e.end-e.first)*4
+                          << " here, " << nearby << '/' << e.controls*300 << " nearby.\n";
+            }
+        }
+    }
+}
+
+inline void WriteRaw(std::ostream& file,const Cl99Servo::Rescan& group) {
+    if (group.raw.empty()) return;
+    file << "# raw_pw_format=first_lba end_exclusive verdict sites formatted_matches control_sites control_seconds note\n"
+         << "# raw_second_format=lba role visits bad_Q_reads sites [lba:slot:second_slot_or_96:pass_mask ...]\n";
+    for (const auto& e:group.raw) {
+        file << "# raw_pw=" << e.first << ' ' << e.end << ' ' << e.verdict << ' ';
+        if (e.rows.empty()) file << "- - - -";
+        else file << e.sites << ' ' << e.corroborated << ' ' << e.controlSites << ' ' << e.controls;
+        file << ' ' << e.note << '\n';
+        for (const auto& row:e.rows) {
+            file << "# raw_second=" << row.lba << (row.control ? " control " : " event ")
+                 << row.visits << ' ' << row.badQ << ' ' << row.sites.size();
+            for (const auto& s:row.sites)
+                file << ' ' << s.lba << ':' << unsigned(s.slot) << ':' << unsigned(s.secondSlot) << ':' << unsigned(s.passes);
+            file << '\n';
+        }
+    }
+}
+
 inline const char* PeakName(PeakMark m) {
     switch (m) {
     case PeakMark::Silence: return "silence";

@@ -170,7 +170,8 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
             const bool ok=dev.ihas.Send(command,size,bytes,len,sense,in,got);
             if (ok && dev.ihas.rescan && dev.ihas.scenario==IhasServoDevice::S::SilentRun) {
                 if (command[0]==0xdf && command[6]==0x88 && at>=825 && at<1050) bytes[1]=210;
-                if (command[0]==0xbe && command[8]==75 && dev.ihas.head==975) bytes[10]^=1;
+                if (command[0]==0xbe && command[10]==2 && command[8]==75 &&
+                    dev.ihas.head>=900 && dev.ihas.head<=1050) bytes[10]^=1;
             }
             return ok;
         }

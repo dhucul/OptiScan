@@ -5,6 +5,7 @@
 #include "CdScanInterval.h"
 #include "LiteOnPacketChecks.h"
 #include "DriveSettingsGuard.h"
+#include "Cl9pRawPW.h"
 #include <iostream>
 #include <sstream>
 
@@ -647,6 +648,26 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
     if (!restore.Finish()) {
         result.cleanupFailed=true;
         result.detail="Could not restore PLDS mode. Power cycle the drive before further use.";
+    }
+    if (ok && !result.cleanupFailed && sweep && !sweep->rescans.empty() && valid()) {
+        // Raw metadata is optional. Keep a transport failure separate from
+        // servo status, but never continue across unit attention or a swap.
+        bool changed=false;
+        auto stable=[&] { return !changed && valid(); };
+        auto rawRead=[&](auto& cmd,auto& data,const char*) {
+            ScsiCommandSense st{};
+            DWORD got=0;
+            const auto length=DWORD(data.size());
+            const bool complete=SendSCSIWithDetails(cmd,sizeof(cmd),data.data(),length,st,true,10,&got);
+            changed=st.key==6;
+            return complete && !st.response && got==length;
+        };
+        if (!Cl9pRaw::Check(*sweep,rawRead,stable)) {
+            result.rawInterrupted=true;
+            result.detail="Raw subchannel comparison interrupted or medium changed.";
+            sweep->rescans.clear();
+            ok=false;
+        }
     }
     if (opticalOnly) {
         if (!ok || result.cleanupFailed || !valid()) sweep->rescans.clear();

@@ -133,10 +133,28 @@ struct RescanSecond {
     std::array<std::array<MonitorSample,Visits>,MonitorCount> channels{};
     SilenceWindow silence;
     OpticalCheck optical;
+    char rawMark=' '; // Confirmed raw Q/R-W sites per second. Blank outside a warning.
+};
+struct RawSite {
+    std::uint32_t lba=0;
+    Byte slot=0, secondSlot=96, passes=0; // 96 means a single-symbol discrepancy.
+};
+struct RawSecond {
+    std::uint32_t lba=0;
+    unsigned visits=0, badQ=0;
+    bool control=false;
+    std::vector<RawSite> sites;
+};
+struct RawCheck {
+    std::uint32_t first=0, end=0; // LBA, exclusive end
+    std::vector<RawSecond> rows;
+    unsigned sites=0, corroborated=0, controlSites=0, controls=0;
+    std::string verdict="unavailable", note;
 };
 struct Rescan {
     std::vector<RescanSecond> seconds;
     std::array<double,Visits> spanReference{};
+    std::vector<RawCheck> raw;
 };
 
 inline void WriteOptical(std::ostream& file,const RescanSecond& sec) {
@@ -304,6 +322,7 @@ struct Snapshot {
     std::string detail;
     bool temporaryMode=false;
     bool cleanupFailed=false;
+    bool rawInterrupted=false;
 
     std::string RawHex() const { return reply ? reply->RawHex() : std::string{}; }
 
