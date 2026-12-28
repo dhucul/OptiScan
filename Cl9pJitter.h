@@ -92,7 +92,7 @@ class Reader {
     JitterResult& r;
     const std::function<bool()>& unchanged;
     WORD read=0,write=0;
-    bool targeted=false;
+    bool targeted=false, cdr=false;
     DWORD intervalStart=offset;
     std::array<BYTE,6> status{};
 
@@ -209,21 +209,36 @@ class Reader {
         return measured && !g_interrupt.IsInterrupted();
     }
 
+    // On recorded CD-Rs CL9P can report two different frames in the
+    // same second, sometimes with one extra row. Never assign either
+    // reading by position. Replace the whole interval with fresh blocks.
+    bool Split(DWORD first,DWORD count,std::vector<JitterSample>& rows) {
+        if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        const DWORD half=count/2;
+        std::cout << "\n  Ambiguous CD-R markers at CD second " << first
+                  << ". Discarded. Rereading in shorter intervals.\n";
+        return Measure(first,half,rows,true) && Measure(first+half,count-half,rows,true);
+    }
+
     bool Measure(DWORD first,DWORD count,std::vector<JitterSample>& rows,bool recovery=false) {
         // Share a single retry budget across aborts, endpoint mismatches
-        // and missing one-second markers. MeasureOnce drains FF and checks
+        // and missing or extra one-second markers. MeasureOnce drains FF and checks
         // the original speed before a summary read or another start.
         const DWORD until=first+count;
         intervalStart=first;
         for (unsigned attempt=0;;++attempt) {
             bool retryable=false;
             const bool finished=MeasureOnce(first,until,recovery || attempt!=0,retryable);
-            if (finished && Collect(first,count,rows,retryable)) return true;
+            const char* markerRetry=nullptr;
+            if (finished && Collect(first,count,rows,markerRetry)) return true;
             if (r.cleanupFailed || r.mediumChanged || g_interrupt.IsInterrupted() || !r.reason.empty())
                 return false;
             std::ostringstream message;
             message << "CL9P interval [" << first << ", " << until << ") ";
-            if (finished) message << "returned no jitter marker.";
+            if (markerRetry) {
+                retryable=true;
+                message << markerRetry;
+            }
             else if (status[0]==5) message << "aborted at CD second " << Position() << ".";
             else if (Position()==until) message << "overran the target before completion.";
             else message << "ended at CD second " << Position() << ".";
@@ -233,7 +248,7 @@ class Reader {
         }
     }
 
-    bool Collect(DWORD first,DWORD requested,std::vector<JitterSample>& rows,bool& retryable) {
+    bool Collect(DWORD first,DWORD requested,std::vector<JitterSample>& rows,const char*& markerRetry) {
         BYTE summary[12]{0xff,0,3,BYTE(first/120)};
         alignas(64) Cl9pJitterBlock block;
         block.first=first;
@@ -242,18 +257,27 @@ class Reader {
         // Fixed CL9P detail buffer. Read only this interval. The unused
         // tail can contain records left over from a previous measurement.
         const DWORD count=block.Count();
-        if (!count && requested==1) {
-            // Never read the retained detail buffer or trigger beta for a
-            // missing marker. Start a fresh measurement of this second.
-            retryable=true;
+        if (requested==1 && (!count || (cdr && count==2))) {
+            // A single second cannot be split. Never read retained details
+            // or trigger beta until a new request returns exactly one row.
+            markerRetry=count ? "returned two CD-R jitter markers." : "returned no jitter marker.";
             return false;
         }
+        if (cdr && requested>1 && count==requested+1) return Split(first,requested,rows);
         if (!count || count>requested)
             return Fail("Invalid CL9P sample count "+std::to_string(count)+" at CD second "+std::to_string(first)+".");
         alignas(64) BYTE data[600]{};
         const DWORD length=(count*10+3)&~3u;
         BYTE detail[10]{0xf1,6,0,6,0xe6,0x6c,0,0,BYTE(length>>8),BYTE(length)};
         if (!Send(detail,data,length,"CL9P detail read") || g_interrupt.IsInterrupted()) return false;
+        // The first marker can fall just before the first window ends
+        // (00:73 instead of 01:00). Its second is ambiguous at rollover.
+        // Never round it or interpret it as the last row of the minute.
+        if (cdr && data[0]==first%60 && data[1]>0 && data[1]<frames && (data[2] || data[3])) {
+            if (requested>1) return Split(first,requested,rows);
+            markerRetry="returned an early CD-R jitter marker.";
+            return false;
+        }
         std::array<JitterSample,60> samples{};
         for (DWORD i=0;i<count;++i) {
             auto& row=samples[i];
@@ -268,10 +292,19 @@ class Reader {
             row.bytes=10;
             std::copy_n(p,10,row.packet.begin());
         }
-        if (!ValidBlock(block,std::span(samples).first(count)))
+        if (!ValidBlock(block,std::span(samples).first(count))) {
+            if (cdr && requested>1) {
+                for (DWORD i=1;i<count;++i) {
+                    const auto& a=samples[i-1].packet;
+                    const auto& b=samples[i].packet;
+                    if (a[0]==b[0] && a[0]<60 && a[1]<b[1] && b[1]<frames)
+                        return Split(first,requested,rows);
+                }
+            }
             return Fail("Detail timing, count or values disagree with the CL9P summary at CD second "+
                         std::to_string(first)+" ("+std::to_string(count)+" samples, codes "+
                         std::to_string(block.summary[2])+"/"+std::to_string(block.summary[3])+"). Interval discarded.");
+        }
         r.cl9pBlocks.push_back(block);
         rows.insert(rows.end(),samples.begin(),samples.begin()+count);
         return true;
@@ -286,7 +319,7 @@ class Reader {
             const auto endpoint=status;
             if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
                 return Fail("Drive state changed before beta measurement.");
-            const bool measured=BetaReader(drive,unchanged,r).Snapshot(r.cl9pBlocks.back());
+            const bool measured=BetaReader(drive,unchanged,r).Snapshot(r.cl9pBlocks.back(),cdr && write==defaultRate);
             if (r.cleanupFailed || r.mediumChanged) return false;
             if (!SameSpeed() || !Poll(true) || status!=endpoint) {
                 r.cleanupFailed=true;
@@ -310,7 +343,7 @@ class Reader {
         r.supported=true;
         return true;
     }
-    bool Prepare(const DiscInfo& disc,const DiscRot::AudioRanges& ranges) {
+    bool Prepare(const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges) {
         r.format=JitterFormat::Cl9pRaw;
         // SameMedium can learn a counter later for legacy scans. It cannot
         // retroactively bind the original TOC to that insertion.
@@ -324,9 +357,20 @@ class Reader {
         if (!unchanged() || g_interrupt.IsInterrupted() || !ReadyToStart())
             return Fail("CL9P measurement engine unavailable or already busy.");
         if (status[0]==5) std::cout << "  Previous interval aborted. Verified stable stopped status.\n";
-        if (!unchanged() || g_interrupt.IsInterrupted() || !drive.GetActualSpeed(read,write) ||
-            read!=defaultRate || write || !unchanged())
-            return Fail("CL9P needs the verified default CD speed setting (8468 KB/s read, 0 write).");
+        if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        if (!drive.GetActualSpeed(read,write)) return Fail("Could not read the current CL9P CD speeds.");
+        if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        // A finalized CD-R can retain the selected write rate in mode page
+        // 2Ah. Keep the actual pair for every SameSpeed check, including Cancel.
+        cdr=caps.currentMediaProfile==0x0009;
+        const bool validWrite=write==0 || (cdr && write==defaultRate);
+        if (read!=defaultRate || !validWrite) {
+            std::ostringstream why;
+            why << "CL9P reported " << read << " KB/s read, " << write << " KB/s write. "
+                << "Expected " << defaultRate << " KB/s read, 0";
+            if (cdr) why << " or " << defaultRate;
+            return Fail(why.str()+" KB/s write.");
+        }
         r.measuredSpeedKB=read;
         return true;
     }
@@ -334,13 +378,13 @@ public:
     Reader(ScsiDrive& d,JitterResult& result,const std::function<bool()>& same)
         :drive(d),r(result),unchanged(same) {}
 
-    bool ScanWindows(const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
+    bool ScanWindows(const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                      const std::vector<Cl99Servo::Rescan>& groups) {
         targeted=true;
         r.betaCadence=Cl9pBetaCadence::Off;
         const auto plan=PlanWindows(groups,disc.leadOutLBA);
         if (plan.empty()) return Fail("Rescans outside the CL9P jitter range.");
-        if (!Prepare(disc,ranges)) return false;
+        if (!Prepare(caps,disc,ranges)) return false;
         DWORD total=0;
         for (const auto& w:plan) total+=w.end-w.first;
         auto progress=[&] {
@@ -394,7 +438,7 @@ public:
     bool Scan(const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
               const Cl9pBetaPrompt& requestBeta={},
               void (*preview)(const JitterResult&)=nullptr) {
-        if (!Prepare(disc,ranges)) return false;
+        if (!Prepare(caps,disc,ranges)) return false;
         const DWORD scanSeconds=(std::min)(r.totalSeconds,maxSeconds);
         r.betaCadence=requestBeta ? requestBeta() : Cl9pBetaCadence::Off;
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;

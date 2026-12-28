@@ -403,8 +403,8 @@ Jitter row means the reading or its reference is unavailable.
 
 OptiScan merges overlapping reference margins and splits requests at
 absolute minute boundaries. The same CL9P reader as menu 31 verifies
-default speed (8468/0 KB/s), completion, restoration, detail markers
-and summary codes. The firmware controls speed during a measurement.
+the default speeds for the loaded medium, completion, restoration,
+detail markers and summary codes. The firmware controls speed during a measurement.
 Cancel waits for the interval to finish. No request exceeds absolute
 79:59. A media change or unverified cleanup prevents publication.
 After a safe measurement failure OptiScan keeps the servo and audio
@@ -540,10 +540,14 @@ calculation below were tested on CL9P with an audio CD.
   `FF 10 01` starts a bounded measurement. Bytes 5–6 and 9–10 are inclusive
   binary minute and second pairs, offset by 150 frames from program LBA 0.
   This path requires one continuous all-audio session, a media counter that
-  matches the original TOC and the tested default read/write speed report of
-  8468/0 KB/s. A counter that only appears after reading the TOC cannot bind
-  the scan to the disc. Firmware controls speed during the measurement.
-  Menu 31 checks both rates on return, including after cancellation.
+  matches the original TOC and a default speed report of 8468 KB/s read
+  and 0 KB/s write. A finalized audio CD-R can still report 8468 KB/s
+  for both rates. OptiScan accepts that pair only when GET CONFIGURATION
+  identifies the current medium as CD-R (profile 0009h). The selected
+  write rate is a setting. The scan does not record anything on the disc.
+  A counter that only appears after reading the TOC cannot bind the scan
+  to the disc. Firmware controls speed during the measurement. Both menus
+  verify the exact original pair on return, including after cancellation.
 * CL99 at `04:7A6B` and `04:7B09` limits each absolute CD minute divided
   by two to less than 40. The last inclusive second is 79:59. This leaves
   4,798 whole seconds after the 150-frame offset. A disc of up to 80
@@ -575,8 +579,19 @@ calculation below were tested on CL9P with an audio CD.
   If a one-second request returns a full summary with a zero count,
   skip detail and beta and repeat that second. The same rule covers
   recovery reads in minute mode. Empty markers, clean endpoint mismatches
-  and confirmed aborts share three attempts per request. Other invalid
-  counts and short transfers fail immediately.
+  and confirmed aborts share three attempts per request. Short transfers
+  fail immediately.
+* On a recorded CD-R, CL9P sometimes reports one extra sample or marks
+  two successive readings with the same second and increasing frame
+  numbers. The first end marker can also precede its expected boundary
+  by a few frames, such as 00:73 instead of 01:00. OptiScan discards
+  the entire ambiguous interval and measures
+  each half separately. Each new request must pass the same completion,
+  speed, timestamp and summary checks. For a one-second CD-R request that
+  returns two markers, skip details and retry that second. An early
+  marker also requires a fresh read. Both cases use the same
+  three-attempt budget as a missing marker. This includes gap recovery.
+  No detail read exceeds 60 records. Other invalid counts fail immediately.
 * The CL99 routine at `11:5A48` uses the two settings of X5225 bit 0 and
   combines two X5227–X5228 readings. At `11:5BF1` it writes ten-byte records.
   CL9P exposes these at `0x06E66C` via a read-only `F1 06` transfer. Bytes
@@ -741,9 +756,10 @@ stops before the first interval. The CSV records `beta_cadence` as
   discarded interval. Each second requires its own positioning, status
   polling, register changes and cleanup. Wall-clock time can exceed the
   playing time of the CD.
-* Minute mode triggers once after validating the original interval, before
-  any missing-second retries. The CSV places the snapshot on the last
-  verified jitter row of that interval.
+* Minute mode triggers once after validating the interval, before any
+  missing-second retries. If a CD-R interval needed shorter reads, only
+  the last replacement block gets the snapshot. The CSV places the
+  snapshot on the last verified jitter row of that block.
 * `beta_after_second` is the exclusive end of the preceding interval in
   absolute CD seconds, including the two-second lead-in. For LBA 0 this
   value is 3 in per-second mode. Jitter and beta are measured in sequence.
@@ -764,13 +780,25 @@ stops before the first interval. The CSV records `beta_cadence` as
   controls, with the counter settings from `1C:EA93`. It never invokes
   the full setup routine or changes laser calibration.
 * Check FF completion, speed, the XDATA read response, idle engines and
-  exact original settings. Temporarily set X5210/X5211/X5252/X5248/X5249
-  from `19 F0 00 00 00` to `D9 D0 01 80 07`. Trigger X5247 with 01 and
-  wait for bit 1 to clear. Require two stable result images and a change
-  from the image before triggering. Always check for idle before undoing
-  changes in reverse order, including after cancellation. A changed medium
-  or session blocks further register operations. Unverified restoration
-  stops the scan and prevents publication. A power cycle may be needed.
+  exact original settings. Check the same idle state twice before writing.
+  Both supported states require X5220 and X5247 to be zero and X5426
+  to be `5F`. The remaining settings must match a complete row below.
+
+  | Medium | X5221 / X5225 / X520A | Idle X5210 / X5211 / X5252 / X5248 / X5249 |
+  |---|---|---|
+  | Standard CL9P state | `10 00 00` | `19 F0 00 00 00` |
+  | CD-R profile 0009h with 8468/8468 KB/s only | `14 01 08` | `D9 D0 00 80 07` |
+
+* The active settings are `D9 D0 01 80 07`. In the second state only
+  X5252 needs to change. The other four settings stay under firmware
+  control and must retain their original values. Trigger X5247 with 01
+  and wait for bit 1 to clear. Require two stable result images and a
+  change from the image before triggering. Check for idle before undoing
+  changes in reverse order, including after cancellation. Verify the
+  original state twice and recheck FF status and both speeds. A changed
+  medium or session blocks further register operations. Unverified
+  restoration stops the scan and prevents publication. A power cycle
+  may be needed.
 * Decode X5234:35 as an unsigned big-endian code and X5236:37, X5238:39
   and X523A:3B as signed ten-bit H, M and L. Reject clipped or unordered
   levels and require `code == floor(8192 * (H-M) / (H-L))`. The controller

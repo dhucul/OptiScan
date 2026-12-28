@@ -31,14 +31,16 @@ enum class Case {
     CancelEnterCommit, CancelLeaveCommit, Replay, RetryTrial, EmptyTrial, InvalidTrial, PaddingOnly,
     Qualified, BadRestartLength, Short15, Overlong, RejectTrial, CancelTrial, DeferredData, FailStartHead,
     ServoOpcode, BadTrialInit, MediumAtEnd, DeferredOpcode, IncompleteSense, FailedWithData,
-    ShortHead, NoField, NoQualifier, MalformedSense, MalformedInit, RecoveredData
+    ShortHead, NoField, NoQualifier, MalformedSense, MalformedInit, RecoveredData,
+    Cdr, CdrLowerWrite, CdrWriteChanged, RomWithWrite, UnknownWithWrite,
+    CdrPreset, RomPreset, CdrZeroPreset
 };
 struct Device {
     IhasServoDevice ihas;
     bool jitterMenu=false;
     Cl9pJitterDevice cl9p;
     Case test=Case::Control;
-    WORD read=3520,write=5280;
+    WORD read=3520,write=5280,profile=0;
     int sets=0, probes=0, trials=0, polls=0, seeks=0, gateCalls=0, postCancel=0, modes=0;
     bool changed=false, wrongWrite=false;
     DWORD gateFirst=0,gateLast=0;
@@ -131,10 +133,17 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
         if(dev.ihas.scenario!=IhasServoDevice::S::None)dev.ihas.Inquiry(p);
         if(dev.cl9p.scenario!=Cl9pJitterDevice::S::None)dev.ihas.Inquiry(p);
         *got=36;return true;
-    case 0x46: case 0x1a: return false;
+    case 0x46:
+        if(!dev.profile || c[2] || c[3])return false;
+        // GET CONFIGURATION, Profile List with one current entry.
+        p[3]=12;be16(p+6,dev.profile);
+        p[10]=1;p[11]=4;be16(p+12,dev.profile);p[14]=1;
+        *got=16;return true;
+    case 0x1a: return false;
     case 0x5a:
         ++dev.modes;
         if(is(Case::NoReadback) && dev.sets==1)return false;
+        if(is(Case::CdrWriteChanged) && dev.cl9p.starts)dev.write=0;
         p[1]=38;p[8]=0x2a;p[9]=30;p[11]=1;
         be16(p+20,512);be16(p+22,dev.read);be16(p+36,is(Case::NoRate)?0:dev.write);
         *got=40;return true;
@@ -369,6 +378,19 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     if(jitter!=Cl9pJitterDevice::S::None && jitter!=Cl9pJitterDevice::S::OtherRate){
         dev.read=8468;
         dev.write=0;
+        if(is(Case::Cdr) || is(Case::CdrLowerWrite) || is(Case::CdrWriteChanged)){
+            dev.profile=0x0009;
+            dev.write=is(Case::CdrLowerWrite)?7057:8468;
+        }
+        if(is(Case::RomWithWrite) || is(Case::UnknownWithWrite)){
+            dev.profile=is(Case::RomWithWrite)?0x0008:0;
+            dev.write=8468;
+        }
+        if(is(Case::CdrPreset) || is(Case::RomPreset) || is(Case::CdrZeroPreset)){
+            dev.profile=is(Case::RomPreset)?0x0008:0x0009;
+            dev.write=is(Case::CdrPreset)?8468:0;
+            dev.cl9p.SetPreset();
+        }
     }
     auto snapshot=folder/L"fete_snapshot.csv";
     auto sweep=folder/L"fete_sweep.csv";

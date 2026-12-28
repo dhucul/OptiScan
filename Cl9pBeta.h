@@ -1,5 +1,6 @@
 #pragma once
 #include "LiteOnMeasurementWorkflow.h"
+#include <span>
 
 namespace Cl9pJitter {
 // Only called after a verified CL9P interval and explicit opt-in. CL99
@@ -9,13 +10,21 @@ class BetaReader {
     const std::function<bool()>& unchanged;
     JitterResult& result;
     struct Setting { WORD reg; BYTE idle, active; };
+    static constexpr Setting gate{0x5252,0,1};
     static constexpr Setting parameters[]={
-        {0x5210,0x19,0xd9},{0x5211,0xf0,0xd0},{0x5252,0,1},{0x5248,0,0x80},{0x5249,0,7}
+        {0x5210,0x19,0xd9},{0x5211,0xf0,0xd0},gate,{0x5248,0,0x80},{0x5249,0,7}
     };
     static constexpr Setting trigger{0x5247,0,1};
     size_t armed=0;
-    bool triggered=false;
+    bool triggered=false, preset=false;
     using Image=std::array<BYTE,8>;
+
+    // After FF on a recorded CD-R the firmware can already own the other
+    // four settings. Verify them throughout but never write or undo them.
+    std::span<const Setting> Changes() const {
+        if (preset) return {&gate,1};
+        return parameters;
+    }
 
     template<size_t N>
     bool Command(BYTE (&cmd)[N],BYTE* data,DWORD size) {
@@ -43,13 +52,21 @@ class BetaReader {
         BYTE cmd[12]{0xf1,1,0,0,BYTE(s.reg>>8),BYTE(s.reg),0,0,0,value};
         return Command(cmd,nullptr,0) && ((enable && s.reg==trigger.reg) || Read(s.reg)==value);
     }
-    bool State(bool active) {
+    bool State(bool active,bool allowPreset=false) {
         // Verify the XDATA address echo and idle engines before allowing a write.
         if (Read(0x8960)!=0x89 || Read(0x8961)!=0x61 || Read(0x895c)!=0xf1 ||
-            Read(0x895d)!=2 || Read(0x8962)!=1 || Read(0x5220)!=0 || Read(0x5221)!=0x10 ||
-            Read(0x5225)!=0 || Read(0x520a)!=0 || Read(0x5426)!=0x5f || Read(trigger.reg)!=0)
+            Read(0x895d)!=2 || Read(0x8962)!=1 || Read(0x5220)!=0) return false;
+        const int mode=Read(0x5221);
+        // Select on the first idle check only. The second check, active
+        // state and both restoration checks must match the same profile.
+        if (allowPreset && mode==0x14) preset=true;
+        if (mode!=(preset ? 0x14 : 0x10) || Read(0x5225)!=(preset ? 1 : 0) ||
+            Read(0x520a)!=(preset ? 8 : 0) || Read(0x5426)!=0x5f || Read(trigger.reg)!=0)
             return false;
-        for (auto s:parameters) if (Read(s.reg)!=(active ? s.active : s.idle)) return false;
+        for (auto s:parameters) {
+            const bool enabled=active || (preset && s.reg!=gate.reg);
+            if (Read(s.reg)!=(enabled ? s.active : s.idle)) return false;
+        }
         return true;
     }
     // Until bit 1 clears, only observe the trigger. Never change the
@@ -70,7 +87,7 @@ class BetaReader {
         if (state<0 || (state && !triggered)) return false;
         bool ok=!state || Set(trigger,false);
         while (armed && unchanged()) {
-            const auto s=parameters[--armed];
+            const auto s=Changes()[--armed];
             const int v=Read(s.reg);
             if (v!=s.idle && (v!=s.active || !Set(s,false))) ok=false;
         }
@@ -87,7 +104,7 @@ class BetaReader {
         return true;
     }
     bool Measure(Image& before,Image& after) {
-        for (auto s:parameters) {
+        for (auto s:Changes()) {
             if (!Set(s,true)) return false;
         }
         if (!State(true) || !Capture(before) || g_interrupt.IsInterrupted()) return false;
@@ -102,8 +119,12 @@ public:
     BetaReader(ScsiDrive& d,const std::function<bool()>& same,JitterResult& r)
         : drive(d),unchanged(same),result(r) {}
 
-    bool Snapshot(Cl9pJitterBlock& block) {
-        if (g_interrupt.IsInterrupted() || !State(false) || !State(false)) return false;
+    bool Snapshot(Cl9pJitterBlock& block,bool allowPreset) {
+        if (g_interrupt.IsInterrupted() || !State(false,allowPreset) || !State(false)) {
+            if (result.reason.empty() && !g_interrupt.IsInterrupted())
+                result.reason="CL9P beta idle controls could not be verified. No beta settings changed.";
+            return false;
+        }
         Image before{},after{};
         DriveSettingsGuard undo([&] { return Restore(); });
         const bool measured=Measure(before,after);

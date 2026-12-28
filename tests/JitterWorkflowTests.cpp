@@ -68,6 +68,19 @@ int main() {
           live.normal.find("jitter,beta")==std::string::npos,
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
     check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
+    live=cl9p(S::Good,plain(),Case::Cdr);
+    check(live.complete() && dev.cl9p.details==1 && !dev.cl9p.writes && !dev.sets && !dev.legacySpeedCalls,
+          "CL9P accepts a recorded CD-R reporting 8468/8468 without changing speeds");
+    for (auto test:{Case::CdrLowerWrite,Case::RomWithWrite,Case::UnknownWithWrite}) {
+        live=cl9p(S::Good,plain(),test);
+        check(live.status==1 && live.preserved() && !dev.cl9p.starts && !dev.sets &&
+              live.has(test==Case::CdrLowerWrite ? "7057 KB/s write" : "8468 KB/s write"),
+              "CL9P rejects unverified write speeds or media before starting "+std::to_string(int(test)));
+    }
+    live=cl9p(S::Good,plain(),Case::CdrWriteChanged);
+    check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
+          !dev.cl9p.summaries && !dev.sets && live.has("Could not verify CL9P"),
+          "CL9P discards the interval if the CD-R write rate drops to zero during cleanup");
     for (auto scenario:{S::PromptRate,S::PromptBusy,S::BadIdleTime}) {
         live=cl9p(scenario);
         check(live.status==1 && live.preserved() && !dev.cl9p.starts && !dev.cl9p.writes,
@@ -80,6 +93,99 @@ int main() {
     auto beta=[](S scenario,DiscInfo d=plain()) {
         return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,Cl9pBetaCadence::PerMinute);
     };
+    live=runMeasurement<JitterMenuOperation>(Case::Cdr,plain(70*75),IhasServoDevice::S::None,
+                                            S::Good,Cl9pBetaCadence::PerMinute);
+    check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 &&
+          dev.cl9p.Restored() && !dev.sets,"CD-R beta snapshots retain the original read and write speeds");
+    auto preset=[](S s,Case media=Case::CdrPreset,Cl9pBetaCadence cadence=Cl9pBetaCadence::PerMinute) {
+        return runMeasurement<JitterMenuOperation>(media,plain((cadence==Cl9pBetaCadence::PerSecond?2:70)*75),
+                                                IhasServoDevice::S::None,s,cadence);
+    };
+    live=preset(S::ExtraOnce);
+    check(live.complete() && live.has("2/2 verified") && dev.cl9p.starts==4 &&
+          dev.cl9p.triggers==2 && dev.cl9p.writes==8 && dev.cl9p.Restored() && !dev.sets &&
+          live.normal.find(",60,4460,434,-43,-442,8.8867")!=std::string::npos,
+          "recorded CD-R beta after a split only changes and restores the gate and trigger");
+    live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
+    check(live.complete() && live.has("2/2 verified") && dev.cl9p.writes==8 && dev.cl9p.Restored(),
+          "per-second beta verifies the CD-R preset after each snapshot");
+    live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::Off);
+    check(live.complete() && !dev.cl9p.writes && !dev.cl9p.modeReads,
+          "jitter only does not inspect or change beta controls on a CD-R");
+    for (auto media:{Case::RomPreset,Case::CdrZeroPreset}) {
+        live=preset(S::Good,media);
+        check(live.status==1 && !dev.cl9p.writes && live.preserved() && live.has("No beta settings changed"),
+              "the CD-R preset requires the recorded media profile and both tested rates");
+    }
+    for (auto scenario:{S::PresetMismatch,S::PresetFlip,S::BetaBadIdle}) {
+        live=preset(scenario);
+        check(live.status==1 && !dev.cl9p.writes && live.preserved(),
+              "partial, changing or busy CD-R control states prevent all writes");
+    }
+    for (auto scenario:{S::BetaSetup,S::BetaCancel,S::BetaTorn}) {
+        live=preset(scenario);
+        check(live.status==(scenario==S::BetaCancel?2:1) && live.preserved() &&
+              dev.cl9p.Restored() && dev.cl9p.writes==(scenario==S::BetaSetup?2:4),
+              "CD-R cleanup preserves preconfigured settings on setup failure, cancellation and torn data");
+    }
+    for (auto scenario:{S::BetaRestore,S::PresetDrift}) {
+        live=preset(scenario);
+        check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
+              live.has("beta control restoration"),"unverified CD-R restoration blocks publication");
+    }
+    live=preset(S::BetaChange);
+    check(live.status==1 && live.preserved() && !live.hasTOC && dev.cl9p.writes==2,
+          "a changed CD-R receives no further beta commands");
+    for (auto scenario:{S::ExtraOnce,S::RepeatedSecond}) {
+        live=runMeasurement<JitterMenuOperation>(Case::Cdr,plain(),IhasServoDevice::S::None,
+                                                scenario,Cl9pBetaCadence::PerMinute);
+        check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==3 &&
+              dev.cl9p.details==(scenario==S::ExtraOnce?2:3) && live.has("1/1 verified") &&
+              dev.cl9p.triggers==1 && dev.cl9p.Restored() && !dev.sets &&
+              live.normal.find("0,913,0,3,2,0,2,2,2,11,11,")!=std::string::npos &&
+              live.normal.find("150,908,0,5,2,1,4,3,3,11,11,")!=std::string::npos &&
+              live.normal.find(",7,4667,443,-63,-445,")!=std::string::npos,
+              "ambiguous CD-R markers use two new validated blocks and only one final beta snapshot");
+    }
+    for (auto scenario:{S::SplitShort,S::SplitCancel}) {
+        live=cl9p(scenario,plain(),Case::Cdr);
+        check(live.status==(scenario==S::SplitCancel?2:1) && live.preserved() && live.partial.empty() &&
+              dev.cl9p.starts==3 && !dev.cl9p.running && !dev.cl9p.triggers,
+              "a failed second half cannot publish the first half of a CD-R interval");
+    }
+    live=cl9p(S::BadCount,plain(75),Case::Cdr);
+    check(live.status==1 && live.preserved() && dev.cl9p.starts==3 && !dev.cl9p.details &&
+          !dev.cl9p.triggers && live.has("two CD-R jitter markers"),
+          "persistent single-second CD-R overcounts stop after three attempts without collecting data");
+    live=preset(S::ExtraOnce,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
+    check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.details==2 && dev.cl9p.triggers==2 &&
+          dev.cl9p.Restored() && live.has("two CD-R jitter markers") && live.has("2/2 verified"),
+          "a single-second CD-R retry takes beta only after an unambiguous replacement");
+    live=preset(S::ExtraRecovery);
+    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.summaries==4 && dev.cl9p.details==3 &&
+          dev.cl9p.triggers==2 && live.has("two CD-R jitter markers") && live.has("2/2 verified") &&
+          live.normal.find("150,908,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
+          "a CD-R overcount while filling a missing second uses a fresh block and no extra beta");
+    live=cl9p(S::BadCount,plain(75));
+    check(live.status==1 && live.preserved() && dev.cl9p.starts==1 && !dev.cl9p.details,
+          "a single-second overcount outside CD-R still stops immediately");
+    live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(118*75),IhasServoDevice::S::None,
+                                            S::EarlyMinute,Cl9pBetaCadence::PerMinute);
+    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==2 && dev.cl9p.Restored() &&
+          live.normal.find("4350,908,1,1,2,1,60,30,30,11,11,")!=std::string::npos &&
+          live.normal.find("8775,908,2,0,2,2,90,30,30,11,11,")!=std::string::npos &&
+          live.normal.find(",120,3584,400,50,-400,")!=std::string::npos,
+          "a CD-R minute starting with 00:73 gets two fresh halves, with beta only at the end");
+    live=preset(S::EarlySecond,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
+    check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.triggers==2 && dev.cl9p.Restored() &&
+          live.has("early CD-R jitter marker") && live.normal.find("0,913,0,3,2,0,2,1,1,")!=std::string::npos,
+          "retry an early CD-R marker before decoding it as a lead-in address");
+    live=preset(S::EarlyAlways,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
+    check(live.status==1 && dev.cl9p.starts==3 && !dev.cl9p.triggers && live.preserved(),
+          "persistent early markers cannot produce beta or bypass the retry limit");
+    live=cl9p(S::Duplicate,plain(),Case::Cdr);
+    check(live.status==1 && live.preserved() && dev.cl9p.starts==1,
+          "identical timestamps are not a CD-R frame transition");
     live=beta(S::Good,plain(70*75));
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 && dev.cl9p.writes==24 &&
           dev.cl9p.Restored() && live.normal.find(",60,4667,443,-63,-445,13.9404")!=std::string::npos &&

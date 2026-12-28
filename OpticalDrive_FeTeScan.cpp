@@ -770,7 +770,7 @@ struct ServoMode {
             jitter.identity=r.identity;
             jitter.totalSectors=r.totalSectors;
             std::cout << "\n  Rescanning jitter. Cancel stops after the current interval.\n";
-            if (!Cl9pJitter::Reader(drive,jitter,unchanged).ScanWindows(disc,audio,sweep.rescans)) {
+            if (!Cl9pJitter::Reader(drive,jitter,unchanged).ScanWindows(caps,disc,audio,sweep.rescans)) {
                 r.cleanupFailed=jitter.cleanupFailed;
                 if (r.cleanupFailed) r.reason="Could not verify jitter completion and original speeds.";
                 if (r.cleanupFailed || !current()) return false;

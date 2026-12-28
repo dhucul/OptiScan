@@ -583,10 +583,10 @@ int main() {
     }
     {
         using J=Cl9pJitterDevice::S;
-        auto rescan=[](J scenario) {
+        auto rescan=[](J scenario,Case test=Case::Control) {
             auto disc=plain(6000);
             disc.accurateRipLookupAttempted=true;
-            return runMeasurement<FeTeMenuOperation>(Case::Control,disc,S::SpanRun,scenario);
+            return runMeasurement<FeTeMenuOperation>(test,disc,S::SpanRun,scenario);
         };
         r=rescan(J::Good);
         check(!r.status && dev.cl9p.starts==2 && dev.cl9p.details==2 && !dev.cl9p.writes &&
@@ -603,6 +603,10 @@ int main() {
         check(r.has("  Jitter ") && r.has("908 raw (+0)") && r.has("  Audio  ") &&
               r.text.find("  Level  ")<r.text.find("\n  Jitter ",r.text.find("  Level  ")) && r.text.find("\n  Jitter ",r.text.find("  Level  "))<r.text.find("  Audio  "),
               "console includes aligned jitter bars and numeric values before independent audio results");
+        r=rescan(J::Good,Case::Cdr);
+        check(!r.status && dev.cl9p.details==2 && !dev.cl9p.writes && !dev.sets &&
+              r.sweep.find("# jitter=1800 ")!=std::string::npos,
+              "menu 33 jitter rescans accept the CD-R default speeds without beta");
         r=rescan(J::Hole);
         check(!r.status && dev.cl9p.starts==3 && r.sweep.find("# jitter=150 913 227 1 ")!=std::string::npos,
               "missing jitter timestamp gets its own validated one-second recovery block");

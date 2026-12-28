@@ -9,7 +9,9 @@ struct Cl9pJitterDevice {
                    BetaBadIdle, BetaRestore, BetaTorn, BetaChange, EmptyOnce, EmptyAlways,
                    EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
                    LateBusyCancel, FarBusy, LateBusyThenEmpty, PromptRate, PromptBusy, BadIdleTime,
-                   BetaPadding, BetaAttention,
+                   BetaPadding, BetaAttention, ExtraOnce, RepeatedSecond, SplitShort, SplitCancel,
+                   PresetMismatch, PresetFlip, PresetDrift, ExtraRecovery,
+                   EarlyMinute, EarlySecond, EarlyAlways,
                    PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
                    PeakChange, PeakCancel, PeakPlainMismatch, PeakLast, TrackC2, TrackDifferent, TrackShort,
                    TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute };
@@ -20,8 +22,13 @@ struct Cl9pJitterDevice {
     int starts=0, summaries=0, details=0, polls=0;
     bool running=false, aborted=false, overrun=false;
     BYTE registers[6]{0x19,0xf0};
-    int writes=0,triggers=0,bytesRead=0,afterAttention=0;
-    bool Restored() const { return !memcmp(registers,"\x19\xf0\0\0\0\0",6); }
+    int writes=0,triggers=0,bytesRead=0,afterAttention=0,modeReads=0;
+    bool preset=false;
+    static constexpr BYTE cdrIdle[]{0xd9,0xd0,0,0x80,7,0};
+    void SetPreset() { preset=true; memcpy(registers,cdrIdle,6); }
+    bool Restored() const {
+        return preset ? !memcmp(registers,cdrIdle,6) : !memcmp(registers,"\x19\xf0\0\0\0\0",6);
+    }
 
     bool Send(const BYTE* c,BYTE size,BYTE* p,DWORD len,ScsiCommandSense& sense,
               bool in,DWORD* got,WORD& read,bool& changed) {
@@ -103,7 +110,7 @@ struct Cl9pJitterDevice {
             overrun=false;
             running=true;
             aborted=false;
-            if (scenario==S::Cancel ||
+            if (scenario==S::Cancel || (scenario==S::SplitCancel && starts==3) ||
                 (starts==2 && (scenario==S::CancelLater || scenario==S::CancelWrongSpeed)))
                 g_interrupt.SetInterrupted(true);
             if (scenario==S::Change) changed=true;
@@ -158,10 +165,11 @@ struct Cl9pJitterDevice {
             while (i<6 && reg!=regs[i]) ++i;
             if (c[1]==1) {
                 expect(!len && i<6 && !c[6] && !c[7] && !c[8] && !c[10] && !c[11]);
+                if (preset) expect(i==2 || i==5);
                 bool enable=registers[i]==off[i];
                 expect(c[9]==(enable ? on[i] : off[i]));
                 ++writes;
-                if (i==4 && !enable && scenario==S::BetaRestore) return false;
+                if (i==(preset ? 2 : 4) && !enable && scenario==S::BetaRestore) return false;
                 registers[i]=c[9];
                 if (scenario==S::BetaSetup && i==2 && enable) return false;
                 if (i==5 && enable) {
@@ -175,13 +183,18 @@ struct Cl9pJitterDevice {
                 return true;
             }
             expect(len==4 && c[6]==1 && !c[7] && !c[8] && !c[9]);
-            if (i<6) p[3]=registers[i];
+            if (i<6) {
+                p[3]=registers[i];
+                if (scenario==S::PresetMismatch && i==4) p[3]=0;
+                if (scenario==S::PresetDrift && i==0 && triggers) p[3]=0x19;
+            }
             else if (reg>=0x5234 && reg<=0x523b) {
                 // Captured CL9P tuple and a synthetic negative estimate.
                 constexpr BYTE sample[]{0x12,0x3b,0x01,0xbb,0xff,0xc1,0xfe,0x43};
+                constexpr BYTE cdrSample[]{0x11,0x6c,0x01,0xb2,0xff,0xd5,0xfe,0x46};
                 constexpr BYTE negative[]{0x0e,0x00,0x01,0x90,0x00,0x32,0xfe,0x70};
                 if (triggers || scenario==S::BetaStale || scenario==S::BetaPadding) {
-                    p[3]=(triggers && triggers%2==0 ? negative : sample)[reg-0x5234];
+                    p[3]=(triggers && triggers%2==0 ? negative : preset ? cdrSample : sample)[reg-0x5234];
                     if (scenario==S::BetaPadding && triggers && reg==0x5236) p[3]^=0x80;
                     if (scenario==S::BetaWrong && reg==0x5235) ++p[3];
                     if (scenario==S::BetaTorn && ++bytesRead>8) ++p[3];
@@ -192,16 +205,20 @@ struct Cl9pJitterDevice {
                 case 0x895c:p[3]=0xf1;break;
                 case 0x895d:p[3]=2;break;
                 case 0x8962:p[3]=1;break;
-                case 0x5221:p[3]=0x10;break;
+                case 0x5221:
+                    ++modeReads;
+                    p[3]=preset && !(scenario==S::PresetFlip && modeReads==2) ? 0x14 : 0x10;
+                    break;
                 case 0x5426:p[3]=0x5f;break;
                 case 0x5220:p[3]=scenario==S::BetaBadIdle;break;
-                case 0x5225:case 0x520a:break;
+                case 0x5225:p[3]=preset ? 1 : 0;break;
+                case 0x520a:p[3]=preset ? 8 : 0;break;
                 default:expect(false);
             }
             return true;
         }
         const bool skip=(scenario==S::Hole || scenario==S::LostMarker || scenario==S::LateReread ||
-                         scenario==S::EmptyRecovery) && starts==1;
+                         scenario==S::EmptyRecovery || scenario==S::ExtraRecovery) && starts==1;
         const bool wrapped=scenario==S::PeakWrap || scenario==S::BadWrappedPeak;
         const DWORD count=end-start-skip;
         expect(starts && !running && count);
@@ -216,7 +233,10 @@ struct Cl9pJitterDevice {
                 if (scenario==S::EmptyChange) changed=true;
                 return true;
             }
-            p[1]=BYTE(count+(scenario==S::BadCount));
+            const bool extra=(starts==1 && (scenario==S::ExtraOnce || scenario==S::SplitShort ||
+                                            scenario==S::SplitCancel)) ||
+                             (starts==2 && scenario==S::ExtraRecovery);
+            p[1]=BYTE(count+(scenario==S::BadCount || extra));
             p[2]=BYTE(11+(scenario==S::BadMean));
             p[3]=BYTE(11+(scenario==S::BadPeak));
             if (wrapped) {
@@ -229,13 +249,23 @@ struct Cl9pJitterDevice {
         expect(!memcmp(c,"\xf1\x06\x00\x06\xe6\x6c\x00\x00",8) &&
                c[8]*256u+c[9]==len && len==((count*10+3)&~3u));
         ++details;
-        if (scenario==S::Short || (scenario==S::FailLater && starts==2)) --*got;
+        if (scenario==S::Short || (scenario==S::FailLater && starts==2) ||
+            (scenario==S::SplitShort && starts==3)) --*got;
         for (DWORD i=0;i<count;++i) {
             DWORD marker=start+i+1+(skip && i>=2);
             if (scenario==S::Duplicate && i==2) --marker;
             if (scenario==S::LostMarker && starts==2) ++marker;
             p[i*10]=BYTE(marker%60);
             p[i*10+1]=BYTE(scenario==S::BadFrame ? 75 : 2);
+            if (scenario==S::RepeatedSecond && starts==1 && i==2) {
+                p[i*10]=p[(i-1)*10];
+                p[i*10+1]=70;
+            }
+            if (!i && ((scenario==S::EarlyMinute && starts==2 && start==60) ||
+                       (scenario==S::EarlySecond && starts==1) || scenario==S::EarlyAlways)) {
+                p[0]=BYTE(start%60);
+                p[1]=73;
+            }
             p[i*10+2]=3;
             p[i*10+3]=BYTE(starts==2 ? 145 : 140); // raw 913 or 908
             if (scenario>=S::PeakQuiet && i==(scenario==S::PeakLast ? 19u : 12u))
