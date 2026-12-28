@@ -6,9 +6,13 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.69 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.70 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.69-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.70-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.70**
+
+- Menu 25 recognizes the LiteOn iHAS124 F when it reports `ATAPI` and shows MediaTek MT1862 as the likely controller. It rejects conflicting CD and Blu-ray drive descriptions.
 
 **New in 3.69**
 
@@ -785,6 +789,8 @@ See the [Disc Balance algorithm audit](docs/disc-balance-audit.md) for a worked 
 Menu 25 lets you inspect an optical drive with or without a disc. If several drives are available, select the one you want to inspect. No disc scan, metadata lookup or vendor-specific scan command is needed.
 
 The report shows the vendor, model and firmware from standard SCSI INQUIRY. A matching model series gives a **likely controller family** and, when available, an OEM. For example, a PLEXTOR PX-891SAF PLUS matches the PX-891 series and suggests MediaTek and Philips-LiteOn. A model match cannot verify the exact chip. Virtual drives and unrecognized models show an unknown controller.
+
+The LiteOn **iHAS124 F** can report its vendor as `ATAPI`. Menu 25 recognizes this exact model and shows **MediaTek MT1862** as the likely controller, based on the [DH-24AFSH engineering specification, section 6](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/2429/DH-24AFSH_iHAS124%20F_Spec_V2.0_10-21-16.pdf#page=24). The firmware revision alone cannot identify the chip.
 
 Windows supplies the device and adapter bus types. Missing or conflicting evidence can leave USB attachment unknown. A USB device name alone cannot establish the bridge chip.
 

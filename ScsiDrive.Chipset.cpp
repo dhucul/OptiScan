@@ -73,14 +73,29 @@ void MatchModel(ChipsetInfo& info) {
     if (vendor=="_NEC") vendor="NEC";
     const auto normalized = Normalize(info.model);
     std::string_view model = normalized;
+    std::string_view designator;
     // Strip only known product designators. Preserve the raw display string
     // and the designators that are part of a rule, such as LG's DVDRAM GP.
     for (std::string_view tag : {"DVDR ", "DVDRW ", "DVD RW ", "DVD-RW ", "DVD-ROM ",
                                  "CD-R ", "CD-RW ", "CD-ROM ", "BD-RW ", "BD-ROM "}) {
         if (model.starts_with(tag)) {
+            designator = tag;
             model.remove_prefix(tag.size());
             break;
         }
+    }
+    // Lite-On DH-24AFSH (iHAS124 F) engineering specification, v2.0, section 6.
+    // CL99 and CL9P both report ATAPI. Only this exact model and revision
+    // identify the specified chip. Keep other ATAPI devices unclassified.
+    if ((vendor=="ATAPI" || vendor=="LITE-ON") && model=="IHAS124 F") {
+        // A contradictory product type also rules out the generic iHAS fallback.
+        if (!designator.empty() && designator!="DVDR " && designator!="DVDRW " &&
+            designator!="DVD RW " && designator!="DVD-RW ") return;
+        info.family=Family::MediaTek;
+        info.controllerModel="MT1862";
+        info.matchedSeries="iHAS124 F";
+        info.oem="LiteOn";
+        return;
     }
     const ModelRule* match = nullptr;
     for (const auto& rule : models) {

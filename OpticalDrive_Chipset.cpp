@@ -31,10 +31,15 @@ void OpticalDrive::PrintChipsetInfo(const ChipsetInfo& info) {
     report << info.model << "\n"
            << "  Firmware           " << (info.firmware.empty() ? "Unknown" : info.firmware) << "\n\n";
     if (info.family!=ChipsetFamily::Unknown) {
-        report << "  Likely controller  " << FamilyName(info.family) << "\n";
+        report << "  Likely controller  " << FamilyName(info.family);
+        if (!info.controllerModel.empty()) report << ' ' << info.controllerModel;
+        report << "\n";
         if (!info.oem.empty()) report << "  Likely OEM         " << info.oem << "\n";
-        report << "  Model match        " << info.vendor << ' ' << info.matchedSeries << " series\n"
-               << "  The model suggests this family. The exact chip is unverified.\n";
+        report << "  Model match        " << info.vendor << ' ' << info.matchedSeries;
+        if (!info.controllerModel.empty())
+            report << "\n  The model specification lists this chip. The installed chip is unverified.\n";
+        else
+            report << " series\n  The model suggests this family. The exact chip is unverified.\n";
     } else {
         report << "  Controller         Unknown\n"
                << (info.virtualDrive ? "  Windows reports a virtual drive. Its physical controller is unknown.\n"

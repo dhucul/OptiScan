@@ -241,6 +241,60 @@ void models() {
     check(identify(d).has("No matching controller"),"missing firmware leaves an unknown model unclassified");
 }
 
+void ihas124F() {
+    // Standard INQUIRY fields at 0x93A0 in the iHAS124 F CL9P capture.
+    Device d;
+    d.vendor="ATAPI   ";d.model="iHAS124   F     ";d.firmware="CL9P";
+    d.additional=0x5b;d.bytes=96;
+    auto r=identify(d);
+    check(r.ok && r.info.family==Family::MediaTek && r.info.oem=="LiteOn" &&
+          r.has("ATAPI iHAS124   F") && r.has("CL9P") && r.has("MediaTek MT1862") &&
+          r.has("unverified") && !r.has("No matching controller"),
+          "ATAPI iHAS124 F CL9P shows the controller from the model specification");
+    check(r.info.usb==Usb::No && r.info.deviceBus=="SATA" && dev.inquiries==1 &&
+          dev.properties==2 && dev.calls==3 && !dev.tlaCalls,
+          "iHAS identification stays passive and preserves SATA reporting");
+    d.model="IHAS124 F";d.firmware="CL99";
+    check(identify(d).has("MediaTek MT1862"),"CL99 with a single model space matches the same revision");
+    d.vendor="liteon";d.model="DVDRW iHAS124 F";
+    check(identify(d).has("MediaTek MT1862"),"LiteOn alias matches the same complete model");
+    d.model="iHAS124 B";
+    r=identify(d);
+    check(r.info.family==Family::MediaTek && !r.has("MT1862"),"other LiteOn revisions retain the family estimate only");
+    d.vendor="ATAPI";d.firmware="CL9P";
+    for (const auto* model:{"iHAS124","iHAS124 B","iHAS124 F2","iHAS1240 F","iHAS324 F","DVD-ROM"}) {
+        d.model=model;
+        r=identify(d);
+        check(r.ok && r.info.family==Family::Unknown && !r.has("MT1862"),
+              std::string("ATAPI and CL9P alone cannot identify ")+model);
+    }
+    // The product field is 16 bytes. A conflicting device type must not
+    // disappear before matching the controller, even for a LiteOn vendor.
+    for (const auto* vendor:{"ATAPI","LITE-ON","LITEON"}) {
+        d.vendor=vendor;
+        for (const auto* prefix:{"","DVDR ","DVDRW ","DVD RW ","DVD-RW "}) {
+            d.model=std::string(prefix)+"iHAS124 F";
+            r=identify(d);
+            check(r.ok && r.info.family==Family::MediaTek && r.info.controllerModel=="MT1862" &&
+                  r.has("MediaTek MT1862") && dev.calls==3,
+                  "DVD writer identity accepted for "+d.vendor+" "+d.model);
+        }
+        for (const auto* prefix:{"CD-R ","CD-RW ","CD-ROM ","BD-RW ","BD-ROM "}) {
+            d.model=std::string(prefix)+"iHAS124 F";
+            r=identify(d);
+            check(r.ok && r.info.family==Family::Unknown && r.info.controllerModel.empty() &&
+                  r.info.oem.empty() && !r.has("MT1862") && dev.calls==3,
+                  "reject conflicting drive type for "+d.vendor+" "+d.model);
+        }
+    }
+    d.model="iHAS124   F";d.vendor="OTHER";
+    check(identify(d).info.family==Family::Unknown,"unrelated vendors cannot borrow the iHAS124 F rule");
+    d.vendor="ATAPI";d.adapter=BusTypeVirtual;
+    r=identify(d);
+    check(r.info.virtualDrive && r.info.family==Family::Unknown && !r.has("MT1862"),
+          "a virtual iHAS124 F never inherits a physical controller estimate");
+}
+
 void inquiry() {
     for (DWORD n : {0UL,5UL,16UL,35UL,97UL}) {
         Device d;d.bytes=n;
@@ -387,6 +441,7 @@ void revision() {
 int main() {
     picker();
     models();
+    ihas124F();
     inquiry();
     buses();
     names();

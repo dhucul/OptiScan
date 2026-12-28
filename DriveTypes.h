@@ -93,6 +93,7 @@ struct ChipsetInfo {
     std::string vendor, model, firmware;
     ChipsetFamily family = ChipsetFamily::Unknown;
     std::string matchedSeries, oem;
+    std::string controllerModel; // From an exact drive model specification, never a chip readout.
     std::string deviceBus, adapterBus;
     enum class Usb { Unknown, Yes, No, Conflicting };
     Usb usb = Usb::Unknown;
