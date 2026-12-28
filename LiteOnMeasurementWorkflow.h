@@ -1,5 +1,5 @@
 #pragma once
-// Shared policy for the two experimental LiteOn scans. Each mode supplies
+// Shared policy for the two LiteOn scans. Each mode supplies
 // its own command transport, measurements, raw layout and summary.
 #include "OpticalDrive.h"
 #include "MainMenu.h"
@@ -31,7 +31,7 @@ bool Scan(ScsiDrive& drive, const DiscInfo& disc, typename Mode::Result& result,
     result={};
     result.session=drive.OpenSession();
     result.identity=disc.mediaIdentity;
-    std::cout << "\n=== Experimental CD " << Mode::title << " Scan ===\n";
+    std::cout << "\n=== CD " << Mode::title << " Scan ===\n";
     const auto audio=Diagnostics::QualityAudioRanges(disc);
     if (audio.empty()) {
         result.reason="No valid audio range in the selected session.";

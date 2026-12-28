@@ -1,4 +1,4 @@
-// Menu 31. Experimental raw observations only.
+// Menu 31. Raw jitter readings and beta estimates.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
 #include "Cl9pJitter.h"
@@ -283,7 +283,7 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
         PrintScanRange(timings,false);
     }
     if (cl9p && !r.BetaEnabled()) { OpticalDetails(r); return; }
-    opts.title=cl9p ? "Beta - experimental estimate (%)" : "Beta - signed raw readings";
+    opts.title=cl9p ? "Beta - estimate (%)" : "Beta - signed raw readings";
     opts.subtitle=!cl9p ? "Uncalibrated controller values by disc time" :
         "Zero means balanced peaks. Look for sudden shifts either way.";
     opts.unitSuffix=cl9p ? "%" : "";
@@ -493,7 +493,7 @@ int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wst
 void OpticalDrive::PrintJitterReport(const JitterResult& r) {
     std::ostringstream report;
     if (r.format==JitterFormat::Cl9pRaw) {
-        report << "\n--- CL9P experimental jitter candidate ---\n"
+        report << "\n--- CL9P jitter (raw readings) ---\n"
                << "  One-second samples  " << r.samples.size() << "/" << r.totalSeconds
                << " in " << r.cl9pBlocks.size() << " verified intervals\n"
                << "  Raw mean           " << std::fixed << std::setprecision(1) << r.avgJitter
@@ -528,7 +528,7 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
         DrawJitterGraphs(r);
         return;
     }
-    report << "\n--- Jitter / Beta Report (experimental raw values) ---\n"
+    report << "\n--- Jitter / Beta Report (raw values) ---\n"
            << "  Audio coverage  " << r.covered << "/" << r.totalSectors << " sectors\n"
            << "  Samples         " << r.samples.size() << "\n"
            << "  Average jitter  " << std::fixed << std::setprecision(1) << r.avgJitter << "\n"

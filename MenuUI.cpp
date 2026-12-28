@@ -366,19 +366,24 @@ void PrintHelpMenu() {
 		"   uncorrectable bytes and the Pioneer A-D grade remain unavailable.",
 		"Authoritative quality assessment of an audio CD on Pioneer drives." });
 
-	PrintEntry({ "31. Jitter / Beta Scan (LiteOn, experimental)",
-		"The iHAS124 F with CL9P samples whole seconds of an audio CD at\n"
-		"   the default speed. The firmware controls speed during each interval.\n"
-		"   Optional beta estimates follow each CD second or minute. Scanning\n"
-		"   each second takes longer. Both modes use temporary controls.\n"
-		"   Match compares raw subchannel sites with the last menu 33 log\n"
-		"   for this CD in the same folder. M marks a shared site.\n"
-		"   Other drives use the experimental DF 1B jitter and beta probe.\n"
-		"   These uncalibrated values cannot establish disc quality.\n"
+	PrintEntry({ "31. Jitter / Beta Scan (LiteOn)",
+		"On the iHAS124 F with CL9P, the graph shows one raw jitter reading\n"
+		"   per CD second. Look for peaks above nearby readings. Beta estimates\n"
+		"   are optional. Choose once per minute for a faster scan or once per\n"
+		"   second for more detail. Beta uses temporary drive settings.\n"
 		"\n"
-		"   Use Cancel to stop. Completed scans go to jitter_scan.csv. Usable\n"
-		"   partial results go to jitter_scan_partial.csv.",
-		"Inspect raw drive responses, positions and audio coverage." });
+		"   S marks a peak that ends in digital silence. D marks a repeatable\n"
+		"   0x6C disturbance, even during silence. Peaks outside silence and\n"
+		"   D warnings trigger track checks. Read the audio results separately.\n"
+		"   V = clear C2 and an AccurateRip match.\n"
+		"   ! = C2 flag or a difference between audio reads.\n"
+		"   Run menu 33 on the same CD in the same output folder. The second\n"
+		"   scan shows M on the Match row for shared subchannel sites.\n"
+		"\n"
+		"   Other LiteOn models use a drive-specific probe. Readings are\n"
+		"   uncalibrated. Use Cancel to stop. Results go to jitter_scan.csv\n"
+		"   or jitter_scan_partial.csv for usable partial scans.",
+		"Checking whether jitter peaks coincide with audio errors." });
 
 	PrintEntry({ "32. Erase CD-RW (Rewritable)",
 		"Select the drive holding the CD-RW. OptiScan checks the disc without\n"
@@ -393,20 +398,26 @@ void PrintHelpMenu() {
 		"   unconfirmed, let the drive finish and check the disc before reuse.",
 		"Preparing a CD-RW for reuse." });
 
-	PrintEntry({ "33. FE/TE Servo Scan (LiteOn, experimental)",
-		"Probes the drive for focus and tracking error readings. If the probe\n"
-		"   fails, support remains unconfirmed. The raw values and units are\n"
-		"   unverified and cannot diagnose disc or drive faults.\n"
-		"   Use Cancel to stop. Completed scans go to fete_scan.csv. Usable\n"
-		"   partial results go to fete_scan_partial.csv.\n"
-		"   iHAS124 F CL9P graphs FE, TE, 0x6C level and span. Sustained\n"
-		"   span increases mark areas to inspect for possible defects.\n"
-		"   Match compares raw subchannel sites with the last menu 31 log\n"
-		"   for this CD in the same folder. M marks a shared site.\n"
-		"   Measurements are sequential. Temporary PLDS mode may be used.\n"
-		"   See fete_sweep.csv or, if interrupted, fete_sweep_partial.csv.\n"
-		"   CL99 keeps a single observation in fete_snapshot.csv.",
-		"Collecting experimental servo readings from audio tracks." });
+	PrintEntry({ "33. FE/TE Servo Scan (LiteOn)",
+		"On the iHAS124 F with CL9P, compare likely focus error (FE) and\n"
+		"   tracking error (TE) with the 0x6C signal level and span. Sustained\n"
+		"   increases in span trigger one-second close-ups with jitter and\n"
+		"   silence checks. Measurements are sequential and use temporary\n"
+		"   drive settings. The readings alone cannot diagnose a drive fault.\n"
+		"\n"
+		"   D marks a repeatable disturbance. On the Raw row, L suggests a\n"
+		"   local disc issue, B means nearby sectors also show Q errors and\n"
+		"   ? is inconclusive. Run menu 31 on the same CD in the same output\n"
+		"   folder. Match shows M for shared subchannel sites and counts per\n"
+		"   second in close-ups. Read the audio results separately.\n"
+		"   V = clear C2 and an AccurateRip match.\n"
+		"   ! = C2 flag or a difference between audio reads.\n"
+		"\n"
+		"   CL9P saves fete_sweep.csv. Use Cancel to stop. Usable partial\n"
+		"   sweeps go to fete_sweep_partial.csv. CL99 saves one observation\n"
+		"   in fete_snapshot.csv. Other models use fete_scan.csv or\n"
+		"   fete_scan_partial.csv when supported.",
+		"Locating repeatable disc disturbances and checking the audio." });
 
 	PrintEntry({ "34. Check CD against AccurateRip",
 		"Reads the current CD and checks its audio against AccurateRip reference\n"

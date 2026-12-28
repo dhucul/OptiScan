@@ -264,6 +264,10 @@ void Tests() {
     Check(ParseBatchChoices(" 34 , 5,\t1 34  32\n5 ", &error) == std::vector<int>{34,5,1,32} &&
           error.empty(), "Valid delimiters and first-occurrence order");
     Check(Run("29,28") == 0 && !sim.scans && !sim.opens, "Drive-free batch needs no hardware");
+    Check(std::wstring(CommandLabels[30]) == L"31. Jitter / beta scan (LiteOn) *" &&
+          std::wstring(CommandLabels[32]) == L"33. FE/TE servo scan (LiteOn) *" &&
+          ButtonNeedsPrescan(30) && ButtonNeedsPrescan(32),
+          "LiteOn scan labels keep the source disc prescan marker");
     Check(Run("15,17,15,34") == 0 && sim.operations == std::vector<int>{13,15,34} && sim.reads == 1,
           "AccurateRip and earlier checks share one verified source scan");
     Check(Run("34", "stop-lookup") == 0 && sim.operations == std::vector<int>{34},

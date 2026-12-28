@@ -974,7 +974,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		// Button 31 validates audio and device identity before any speed request.
 		case JitterMenuOperation:
 			dispatchStatus = copier.RunJitterWorkflow(disc,hasTOC,workDir,MoveFileExW,[] {
-				if (!GuiInput::PromptYesNo("Experimental CL9P beta",
+				if (!GuiInput::PromptYesNo("CL9P beta estimates",
 					"Include beta estimates with jitter? You can choose the frequency next.\n\n"
 					"This temporarily changes undocumented measurement controls. OptiScan checks "
 					"restoration after every snapshot. A failed cleanup may require a drive power cycle.\n\n"

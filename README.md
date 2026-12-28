@@ -50,7 +50,7 @@ Run `OptiScan-3.68-Setup.exe` on 64-bit Windows 10 or later. Setup requires admi
 
 - Batch Run checks the source disc before reusing a scan, reports missing diagnostic files and respects Stop during writer setup. Erase CD-RW verifies the result before reporting success.
 - BLER, C2 and copy-protection reports explain which checks completed and where the evidence was inconclusive.
-- Drive Capabilities separates advertised features from observed results. Chipset Identification uses passive queries, and the experimental LiteOn scans explain when the drive cannot provide measurements.
+- Drive Capabilities separates advertised features from observed results. Chipset Identification uses passive queries, and the LiteOn scans explain when the drive cannot provide measurements.
 
 **New in 3.61**
 
@@ -163,7 +163,7 @@ Run **Rescan disc** to check [pregaps](#pre-gap-scanning), including [Track 1](#
 > | Drive family | Support level |
 > |---|---|
 > | **Classic Plextor** (PX-708, PX-712, PX-716, PX-755, PX-760, Premium/Premium2) | Best supported for audio extraction and Plextor Q-Check/vendor features |
-> | **LiteOn / MediaTek-based drives** (including some ASUS and Plextor OEM models) | Support varies by model for ripping, subchannel and quality scans. Jitter/beta and FE/TE readback are experimental. |
+> | **LiteOn / MediaTek-based drives** (including some ASUS and Plextor OEM models) | Ripping, subchannel reads and quality scans vary by model and firmware. The iHAS124 F with CL9P supports both [LiteOn scans](#liteon-scans-in-menus-31-and-33). |
 > | **Pioneer drives** (BDR/DVR families) | Partially supported; normal extraction and some Pioneer-specific quality checks may work, but not all ripping, writing, subchannel, pregap, or reporting features are supported on every model |
 > | **LG/HL-DT-ST and other MediaTek-based drives** | Partially supported; some models work well for basic operations, while others may need slower reads or may reject raw read, subchannel, pregap, CD-Text, or write-mode commands |
 > | **Generic MMC optical drives** | Basic ripping, writing, and scans may work if the required MMC commands are accepted, but advanced features are not guaranteed |
@@ -235,17 +235,14 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
 - **Chipset identification** — shows the selected drive's identity, estimates its controller family from the model and reports the Windows bus type. Works with an empty tray.
 - **Disc balance check** — compares read stability at verified speed settings with three reads at each sampled location and suggests a ripping speed when measurements support one
+- **[Jitter / beta scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 31 plots timing peaks and optional beta estimates, then checks affected tracks on CL9P.
+- **[FE/TE servo scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 33 graphs focus and tracking readings. On CL9P, it also compares repeatable optical disturbances with menu 31 and checks the audio.
 
 ### Utility
 - **Rescan disc** — re-reads disc TOC and metadata; supports switching between multiple drives
 - **Check for updates** — queries GitHub Releases for newer versions
 - **Help** — built-in test descriptions
 - **Pioneer CD Check** — hardware audio-quality measurement on supported Pioneer drives (`WRITE/READ BUFFER 0xE6`) with Quick 0.05 mm radial sampling or a full-range pass, reporting C1/C2 uncorrectable counts and tracking-error peaks with Pioneer's A/B/C/D grading
-- **Jitter / beta scan (experimental)** — reads [LiteOn/MediaTek raw packets](docs/scsi-quality-scan-commands.md#experimental-jitter-and-beta-readback) for up to 75 audio sectors at a time. The iHAS124 F on CL9P reports one-second jitter candidates and offers [optional beta estimates](docs/scsi-quality-scan-commands.md#optional-cl9p-beta-snapshots) after every CD second or roughly once per CD minute. The per-second option runs a separate jitter interval for each second and takes considerably longer. Menu 31 plots the raw jitter and selected beta estimates on a shared disc-time axis in the console. Each column shows the average and range. On CL9P, OptiScan [checks local jitter peaks](docs/scsi-quality-scan-commands.md#cl9p-peak-checks) for digital silence and makes three 0x6C and Q CRC checks around each peak, including those with silent endings. The **Optic** row retains **D** for sustained, repeatable disturbances. The **Q CRC** row counts recurring checksum failures at the same addresses. Close-ups show each warning at one second per column. OptiScan reads tracks containing peaks outside silence or intersecting D once in both C2 formats. It checks track checksums against AccurateRip at +6 stereo frames. The graph marks silent endings (S), clear C2 with an AccurateRip match (V), read warnings (!), no checksum match (X), incomplete or disputed checks (?) and other peaks to review (R). Track lines show C2 counts and AccurateRip confidence. No audio is saved. Use **Show controls** to return to the menu. Beta uses temporary controller settings and has no physical calibration or precise sector address. A rejected probe leaves drive support unconfirmed and says nothing about disc quality. Completed scans save `jitter_scan.csv`. Usable partial results go to `jitter_scan_partial.csv`.
-- **FE/TE servo scan (experimental)** — collects [raw focus and tracking error readings](docs/scsi-quality-scan-commands.md#experimental-fete-readback) over the selected audio tracks. A rejected command leaves FE/TE support unconfirmed. The readings have no verified units and cannot diagnose disc or drive faults. Use Cancel to stop. Completed scans save `fete_scan.csv`. Usable partial results go to `fete_scan_partial.csv`, preserving the previous completed log.
-- **ATAPI iHAS124 F** — menu 20 takes one servo snapshot. On CL9P, menu 33 checks Q subchannel positions and graphs likely focus error (`0x24`), likely tracking error (`0x75`), signal level and span (`0x6C`). Sustained high spans trigger [per-second close-ups](docs/scsi-quality-scan-commands.md#per-second-cl9p-rescans) and mark [regions for automatic audio checks](docs/scsi-quality-scan-commands.md#automatic-verification-of-cl9p-servo-flags). Each close-up shows FE span, TE span, 0x6C span and midpoint relative to nearby unflagged seconds. Three passes use temporary monitor selection. OptiScan checks restoration before audio reads. After temporary mode cleanup on a single-session audio CD, OptiScan reads each affected track in both C2 formats and checks AccurateRip at +6 stereo frames. An automatic jitter pass then adds a purple **Jitter** row on the same one-second time axis. A full bar means at least 20 raw units above the nearby median, the menu 31 threshold for review. The [PCM row](docs/scsi-quality-scan-commands.md#digital-silence-in-the-per-second-graph) checks both channels for digital silence during the paired C2 reads. **S** marks a fully silent second, **P** a partial silent run of at least 588 stereo frames and **.** no qualifying silence. The [Optic row](docs/scsi-quality-scan-commands.md#repeatable-optical-disturbances) keeps **D** visible for a sustained, repeatable 0x6C disturbance even during silence. **+** marks repeated high visits that fall short of that rule. **Q CRC** counts sectors with a failed Q checksum at the same address on all three passes. The text under each graph identifies silence at the span and jitter peaks. Track read warnings, checksum mismatches and incomplete evidence take priority over silence. The span graph shows V for verified, ! for C2 or audio differences, X for an unmatched checksum, ? for incomplete or disputed reads and R for review. Region counts, full-track results and Q checksum failures are separate. Use **Show controls** to return to the menu. A span flag alone cannot confirm audio damage or a drive fault. Servo and jitter readings come from separate passes. Exact servo locations and physical units are unknown. Completed sweeps save `fete_sweep.csv`. Interrupted sweeps with usable rows save `fete_sweep_partial.csv` without defect flags. CL99 retains the single observation in `fete_snapshot.csv`.
-- **Raw P-W comparison on CL9P** — menus 31 and 33 automatically [compare recurring Q and R–W discrepancies](docs/scsi-quality-scan-commands.md#raw-p-w-comparison-in-menus-31-and-33) inside each sustained 0x6C warning with nearby sectors. On the console graph, **L** favors a localized disc issue. **B** means nearby sectors also show Q errors, so check another disc before suspecting the drive. **?** is inconclusive and **\*** marks mixed results. The per-second **Raw PW** row counts sectors with the same discrepancy on at least three of four visits. C2 and AccurateRip results stay separate.
-- **Matching raw sites across menus** — use the same CD and output folder in either order. The second graph [compares the two completed scans](docs/scsi-quality-scan-commands.md#exact-matches-between-menus-31-and-33). **Match** shows **M** where the same sector and symbol positions recur. The close-up gives counts per second. **0** means no match and blank means no shared check. These are subchannel readings, separate from audio errors.
 - **Batch run** — runs several operations in sequence and reuses the TOC and metadata pre-scan while the same source disc can be confirmed
 - **Clear info box** — clears the GUI output pane when idle; doubles as Cancel for the active workflow (or current batch step) while a workflow is running
 
@@ -291,9 +288,9 @@ The table lists each operation by its command number. The **Operations** menu sh
 | 28 | Utilities | Check for updates |
 | 29 | Utilities | Help (test descriptions) |
 | 30 | Drive Tools | Pioneer CD Check (audio quality) |
-| 31 | Drive Tools | Jitter / beta scan (experimental, LiteOn) |
+| 31 | Drive Tools | Jitter / beta scan (LiteOn) |
 | 32 | Drive Tools | Erase CD-RW (rewritable) |
-| 33 | Drive Tools | FE/TE servo scan (experimental, LiteOn) |
+| 33 | Drive Tools | FE/TE servo scan (LiteOn) |
 | 34 | Disc Quality | Check CD against AccurateRip |
 | 35 | Utilities | Batch run (multiple operations) |
 | 36 | Utilities | Clear info box |
@@ -560,6 +557,51 @@ For a complete, validated sector scan, OptiScan applies the first matching row a
 The sector scan saves `bler_scan.csv`. Comment lines starting with `#` include the summary, track results, clusters and C1 intervals. The data table uses the same record types as option 8. For a graph, select `Record = Interval` and plot `PointersPerSecond` against `DiscTime` or `LBA`. The `Sectors` column gives each interval's length. `Sector` rows identify individual warnings and failures. `Command` and `ValidationCommand` rows describe attempts and must be excluded from totals. Pioneer hardware scans retain their own counter columns.
 
 OptiScan stages the CSV before replacing the previous log. Cancellation, a detected disc change or a failed export leaves the previous log in place.
+
+---
+
+### LiteOn scans in menus 31 and 33
+
+Use **31. Jitter / beta scan** to find timing peaks and **33. FE/TE servo scan** to locate changes in the optical signal. On an **iHAS124 F with CL9P**, run both on the same single-session audio CD in the same output folder, in either order. The second scan automatically compares the two completed scans. Read the graphs in the OptiScan console and select **Show controls** to return to the menu.
+
+#### Choosing a scan
+
+- **Menu 31** plots [raw jitter readings](docs/scsi-quality-scan-commands.md#atapi-ihas124-f-with-cl9p) for each whole CD second. Look for peaks above the surrounding readings. For a faster scan with both graphs, enable [beta estimates](docs/scsi-quality-scan-commands.md#optional-cl9p-beta-snapshots) and choose **No** when asked to measure beta every second. This samples beta about once per CD minute. **Yes** samples it after every second and takes much longer. Each graph column shows the mean and range. Beta near zero suggests balanced peaks.
+- **Menu 33** plots [likely focus error (FE, `0x24`) and tracking error (TE, `0x75`)](docs/scsi-quality-scan-commands.md#cl9p-sweep) alongside the `0x6C` signal level and span. Span measures how much the signal varies. Sustained increases trigger [one-second close-ups](docs/scsi-quality-scan-commands.md#per-second-cl9p-rescans) with three servo passes, [digital silence checks](docs/scsi-quality-scan-commands.md#digital-silence-in-the-per-second-graph) and a [separate jitter pass](docs/scsi-quality-scan-commands.md#jitter-in-the-per-second-graph).
+
+The drive takes these readings in sequence. Beta and servo readings have no exact sector timestamp. The values are uncalibrated and have no absolute pass/fail limits. OptiScan checks restoration of temporary drive settings.
+
+#### Reading the graphs
+
+| Row | What to look for |
+|---|---|
+| Peaks / PCM | On menu 31, **S** means the jitter peak ended in digital silence. On menu 33, **S** means the whole second was silent, **P** a partial silent run and **.** no qualifying run. |
+| Optic | **D** marks a [repeatable rise in 0x6C span](docs/scsi-quality-scan-commands.md#repeatable-optical-disturbances) over at least three seconds. It stays visible during silence. **+** means repeated high readings fell short of that rule. |
+| Q CRC | Counts sectors where the Q checksum failed at the same address on all three visits. Q carries position information. |
+| Raw / Raw PW | **L** suggests a localized disc issue. **B** means nearby sectors also show Q errors. **?** is inconclusive and `*` indicates mixed results. The close-up counts sectors per second with [recurring raw subchannel discrepancies](docs/scsi-quality-scan-commands.md#raw-p-w-comparison-in-menus-31-and-33) seen on at least three of four reads. |
+| Match | **M** means [both scans found the same sector and symbol position or pair](docs/scsi-quality-scan-commands.md#exact-matches-between-menus-31-and-33). The close-up counts matches per second. **0** means both scans checked but found no match. Blank means no shared check. **9** means nine or more. |
+
+If there are no shared warning seconds, the row stays hidden. With fewer than three nearby seconds for comparison, **Raw** remains inconclusive, but completed readings can still contribute to **Match**.
+
+#### Checking the audio
+
+Look at the track results to see whether a disturbance affected the audio. Menu 31 checks tracks with [peaks outside silence or a D warning](docs/scsi-quality-scan-commands.md#cl9p-peak-checks). Menu 33 checks tracks overlapping [flagged regions](docs/scsi-quality-scan-commands.md#automatic-verification-of-cl9p-servo-flags). Both compare audio from two C2 read formats and check full-track AccurateRip checksums at +6 stereo frames when references are available. No audio files are saved.
+
+**Unconfirmed 0x20** counts sectors where the extended C2 read had only a final `0x20` byte set and the compact C2 read was clear. OptiScan reports these separately from confirmed C2 errors.
+
+- **V** means clear C2 reads and an AccurateRip match. A track can show **D** and **M** while its audio verifies.
+- **!** means a C2 flag or a difference between audio reads. **X** means no AccurateRip match at the tested offset.
+- **?** means incomplete or disputed audio evidence. **R** marks a result for review.
+
+#### Saved scans
+
+| Scan | Completed | Usable partial scan |
+|---|---|---|
+| 31 | `jitter_scan.csv` | `jitter_scan_partial.csv` |
+| 33 on CL9P | `fete_sweep.csv` | `fete_sweep_partial.csv` |
+| 33 on other supported models | `fete_scan.csv` | `fete_scan_partial.csv` |
+
+**Cancel** preserves the last completed log. Only completed scans contribute to **Match**. On the iHAS124 F, menu 20 takes a single servo snapshot. With CL99 firmware, menu 33 saves a single observation in `fete_snapshot.csv`. On other drives, support depends on the [jitter](docs/scsi-quality-scan-commands.md#other-drives) and [servo](docs/scsi-quality-scan-commands.md#other-models) probes. A rejected command leaves drive support unconfirmed.
 
 ---
 

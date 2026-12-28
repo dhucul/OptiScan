@@ -1,4 +1,4 @@
-// Menu 33. Experimental servo observations and CL9P span screening.
+// Menu 33. Servo observations and CL9P span screening.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
 #include "ConsoleGraph.h"
@@ -236,7 +236,7 @@ void PrintSpanIndicators(const FeTeResult& r) {
     using Point=Cl99Servo::SpanPoint;
     const Point *first=nullptr,*peak=nullptr;
     unsigned end=0,failures=0,count=0,assessed=0,regions=0;
-    std::cout << "\n  0x6C span - possible disc defects (experimental)\n"
+    std::cout << "\n  0x6C span - areas to inspect\n"
               << "  Flags need 3 consecutive elevated samples. Q checks are separate.\n";
     auto finish=[&] {
         if (!first) return;
@@ -618,7 +618,7 @@ struct ServoMode {
     static constexpr auto second=&Sample::te;
     static constexpr auto firstName="FE";
     static constexpr auto secondName="TE";
-    static constexpr auto title="Focus / Tracking-Error";
+    static constexpr auto title="FE/TE Servo";
     static constexpr auto support="FE/TE";
     static constexpr auto fields="focus or tracking error";
     static constexpr auto columns="focus_error,tracking_error";
@@ -832,7 +832,7 @@ void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
             lo75=std::min(lo75,int(reading.s75)); hi75=std::max(hi75,int(reading.s75));
             lo24=std::min(lo24,int(reading.s24)); hi24=std::max(hi24,int(reading.s24));
         }
-        std::cout << "\n--- iHAS124 F CL9P servo sweep (experimental) ---\n"
+        std::cout << "\n--- iHAS124 F CL9P servo sweep ---\n"
                   << "  Q sectors traversed   " << r.covered << "/" << r.totalSectors << "\n"
                   << "  Matching Q positions  " << matches << "\n"
                   << "  Trace-matched pairs   " << sweep.windows.size() << "\n"
@@ -856,7 +856,7 @@ void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
         return;
     }
     std::ostringstream report;
-    report << "\n--- FE/TE Report (experimental raw values) ---\n"
+    report << "\n--- FE/TE Report (raw values) ---\n"
            << "  Audio coverage  " << r.covered << "/" << r.totalSectors << " sectors\n"
            << "  Samples         " << r.samples.size() << "\n"
            << "  Average FE      " << std::fixed << std::setprecision(1) << r.avgFe << "\n"

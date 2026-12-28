@@ -394,7 +394,7 @@ public:
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
         if (r.BetaEnabled() && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))
             return Fail("Drive state changed during beta confirmation.");
-        std::cout << "  CL9P experimental jitter candidate, raw units. "
+        std::cout << "  CL9P jitter readings in raw units. "
                   << (r.BetaPerSecond() ? "Beta snapshot after every CD second.\n" :
                       r.BetaEnabled() ? "Beta snapshot after each minute interval.\n" :
                       "Beta unavailable in jitter-only mode.\n")

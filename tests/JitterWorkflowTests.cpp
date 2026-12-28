@@ -115,7 +115,7 @@ int main() {
           live.normal.find(",4,3584,400,50,-400,-12.5000")!=std::string::npos &&
           live.normal.find(",5,4667,443,-63,-445,13.9404")!=std::string::npos,
           "each full CD second owns a verified jitter record and one separate beta measurement");
-    check(live.has("Jitter - raw readings") && live.has("Beta - experimental estimate (%)") &&
+    check(live.has("Jitter - raw readings") && live.has("Beta - estimate (%)") &&
           live.has("range -12.50% to 13.94%"),"accessible reports include both series and signed beta extrema");
 
     Accessibility::enabled=false;
@@ -124,7 +124,7 @@ int main() {
           dev.cl9p.summaries==6 && dev.cl9p.details==5 && dev.cl9p.triggers==5 && dev.cl9p.Restored() &&
           live.normal.find("150,908,0,5,2,2,4,1,1,11,11,")!=std::string::npos,
           "empty third second is remeasured with no stale detail or extra beta trigger");
-    check(live.has("Jitter - raw readings") && live.has("Beta - experimental estimate (%)") &&
+    check(live.has("Jitter - raw readings") && live.has("Beta - estimate (%)") &&
           live.has("-12.50%") && live.has("13.94%") && live.has("0:05") && live.has("\xe2\x96\x88"),
           "console graphs include the time axis, mean glyph and positive and negative levels");
     live=seconds(S::Good,plain(21*75));
@@ -138,17 +138,17 @@ int main() {
           dev.cl9p.Restored(),"long per-second scans preview verified results without extra triggers");
     live=seconds(S::BetaStale,plain(75));
     check(live.complete() && live.has("Jitter - raw readings") &&
-          live.has("Beta - experimental estimate (%) - no verified samples."),
+          live.has("Beta - estimate (%) - no verified samples."),
           "missing beta is labelled instead of drawing a zero trace");
     live=cl9p(S::Good);
-    check(live.complete() && live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
+    check(live.complete() && live.has("Jitter - raw readings") && !live.has("Beta - estimate"),
           "jitter-only mode draws only the requested series");
     live=seconds(S::CancelLater);
     check(live.status==2 && live.has("Partial scan - verified disc time") &&
-          live.has("Jitter - raw readings") && live.has("Beta - experimental estimate") &&
+          live.has("Jitter - raw readings") && live.has("Beta - estimate") &&
           live.has("0:01") && !live.has("100.0%"),"partial plots stop at the last verified pair");
     live=seconds(S::BetaRestore);
-    check(live.status==1 && !live.has("Jitter - raw readings") && !live.has("Beta - experimental estimate"),
+    check(live.status==1 && !live.has("Jitter - raw readings") && !live.has("Beta - estimate"),
           "failed cleanup cannot display measurements");
     Accessibility::enabled=true;
     auto review=[&](S s){

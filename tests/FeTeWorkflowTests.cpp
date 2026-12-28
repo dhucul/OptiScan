@@ -702,7 +702,7 @@ int main() {
           dev.addresses==std::vector<DWORD>{75,1,75,150,225,300},
         "separate trial, nonzero restart, and addressed 16-byte readbacks");
     check(r.has("100.0%") && r.has("900 at LBA 0") && r.has("800 at LBA 0") &&
-          r.has("190.8") && r.has("178.8") && r.has("experimental raw values") && r.has("unverified"),
+          r.has("190.8") && r.has("178.8") && r.has("FE/TE Report (raw values)") && r.has("unverified"),
         "statistics include the first interval and avoid a calibrated quality verdict");
     check(r.normal.find("# experimental=true")!=std::string::npos &&
           r.normal.find("4-5 unsigned BE16 FE, 6-7 unsigned BE16 TE")!=std::string::npos &&
