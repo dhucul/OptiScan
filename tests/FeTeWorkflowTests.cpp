@@ -43,12 +43,18 @@ void checkRawRoundTrip(Cl99Servo::Rescan later) {
                 auto& sec=edge.seconds.emplace_back();
                 sec.lba=at;
                 sec.optical.repeated=true;
+                sec.optical.usable=sec.optical.high=3; // Two high passes qualify D.
                 e.rows.push_back({at,4,4,false,{{at+5,40,96,15}}});
             }
             for (unsigned i=0;i<controls;++i) e.rows.push_back({600+75*i,4,0,true,{}});
             Cl9pRaw::Classify(e,edge.seconds);
             const auto label=menu+" with "+std::to_string(controls)+" nearby control seconds";
             check(e.verdict=="inconclusive" && matches(edge),label+" retains later matches");
+            if (controls==0) {
+                edge.seconds.front().optical.high=0;
+                check(!matches(edge),label+" rejects a warning without repeated high passes");
+                edge.seconds.front().optical.high=3;
+            }
             e.verdict="unavailable";
             check(matches(edge),label+" reads the older low-control export");
             e.note="Read failed.";
@@ -77,6 +83,7 @@ int main() {
                 auto& sec=group.seconds.emplace_back();
                 sec.lba=first+75*j;
                 sec.optical.repeated=scenario!=Raw::Quiet;
+                if (sec.optical.repeated) sec.optical.usable=sec.optical.high=7;
                 sec.optical.qVisits=scenario==Raw::NoFormatted ? 0 : Visits;
                 sec.optical.qFailures[5]=sec.optical.qFailures[27]=Visits;
             }
@@ -482,6 +489,7 @@ int main() {
             "# completed=true\n# drive=ATAPI iHAS124 F CL9P\n# raw_toc=6000 0 2000 4000\n"
             "# whole_seconds_planned=80\n# samples=80\n# trailing_sectors_excluded=0\n"
             "# raw_pw=1800 2025 disc_local 6 2 0 3 local\n"
+            "# raw_second=1350 control 4 0 0\n# raw_second=1275 control 4 0 0\n# raw_second=1200 control 4 0 0\n"
             "# raw_second=1800 event 4 12 3 1800:50:96:15 1807:50:96:15 1826:50:96:15\n"
             "# raw_second=1875 event 4 8 2 1875:50:96:7 1882:50:96:15\n"
             "# raw_second=1950 event 4 4 1 1951:50:96:15\n"
@@ -554,6 +562,9 @@ int main() {
     check(!r.status && r.has("0/288 positioned") && r.has("  FE     ") && r.text.find(std::string(24,'?'))!=std::string::npos &&
           r.sweep.find(" 1 -|-|- -|-|- -|-|- -|-|-")!=std::string::npos &&
           dev.ihas.compactSectors==6000, "stale positions create graph gaps while audio checks still run");
+    r=sweep(S::RepeatQShift,plain(6000));
+    check(!r.status && r.sweep.find("# optical=1800 D 7 7 0 -1")!=std::string::npos,
+          "shifted formatted Q cannot assign CRC failures to exact raw addresses");
     r=sweep(S::RepeatQRetry,plain(6000));
     check(!r.status && r.sweep.find("# optical=1800 D 7 7 3 1 1807")!=std::string::npos,
           "a rejected Q attempt contributes no votes, only a validated retry counts");
@@ -754,7 +765,8 @@ int main() {
     r=run(Case::ShortHead);
     check(r.status==1 && r.preserved() && !dev.polls && r.has("READ CD at LBA 16 short transfer"),
         "a partial audio transfer cannot drive an interval");
-    for(auto test:{Case::Short0,Case::Short6,Case::Short15,Case::Overlong,Case::DeferredData,
+    check(run(Case::RecoveredData).complete(),"complete current recovered servo data remains usable");
+    for(auto test:{Case::Short0,Case::Short6,Case::Short15,Case::Overlong,Case::DeferredData,Case::MalformedSense,
                    Case::LateEmpty,Case::IncompleteSense,Case::FailedWithData}){
         r=run(test);
         check(r.status==1 && r.preserved() && r.partial.starts_with("# completed=false") &&

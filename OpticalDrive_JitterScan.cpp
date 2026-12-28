@@ -327,8 +327,9 @@ struct JitterMode {
     static void SetFormat(Result& r,ScsiDrive& d) { r.format=d.JitterState().format; }
     static const char* Format(const Result& r) { return JitterFormatName(r.format); }
     static DWORD PacketSize(const Result& r) {
-        if (r.format==JitterFormat::Unknown) return 0;
-        return r.format==JitterFormat::Addressed80 ? 16 : 12;
+        if (r.format==JitterFormat::Addressed80) return 16;
+        if (r.format==JitterFormat::LegacyA2) return 12;
+        return 0;
     }
 
     static bool ScanCl9p(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,

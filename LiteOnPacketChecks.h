@@ -16,7 +16,14 @@ inline std::string SenseText(BYTE key, BYTE asc, BYTE ascq) {
     return text.str();
 }
 
+// The transport also returns success for NO SENSE and RECOVERED ERROR.
+// Residual data is usable only with complete sense for this command.
+inline bool AcceptReply(const ScsiCommandSense& sense) {
+    return !sense.malformed && (!sense.response || (sense.Current() && sense.key<=1));
+}
+
 inline std::string CommandFailure(const ScsiCommandSense& sense) {
+    if (sense.malformed) return " returned malformed SCSI sense data.";
     if (!sense.hasCodes) return " failed without usable SCSI sense data.";
     const bool rejected=sense.Rejected() && sense.asc==0x24;
     std::ostringstream message;

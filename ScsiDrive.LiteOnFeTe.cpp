@@ -82,18 +82,30 @@ bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::s
         BYTE cmd[12]{0xbe,0,0,BYTE(at>>16),BYTE(at>>8),BYTE(at),0,0,BYTE(size),0,2};
         auto data=std::span(buffer).first(size*16);
         DWORD hits=0,first=0,last=0,failed=0;
+        bool shifted;
         for (int attempt=0;attempt!=2;++attempt) {
             if (!read(cmd,data,"READ CD (Q only)")) return false;
             hits=failed=0;
+            shifted=false;
             for (DWORD i=0;i<size;++i) {
                 DWORD position=0;
-                if (!ValidQChecksum(buffer.data()+16*i)) { ++failed; continue; }
-                if (!MatchQ(buffer.data()+16*i,at+i,position)) continue;
+                const auto* q=buffer.data()+16*i;
+                if (!ValidQChecksum(q)) { ++failed; continue; }
+                if (!MatchQ(q,at+i,position)) {
+                    if (optical && (q[0]&15)==1) shifted=true;
+                    continue;
+                }
+                // Broad positioning allows drift. An exact CRC vote does not.
+                if (optical && position!=at+i) shifted=true;
                 if (!hits) first=position;
                 last=position;
                 ++hits;
             }
-            if (hits>size/2) break;
+            if (!shifted && hits>size/2) break;
+        }
+        if (shifted) {
+            detail="Shifted Q positions at LBA "+std::to_string(at)+".";
+            return false;
         }
         if (hits<=size/2) {
             detail="Too few valid Q positions at LBA "+std::to_string(at)+" ("+
@@ -704,7 +716,7 @@ bool ScsiDrive::FeTeCommand(bool init, DWORD address, FeTeSample& reply) {
     const bool ok=SendSCSIWithDetails(cdb,12,reply.packet.data(),length,sense,true,10,&reply.bytes);
     // GOOD has no sense response. With recovered-error status, require
     // complete current sense before treating residual data as a reply.
-    const bool accepted=ok && (!sense.response || sense.Current());
+    const bool accepted=ok && LiteOnReadback::AcceptReply(sense);
     if (accepted && reply.bytes==length) return true;
 
     std::ostringstream message;

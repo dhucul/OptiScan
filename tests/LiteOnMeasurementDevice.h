@@ -31,7 +31,7 @@ enum class Case {
     CancelEnterCommit, CancelLeaveCommit, Replay, RetryTrial, EmptyTrial, InvalidTrial, PaddingOnly,
     Qualified, BadRestartLength, Short15, Overlong, RejectTrial, CancelTrial, DeferredData, FailStartHead,
     ServoOpcode, BadTrialInit, MediumAtEnd, DeferredOpcode, IncompleteSense, FailedWithData,
-    ShortHead, NoField, NoQualifier
+    ShortHead, NoField, NoQualifier, MalformedSense, MalformedInit, RecoveredData
 };
 struct Device {
     IhasServoDevice ihas;
@@ -226,6 +226,7 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
         if(is(Case::NoSense))return false;
         if(is(Case::Transient))return reject(2,4);
         if(is(Case::Deferred)){reject(5,0x24);sense.response=0x71;return false;}
+        if(is(Case::MalformedInit)){reject(5,0x24);sense.malformed=true;return false;}
         if(is(Case::BadInit)){*got=0;return true;}
         if(dev.probes==2 && is(Case::CancelRestart))g_interrupt.SetInterrupted(true);
         if(dev.probes==2 && is(Case::RejectRestart))return reject(5,0x24);
@@ -276,6 +277,8 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
             if(is(Case::Overlong))*got=17;
             if(is(Case::DeferredData))sense={0x71,1,0x17,0,true,{}};
             if(is(Case::IncompleteSense))sense={0x70,1,0x17,0,false,{}};
+            if(is(Case::MalformedSense) || is(Case::RecoveredData))
+                sense={0x70,1,0x17,0,true,{},is(Case::MalformedSense)};
             if(is(Case::FailedWithData)){
                 reject(3,0x11);*got=len;p[2]=3;be16(p+4,901);return false;
             }
@@ -384,7 +387,10 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     auto old=std::cout.rdbuf(output.rdbuf());auto oldWide=std::wcout.rdbuf(wide.rdbuf());
     int status;
     if constexpr(servo)status=o.RunFeTeWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel);
-    else status=o.RunJitterWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel,[=] { return beta; });
+    else status=o.RunJitterWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel,[=] {
+        if (jitter==Cl9pJitterDevice::S::PromptRate) dev.read=3520;
+        return beta;
+    });
     r.stopped=g_interrupt.IsInterrupted();
     r.status=MenuOutcome::Finish(status,true,r.stopped,Operation);
     std::cout.rdbuf(old);std::wcout.rdbuf(oldWide);

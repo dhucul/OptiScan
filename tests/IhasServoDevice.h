@@ -20,7 +20,7 @@ struct IhasServoDevice {
         AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail,
         SilentRun, SilentC2, SilentDifferent, SilentDisputed,
         RescanStale, RescanShort, RescanCancel, RescanRestore, RescanGuard, RescanSwap,
-        RepeatQCancel, RepeatQSwap, RepeatQRetry
+        RepeatQCancel, RepeatQSwap, RepeatQRetry, RepeatQShift
     };
     using S=Scenario;
     S scenario=S::None;
@@ -137,11 +137,14 @@ struct IhasServoDevice {
             if (scenario==S::QShort) --*got;
             for (DWORD i=0;i<c[8];++i) {
                 DWORD frame=at+i+150+(scenario==S::QDisplaced ? 6 : 0);
+                const bool displaced=scenario==S::RepeatQShift && rescan && c[8]==75 && at==1800;
+                if (displaced) ++frame;
                 auto* q=data+i*16;
                 BuildPositionQ(q,0,1,1,0,0,0,BYTE(frame/4500),BYTE(frame/75%60),BYTE(frame%75));
                 if (scenario==S::ZeroCRC && at+i==76278)
                     BuildPositionQ(q,0,7,1,1,10,69,16,59,3); // inverted CRC = 0000
                 if (scenario==S::BlankQ && at+i==0) memset(q,0,12);
+                if (displaced && i==7) q[10]^=1;
                 if (scenario==S::RepeatQRetry && rescan && c[8]==75 && at==1800 &&
                     (i==7 || qReads.size()<2 || qReads[qReads.size()-2]!=qReads.back())) q[10]^=1;
                 if (scenario==S::SilentRun && rescan && c[8]==75) {

@@ -136,6 +136,13 @@ class Reader {
         return Poll(true) && status==before;
     }
 
+    bool ReadyToStart() {
+        if (!Poll()) return false;
+        if (status[0]==5) return ConfirmAbort();
+        return (status[0]==0 || Finished()) && !status[1] && !status[2] &&
+               status[4]<60 && status[5]<frames;
+    }
+
     bool SameSpeed() {
         WORD now=0,w=0;
         return unchanged() && drive.ReadCleanupSpeed(now,w) && unchanged() && now==read && w==write;
@@ -310,12 +317,11 @@ class Reader {
         if (!disc.mediaIdentity || disc.mediaIdentity!=r.identity)
             return Fail("CL9P requires a media counter recorded with the TOC. Rescan the disc.");
         if (ranges.size()!=1 || ranges.front().first!=0 ||
-            ranges.front().second+1!=disc.leadOutLBA || disc.sessionCount>1 ||
+            ranges.front().second+1!=disc.leadOutLBA || disc.sessionCount!=1 ||
             disc.leadOutLBA<frames || disc.leadOutLBA>80*60*frames)
             return Fail("CL9P needs a single all-audio CD of up to 80 minutes.");
         r.totalSeconds=disc.leadOutLBA/frames;
-        if (!unchanged() || g_interrupt.IsInterrupted() || !Poll() ||
-            (status[0] && !Finished() && !ConfirmAbort()))
+        if (!unchanged() || g_interrupt.IsInterrupted() || !ReadyToStart())
             return Fail("CL9P measurement engine unavailable or already busy.");
         if (status[0]==5) std::cout << "  Previous interval aborted. Verified stable stopped status.\n";
         if (!unchanged() || g_interrupt.IsInterrupted() || !drive.GetActualSpeed(read,write) ||
@@ -392,7 +398,8 @@ public:
         const DWORD scanSeconds=(std::min)(r.totalSeconds,maxSeconds);
         r.betaCadence=requestBeta ? requestBeta() : Cl9pBetaCadence::Off;
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
-        if (r.BetaEnabled() && (!SameSpeed() || !Poll() || (status[0] && !Finished() && !ConfirmAbort())))
+        // The modal prompt can outlive the original state check, even on "No".
+        if (requestBeta && (!ReadyToStart() || !SameSpeed()))
             return Fail("Drive state changed during beta confirmation.");
         std::cout << "  CL9P jitter readings in raw units. "
                   << (r.BetaPerSecond() ? "Beta snapshot after every CD second.\n" :

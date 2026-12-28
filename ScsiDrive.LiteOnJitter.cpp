@@ -26,15 +26,16 @@ bool ScsiDrive::JitterCommand(BYTE variant, DWORD at, JitterSample& sample, bool
     const DWORD length = variant==0x80 ? 16 : 12;
     ScsiCommandSense sense;
     const bool ok = SendSCSIWithDetails(cdb,12,sample.packet.data(),length,sense,true,10,&sample.bytes);
-    if (ok && sample.bytes==length) return true;
+    const bool accepted=ok && LiteOnReadback::AcceptReply(sense);
+    if (accepted && sample.bytes==length) return true;
 
     std::ostringstream message;
     message << (variant==0xa1 ? "Initialization" : "Readback") << " DF 1B "
             << std::hex << std::uppercase << int(variant) << std::dec
             << (variant==0xa1 ? " after seek to LBA " : " at LBA ") << at;
-    if (ok) message << " returned " << sample.bytes << " of " << length << " bytes.";
+    if (accepted) message << " returned " << sample.bytes << " of " << length << " bytes.";
     else {
-        rejected = sense.Rejected() && sense.asc==0x24;
+        rejected = !sense.malformed && sense.Rejected() && sense.asc==0x24;
         message << LiteOnReadback::CommandFailure(sense);
     }
     m_jitter.detail=message.str();

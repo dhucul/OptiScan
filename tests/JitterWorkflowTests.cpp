@@ -68,6 +68,15 @@ int main() {
           live.normal.find("jitter,beta")==std::string::npos,
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
     check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
+    for (auto scenario:{S::PromptRate,S::PromptBusy,S::BadIdleTime}) {
+        live=cl9p(scenario);
+        check(live.status==1 && live.preserved() && !dev.cl9p.starts && !dev.cl9p.writes,
+              "reject unsafe CL9P state before jitter-only start "+std::to_string(int(scenario)));
+    }
+    auto unknownSession=plain();
+    unknownSession.sessionCount=0;
+    live=cl9p(S::Good,unknownSession);
+    check(live.status==1 && live.preserved() && !dev.cl9p.polls,"unknown session count cannot start CL9P");
     auto beta=[](S scenario,DiscInfo d=plain()) {
         return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,Cl9pBetaCadence::PerMinute);
     };
@@ -84,6 +93,12 @@ int main() {
         check(live.complete() && live.has("0/1 verified") && dev.cl9p.Restored() &&
               live.normal.find(",443,-63,-445,")==std::string::npos,"omit invalid or stale beta without manufacturing zero");
     }
+    live=beta(S::BetaPadding);
+    check(live.complete() && live.has("0/1 verified") && dev.cl9p.Restored(),
+          "changes outside the ten-bit levels cannot establish fresh beta");
+    live=beta(S::BetaAttention);
+    check(live.status==1 && !live.hasTOC && live.preserved() && !dev.cl9p.afterAttention,
+          "a unit attention during beta latches the stop even when the media counter is unchanged");
     live=beta(S::BetaBadIdle);
     check(live.status==1 && !dev.cl9p.writes && live.preserved(),"unknown initial control state prevents writes");
     for (S scenario:{S::BetaSetup,S::BetaTorn,S::BetaCancel}) {
@@ -213,6 +228,19 @@ int main() {
             copy.replace(copy.find(from),from.size(),to);
             return copy;
         };
+        check(parse(edited("825:50:96:15","825:50:96:3"))<0 &&
+              parse(edited("825 control","900 control"))<0 &&
+              parse(edited("control 4 4 1","control 4 4 0"))<0,
+              "malformed or overlapping raw comparison controls invalidate matching");
+        check(parse(edited("3 1 1 1 Check","3 1 0 1 Check"))<0 &&
+              parse(edited("3 1 1 1 Check","3 1 1 2 Check"))<0 &&
+              parse(edited("3 1 1 1 Check","3"))<0,
+              "require complete raw summaries consistent with their control rows");
+        check(parse(edited("900 D 7 7 3 1 900","900 D"))<0 &&
+              parse(edited("900 D 7 7 3 1 900","900 D 7 7 3 1 901"))<0 &&
+              parse(edited("3 1 1 1 Check","3 1 1 1oops Check"))<0 &&
+              parse(edited("900 D 7 7","900 D 7 1"))<0,
+              "incomplete warning, wrong Q evidence and malformed control counts cannot authorize matches");
         check(parse(edited("completed=true","completed=false"))<0 && parse(peer.substr(0,peer.size()-4))<0 &&
               parse(edited("900:50:96:7","900:50:96:3"))<0 && parse(edited("907:50","900:50"))<0 &&
               parse(edited("907:50","975:50"))<0 && parse(edited("900 event 4","900 event 3"))<0 &&
@@ -413,7 +441,7 @@ int main() {
               "CL9P fails closed on invalid state or evidence "+std::to_string(int(scenario)));
     }
     live=cl9p(S::PreviousAbort);
-    check(live.complete() && dev.cl9p.polls==3 && dev.cl9p.starts==1 && live.has("stable stopped"),
+    check(live.complete() && dev.cl9p.polls==5 && dev.cl9p.starts==1 && live.has("stable stopped"),
           "CL9P can start after a confirmed previous abort");
     live=cl9p(S::AbortOnce);
     check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==1 && dev.cl9p.summaries==1 &&
@@ -442,7 +470,7 @@ int main() {
           live.partial.find("# samples=58\n")!=std::string::npos && !live.has("100.0%"),
           "a failed CL9P interval preserves the previous file and publishes only validated minutes");
     live=cl9p(S::Cancel);
-    check(live.status==2 && live.preserved() && dev.cl9p.polls==2 && !dev.cl9p.running &&
+    check(live.status==2 && live.preserved() && dev.cl9p.polls==3 && !dev.cl9p.running &&
           !dev.cl9p.summaries && !dev.cl9p.details && !live.has("Could not verify CL9P"),
           "CL9P cancellation drains status and verifies speed without collecting cancelled data");
     live=cl9p(S::CancelLater,plain(130*75));
@@ -456,7 +484,7 @@ int main() {
           !dev.sets && dev.cl9p.starts==2 && dev.cl9p.details==1,
           "cancellation still verifies actual rates and withholds partial data on a mismatch");
     live=cl9p(S::Change);
-    check(live.status==1 && !live.hasTOC && live.preserved() && dev.cl9p.polls==1 &&
+    check(live.status==1 && !live.hasTOC && live.preserved() && dev.cl9p.polls==2 &&
           !dev.cl9p.details,"a media change vetoes CL9P cleanup commands and data publication");
     auto mixed=plain();track(mixed,2,375,449,false);
     live=cl9p(S::Good,mixed);
@@ -526,7 +554,11 @@ int main() {
             (test==Case::ShortTrial || dev.addresses.empty()) && r.has("unconfirmed"),
             "unavailable or incomplete probe cannot start a sweep or guess a fallback "+std::to_string(int(test)));
     }
-    for(auto test:{Case::Short0,Case::Short6,Case::Short11,Case::ShortLegacy,Case::LateEmpty,Case::BadLength80,Case::BadLength12}){
+    check(run(Case::RecoveredData).complete(),"complete current recovered jitter data remains usable");
+    r=run(Case::MalformedInit);
+    check(r.status==1 && r.preserved() && dev.addresses.empty(),"malformed sense cannot authorize DF 1B fallback");
+    for(auto test:{Case::Short0,Case::Short6,Case::Short11,Case::ShortLegacy,Case::LateEmpty,Case::BadLength80,Case::BadLength12,
+                   Case::DeferredData,Case::IncompleteSense,Case::MalformedSense}){
         r=run(test);
         check(r.status==1 && r.preserved() && r.partial.starts_with("# completed=false") &&
             r.partial.find("sectors_covered=225")!=std::string::npos && dev.heads.size()==4,
@@ -559,6 +591,9 @@ int main() {
     row.sectors=1;row.bytes=12;row.packet[2]=2;
     auto target=root/L"prior.csv";std::ofstream(target)<<"keep";
     check(o.SaveJitterLog(jr,(root/L"valid.csv").wstring()),"valid single-row staged report can be saved");
+    jr.format=static_cast<JitterFormat>(99);
+    check(!o.SaveJitterLog(jr,(root/L"unknown.csv").wstring()),"unknown jitter format cannot be exported as legacy");
+    jr.format=JitterFormat::LegacyA2;
     row.bytes=11;
     check(!o.SaveJitterLog(jr,target.wstring()) && contents(target)=="keep",
         "a short packet cannot be exported even when the caller marks the scan complete");

@@ -117,6 +117,12 @@ public:
         Cl9pBeta b{after[0]*256+after[1],level(2),level(4),level(6)};
         // A latched tuple can survive an entire FF scan. A successful
         // command alone cannot establish that an identical result is fresh.
+        // Only the low ten bits of each level belong to the measurement.
+        // Changes in the unused bits cannot distinguish a retained tuple.
+        for (unsigned i:{2u,4u,6u}) {
+            before[i]&=3;
+            after[i]&=3;
+        }
         if (after!=before && b.Valid()) block.beta=b;
         return true;
     }

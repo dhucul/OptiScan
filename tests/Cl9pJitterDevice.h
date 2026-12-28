@@ -8,7 +8,8 @@ struct Cl9pJitterDevice {
                    PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange, BetaWrong, BetaStale, BetaSetup, BetaCancel,
                    BetaBadIdle, BetaRestore, BetaTorn, BetaChange, EmptyOnce, EmptyAlways,
                    EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
-                   LateBusyCancel, FarBusy, LateBusyThenEmpty,
+                   LateBusyCancel, FarBusy, LateBusyThenEmpty, PromptRate, PromptBusy, BadIdleTime,
+                   BetaPadding, BetaAttention,
                    PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
                    PeakChange, PeakCancel, PeakPlainMismatch, PeakLast, TrackC2, TrackDifferent, TrackShort,
                    TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute };
@@ -19,7 +20,7 @@ struct Cl9pJitterDevice {
     int starts=0, summaries=0, details=0, polls=0;
     bool running=false, aborted=false, overrun=false;
     BYTE registers[6]{0x19,0xf0};
-    int writes=0,triggers=0,bytesRead=0;
+    int writes=0,triggers=0,bytesRead=0,afterAttention=0;
     bool Restored() const { return !memcmp(registers,"\x19\xf0\0\0\0\0",6); }
 
     bool Send(const BYTE* c,BYTE size,BYTE* p,DWORD len,ScsiCommandSense& sense,
@@ -123,7 +124,8 @@ struct Cl9pJitterDevice {
                 if (scenario==S::LateBusySpeed) read=3520;
                 return true;
             }
-            if (scenario==S::Busy) p[0]=3;
+            if (scenario==S::BadIdleTime && !starts) { p[0]=1; p[4]=60; }
+            else if (scenario==S::Busy || (scenario==S::PromptBusy && polls==2 && !starts)) p[0]=3;
             else if (aborted || (scenario==S::PreviousAbort && !starts)) {
                 p[0]=5;
                 if (scenario==S::AbortChange) changed=true;
@@ -151,6 +153,7 @@ struct Cl9pJitterDevice {
             constexpr int regs[]{0x5210,0x5211,0x5252,0x5248,0x5249,0x5247};
             constexpr BYTE off[]{0x19,0xf0,0,0,0,0},on[]{0xd9,0xd0,1,0x80,7,1};
             const int reg=c[4]*256+c[5];
+            if (scenario==S::BetaAttention && triggers) ++afterAttention;
             int i=0;
             while (i<6 && reg!=regs[i]) ++i;
             if (c[1]==1) {
@@ -167,6 +170,7 @@ struct Cl9pJitterDevice {
                     bytesRead=0;
                     if (scenario==S::BetaCancel) g_interrupt.SetInterrupted(true);
                     if (scenario==S::BetaChange) changed=true;
+                    if (scenario==S::BetaAttention) { sense={0x70,6,0x29,0,true,{}}; return false; }
                 }
                 return true;
             }
@@ -176,8 +180,9 @@ struct Cl9pJitterDevice {
                 // Captured CL9P tuple and a synthetic negative estimate.
                 constexpr BYTE sample[]{0x12,0x3b,0x01,0xbb,0xff,0xc1,0xfe,0x43};
                 constexpr BYTE negative[]{0x0e,0x00,0x01,0x90,0x00,0x32,0xfe,0x70};
-                if (triggers || scenario==S::BetaStale) {
+                if (triggers || scenario==S::BetaStale || scenario==S::BetaPadding) {
                     p[3]=(triggers && triggers%2==0 ? negative : sample)[reg-0x5234];
+                    if (scenario==S::BetaPadding && triggers && reg==0x5236) p[3]^=0x80;
                     if (scenario==S::BetaWrong && reg==0x5235) ++p[3];
                     if (scenario==S::BetaTorn && ++bytesRead>8) ++p[3];
                 }
