@@ -59,6 +59,7 @@
     <ClInclude Include="Cl9pPeakReview.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl9pTrackChecks.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl9pCheckReport.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Cl9pRawCompare.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl9pBeta.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnMeasurement.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl99Servo.h"><Filter>Header Files</Filter></ClInclude>

@@ -1,5 +1,6 @@
 #include "LiteOnMeasurementChecks.h"
 #include "../Cl9pJitter.h"
+#include "../Cl9pRawCompare.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -166,11 +167,11 @@ int main() {
     Accessibility::enabled=false;
     {
         using Servo=IhasServoDevice::S;
-        auto optical=[](Servo scenario,S jitter=S::PeakQuiet) {
+        auto optical=[](Servo scenario,S jitter=S::PeakQuiet,const std::string& peer={}) {
             auto d=plain(975);
             track(d,2,975,1499);
             d.accurateRipLookupAttempted=true;
-            return runMeasurement<JitterMenuOperation>(Case::Control,d,scenario,jitter);
+            return runMeasurement<JitterMenuOperation>(Case::Control,d,scenario,jitter,Cl9pBetaCadence::Off,peer);
         };
         auto o=optical(Servo::SilentRun);
         check(o.complete() && o.has("Silent end (1)  0:12") && o.has("0x6C warning 0:11 - 0:13") &&
@@ -182,6 +183,51 @@ int main() {
               o.has("  Raw PW ") && o.normal.find("# raw_pw=825 1050 disc_local 9 3 0 ")!=std::string::npos &&
               o.normal.find("# raw_second=900 event 4 12 3 900:50:96:15")!=std::string::npos,
               "menu 31 checks raw symbols after cleanup and reports disc evidence even during silence");
+        check(o.normal.find("# raw_toc=1500 0 975\n")!=std::string::npos &&
+              !o.has("\n  Match  ") && o.has("Menu 33 comparison skipped"),
+              "no matches inferred from a previous invalid sweep");
+        const std::string peer=
+            "# completed=true\n# drive=ATAPI iHAS124 F CL9P\n# raw_toc=1500 0 975\n"
+            "# q_sectors_traversed=1500\n# q_sectors_planned=1500\n"
+            "# raw_pw=900 1125 inconclusive 3 1 1 1 Check\n"
+            "# raw_second=825 control 4 4 1 825:50:96:15\n"
+            "# raw_second=900 event 4 12 3 900:50:96:7 907:50:51:15 926:51:96:15\n"
+            "# raw_second=975 event 4 0 0\n# raw_second=1050 event 4 0 0\n"
+            "# optical=900 D 7 7 3 1 900\n# optical=975 D 7 7 3 0\n# optical=1050 D 7 7 3 0\n"
+            "host_start_lba,q_sectors,q_matches,first_q_lba\n0,1500,1490,0\n";
+        auto cross=optical(Servo::SilentRun,S::PeakQuiet,peer);
+        check(cross.complete() && cross.has("1 exact match in 2 shared s") &&
+              cross.has("Menu 31 = 6   Menu 33 = 3") && cross.has("\n     Match  ") &&
+              cross.text.find("\n  Match  "+std::string(12,' ')+"10")!=std::string::npos &&
+              cross.has("Silent end (1)") && cross.normal==o.normal,
+              "menu 31 aligns only shared event seconds and matches both slots regardless of visit masks");
+
+        auto parse=[](const std::string& csv,const std::vector<Cl9pTrackCheck>& verified={}) {
+            std::istringstream stream(csv);
+            Cl9pCompare::Peer other;
+            if (!other.Parse(stream,false,1500,"1500 0 975",verified)) return -1;
+            return int(other.rows.size());
+        };
+        auto edited=[&](const std::string& from,const std::string& to) {
+            auto copy=peer;
+            copy.replace(copy.find(from),from.size(),to);
+            return copy;
+        };
+        check(parse(edited("completed=true","completed=false"))<0 && parse(peer.substr(0,peer.size()-4))<0 &&
+              parse(edited("900:50:96:7","900:50:96:3"))<0 && parse(edited("907:50","900:50"))<0 &&
+              parse(edited("907:50","975:50"))<0 && parse(edited("900 event 4","900 event 3"))<0 &&
+              parse(edited("975 event","975 control"))<0,
+              "incomplete exports, weak masks, duplicate or misplaced sites and missing visits cannot match");
+        auto old=edited("# raw_toc=1500 0 975\n",
+            "# track_1=start 0 end_exclusive 975 paired 975 c2 0 pcm_diff 0 disputed 0 tail20 975 reference 1 "
+            "result verified v1 0000aabb v2 0000ccdd confidence1 1 confidence2 0\n");
+        Cl9pTrackCheck verified;
+        verified.number=1;verified.end=verified.paired=975;verified.calculated=verified.reference=true;
+        verified.v1=0xaabb;verified.v2=0xccdd;verified.confidence2=3;
+        check(parse(old)==0 && parse(old,{verified})==1,
+              "a pre-TOC log requires the same verified track checksums and limits to cover the entire second");
+        ++verified.v2;
+        check(parse(old,{verified})==0,"a different v2 checksum invalidates legacy matches even with identical v1");
         check(o.complete() && o.normal.find("# track_2=")!=std::string::npos && dev.cl9p.compactSectors==1500 &&
               !dev.ihas.measurements && dev.ihas.enables==1 && dev.ihas.disables==1,
               "a sustained disturbance reaching the next track checks both tracks once after PLDS cleanup");

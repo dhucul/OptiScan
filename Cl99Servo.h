@@ -134,6 +134,7 @@ struct RescanSecond {
     SilenceWindow silence;
     OpticalCheck optical;
     char rawMark=' '; // Confirmed raw Q/R-W sites per second. Blank outside a warning.
+    char matchMark=' '; // Exact cross-menu sites. Only shared event seconds get a digit.
 };
 struct RawSite {
     std::uint32_t lba=0;
@@ -150,6 +151,7 @@ struct RawCheck {
     std::vector<RawSecond> rows;
     unsigned sites=0, corroborated=0, controlSites=0, controls=0;
     std::string verdict="unavailable", note;
+    std::string comparison; // Extra evidence for the report, never a change to the verdict.
 };
 struct Rescan {
     std::vector<RescanSecond> seconds;

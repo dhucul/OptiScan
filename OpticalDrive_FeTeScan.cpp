@@ -3,6 +3,7 @@
 #include "LiteOnMeasurementWorkflow.h"
 #include "ConsoleGraph.h"
 #include "Cl9pCheckReport.h"
+#include "Cl9pRawCompare.h"
 #include "Cl9pJitter.h"
 
 namespace {
@@ -162,7 +163,12 @@ void PrintChecks(const FeTeResult& r,const Console::GraphOptions& opts,int maxim
         }
         std::cout << " Check " << (maximum>=1000 ? " " : "");
         Cl9pReport::Markers(marks);
-        if (!raw.empty()) std::cout << "\n Raw   " << (maximum>=1000 ? " " : "") << raw << Cl9pReport::RawLegend;
+        if (!raw.empty()) {
+            std::cout << "\n Raw   " << (maximum>=1000 ? " " : "") << raw;
+            Cl9pReport::MatchOverview(r.servoSweep->rescans,opts.firstLba,opts.sectorCount,opts.width,0,
+                                      maximum>=1000 ? "\n Match  " : "\n Match ");
+            std::cout << Cl9pReport::RawLegend;
+        }
         if (optical.find('D')!=std::string::npos)
             std::cout << "\n  D = repeatable 0x6C disturbance. Check shows audio results separately.";
         std::cout << "\n  V clear C2 + AR match   ! C2 or audio difference   X no AR match\n"
@@ -405,6 +411,7 @@ void DrawRescans(const FeTeResult& r) {
               << "         + high on 2+ visits only, . no repeat, ? insufficient readings.\n"
               << "  Q CRC  Sectors failing at the same address on all 3 passes (9 = 9+, ? incomplete).\n"
               << "  Raw PW = repeated Q/R-W sites per second (9 = 9+, ? unavailable, blank unchecked).\n"
+              << "  Match counts exact sites per second across both menus (9 = 9+, blank no comparison).\n"
               << "  Q failures concern position data. They do not establish audio damage.\n";
     if (jitter.completed)
         std::cout << "  Jitter (separate pass) is relative to the median 6-30 s away.\n"
@@ -535,6 +542,7 @@ void DrawRescans(const FeTeResult& r) {
                 }
                 std::cout << "\n  Raw PW ";
                 for (size_t i=begin;i<end;++i) std::cout << seconds[i].rawMark;
+                Cl9pReport::MatchDetails(group,begin,end);
                 std::cout << "\n  PCM    ";
                 for (size_t i=begin;i<end;++i) {
                     const char mark=pcm[i];
@@ -678,6 +686,11 @@ struct ServoMode {
         return true;
     }
 
+    static void CompareRaw(Result& r,const DiscInfo& disc,const std::filesystem::path& folder) {
+        if (r.servoSweep)
+            Cl9pCompare::Prepare(disc,r,r.servoSweep->rescans,r.trackChecks,folder,false);
+    }
+
     static bool SaveSweep(const Result& r,const std::wstring& filename,
                           const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
         const auto& sweep=*r.servoSweep;
@@ -702,6 +715,7 @@ struct ServoMode {
                 "gain_576a:gain_5733:gain_577b:positioned:median:threshold:flag. -1 means unavailable.\n"
              << "# q_sectors_traversed=" << r.covered << "\n# q_sectors_planned=" << r.totalSectors << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
+        if (r.completed && !r.rawToc.empty()) file << "# raw_toc=" << r.rawToc << '\n';
         WriteChecks(file,r);
         if (r.completed) WriteRescans(file,sweep);
         if (r.completed && !WriteJitter(file,r.rescanJitter)) return false;

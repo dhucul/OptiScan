@@ -2,10 +2,59 @@
 #include "../AccurateRip.h"
 #include "../Cl9pJitter.h"
 #include "../Cl9pRawPW.h"
+#include "../Cl9pCheckReport.h"
+#include "../Cl9pRawCompare.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
     return runMeasurement<FeTeMenuOperation>(test,std::move(disc));
+}
+
+// A completed warning at the disc edge must not invalidate later matches.
+void checkRawRoundTrip(Cl99Servo::Rescan later) {
+    for (bool jitter:{true,false}) {
+        const std::string menu=jitter ? "menu 33" : "menu 31";
+        auto matches=[&](const Cl99Servo::Rescan& edge) {
+            std::stringstream csv;
+            csv << "# completed=true\n# drive=ATAPI iHAS124 F CL9P\n# raw_toc=4500 0\n";
+            for (const auto* group:{&edge,&std::as_const(later)}) {
+                Cl9pReport::WriteRaw(csv,*group);
+                for (const auto& sec:group->seconds) Cl99Servo::WriteOptical(csv,sec);
+            }
+            if (jitter) {
+                csv << "# whole_seconds_planned=60\n# samples=60\n# trailing_sectors_excluded=0\n"
+                       "lba,raw_jitter_candidate,marker_minute\n";
+                for (int i=0;i<60;++i) csv << i*75 << ",860,0\n";
+            } else {
+                csv << "# q_sectors_planned=4500\n# q_sectors_traversed=4500\n"
+                       "host_start_lba,q_sectors,q_matches,first_q_lba\n0,4500,4500,0\n";
+            }
+            Cl9pCompare::Peer peer;
+            if (!peer.Parse(csv,jitter,4500,"4500 0",{}) || peer.rows.size()!=6 ||
+                !peer.rows.contains(0) || peer.rows.at(0).size()!=1) return false;
+            Cl9pCompare::Annotate(later,peer,!jitter);
+            return std::all_of(later.seconds.begin(),later.seconds.end(),[](const auto& s){return s.matchMark=='2';});
+        };
+        for (unsigned controls=0;controls<3;++controls) {
+            Cl99Servo::Rescan edge;
+            auto& e=edge.raw.emplace_back();
+            e.end=225;
+            for (unsigned at=0;at<e.end;at+=75) {
+                auto& sec=edge.seconds.emplace_back();
+                sec.lba=at;
+                sec.optical.repeated=true;
+                e.rows.push_back({at,4,4,false,{{at+5,40,96,15}}});
+            }
+            for (unsigned i=0;i<controls;++i) e.rows.push_back({600+75*i,4,0,true,{}});
+            Cl9pRaw::Classify(e,edge.seconds);
+            const auto label=menu+" with "+std::to_string(controls)+" nearby control seconds";
+            check(e.verdict=="inconclusive" && matches(edge),label+" retains later matches");
+            e.verdict="unavailable";
+            check(matches(edge),label+" reads the older low-control export");
+            e.note="Read failed.";
+            check(!matches(edge),label+" rejects other unavailable records with numeric counts");
+        }
+    }
 }
 }
 
@@ -78,17 +127,18 @@ int main() {
                 check(shifted && good && result.sites==6 && result.rows.at(3).badQ==8 &&
                       result.rows.at(3).visits==4 && result.verdict=="disc_local",
                       "discard the entire shifted packet before retrying without duplicate counts");
-            else if (scenario==Raw::Local)
+            else if (scenario==Raw::Local) {
                 check(good && result.verdict=="disc_local" && result.sites==6 && result.corroborated==6 &&
                       result.controls==6 && group.seconds[1].rawMark=='2',"one- and two-symbol raw errors count once per address");
-            else if (scenario==Raw::Broad)
+                checkRawRoundTrip(group);
+            } else if (scenario==Raw::Broad)
                 check(good && result.verdict=="widespread" && result.controlSites==12,
                       "equally affected nearby sectors prevent a disc-local verdict");
             else if (scenario==Raw::Two || scenario==Raw::Moving || scenario==Raw::Payload)
                 check(good && result.verdict=="inconclusive" && result.sites==0,
                       "two visits, changing symbol or payload without Q damage cannot vote "+std::to_string(int(scenario)));
             else if (scenario==Raw::NoFormatted || scenario==Raw::Tiny)
-                check(good && result.verdict!="disc_local" && result.sites==6,
+                check(good && result.verdict=="inconclusive" && result.sites==6,
                       "incomplete corroboration or no controls cannot classify the drive or disc "+std::to_string(int(scenario)));
             else
                 check(good && result.verdict=="unavailable" && result.rows.empty() &&
@@ -387,7 +437,7 @@ int main() {
     }
     Accessibility::enabled=false;
     {
-        auto quiet=[](S scenario,bool badReference=false) {
+        auto quiet=[](S scenario,bool badReference=false,const std::string& peer={}) {
             DiscInfo disc=plain(2000);
             track(disc,2,2000,3999);
             track(disc,3,4000,5999);
@@ -396,7 +446,7 @@ int main() {
                 disc.accurateRipPressings.assign(1,AccurateRipPressing(3));
                 disc.accurateRipPressings[0][0]={1,1,0,false};
             }
-            return runMeasurement<FeTeMenuOperation>(Case::Control,disc,scenario,Cl9pJitterDevice::S::Good);
+            return runMeasurement<FeTeMenuOperation>(Case::Control,disc,scenario,Cl9pJitterDevice::S::Good,Cl9pBetaCadence::Off,peer);
         };
         r=quiet(S::SilentRun);
         check(!r.status && dev.ihas.compactSectors==4000 && !dev.ihas.boundary &&
@@ -425,6 +475,29 @@ int main() {
               r.sweep.find(" disc_local ")!=std::string::npos &&
               r.sweep.find("1807:50:96:15")!=std::string::npos,
               "menu 33 preserves matching raw positions separately from silence and audio checks");
+        check(r.sweep.find("# raw_toc=6000 0 2000 4000\n")!=std::string::npos &&
+              r.has("Menu 31 comparison unavailable") && !r.has("\n  Match  "),
+              "menu 33 writes the TOC but leaves unsampled comparisons blank");
+        std::string peer=
+            "# completed=true\n# drive=ATAPI iHAS124 F CL9P\n# raw_toc=6000 0 2000 4000\n"
+            "# whole_seconds_planned=80\n# samples=80\n# trailing_sectors_excluded=0\n"
+            "# raw_pw=1800 2025 disc_local 6 2 0 3 local\n"
+            "# raw_second=1800 event 4 12 3 1800:50:96:15 1807:50:96:15 1826:50:96:15\n"
+            "# raw_second=1875 event 4 8 2 1875:50:96:7 1882:50:96:15\n"
+            "# raw_second=1950 event 4 4 1 1951:50:96:15\n"
+            "# optical=1800 D 7 7 3 2 1807 1826\n# optical=1875 D 7 7 3 0\n# optical=1950 D 7 7 3 0\n"
+            "lba,raw_jitter_candidate,marker_minute\n";
+        for (int n=0;n<80;++n) peer+=std::to_string(n*75)+",860,0\n";
+        const auto cross=quiet(S::SilentRun,false,peer);
+        check(!cross.status && cross.has("5 exact matches in 3 shared s") && cross.has("4 on all 8 reads") &&
+              cross.has("Menu 31 = 6   Menu 33 = 9") && cross.has("\n Match ") && cross.has("\n  Match  ") &&
+              cross.has("320 ") && cross.sweep.find("1807:50:96:15")!=std::string::npos && cross.has("  PCM    "),
+              "menu 33 adds exact per-second and overview matches without changing the scan");
+        auto wrong=peer;
+        wrong.replace(wrong.find("2000 4000"),4,"2001");
+        const auto skipped=quiet(S::SilentRun,false,wrong);
+        check(!skipped.status && skipped.has("Menu 31 comparison skipped") && !skipped.has("\n  Match  "),
+              "equal length and different track starts cannot produce a match");
         for (S scenario:{S::SilentC2,S::SilentDifferent,S::SilentDisputed}) {
             r=quiet(scenario);
             const auto expected=scenario==S::SilentDisputed ? "# silence=1800 ? 76 - -" : "# silence=1800 ! 76 - -";

@@ -312,6 +312,32 @@ records give LBA, zero-based symbol index, second index (96 for none)
 and pass bitmask (bits 0 through 3). The raw Q total counts failed reads
 across four visits. Each repeatable site counts once per sector.
 
+##### Exact matches between menus 31 and 33
+
+Run both menus on the same CD in either order, using the same output folder.
+The second report automatically reads the other menu's completed
+`jitter_scan.csv` or `fete_sweep.csv`. This comparison uses no extra
+drive commands. Each menu replaces its own completed log on success.
+
+The overview **Match** row shows **M** for a column containing at least
+one identical raw site. In each close-up the **Match** row counts exact
+sites per second, with 9 meaning nine or more. **0** means both tested
+the second and no sites matched. A blank means there was no comparison.
+Only overlapping warning seconds count. Nearby controls never count.
+Both logs must independently meet the three-of-four threshold at the same
+LBA and same symbol or pair. The visits can differ. The numerical summary
+also gives the subset observed on all eight visits. Neither the local
+classification nor the audio checks change because a site matched.
+
+New CL9P exports record `# raw_toc=` followed by the lead-out and all
+track starts in TOC order. Incompatible track layouts, conflicting
+verified checksums, partial scans and malformed raw records are skipped.
+For older logs without a TOC, OptiScan requires the same total sectors
+and a verified track number, boundaries and v1 and v2 checksums covering
+the entire second in both scans. This includes both tracks for a second
+straddling a boundary. The layout and audio can be identical on different
+physical copies. Use the same disc to evaluate repeatability.
+
 ##### Jitter in the per-second graph
 
 After restoring the monitors, exiting PLDS mode and checking the affected

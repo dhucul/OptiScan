@@ -253,6 +253,7 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
     }
     if ((result.completed || snapshot) && !g_interrupt.IsInterrupted() && unchanged()) {
         const auto path=folder/(snapshot ? L"fete_snapshot.csv" : sweep ? L"fete_sweep.csv" : Mode::log);
+        if (result.completed) Mode::CompareRaw(result,disc,folder);
         const bool saved=Save<Mode>(result,path.wstring(),unchanged,replace);
         if (saved || (!result.mediumChanged && !g_interrupt.IsInterrupted())) {
             (optical.*Mode::print)(result);

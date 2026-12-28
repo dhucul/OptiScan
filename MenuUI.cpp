@@ -371,6 +371,8 @@ void PrintHelpMenu() {
 		"   the default speed. The firmware controls speed during each interval.\n"
 		"   Optional beta estimates follow each CD second or minute. Scanning\n"
 		"   each second takes longer. Both modes use temporary controls.\n"
+		"   Match compares raw subchannel sites with the last menu 33 log\n"
+		"   for this CD in the same folder. M marks a shared site.\n"
 		"   Other drives use the experimental DF 1B jitter and beta probe.\n"
 		"   These uncalibrated values cannot establish disc quality.\n"
 		"\n"
@@ -399,6 +401,8 @@ void PrintHelpMenu() {
 		"   partial results go to fete_scan_partial.csv.\n"
 		"   iHAS124 F CL9P graphs FE, TE, 0x6C level and span. Sustained\n"
 		"   span increases mark areas to inspect for possible defects.\n"
+		"   Match compares raw subchannel sites with the last menu 31 log\n"
+		"   for this CD in the same folder. M marks a shared site.\n"
 		"   Measurements are sequential. Temporary PLDS mode may be used.\n"
 		"   See fete_sweep.csv or, if interrupted, fete_sweep_partial.csv.\n"
 		"   CL99 keeps a single observation in fete_snapshot.csv.",

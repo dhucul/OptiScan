@@ -657,6 +657,7 @@ struct LiteOnMeasurementResult {
     WORD measuredSpeedKB=0;
     bool mediumChanged=false, cleanupFailed=false;
     std::string reason;
+    std::string rawToc; // Validated all-audio lead-out and track starts for cross-menu comparison.
     bool completed = false;
     bool supported = false;
     DWORD totalSectors = 0;

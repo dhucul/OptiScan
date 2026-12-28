@@ -3,6 +3,7 @@
 #include "LiteOnMeasurementWorkflow.h"
 #include "Cl9pJitter.h"
 #include "Cl9pCheckReport.h"
+#include "Cl9pRawCompare.h"
 #include "ConsoleGraph.h"
 
 namespace {
@@ -72,7 +73,11 @@ void OpticalOverview(const JitterResult& r,const Console::GraphOptions& opts) {
     Console::Reset();
     std::cout << "\n     Q CRC  " << q;
     const auto raw=Cl9pReport::RawOverview(r.optical,opts.firstLba,opts.sectorCount,opts.width,37);
-    if (!raw.empty()) std::cout << "\n     Raw    " << raw << Cl9pReport::RawLegend;
+    if (!raw.empty()) {
+        std::cout << "\n     Raw    " << raw;
+        Cl9pReport::MatchOverview(r.optical,opts.firstLba,opts.sectorCount,opts.width,37,"\n     Match  ");
+        std::cout << Cl9pReport::RawLegend;
+    }
     std::cout << "\n  D sustained 0x6C rise   + repeated high   . no repeat   ? incomplete   blank unchecked"
               << "\n  Q CRC = most sectors per second failing at the same address on all 3 visits (9 = 9+).";
 }
@@ -166,6 +171,7 @@ void OpticalDetails(const JitterResult& r) {
             Console::Reset();
             std::cout << "\n  Q CRC  " << q << "\n  Raw PW ";
             for (auto i=begin;i<end;++i) std::cout << s[i].rawMark;
+            Cl9pReport::MatchDetails(group,begin,end);
             std::cout << "\n  Peaks  ";
             Cl9pReport::Markers(peaks);
             std::cout << "\n  Audio  ";
@@ -177,6 +183,7 @@ void OpticalDetails(const JitterResult& r) {
     else if (!Accessibility::IsEnabled())
         std::cout << "  One column per second. Full bars = jitter +20 raw or more, 0x6C span 4x baseline or more.\n"
                   << "  Raw PW = repeated Q/R-W sites per second (9 = 9+, ? unavailable, blank unchecked).\n"
+                  << "  Match counts exact sites per second across both menus (9 = 9+, blank no comparison).\n"
                   << "  Peaks S silent end   Audio V verified track   ! read warning   X AR mismatch   ? incomplete\n";
 }
 
@@ -333,6 +340,11 @@ struct JitterMode {
             });
     }
 
+    static void CompareRaw(Result& r,const DiscInfo& disc,const std::filesystem::path& folder) {
+        if (r.format==JitterFormat::Cl9pRaw)
+            Cl9pCompare::Prepare(disc,r,r.optical,r.trackChecks,folder,true);
+    }
+
     static bool SaveCl9p(const Result& r,const std::wstring& filename,
                          const std::function<bool()>& mayPublish,OpticalDrive::MeasurementReplace replace) {
         if (r.samples.empty() || r.cleanupFailed || r.mediumChanged || !r.totalSeconds || !r.identity ||
@@ -364,6 +376,7 @@ struct JitterMode {
                 "# peak_audio=paired 296/294 READ CD over 75 sectors plus one for +6 stereo frames. "
                 "Silent end requires 588 consecutive zero frames spanning the nominal last frame.\n";
         file << "# peak_result=local plus full track checks. AR v1/v2 at +6 stereo frames. Zero confidence means no match for that version.\n";
+        if (r.completed && !r.rawToc.empty()) file << "# raw_toc=" << r.rawToc << '\n';
         Cl9pReport::WriteTracks(file,r.trackChecks);
         if (r.completed && !r.opticalNote.empty()) file << "# optical_unavailable=" << r.opticalNote << '\n';
         if (r.completed && !r.optical.empty()) {

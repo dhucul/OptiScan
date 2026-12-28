@@ -17,6 +17,27 @@ inline std::string RawOverview(const std::vector<Cl99Servo::Rescan>& groups,
     }
     return row.find_first_not_of(' ')==std::string::npos ? std::string{} : row;
 }
+inline void MatchOverview(const std::vector<Cl99Servo::Rescan>& groups,std::uint32_t start,
+                          std::uint64_t sectors,size_t width,unsigned bias,const char* prefix) {
+    if (!sectors) return;
+    std::string row(width,' ');
+    for (const auto& group:groups) for (const auto& s:group.seconds) {
+        if (s.matchMark==' ' || s.lba<start) continue;
+        const auto col=(std::uint64_t{s.lba}+bias-start)*width/sectors;
+        if (col<width && row[col]!='M') row[col]=s.matchMark=='0' ? '0' : 'M';
+    }
+    if (row.find_first_not_of(' ')!=std::string::npos)
+        std::cout << prefix << row
+                  << "\n  Match M same raw sector and symbol(s) in menus 31 and 33"
+                  << "\n        0 compared, none matched   blank no shared readings";
+}
+
+inline void MatchDetails(const Cl99Servo::Rescan& group,size_t begin,size_t end) {
+    std::string row;
+    for (size_t i=begin;i<end;++i) row+=group.seconds[i].matchMark;
+    if (row.find_first_not_of(' ')!=std::string::npos) std::cout << "\n  Match  " << row;
+}
+
 inline constexpr const char* RawLegend=
     "\n  Raw   L likely disc-local   B errors also nearby   ? inconclusive   * mixed";
 
@@ -31,6 +52,7 @@ inline void RawSummary(const Cl99Servo::Rescan& group,std::uint32_t first) {
                       << e.controlSites << " in " << e.controls << " s nearby.\n"
                       << "    Also flagged by formatted Q   " << e.corroborated
                       << " sectors. Raw P-W counts are separate from audio errors.\n";
+            if (!e.comparison.empty()) std::cout << "    " << e.comparison << '\n';
             if (e.verdict=="widespread") {
                 unsigned bad=0,nearby=0;
                 for (const auto& row:e.rows) (row.control ? nearby : bad)+=row.badQ;

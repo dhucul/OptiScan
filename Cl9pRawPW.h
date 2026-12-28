@@ -116,6 +116,8 @@ inline void Classify(RawCheck& event,std::span<RescanSecond> seconds) {
     // Conservative screens, not physical calibration. Requiring both density
     // and independent formatted-Q agreement rejects a single repeating spike.
     if (event.controls<3) {
+        // The four reads are valid for matching even when we cannot infer the cause.
+        event.verdict="inconclusive";
         event.note="Too little nearby comparison data.";
     } else if (event.sites>=4 && active>=3 && event.corroborated>=2 &&
                event.sites*event.controls>=3*event.controlSites*length &&

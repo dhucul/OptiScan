@@ -346,7 +346,8 @@ BOOL WINAPI replaceWithCancel(LPCWSTR from,LPCWSTR to,DWORD flags){
 }
 template<int Operation>
 Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scenario=IhasServoDevice::S::None,
-                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,Cl9pBetaCadence beta=Cl9pBetaCadence::Off) {
+                      Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,Cl9pBetaCadence beta=Cl9pBetaCadence::Off,
+                      const std::string& peerLog={}) {
     constexpr bool servo=Operation==FeTeMenuOperation;
     static int number=0;
     auto folder=root/std::to_wstring(++number);
@@ -371,6 +372,7 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     if(scenario!=IhasServoDevice::S::None)std::ofstream(snapshot)<<"prior";
     if(scenario==IhasServoDevice::S::BlockLog)fs::create_directory(sweep);
     else if(scenario!=IhasServoDevice::S::None)std::ofstream(sweep)<<"prior";
+    if (!peerLog.empty()) std::ofstream(servo ? folder/L"jitter_scan.csv" : sweep)<<peerLog;
     g_interrupt.SetInterrupted(false);
     OpticalDrive o;
     ScopedMeasurementPrescan prescan(o.GetDriveRef(),Operation);
