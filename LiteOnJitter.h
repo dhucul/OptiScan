@@ -24,6 +24,9 @@ struct Cl9pTrackCheck {
     bool reference=false, calculated=false;
     uint32_t v1=0, v2=0;
     unsigned confidence1=0, confidence2=0;
+    int verificationOffset=0; // AccurateRip shift after the CL9P +6 correction
+    bool readWithoutReference=true; // A peak or servo warning still needs C2.
+    bool NeedsRead() const { return reference || readWithoutReference; }
     bool Matched() const { return confidence1 || confidence2; }
     PeakMark Mark() const {
         if (c2 || changed) return PeakMark::Warning;
@@ -66,6 +69,7 @@ struct Cl9pJitterBlock {
     std::optional<Cl9pBeta> beta;
     std::array<BYTE,22> summary{};
     DWORD first=0, seconds=0; // absolute CD time, requested length
+    bool betaRechecked=false;
     DWORD Count() const { return 256u*summary[0]+summary[1]; }
 };
 

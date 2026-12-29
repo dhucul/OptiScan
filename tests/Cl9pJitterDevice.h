@@ -10,15 +10,19 @@ struct Cl9pJitterDevice {
                    EmptyCancel, EmptyChange, LateBusy, LateBusyAlways, LateBusySpeed,
                    LateBusyCancel, FarBusy, LateBusyThenEmpty, PromptRate, PromptBusy, BadIdleTime,
                    BetaPadding, BetaAttention, ExtraOnce, RepeatedSecond,
+                   DiscReplay, TwoLate, TwoLateAlways, ThreeLate, TwoLateSpeed, TwoLateChange,
+                   TwoLateCancel, TwoLateUnstable, BetaRetained, RetryBetaRestore, RetryBetaCancel,
+                   CdrIdle, CdrIdleMixed, CdrIdleFlip, CdrIdleCancel, CdrIdleRestore,
                    PresetMismatch, PresetFlip, PresetDrift,
                    EarlySecond, EarlyAlways, ExtraAtBoundary, CancelRetry, ShortRetry,
-                   ExtraTwice, SeekError, SeekSwap, SeekRate, SeekCancel, ExtraThree, ExtraAt1806,
+                   InitialSpeedNotice, ExtraTwice, SeekError, SeekSwap, SeekRate, SeekNotice,
+                   SeekNoReadback, SeekCancel, ExtraThree, ExtraAt1806,
                    TwoGaps, GapCancel, GapSwap, GapShort, GapPersistent, AdjacentGaps, TooManyGaps,
                    PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
                    PeakChange, PeakCancel, PeakPlainMismatch, PeakLast, TrackC2, TrackDifferent, TrackShort,
                    TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute,
                    PeakStart, PeakLaterStart, PrefixPlain, PrefixExtended, PrefixCompact,
-                   PrefixBoth, PrefixShort, PrefixDeferred, PrefixCancel, PrefixChange };
+                   PrefixBoth, PrefixShort, PrefixDeferred, PrefixCancel, PrefixChange, PrefixFailedData };
     int audioReads=0, trackReads=0;
     int prefixErrors=0, directAttempts=0, peakCrossings=0;
     int visits[18]{};
@@ -30,8 +34,13 @@ struct Cl9pJitterDevice {
     BYTE registers[6]{0x19,0xf0};
     int writes=0,triggers=0,bytesRead=0,afterAttention=0,modeReads=0;
     bool preset=false;
+    bool CdrMode() const { return preset || (scenario>=S::CdrIdle && scenario<=S::CdrIdleRestore); }
     static constexpr BYTE cdrIdle[]{0xd9,0xd0,0,0x80,7,0};
-    void SetPreset() { preset=true; memcpy(registers,cdrIdle,6); }
+    void SetPreset() {
+        if (CdrMode()) return; // 14/01/08 with the original 19/F0 idle controls
+        preset=true;
+        memcpy(registers,cdrIdle,6);
+    }
     bool Restored() const {
         return preset ? !memcmp(registers,cdrIdle,6) : !memcmp(registers,"\x19\xf0\0\0\0\0",6);
     }
@@ -54,7 +63,8 @@ struct Cl9pJitterDevice {
                 sense={0x70,3,0x11,5,true,{}};
                 return false;
             }
-            if (audioReads>=10) {
+            // A flat jitter scan goes straight to the full-track reads.
+            if (audioReads>=10 || (scenario==S::Good && starts==20)) {
                 expect(!running && Restored() && lba+c[8]<=1500 && c[8] && c[8]<=16);
                 const DWORD step=c[9]==0x10 ? 2352 : c[9]==0x14 ? 2648 : 2646;
                 expect(in && len==step*c[8] && (c[9]==0x10 || c[9]==0x12 || c[9]==0x14));
@@ -70,6 +80,7 @@ struct Cl9pJitterDevice {
                         if (scenario==S::PrefixChange) changed=true;
                         *got=0;
                         sense={BYTE(scenario==S::PrefixDeferred ? 0x71 : 0x70),3,0x11,5,true,{}};
+                        sense.reportedZeroTransfer=scenario!=S::PrefixFailedData;
                         return false;
                     }
                 }
@@ -195,8 +206,19 @@ struct Cl9pJitterDevice {
             }
             else if (running || starts) {
                 p[0]=1;
-                const DWORD position=end+(overrun || scenario==S::WrongEnd ||
+                DWORD position=end+(overrun || scenario==S::WrongEnd ||
                     (scenario==S::LateOnce && starts==1) || (scenario==S::LateReread && starts==2));
+                // The recorded CD-R finished [1096,1097) at 1099 on its first visit.
+                if ((scenario==S::DiscReplay && start==1096 && starts==1095) ||
+                    scenario==S::TwoLateAlways ||
+                    (starts==1 && scenario>=S::TwoLate && scenario<=S::TwoLateUnstable)) {
+                    position=end+2;
+                    if (scenario==S::TwoLateUnstable && !running) position=end;
+                    if (scenario==S::ThreeLate) position=end+3;
+                    if (scenario==S::TwoLateSpeed) read=3520;
+                    if (scenario==S::TwoLateChange) changed=true;
+                    if (scenario==S::TwoLateCancel) g_interrupt.SetInterrupted(true);
+                }
                 p[3]=BYTE(position/60);
                 p[4]=BYTE(position%60);
                 running=false;
@@ -219,13 +241,16 @@ struct Cl9pJitterDevice {
                 expect(c[9]==(enable ? on[i] : off[i]));
                 ++writes;
                 if (i==(preset ? 2 : 4) && !enable && scenario==S::BetaRestore) return false;
+                if (i==2 && !enable && triggers==2 && scenario==S::RetryBetaRestore) return false;
+                if (i==4 && !enable && scenario==S::CdrIdleRestore) return false;
                 registers[i]=c[9];
                 if (scenario==S::BetaSetup && i==2 && enable) return false;
                 if (i==5 && enable) {
                     expect(!memcmp(registers,on,6));
                     ++triggers;
                     bytesRead=0;
-                    if (scenario==S::BetaCancel) g_interrupt.SetInterrupted(true);
+                    if (scenario==S::BetaCancel || scenario==S::CdrIdleCancel) g_interrupt.SetInterrupted(true);
+                    if (scenario==S::RetryBetaCancel && triggers==2) g_interrupt.SetInterrupted(true);
                     if (scenario==S::BetaChange) changed=true;
                     if (scenario==S::BetaAttention) { sense={0x70,6,0x29,0,true,{}}; return false; }
                 }
@@ -235,6 +260,8 @@ struct Cl9pJitterDevice {
             if (i<6) {
                 p[3]=registers[i];
                 if (scenario==S::PresetMismatch && i==4) p[3]=0;
+                if (scenario==S::CdrIdleMixed && i==4) p[3]=7;
+                if (scenario==S::CdrIdleFlip && modeReads==2) p[3]=cdrIdle[i];
                 if (scenario==S::PresetDrift && i==0 && triggers) p[3]=0x19;
             }
             else if (reg>=0x5234 && reg<=0x523b) {
@@ -242,8 +269,12 @@ struct Cl9pJitterDevice {
                 constexpr BYTE sample[]{0x12,0x3b,0x01,0xbb,0xff,0xc1,0xfe,0x43};
                 constexpr BYTE cdrSample[]{0x11,0x6c,0x01,0xb2,0xff,0xd5,0xfe,0x46};
                 constexpr BYTE negative[]{0x0e,0x00,0x01,0x90,0x00,0x32,0xfe,0x70};
-                if (triggers || scenario==S::BetaStale || scenario==S::BetaPadding) {
-                    p[3]=(triggers && triggers%2==0 ? negative : preset ? cdrSample : sample)[reg-0x5234];
+                const bool retained=scenario==S::BetaRetained || scenario==S::RetryBetaRestore ||
+                                    scenario==S::RetryBetaCancel;
+                if (triggers || retained || scenario==S::BetaStale || scenario==S::BetaPadding) {
+                    // Retain the previous tuple once, at LBA 24300 in the hardware replay.
+                    const int image=scenario==S::DiscReplay && triggers>=325 ? triggers-1 : triggers;
+                    p[3]=(!retained && image && image%2==0 ? negative : preset ? cdrSample : sample)[reg-0x5234];
                     if (scenario==S::BetaPadding && triggers && reg==0x5236) p[3]^=0x80;
                     if (scenario==S::BetaWrong && reg==0x5235) ++p[3];
                     if (scenario==S::BetaTorn && ++bytesRead>8) ++p[3];
@@ -256,12 +287,12 @@ struct Cl9pJitterDevice {
                 case 0x8962:p[3]=1;break;
                 case 0x5221:
                     ++modeReads;
-                    p[3]=preset && !(scenario==S::PresetFlip && modeReads==2) ? 0x14 : 0x10;
+                    p[3]=CdrMode() && !(scenario==S::PresetFlip && modeReads==2) ? 0x14 : 0x10;
                     break;
                 case 0x5426:p[3]=0x5f;break;
                 case 0x5220:p[3]=scenario==S::BetaBadIdle;break;
-                case 0x5225:p[3]=preset ? 1 : 0;break;
-                case 0x520a:p[3]=preset ? 8 : 0;break;
+                case 0x5225:p[3]=CdrMode() ? 1 : 0;break;
+                case 0x520a:p[3]=CdrMode() ? 8 : 0;break;
                 default:expect(false);
             }
             return true;

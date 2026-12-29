@@ -53,15 +53,16 @@ inline bool ValidBlock(const Cl9pJitterBlock& block,std::span<const JitterSample
     return h[2]==BYTE(sum*25/(2048*rows.size())) && h[3]==PeakCode(peak);
 }
 
-inline void Progress(const JitterResult& r,DWORD seconds) {
+inline void Progress(const JitterResult& r,size_t latest) {
     // Reserve progress for peak checks and full-track verification.
+    const auto seconds=r.samples.size();
     const auto tenths=r.completed ? 1000ULL : 830ULL*seconds/r.totalSeconds;
     std::ostringstream line;
     line << "\r  " << tenths/10 << '.' << tenths%10 << "%  " << seconds << '/' << r.totalSeconds
          << " CD seconds  Verified samples " << r.samples.size();
-    if (!r.samples.empty()) line << "  Raw " << r.samples.back().jitter;
-    if (r.BetaEnabled() && !r.cl9pBlocks.empty()) {
-        const auto& beta=r.cl9pBlocks.back().beta;
+    if (latest<seconds) line << "  Raw " << r.samples[latest].jitter;
+    if (r.BetaEnabled() && latest<r.cl9pBlocks.size()) {
+        const auto& beta=r.cl9pBlocks[latest].beta;
         line << "  Beta ";
         if (beta) line << std::fixed << std::setprecision(2) << beta->Percent() << '%';
         else line << "n/a";
@@ -95,6 +96,7 @@ class Reader {
     bool targeted=false, cdr=false;
     DWORD intervalStart=offset;
     DWORD intervalSeconds=0, rereads=0;
+    unsigned betaRechecks=0;
     std::array<BYTE,6> status{};
 
     bool Fail(const std::string& why) {
@@ -146,7 +148,12 @@ class Reader {
 
     bool SameSpeed() {
         WORD now=0,w=0;
-        return unchanged() && drive.ReadCleanupSpeed(now,w) && unchanged() && now==read && w==write;
+        if (!unchanged()) return false;
+        const bool measured=drive.ReadCleanupSpeed(now,w);
+        if (!unchanged()) return false; // A failed command can consume unit attention.
+        if (measured && now==read && w==write) return true;
+        r.cleanupFailed=true; // Suppress partial publication as well as the next request.
+        return false;
     }
 
     bool MeasureOnce(DWORD first,DWORD until,bool& retryable) {
@@ -182,6 +189,20 @@ class Reader {
                     terminal=Finished() || status[0]==2 || status[0]==0;
                     if (!Finished() || status[4]>=60 || status[5]>=frames)
                         return Fail("Unexpected CL9P completion status.");
+                    // A recorded CD-R can stop two seconds late without an
+                    // intervening busy overrun. Require a stable stop and
+                    // discard the request, including its summary and beta.
+                    if (cdr && !targeted && until==first+1 && Position()==until+2 &&
+                        Position()<=absoluteLimit && !g_interrupt.IsInterrupted()) {
+                        const auto stopped=status;
+                        terminal=false;
+                        Sleep(200);
+                        if (!Poll(true) || status!=stopped)
+                            return Fail("Could not confirm a stable CL9P stop after a two-second overrun.");
+                        terminal=true;
+                        retryable=true;
+                        return false;
+                    }
                     // Once a busy poll has passed the requested marker the
                     // interval is suspect, even if completion moves back.
                     if (Position()!=until || previous>until) {
@@ -214,6 +235,7 @@ class Reader {
     // back up by one FF summary span, clamped to the start of the disc.
     // This is only a seek. Each FF request still covers just one second.
     bool PrepareMarkerRetry(DWORD first,bool finalAttempt) {
+        bool positioned=true;
         if (!finalAttempt || first==offset) {
             Sleep(200);
         } else {
@@ -222,10 +244,11 @@ class Reader {
             constexpr DWORD summarySeconds=120;
             const DWORD discSecond=first-offset;
             const DWORD back=(std::min)(discSecond,summarySeconds);
-            if (!drive.SeekToLBA((discSecond-back)*frames))
-                return Fail("Could not reposition for the final CD-R jitter attempt.");
+            positioned=drive.SeekToLBA((discSecond-back)*frames);
         }
+        // Even a failed SEEK can consume the only disc-change notification.
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        if (!positioned) return Fail("Could not reposition for the final CD-R jitter attempt.");
         return (ReadyToStart() && SameSpeed()) || Fail("Drive state changed before CD-R jitter retry.");
     }
 
@@ -375,6 +398,34 @@ class Reader {
         return true;
     }
 
+    bool ReadBeta(Cl9pJitterBlock& block) {
+        // A fresh trigger is useful only while the same verified FF endpoint
+        // is held. Limit extra control cycles even if the latch stays stale.
+        constexpr unsigned maxRechecks=5;
+        const auto endpoint=status;
+        const unsigned attempts=cdr && betaRechecks<maxRechecks ? 2 : 1;
+        BetaReader reader(drive,unchanged,r);
+        for (unsigned attempt=0;attempt<attempts;++attempt) {
+            if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
+                return Fail("Drive state changed before beta measurement.");
+            if (g_interrupt.IsInterrupted()) return false;
+            if (attempt) {
+                ++betaRechecks;
+                block.betaRechecked=true;
+            }
+            const bool measured=reader.Snapshot(block,!attempt && cdr && write==defaultRate);
+            if (r.cleanupFailed || r.mediumChanged) return false;
+            if (!SameSpeed() || !Poll(true) || status!=endpoint) {
+                r.cleanupFailed=true;
+                Console::Error("\nCould not verify CL9P speed and state after beta measurement.\n");
+                return false;
+            }
+            if (!measured) return Fail("CL9P beta controls or readback could not be verified.");
+            if (block.beta || g_interrupt.IsInterrupted()) break;
+        }
+        return !g_interrupt.IsInterrupted();
+    }
+
     bool ReadInterval(DWORD first,DWORD count,bool* defer=nullptr,bool revisit=false) {
         // Only the targeted servo rescans in menu 33 can request multiple seconds.
         if (!targeted && count!=1) return Fail("Menu 31 requires one CD second per request.");
@@ -383,19 +434,7 @@ class Reader {
         rereads=0;
         if (!Measure(first,count,rows,false,defer,revisit)) return false;
         // Only a verified one-second reading can trigger a beta snapshot.
-        if (r.BetaEnabled()) {
-            const auto endpoint=status;
-            if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
-                return Fail("Drive state changed before beta measurement.");
-            const bool measured=BetaReader(drive,unchanged,r).Snapshot(r.cl9pBlocks.back(),cdr && write==defaultRate);
-            if (r.cleanupFailed || r.mediumChanged) return false;
-            if (!SameSpeed() || !Poll(true) || status!=endpoint) {
-                r.cleanupFailed=true;
-                Console::Error("\nCould not verify CL9P speed and state after beta measurement.\n");
-                return false;
-            }
-            if (!measured) return Fail("CL9P beta controls or readback could not be verified.");
-        }
+        if (r.BetaEnabled() && !ReadBeta(r.cl9pBlocks.back())) return false;
         // CL9P sometimes skips an entire marker. Only retry the missing
         // second, with a new status and a separate summary for each retry.
         if (rows.size()+5<count) return Fail("Too many missing CL9P timestamps in one interval.");
@@ -430,8 +469,9 @@ class Reader {
             return Fail("CL9P measurement engine unavailable or already busy.");
         if (status[0]==5) std::cout << "  Previous interval aborted. Verified stable stopped status.\n";
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
-        if (!drive.GetActualSpeed(read,write)) return Fail("Could not read the current CL9P CD speeds.");
+        const bool measured=drive.GetActualSpeed(read,write);
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
+        if (!measured) return Fail("Could not read the current CL9P CD speeds.");
         // A finalized CD-R can retain the selected write rate in mode page
         // 2Ah. Keep the actual pair for every SameSpeed check, including Cancel.
         cdr=caps.currentMediaProfile==0x0009;
@@ -527,7 +567,7 @@ public:
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
         std::cout << "  All jitter peaks trigger silence, 0x6C and Q CRC checks, including silent peaks.\n"
                   << "  Sustained 0x6C warnings get four raw P-W comparisons after servo cleanup.\n"
-                  << "  Temporary PLDS mode may be used. Affected tracks get C2 and AccurateRip checks.\n";
+                  << "  Temporary PLDS mode may be used. AccurateRip checks every audio track with a reference.\n";
         Progress(r,0);
         DWORD retries=0;
         std::vector<DWORD> gaps;
@@ -561,7 +601,7 @@ public:
             if (preview && !deferred && scanSeconds>=240 && done<scanSeconds &&
                 (done==60 || 4*done/scanSeconds!=4*(done-1)/scanSeconds))
                 preview(r);
-            if (!deferred && done<r.totalSeconds) Progress(r,DWORD(r.samples.size()));
+            if (!deferred && r.samples.size()<r.totalSeconds) Progress(r,r.samples.size()-1);
         }
         for (const DWORD gap:gaps) {
             if (!unchanged() || g_interrupt.IsInterrupted()) return incomplete();
@@ -573,7 +613,7 @@ public:
             std::rotate(r.samples.begin()+gap,r.samples.end()-1,r.samples.end());
             std::rotate(r.cl9pBlocks.begin()+gap,r.cl9pBlocks.end()-1,r.cl9pBlocks.end());
             for (DWORD i=gap;i<r.samples.size();++i) r.samples[i].blockIndex=i;
-            if (r.samples.size()<r.totalSeconds) Progress(r,DWORD(r.samples.size()));
+            if (r.samples.size()<r.totalSeconds) Progress(r,gap);
         }
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
         if (scanSeconds<r.totalSeconds) {
@@ -598,7 +638,7 @@ public:
             return false;
         }
         r.completed=true;
-        Progress(r,r.totalSeconds);
+        Progress(r,gaps.empty() ? r.samples.size()-1 : gaps.back());
         std::cout << "\n";
         return true;
     }

@@ -473,7 +473,8 @@ single-session all-audio TOC with unmodified track starts, a matching
 media identity and full coverage. Otherwise the graph keeps the flags for
 manual review. The sweep skips any data tracks.
 
-The C2 and AccurateRip procedure is shared with [menu 31](#cl9p-peak-checks).
+The C2 reads and reference lookup are shared with [menu 31](#cl9p-peak-checks).
+Menu 33 checks each track at the drive's +6 correction.
 It reads paired 296- and 294-byte C2 sectors, compares the audio, and
 reports the isolated extended trailer separately. Audio stays in memory.
 AccurateRip uses the existing disc records or requests them using the disc
@@ -564,7 +565,12 @@ calculation below were tested on CL9P with an audio CD.
   A busy position one second beyond the target can precede a late
   completion. Continue polling only FF status until a confirmed stop.
   Discard the overrun even if the final position moves back to the target.
-  Reject larger jumps, backwards busy movement and malformed status.
+  Reject larger busy jumps, backwards busy movement and malformed status.
+  For a one-second menu 31 CD-R request only, a completed status exactly
+  two seconds late can be discarded and retried if an identical stopped
+  reply is confirmed 200 ms later. The endpoint must be within the absolute
+  limit. This uses the same three-attempt budget. Never read the rejected
+  request's summary or trigger beta for it. Larger jumps stop the scan.
 * In CL99 the path at `11:D8D9`, `11:5F7F` and `11:6388` can leave state 5
   latched after abort and restoration. CL9P also retained this status across
   polls. Menu 31 requires two identical stopped replies 200 ms apart with
@@ -682,7 +688,7 @@ not qualify. The drive's internal sampling instant is unknown.
 | Mark | Meaning |
 |---|---|
 | ! | A compact pointer, a nonzero extended bitmap with nonzero summary, or a difference between audio reads needs investigation, even during silence. |
-| X | The computed track checksums have no match at +6 among usable references. A different pressing or offset could account for this. |
+| X | Neither full-track checksum matches at the offset reported by AccurateRip. |
 | ? | A short or failed read, unavailable offset data, or an unresolved extended C2 result prevents classification. |
 | R | The peak is outside silence. There is no usable reference or the track could not be selected safely. |
 | V | Full paired C2 coverage was clear and at least one full-track AccurateRip checksum matched for every affected track. |
@@ -693,8 +699,8 @@ When several seconds share a column the highest priority symbol wins,
 in the order above. A lone extended 0x20 in the final byte with zero
 summary, pad and other bytes, paired with an empty compact bitmap, is
 reported separately as unconfirmed. No flag establishes audible damage.
-Use menu 8 for wider C2 coverage and menu 34 for a disc-wide AccurateRip
-comparison with offset search.
+Menu 8 offers a separate C2 scan. Menu 34 runs the disc-wide AccurateRip
+comparison without the jitter and beta measurements.
 
 After checking the peak audio, menu 31 checks every jitter peak for
 [repeatable optical disturbances](#repeatable-optical-disturbances),
@@ -722,9 +728,13 @@ lists the group, first LBA, jitter peak flag and three 0x6C span visits
 in `value:before:after` form. The `# optical=` records use the same fields
 as menu 33. A skipped optical check has a separate reason.
 
-For each fully read peak without a confirmed silent end, menu 31 selects
-all tracks intersecting that nominal second. It also selects every track
-touched by a D warning, even across a boundary during silence.
+Menu 31 checks every audio track against AccurateRip in both jitter-only
+and jitter/beta mode, even when the disc has no local peaks. The report
+shows the number of matching tracks out of the whole audio TOC. Each track
+with a usable reference gets one paired full-track read. A track without
+a reference shows **AR unavailable** and still gets a full C2 check if it
+overlaps a fully read peak outside silence or a D warning.
+
 Menus 31 and 33 use the original TOC starts and lead-out for track reads.
 Disc-wide scans begin at LBA 0 even when track 1 starts later. The leading
 pregap stays outside the track 1 checksum. A peak that straddles that
@@ -749,14 +759,24 @@ deferred or malformed error, cancellation or media change prevents this
 retry. This recovery is independent of the one-second jitter retry limit.
 
 The scan reuses the disc's AccurateRip records, requesting them by disc ID
-if needed. If no reference is available, C2 scanning still runs. OptiScan
-holds one track at a time in memory for its existing AccurateRip v1 and v2
-calculations, applies a +6 stereo-frame offset, and reads one extra sector
-at the next track start when needed. It never reads past the final track.
-The last five sectors are excluded by the final-track checksum, but remain
-in the C2 scan. Both checksums use the full-track reference field. Confidence
-is the highest matching vote count per version and is never summed. A
-match supports accurate recovery, without ruling out physical damage.
+if needed. Menu 31 keeps the complete, consistent reads of referenced
+tracks in memory until it can run the same AccurateRip verifier as menu 34.
+It preserves the original track numbers and INDEX 01 boundaries even
+when a track is unreadable. It never reads into the lead-out or saves audio.
+
+The verifier first checks the drive-corrected audio (+6 stereo frames).
+If needed, Frame450 probes locate a shared verification offset. Up to
+five sectors of neighbouring audio plus the drive correction can be read
+at an exposed track boundary. These extra sectors do not affect C2 counts.
+Only full-track v1 or v2 matches verify a track. An inconclusive search
+leaves unmatched tracks unverified. The last five sectors remain in the
+C2 scan even though the last-track checksum excludes them.
+
+The CSV records a nonzero `verification_offset` in stereo frames relative
+to the drive correction. For example, -6 cancels the initial +6 on a
+matching copy. The default is zero. Each version reports its highest
+matching confidence across records. A match supports accurate recovery
+without ruling out physical damage.
 
 The CL9P CSV appends `peak_class`, `local_rise`, `paired_sectors`,
 `silent_end`, `c2_flag`, `pcm_diff`, `disputed_c2` and `tail20_unconfirmed`.
@@ -765,9 +785,10 @@ checks can overlap. Unchecked rows have empty fields. Check paired coverage
 before interpreting a zero flag. An incomplete or inconsistent audio
 comparison leaves the silence field blank. `peak_class` is the local
 observation. `peak_result` includes track evidence and `checked_tracks`
-lists the associated track numbers separated by a vertical bar. Each
-`# track_N` header records sector counts, read disagreements, unconfirmed
-trailers and available checksum results with confidence values.
+lists only the track numbers associated with that peak, separated by a
+vertical bar. The `# track_N` headers cover all tracks in the validated
+TOC and record sector counts, read disagreements, unconfirmed trailers
+and available checksum results with confidence values.
 
 #### Optional CL9P beta snapshots
 
@@ -792,8 +813,16 @@ requests. With beta enabled the CSV records `beta_cadence` as
 * `beta_after_second` is the exclusive end of the preceding interval in
   absolute CD seconds, including the two-second lead-in. For LBA 0 this
   value is 3. Jitter and beta are measured in sequence.
-  Beta has no sector timestamp. Missing estimates stay blank, including
-  repeated tuples that cannot be distinguished from retained data.
+  Beta has no sector timestamp. A repeated tuple that cannot be
+  distinguished from retained data contributes no estimate.
+* On a recorded CD-R, if the snapshot completed cleanly but the tuple
+  was stale or invalid, menu 31 can trigger one fresh snapshot at the
+  same verified FF endpoint. Limit this to five extra snapshots per
+  scan. Verify the original controls, medium, endpoint and speeds between
+  snapshots. Failed commands, unstable readback, failed restoration and
+  cancellation do not trigger a recheck. A recheck never repeats jitter.
+  The CSV comment `beta_recheck_lbas` lists the nominal starting LBAs
+  of rechecked intervals. Estimates still unavailable remain blank.
 * On a CL9P audio CD, the bounded 64-second test verified 64 pairs across
   the minute rollover. An interval ending one second late was retried
   before the snapshot. This test covered the first 4,800 program sectors.
@@ -810,15 +839,19 @@ requests. With beta enabled the CSV records `beta_cadence` as
   the full setup routine or changes laser calibration.
 * Check FF completion, speed, the XDATA read response, idle engines and
   exact original settings. Check the same idle state twice before writing.
-  Both supported states require X5220 and X5247 to be zero and X5426
+  All supported states require X5220 and X5247 to be zero and X5426
   to be `5F`. The remaining settings must match a complete row below.
 
   | Medium | X5221 / X5225 / X520A | Idle X5210 / X5211 / X5252 / X5248 / X5249 |
   |---|---|---|
   | Standard CL9P state | `10 00 00` | `19 F0 00 00 00` |
+  | CD-R profile 0009h with 8468/8468 KB/s only | `14 01 08` | `19 F0 00 00 00` |
   | CD-R profile 0009h with 8468/8468 KB/s only | `14 01 08` | `D9 D0 00 80 07` |
 
-* The active settings are `D9 D0 01 80 07`. In the second state only
+* Select the complete idle row on the first check and require that same
+  row throughout restoration and any beta recheck. A mixture of the two
+  parameter sets is invalid. For either `19 F0` row, restore all five
+  parameters. The active settings are `D9 D0 01 80 07`. In the last row only
   X5252 needs to change. The other four settings stay under firmware
   control and must retain their original values. Trigger X5247 with 01
   and wait for bit 1 to clear. Require two stable result images and a

@@ -565,6 +565,15 @@ bool AccurateRip::Lookup(DiscInfo& disc, std::vector<AccurateRipPressing>& press
 AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 	const DiscInfo& disc,
 	const std::vector<AccurateRipPressing>& pressings) {
+	std::vector<AccurateRipTrackResult> results;
+	return VerifyCRCs(disc, pressings, {}, results);
+}
+
+AccurateRipVerificationResult AccurateRip::VerifyCRCs(
+	const DiscInfo& disc,
+	const std::vector<AccurateRipPressing>& pressings,
+	const std::vector<int>& trackNumbers, std::vector<AccurateRipTrackResult>& resultsOut) {
+	resultsOut.clear();
 	std::cout << "\n=== AccurateRip CRC Verification ===\n";
 	auto unavailable = [](const char* reason) {
 		std::cout << "AccurateRip verification unavailable: "
@@ -683,6 +692,9 @@ AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 		if (!t.isAudio) continue;
 		const int referenceTrackIdx = audioTrackIdx++;
 		if (!trackSelected(t)) continue;
+		if (!trackNumbers.empty() &&
+			std::find(trackNumbers.begin(), trackNumbers.end(), t.trackNumber) == trackNumbers.end())
+			continue;
 
 		// AccurateRip defines track boundaries by the original TOC:
 		//   startLBA  →  next audio track's startLBA - 1   (or audio lead-out - 1 for last audio track)
@@ -744,6 +756,9 @@ AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 			{ &t, baseIdx, arSectorCount, referenceTrackIdx });
 	}
 
+	if (!trackNumbers.empty() && verificationTracks.size() != trackNumbers.size()) {
+		return unavailable("the requested audio tracks are not uniquely available.");
+	}
 	if (verificationTracks.empty()) {
 		return unavailable("the selected session has no verifiable audio tracks.");
 	}
@@ -957,6 +972,14 @@ AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 	int bestProbeSupport = 0;
 	bool haveProbeCandidate = false;
 
+	auto reportTracks = [&] {
+		for (size_t i = 0; i < verificationTracks.size(); ++i) {
+			const auto& result = finalResults[i];
+			resultsOut.push_back({ verificationTracks[i].track->trackNumber,
+				result.crcs.v1, result.crcs.v2, reportedOffset, result.matched });
+		}
+	};
+
 	if (!directMatch) {
 		for (const auto& view : verificationTracks) {
 			const auto& probeReferences =
@@ -985,6 +1008,7 @@ AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 			if (trackWasProbeEligible) probeTrackCount++;
 		}
 		if (probeTrackCount == 0) {
+			reportTracks(); // Preserve any direct full-track matches.
 			return unavailable(
 				"no selected track has a usable Frame450 probe for offset search.");
 		}
@@ -1070,6 +1094,7 @@ AccurateRipVerificationResult AccurateRip::VerifyCRCs(
 		}
 	}
 
+	reportTracks();
 	if (verificationOffset != 0) {
 		std::cout << "Full-track CRCs match at pressing/verification offset "
 			<< (verificationOffset > 0 ? "+" : "")

@@ -8,7 +8,48 @@ Report run(Case test, DiscInfo disc=plain()) {
 }
 }
 
-int main() {
+// Python owns the working directory and inspects the actual exported files.
+// Keep this mode isolated from the default suite and its cleanup.
+static int menu31Case(std::string_view name) {
+    using S=Cl9pJitterDevice::S;
+    auto disc=plain(5*75);
+    auto media=Case::CdrPreset;
+    auto mode=Cl9pBetaCadence::PerSecond;
+    auto scenario=S::Good;
+    if (name=="rollover") disc=plain(60*75+10);
+    else if (name=="jitter-only") mode=Cl9pBetaCadence::Off;
+    else if (name=="empty") disc={};
+    else if (name=="no-identity") media=Case::NoIdentity;
+    else if (name=="too-short") disc=plain(74);
+    else if (name=="too-long") disc=plain(80*60*75+1);
+    else if (name=="limit") {disc=plain(80*60*75);mode=Cl9pBetaCadence::Off;}
+    else if (name=="two-gaps") {disc=plain(8*75);scenario=S::TwoGaps;}
+    else if (name=="cancel") scenario=S::CancelLater;
+    else if (name=="stale-beta") scenario=S::BetaStale;
+    else if (name=="retained-beta") {disc=plain(10*75);scenario=S::BetaRetained;}
+    else if (name=="cd-r-replay") {disc=plain(176830);scenario=S::DiscReplay;}
+    else if (name=="two-late") scenario=S::TwoLate;
+    else if (name=="two-late-always") scenario=S::TwoLateAlways;
+    else if (name=="cdr-idle") scenario=S::CdrIdle;
+    else if (name=="disc-change") scenario=S::Change;
+    else if (name=="cleanup") scenario=S::BetaRestore;
+    else if (name=="failed-save") media=Case::BlockLog;
+    else if (name=="seek-rate") scenario=S::SeekRate;
+    else if (name=="seek-notice") scenario=S::SeekNotice;
+    else if (name=="initial-speed-notice") scenario=S::InitialSpeedNotice;
+    else if (name=="seek-no-readback") scenario=S::SeekNoReadback;
+    else return 2;
+    root=fs::current_path()/"menu31-test";
+    if (!fs::create_directory(root)) return 2;
+    const auto result=runMeasurement<JitterMenuOperation>(media,std::move(disc),
+        IhasServoDevice::S::None,scenario,mode);
+    std::cout << result.status << ' ' << result.hasTOC << ' ' << dev.cl9p.starts << ' '
+              << dev.cl9p.triggers << ' ' << dev.cl9p.Restored() << ' ' << dev.read << '\n';
+    return 0;
+}
+
+int main(int argc,char** argv) {
+    if (argc==3 && std::string_view(argv[1])=="--menu31-case") return menu31Case(argv[2]);
     root=fs::temp_directory_path()/(L"OptiScan-jitter-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(GetTickCount64()));
     if(!fs::create_directory(root))return 2;
@@ -121,12 +162,51 @@ int main() {
     live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::Off);
     check(live.complete() && !dev.cl9p.writes && !dev.cl9p.modeReads,
           "jitter only does not inspect or change beta controls on a CD-R");
-    for (auto media:{Case::RomPreset,Case::CdrZeroPreset}) {
-        live=preset(S::Good,media);
+    for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
+        live=preset(S::TwoLate,Case::CdrPreset,cadence);
+        check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==2 &&
+              dev.cl9p.details==2 && dev.cl9p.triggers==(cadence==Cl9pBetaCadence::Off ? 0 : 2) &&
+              live.has("ended at CD second 5. Discarded.") && dev.cl9p.Restored(),
+              "a confirmed two-second CD-R overshoot is discarded before reading any results");
+    }
+    for (auto s:{S::TwoLateAlways,S::ThreeLate,S::FarBusy,S::TwoLateUnstable,
+                 S::TwoLateChange,S::TwoLateSpeed,S::TwoLateCancel}) {
+        live=preset(s);
+        check(live.status==(s==S::TwoLateCancel ? 2 : 1) && live.preserved() &&
+              live.partial.empty() && dev.cl9p.starts==(s==S::TwoLateAlways ? 3 : 1) &&
+              !dev.cl9p.running && !dev.cl9p.summaries && !dev.cl9p.triggers &&
+              (s!=S::TwoLateChange || !live.hasTOC),
+              "unconfirmed or repeated CD-R overshoots cannot produce measurements "+std::to_string(int(s)));
+    }
+    live=cl9p(S::TwoLate);
+    check(live.status==1 && dev.cl9p.starts==1 && !dev.cl9p.summaries,
+          "the CD-R two-second recovery does not apply to other media");
+    live=preset(S::BetaStale);
+    check(live.complete() && live.has("2/2 verified") && dev.cl9p.starts==2 && dev.cl9p.triggers==3 &&
+          dev.cl9p.writes==12 && dev.cl9p.Restored() && live.normal.find(",3,3584,")!=std::string::npos,
+          "a clean retained beta tuple gets one fresh trigger at the same verified endpoint");
+    for (auto s:{S::RetryBetaRestore,S::RetryBetaCancel}) {
+        live=preset(s);
+        check(live.status==(s==S::RetryBetaCancel ? 2 : 1) && dev.cl9p.triggers==2 &&
+              dev.cl9p.starts==1 && live.preserved() && live.partial.empty() &&
+              dev.cl9p.Restored()==(s==S::RetryBetaCancel),
+              "beta rechecks respect cancellation and the same restoration checks");
+    }
+    live=preset(S::CdrIdle);
+    check(live.complete() && dev.cl9p.triggers==2 && dev.cl9p.writes==24 && dev.cl9p.Restored(),
+          "CD-R mode 14/01/08 can start and finish with standard idle parameters");
+    live=preset(S::CdrIdleCancel);
+    check(live.status==2 && dev.cl9p.triggers==1 && dev.cl9p.writes==12 && dev.cl9p.Restored(),
+          "CD-R cancellation restores all standard idle controls");
+    live=preset(S::CdrIdleRestore);
+    check(live.status==1 && dev.cl9p.triggers==1 && !dev.cl9p.Restored() &&
+          live.preserved() && live.partial.empty(),"failed CD-R idle restore vetoes publication");
+    for (auto media:{Case::RomPreset,Case::CdrZeroPreset}) for (auto s:{S::Good,S::CdrIdle}) {
+        live=preset(s,media);
         check(live.status==1 && !dev.cl9p.writes && live.preserved() && live.has("No beta settings changed"),
               "the CD-R preset requires the recorded media profile and both tested rates");
     }
-    for (auto scenario:{S::PresetMismatch,S::PresetFlip,S::BetaBadIdle}) {
+    for (auto scenario:{S::PresetMismatch,S::PresetFlip,S::BetaBadIdle,S::CdrIdleMixed,S::CdrIdleFlip}) {
         live=preset(scenario);
         check(live.status==1 && !dev.cl9p.writes && live.preserved(),
               "partial, changing or busy CD-R control states prevent all writes");
@@ -185,6 +265,8 @@ int main() {
         check(live.complete() && dev.cl9p.starts==15 && dev.cl9p.details==8 && dev.seeks==3 &&
               dev.cl9p.visits[5]==4 && dev.cl9p.visits[7]==5 && dev.cl9p.Restored() &&
               live.has("15 for 8 CD seconds, including 7 retries.") &&
+              live.has("6/8 CD seconds  Verified samples 6") &&
+              live.has("7/8 CD seconds  Verified samples 7") &&
               live.normal.find("225,908,0,6,2,3,5,1,1,")!=std::string::npos &&
               live.normal.find("375,908,0,8,2,5,7,1,1,")!=std::string::npos &&
               (cadence==Cl9pBetaCadence::Off ? dev.cl9p.triggers==0 :
@@ -440,10 +522,116 @@ int main() {
         check(ok.complete() && ok.has("AR match  v1 15  v2 27") && ok.has("C2 0/1200") &&
               ok.has("C2 clear and AccurateRip verified (1)  0:12") &&
               ok.normal.find(",verified,1\n")!=std::string::npos && dev.cl9p.offsetLba==1200 &&
-              dev.cl9p.compactSectors==1200,"full affected track only, +6 offset boundary and both checksum matches");
+              dev.cl9p.compactSectors==1200 && ok.has("AccurateRip matched 1/2 tracks") &&
+              ok.has("AR unavailable  C2 not requested"),
+              "unreferenced quiet track is reported separately with no redundant C2 read");
         ok=cl9p(S::PeakAudio,d,Case::Cdr);
         check(ok.complete() && ok.has("AR match  v1 15  v2 27") && dev.cl9p.firstCompactLba==0 &&
               dev.cl9p.compactSectors==1200,"a CD-R starting at LBA zero never requests a preceding sector");
+        {
+            auto all=d;
+            std::vector<std::vector<BYTE>> last(300,std::vector<BYTE>(2352));
+            for (DWORD i=1200;i<1500;++i) {
+                last[i-1200][3]=BYTE(1+i%173);
+                if (i<1499) last[i-1200][2328]=BYTE(1+(i+1)%193);
+            }
+            uint32_t v1=0,v2=0;
+            check(AccurateRip::CalculateCRCs(last,2,2,v1,v2) && v1 && v2,
+                  "last-track reference includes the final track exclusions");
+            all.accurateRipPressings={{{15,a,0,false},{21,v1,0,false}},
+                                      {{27,b,0,false},{62,v2,0,false}}};
+            auto full=cl9p(S::PeakAudio,all,Case::Cdr);
+            check(full.complete() && full.has("AccurateRip matched 2/2 tracks") &&
+                  full.has("AR match  v1 21  v2 62") && dev.cl9p.compactSectors==1501 &&
+                  full.normal.find("# track_2=start 1200 end_exclusive 1500 paired 300")!=std::string::npos &&
+                  full.normal.find(",verified,1\n")!=std::string::npos,
+                  "a peak on track 1 also verifies the quiet final CD-R track without changing peak attribution");
+            auto flat=seconds(S::Good,all);
+            check(flat.complete() && flat.has("No local rises") && flat.has("AccurateRip matched 2/2 tracks") &&
+                  flat.has("AR match  v1 21  v2 62") && dev.cl9p.triggers==20 &&
+                  dev.cl9p.audioReads==0 && dev.cl9p.compactSectors==1500 &&
+                  flat.normal.find("# track_2=start 1200 end_exclusive 1500 paired 300")!=std::string::npos,
+                  "peak-free jitter/beta scan verifies and reports the entire disc exactly once");
+            ++all.accurateRipPressings[0][1].checksum;
+            ++all.accurateRipPressings[1][1].checksum;
+            all.accurateRipPressings[0][0].hasFrame450Checksum=true;
+            auto partial=cl9p(S::Good,all);
+            check(partial.complete() && partial.has("AccurateRip matched 1/2 tracks") &&
+                  partial.has("AR no match") && partial.normal.find("result ar_no_match")!=std::string::npos &&
+                  dev.cl9p.compactSectors==1500,
+                  "jitter-only reports a bad final track even with no peaks");
+            all.accurateRipPressings.clear();
+            auto missing=seconds(S::Good,all);
+            check(missing.complete() && missing.has("AR unavailable") && !dev.cl9p.trackReads &&
+                  missing.normal.find("# track_2=start 1200 end_exclusive 1500 paired 0")!=std::string::npos,
+                  "no peaks and no database records report unavailable tracks without reading the disc again");
+        }
+        {
+            // Copied CD-R. Track 2 alone is affected. Its reference is the
+            // unshifted audio, so the +6 capture needs six frames of track 1.
+            DiscInfo copy=plain(300);
+            track(copy,2,300,1199);
+            track(copy,3,1200,1499);
+            copy.accurateRipLookupAttempted=true;
+            std::vector<std::vector<BYTE>> raw(900,std::vector<BYTE>(2352));
+            for (DWORD i=300;i<1200;++i) {
+                auto& row=raw[i-300];
+                if (i<900 || i>=976) {
+                    row[0]=BYTE(1+i%193);
+                    row[27]=BYTE(1+i%173);
+                } else if (i<973) row[0]=17;
+                else if (i==975) row[23]=1;
+            }
+            uint32_t v1=0,v2=0;
+            check(AccurateRip::CalculateCRCs(raw,2,3,v1,v2) && v1 && v2 && v1!=v2,
+                  "copied CD-R has distinct full-track reference checksums");
+            const uint32_t probe=uint32_t(raw[450][0])+(uint32_t(raw[450][27])<<24)*7u;
+            copy.accurateRipPressings={{{},{26,v1,probe,true},{}},{{},{61,v2,probe,true},{}}};
+            auto verified=cl9p(S::PeakAudio,copy,Case::Cdr);
+            check(verified.complete() && verified.has("AR match  v1 26  v2 61") &&
+                  verified.normal.find("# track_2=start 300 end_exclusive 1200 paired 900")!=std::string::npos &&
+                  verified.normal.find("confidence1 26 confidence2 61 verification_offset -6")!=std::string::npos &&
+                  verified.normal.find(",verified,2\n")!=std::string::npos && dev.cl9p.compactSectors==901,
+                  "menu 31 uses shared AccurateRip search with original track index and unselected neighbours");
+            copy.accurateRipPressings={{{},{26,v1+1,probe,true},{}}};
+            auto wrong=cl9p(S::PeakAudio,copy,Case::Cdr);
+            check(wrong.complete() && wrong.normal.find(",ar_no_match,2\n")!=std::string::npos &&
+                  !wrong.has("AR match  v"),"a matching Frame450 cannot certify a mismatched full track");
+            copy.accurateRipPressings={{{},{26,v1,0,false},{}}};
+            auto limited=cl9p(S::PeakAudio,copy,Case::Cdr);
+            check(limited.complete() && limited.has("AR incomplete") &&
+                  limited.normal.find(",unverified,2\n")!=std::string::npos &&
+                  !limited.has("AR no match"),"no usable probe leaves a failed direct match inconclusive");
+
+            // A peak crosses INDEX 01. Track 2 is shorter than 451 sectors
+            // and has no probe, so both must use the shift found by track 1.
+            auto split=plain(916);
+            track(split,2,916,1199);
+            track(split,3,1200,1499);
+            split.accurateRipLookupAttempted=true;
+            std::vector<std::vector<BYTE>> first(300,std::vector<BYTE>(2352));
+            for (DWORD i=0;i<300;++i) {
+                first[i][0]=BYTE(1+i%193);
+                first[i][27]=BYTE(1+i%173);
+            }
+            first.insert(first.end(),raw.begin(),raw.begin()+616);
+            std::vector<std::vector<BYTE>> second(raw.begin()+616,raw.end());
+            uint32_t firstCrc=0,secondCrc=0,other=0;
+            check(AccurateRip::CalculateCRCs(first,1,3,firstCrc,other) &&
+                  AccurateRip::CalculateCRCs(second,2,3,secondCrc,other),
+                  "cross-track reference includes the short second track without final-track exclusions");
+            const auto firstProbe=uint32_t(first[450][0])+(uint32_t(first[450][27])<<24)*7u;
+            split.accurateRipPressings={{{21,firstCrc,firstProbe,true},{22,secondCrc,0,false},{}}};
+            auto shared=cl9p(S::PeakLaterStart,split,Case::Cdr);
+            check(shared.complete() && shared.has("AR match  v1 21") && shared.has("AR match  v1 22") &&
+                  shared.normal.find(",verified,1|2\n")!=std::string::npos,
+                  "a single shared offset verifies both tracks even when one has no Frame450 probe");
+            ++split.accurateRipPressings[0][1].checksum;
+            auto damaged=cl9p(S::PeakLaterStart,split,Case::Cdr);
+            check(damaged.complete() && damaged.has("AR match  v1 21") && !damaged.has("AR match  v1 22") &&
+                  damaged.normal.find(",ar_no_match,1|2\n")!=std::string::npos,
+                  "diagnostic offset preserves one real match and marks the overlapping peak as mismatched");
+        }
         for (auto scenario:{S::PeakStart,S::PeakLaterStart}) {
             const DWORD start=scenario==S::PeakStart ? 900 : 916;
             auto boundary=plain(start);
@@ -496,13 +684,13 @@ int main() {
                       fallback.normal.find(",verified,1\n")!=std::string::npos,
                       "one direct CD-R read recovers an unreadable prefix without counting sectors twice");
             }
-            for (auto scenario:{S::PrefixBoth,S::PrefixShort,S::PrefixDeferred}) {
+            for (auto scenario:{S::PrefixBoth,S::PrefixShort,S::PrefixDeferred,S::PrefixFailedData}) {
                 auto failed=cl9p(scenario,gap,Case::Cdr);
                 const bool both=scenario==S::PrefixBoth;
                 check(failed.complete() && dev.cl9p.prefixErrors==(both ? 2 : 1) &&
                       dev.cl9p.directAttempts==(both ? 1 : 0) && !dev.cl9p.compactSectors &&
                       failed.normal.find(",unverified,1\n")!=std::string::npos,
-                      "a second failure, short transfer or deferred error ends the CD-R boundary check");
+                      "a second failure, short transfer, failed transfer with data or deferred error ends the CD-R boundary check");
             }
             auto stopped=cl9p(S::PrefixCancel,gap,Case::Cdr);
             check(stopped.status==2 && stopped.preserved() && !dev.cl9p.directAttempts,
@@ -516,8 +704,9 @@ int main() {
             sample.sectors=75;
             sample.peak.emplace().pairedSectors=76;
             Cl9pJitter::SelectTracks(gap,edge);
-            check(edge.trackChecks.size()==1 && edge.trackChecks[0].first==32,
-                  "a peak crossing INDEX 01 selects track 1 from its original start");
+            check(edge.trackChecks.size()==2 && edge.trackChecks[0].first==32 &&
+                  edge.trackChecks[0].readWithoutReference && !edge.trackChecks[1].readWithoutReference,
+                  "all tracks retain original TOC starts while the pregap peak requires C2 on track 1");
             if (!edge.trackChecks.empty()) {
                 auto& t=edge.trackChecks[0];
                 t.paired=t.end-t.first;
@@ -809,6 +998,19 @@ int main() {
         b.Open(L'X') && !b.LiteOnJitterPoll(sample,done),"stopped and reopened drives reject orphan polls");
 
     OpticalDrive o;JitterResult jr;
+    {
+        JitterResult stale;
+        stale.maxJitterSampleIndex=0;
+        std::ostringstream printed;
+        auto* previous=std::cout.rdbuf(printed.rdbuf());
+        for (auto format:{JitterFormat::LegacyA2,JitterFormat::Cl9pRaw}) {
+            stale.format=format;
+            o.PrintJitterReport(stale);
+        }
+        std::cout.rdbuf(previous);
+        check(printed.str().find("LBA")==std::string::npos,
+              "an empty report with a stale maximum index cannot claim a peak location");
+    }
     jr.completed=true;jr.totalSectors=jr.covered=1;
     jr.format=JitterFormat::LegacyA2;
     auto& row=jr.samples.emplace_back();

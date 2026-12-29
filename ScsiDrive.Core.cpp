@@ -265,6 +265,7 @@ bool ScsiDrive::SendSCSIWithDetails(void* cdb, BYTE cdbLength, void* buffer, DWO
         const size_t available = (std::min<size_t>)(sptd->SenseInfoLength,
             (std::min<size_t>)(SENSE_SIZE, bytesReturned - sizeof(*sptd)));
         details = ScsiCommandSense::Decode(sense, available);
+        details.reportedZeroTransfer = sptd->DataTransferLength == 0;
         // A speed, seek or vendor command may consume the only notification
         // before a successful fallback. Never reuse this scan's TOC after it.
         if (m_balanceReads && details.hasCodes && BalanceProbeEvidence::MediaInvalidated(details.key,details.asc))

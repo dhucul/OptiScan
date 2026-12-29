@@ -86,11 +86,15 @@ inline void SelectAudioTracks(const DiscInfo& disc,DWORD totalSectors,
 }
 
 inline void SelectTracks(const DiscInfo& disc,JitterResult& r) {
-    SelectAudioTracks(disc,r.totalSectors,r.trackChecks,[&](const Cl9pTrackCheck& t) {
-        return DisturbanceIn(r,t.first,t.end) || std::any_of(r.samples.begin(),r.samples.end(),[&](const auto& row) {
-            return OutsideSilence(row) && Intersects(t,row);
-        });
-    });
+    // AccurateRip covers the entire TOC, even when the scan has no peaks.
+    // Without a usable reference, preserve the usual peak-driven C2 checks.
+    SelectAudioTracks(disc,r.totalSectors,r.trackChecks,[](const auto&){return true;});
+    for (auto& t:r.trackChecks) {
+        t.readWithoutReference=DisturbanceIn(r,t.first,t.end) ||
+            std::any_of(r.samples.begin(),r.samples.end(),[&](const auto& row) {
+                return OutsideSilence(row) && Intersects(t,row);
+            });
+    }
 }
 
 inline void MatchTrack(Cl9pTrackCheck& t,const std::vector<AccurateRipPressing>& refs,size_t tracks) {
@@ -112,7 +116,7 @@ inline void MatchTrack(Cl9pTrackCheck& t,const std::vector<AccurateRipPressing>&
 struct TrackAudio {
     std::vector<std::vector<BYTE>> rows;
     ~TrackAudio() {
-        for (auto& row:rows) SecureZeroMemory(row.data(),row.size());
+        for (auto& row:rows) if (!row.empty()) SecureZeroMemory(row.data(),row.size());
     }
     // CL9P +6 stereo frames. Sector n supplies the tail of n-1.
     static constexpr unsigned shift=6*4;
@@ -122,17 +126,107 @@ struct TrackAudio {
     }
 };
 
+// Menu 31 needs a common pressing offset across the disc. Preserve the
+// original LBA layout, including holes for missing or inconsistent reads.
+// Empty rows cannot satisfy the verifier's full-sector checks.
+struct SelectedAudio {
+    DiscInfo capture;
+    std::vector<int> numbers;
+    ~SelectedAudio() {
+        for (auto& row:capture.rawSectors) if (!row.empty()) SecureZeroMemory(row.data(),row.size());
+    }
+    void Keep(const DiscInfo& disc,const Cl9pTrackCheck& t,TrackAudio& audio) {
+        if (capture.rawSectors.empty()) {
+            capture.tracks=disc.tracks;
+            capture.leadOutLBA=disc.leadOutLBA;
+            for (size_t i=0;i<capture.tracks.size();++i) {
+                auto& track=capture.tracks[i];
+                track.pregapLBA=track.startLBA;
+                track.endLBA=(i+1<capture.tracks.size() ? capture.tracks[i+1].startLBA : disc.leadOutLBA)-1;
+            }
+            capture.rawSectors.resize(disc.leadOutLBA-disc.tracks.front().startLBA);
+        }
+        numbers.push_back(t.number);
+        auto begin=capture.rawSectors.begin()+(t.first-capture.tracks.front().startLBA);
+        std::move(audio.rows.begin(),audio.rows.end(),begin);
+    }
+
+    // The verifier can shift up to five sectors across an INDEX 01. Supply
+    // only missing neighbours, aligned just like the paired track audio.
+    bool Margin(PairedReader& reader,DWORD first,DWORD end) {
+        const DWORD base=capture.tracks.front().startLBA;
+        auto& rows=capture.rawSectors;
+        while (first<end && !rows[first-base].empty()) ++first;
+        while (first<end && !rows[end-1-base].empty()) --end;
+        if (first==end) return true;
+        const DWORD count=end-first+(end<reader.limit ? 1 : 0);
+        auto* data=reader.buffers.extended;
+        if (!reader.Read(first,count,0x10,data,count*AUDIO_SECTOR_SIZE)) return false;
+        for (DWORD lba=first;lba<end;++lba) {
+            auto& row=rows[lba-base];
+            if (!row.empty()) continue;
+            const auto* pcm=data+(lba-first)*AUDIO_SECTOR_SIZE+TrackAudio::shift;
+            const auto bytes=AUDIO_SECTOR_SIZE-(lba+1==reader.limit ? TrackAudio::shift : 0);
+            row.resize(AUDIO_SECTOR_SIZE);
+            std::memcpy(row.data(),pcm,bytes);
+        }
+        return true;
+    }
+
+    bool Verify(PairedReader& reader,const std::vector<AccurateRipPressing>& refs,
+                std::vector<Cl9pTrackCheck>& checks) {
+        if (numbers.empty()) return true;
+        bool haveProbes=false;
+        for (const auto& record:refs) {
+            if (record.size()!=capture.tracks.size()) continue;
+            for (int n:numbers) {
+                const auto& ref=record[n-1];
+                if (ref.confidence && ref.checksum && ref.hasFrame450Checksum) haveProbes=true;
+            }
+        }
+        bool complete=true;
+        if (haveProbes) {
+            const DWORD base=capture.tracks.front().startLBA;
+            for (int n:numbers) {
+                const auto& track=capture.tracks[n-1];
+                const DWORD first=track.startLBA, end=track.endLBA+1;
+                if (!Margin(reader,first-(std::min)(5UL,first-base),first) ||
+                    !Margin(reader,end,end+(std::min)(5UL,reader.limit-end))) {
+                    if (!reader.Current()) return false;
+                    complete=false;
+                }
+            }
+        }
+        if (!reader.Current()) return false;
+        std::vector<AccurateRipTrackResult> results;
+        const auto status=AccurateRip::VerifyCRCs(capture,refs,numbers,results);
+        if (!reader.Current()) return false;
+        for (const auto& result:results) {
+            // A missing neighbour or unfinished offset search cannot prove a mismatch.
+            if (!result.matched && (!complete || status==AccurateRipVerificationResult::Inconclusive)) continue;
+            auto it=std::find_if(checks.begin(),checks.end(),[&](const auto& t){return t.number==result.trackNumber;});
+            if (it==checks.end()) continue;
+            it->calculated=true;
+            it->v1=result.v1;
+            it->v2=result.v2;
+            it->verificationOffset=result.verificationOffset;
+            // Preserve the report's best confidence for each matching version.
+            if (result.matched) MatchTrack(*it,refs,capture.tracks.size());
+        }
+        return true;
+    }
+};
+
 // The PCM view is valid only for this visit. Both C2 formats have been compared.
 using SectorObserver=std::function<void(DWORD,const BYTE*,const Cl9pPeakReview&)>;
 inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
                                 std::vector<Cl9pTrackCheck>& checks,
                                 const std::function<bool()>& unchanged,bool cdr,
-                                const SectorObserver& observe={},DWORD progressEnd=999) {
+                                const SectorObserver& observe={},DWORD progressEnd=999,
+                                SelectedAudio* selected=nullptr) {
     if (checks.empty()) return true;
     PairedReader reader{drive,disc.leadOutLBA,unchanged,cdr ? &disc : nullptr,{}};
     if (!reader.Current()) return false;
-    std::cout << "\n  Checking " << checks.size()
-              << " full tracks for C2 and AccurateRip (+6). No audio saved.\n";
     const auto* refs=&disc.accurateRipPressings;
     DiscInfo lookup;
     if (refs->empty() && !disc.accurateRipLookupAttempted) {
@@ -145,11 +239,21 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
         refs=&lookup.accurateRipPressings;
     }
     DWORD total=0,done=0;
-    for (const auto& t:checks) total+=t.end-t.first;
+    size_t reads=0;
     for (auto& t:checks) {
+        MatchTrack(t,*refs,disc.tracks.size());
+        if (!t.NeedsRead()) continue;
+        ++reads;
+        total+=t.end-t.first;
+    }
+    if (!reads) return reader.Current();
+    std::cout << "\n  Checking " << reads
+              << " full tracks for C2 and AccurateRip "
+              << (selected ? "(+6, shared offset search)" : "(+6)") << ". No audio saved.\n";
+    for (auto& t:checks) {
+        if (!t.NeedsRead()) continue;
         if (!reader.Current()) return false;
         const DWORD length=t.end-t.first;
-        MatchTrack(t,*refs,disc.tracks.size());
         TrackAudio audio;
         if (t.reference) {
             try { audio.rows.assign(length,std::vector<BYTE>(AUDIO_SECTOR_SIZE)); }
@@ -185,8 +289,21 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
             audio.Add(length,reader.buffers.plain);
         }
         if (!reader.Current()) return false;
-        t.calculated=AccurateRip::CalculateCRCs(audio.rows,t.number,int(disc.tracks.size()),t.v1,t.v2);
-        MatchTrack(t,*refs,disc.tracks.size());
+        if (selected) {
+            try { selected->Keep(disc,t,audio); }
+            catch (const std::bad_alloc&) {
+                std::cout << "\n  Insufficient memory for shared verification. Continuing C2.\n";
+            }
+        } else {
+            t.calculated=AccurateRip::CalculateCRCs(audio.rows,t.number,int(disc.tracks.size()),t.v1,t.v2);
+            MatchTrack(t,*refs,disc.tracks.size());
+        }
+    }
+    if (selected) {
+        try { return selected->Verify(reader,*refs,checks) && reader.Current(); }
+        catch (const std::bad_alloc&) {
+            std::cout << "\n  Insufficient memory for shared AccurateRip verification.\n";
+        }
     }
     return reader.Current();
 }
@@ -194,6 +311,7 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
 inline bool CheckTracks(ScsiDrive& drive,const DiscInfo& disc,JitterResult& r,
                         const std::function<bool()>& unchanged,bool cdr) {
     SelectTracks(disc,r);
-    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged,cdr);
+    SelectedAudio selected;
+    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged,cdr,{},999,&selected);
 }
 } // namespace Cl9pJitter

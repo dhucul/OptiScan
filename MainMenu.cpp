@@ -977,7 +977,8 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 				const int choice=GuiInput::PromptYesNoCancel("CL9P beta estimates",
 					"Include a beta estimate after each CD second?\n\n"
 					"Yes measures jitter and beta. No measures jitter only. Cancel stops the scan.\n"
-					"Both modes read one CD second at a time and can take longer than playback.\n\n"
+					"Both modes read one CD second at a time and can take longer than playback.\n"
+					"On CD-R, OptiScan can recheck a missing beta estimate once, up to five times per scan.\n\n"
 					"Beta temporarily changes undocumented measurement controls. OptiScan checks "
 					"restoration after every snapshot. A failed cleanup may require a drive power cycle.",true);
 				return choice==1 ? Cl9pBetaCadence::PerSecond : Cl9pBetaCadence::Off;

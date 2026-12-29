@@ -12,6 +12,13 @@ enum class AccurateRipVerificationResult {
     Mismatch
 };
 
+struct AccurateRipTrackResult {
+    int trackNumber;
+    uint32_t v1, v2;
+    int verificationOffset; // stereo frames relative to the supplied PCM
+    bool matched;
+};
+
 class AccurateRip {
 public:
     // Calculate both checksum variants. Returns false for empty, malformed,
@@ -32,4 +39,10 @@ public:
     // accepted as verification.
     static AccurateRipVerificationResult VerifyCRCs(const DiscInfo& disc,
         const std::vector<AccurateRipPressing>& pressings);
+
+    // Keep the complete TOC and reference numbering even when only some
+    // tracks were read. An empty selection requests all tracks.
+    static AccurateRipVerificationResult VerifyCRCs(const DiscInfo& disc,
+        const std::vector<AccurateRipPressing>& pressings,
+        const std::vector<int>& trackNumbers, std::vector<AccurateRipTrackResult>& results);
 };

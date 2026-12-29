@@ -142,6 +142,11 @@ bool ScsiDrive::SendSCSIWithSense(void* arg,BYTE,void* data,DWORD len,BYTE* key,
     case 0x1a: return false;
     case 0x5a:
         ++dev.modes;
+        if (dev.cl9p.scenario==Cl9pJitterDevice::S::InitialSpeedNotice && dev.cl9p.polls) {
+            if (m_balanceReads) m_balanceReads->mediumChanged=true;
+            return false;
+        }
+        if (dev.cl9p.scenario==Cl9pJitterDevice::S::SeekNoReadback && dev.seeks) return false;
         if(is(Case::NoReadback) && dev.sets==1)return false;
         if(is(Case::CdrWriteChanged) && dev.cl9p.starts)dev.write=0;
         p[1]=38;p[8]=0x2a;p[9]=30;p[11]=1;
@@ -183,6 +188,12 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
             throw std::runtime_error("unexpected CL9P retry seek");
         sense={};
         if (scenario==S::SeekSwap) dev.changed=true;
+        if (scenario==S::SeekNotice) {
+            // A failed seek consumes unit attention without a counter change.
+            sense={0x70,6,0x28,0,true,{}};
+            if (m_balanceReads) m_balanceReads->mediumChanged=true;
+            return false;
+        }
         if (scenario==S::SeekRate) dev.read=3520;
         if (scenario==S::SeekCancel) g_interrupt.SetInterrupted(true);
         return scenario!=S::SeekError;
@@ -384,6 +395,9 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
                       Cl9pJitterDevice::S jitter=Cl9pJitterDevice::S::None,Cl9pBetaCadence beta=Cl9pBetaCadence::Off,
                       const std::string& peerLog={}) {
     constexpr bool servo=Operation==FeTeMenuOperation;
+    // Simulated discs use only their supplied AccurateRip records. Even a
+    // jitter scan with zero peaks now checks for references on every track.
+    if constexpr (Operation==JitterMenuOperation) disc.accurateRipLookupAttempted=true;
     static int number=0;
     auto folder=root/std::to_wstring(++number);
     fs::create_directory(folder);

@@ -104,7 +104,7 @@ struct PairedReader {
         if (ok && got==size && !sense.response) return true;
         // A failed read may concern just the preceding sector. Never retry a
         // partial transfer, deferred error, media change or unrelated failure.
-        if (retryDirect && !ok && !got && sense.Current() && !sense.malformed &&
+        if (retryDirect && !ok && !got && sense.reportedZeroTransfer && sense.Current() && !sense.malformed &&
             sense.key==3 && sense.asc==0x11) {
             *retryDirect=true;
             std::cout << "\n  CD-R boundary read failed. Retrying once from LBA " << lba+1 << ".\n";

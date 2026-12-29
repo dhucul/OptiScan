@@ -16,7 +16,7 @@ class BetaReader {
     };
     static constexpr Setting trigger{0x5247,0,1};
     size_t armed=0;
-    bool triggered=false, preset=false;
+    bool triggered=false, cdrMode=false, preset=false;
     using Image=std::array<BYTE,8>;
 
     // After FF on a recorded CD-R the firmware can already own the other
@@ -52,20 +52,22 @@ class BetaReader {
         BYTE cmd[12]{0xf1,1,0,0,BYTE(s.reg>>8),BYTE(s.reg),0,0,0,value};
         return Command(cmd,nullptr,0) && ((enable && s.reg==trigger.reg) || Read(s.reg)==value);
     }
-    bool State(bool active,bool allowPreset=false) {
+    bool State(bool active,bool detectCdr=false) {
         // Verify the XDATA address echo and idle engines before allowing a write.
         if (Read(0x8960)!=0x89 || Read(0x8961)!=0x61 || Read(0x895c)!=0xf1 ||
             Read(0x895d)!=2 || Read(0x8962)!=1 || Read(0x5220)!=0) return false;
         const int mode=Read(0x5221);
-        // Select on the first idle check only. The second check, active
-        // state and both restoration checks must match the same profile.
-        if (allowPreset && mode==0x14) preset=true;
-        if (mode!=(preset ? 0x14 : 0x10) || Read(0x5225)!=(preset ? 1 : 0) ||
-            Read(0x520a)!=(preset ? 8 : 0) || Read(0x5426)!=0x5f || Read(trigger.reg)!=0)
+        // CD-R mode can have either the standard idle values or four
+        // firmware-owned settings. Pin both choices on the first check.
+        if (detectCdr && mode==0x14) cdrMode=true;
+        if (mode!=(cdrMode ? 0x14 : 0x10) || Read(0x5225)!=(cdrMode ? 1 : 0) ||
+            Read(0x520a)!=(cdrMode ? 8 : 0) || Read(0x5426)!=0x5f || Read(trigger.reg)!=0)
             return false;
         for (auto s:parameters) {
+            const int value=Read(s.reg);
+            if (detectCdr && cdrMode && s.reg==parameters[0].reg) preset=value==s.active;
             const bool enabled=active || (preset && s.reg!=gate.reg);
-            if (Read(s.reg)!=(enabled ? s.active : s.idle)) return false;
+            if (value!=(enabled ? s.active : s.idle)) return false;
         }
         return true;
     }
@@ -119,8 +121,9 @@ public:
     BetaReader(ScsiDrive& d,const std::function<bool()>& same,JitterResult& r)
         : drive(d),unchanged(same),result(r) {}
 
-    bool Snapshot(Cl9pJitterBlock& block,bool allowPreset) {
-        if (g_interrupt.IsInterrupted() || !State(false,allowPreset) || !State(false)) {
+    bool Snapshot(Cl9pJitterBlock& block,bool detectCdr) {
+        triggered=false;
+        if (g_interrupt.IsInterrupted() || !State(false,detectCdr) || !State(false)) {
             if (result.reason.empty() && !g_interrupt.IsInterrupted())
                 result.reason="CL9P beta idle controls could not be verified. No beta settings changed.";
             return false;

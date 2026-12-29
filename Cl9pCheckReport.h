@@ -117,12 +117,13 @@ inline void TrackEvidence(std::ostream& line,const Cl9pTrackCheck& t) {
     if (t.tail20) line << "  Unconfirmed 0x20 " << t.tail20;
     if (!t.reference) line << "  AR unavailable";
     else if (!t.calculated) line << "  AR incomplete";
-    else if (!t.Matched()) line << "  AR no match at +6";
+    else if (!t.Matched()) line << "  AR no match at " << std::showpos << 6+t.verificationOffset << std::noshowpos;
     else {
         line << "  AR match";
         if (t.confidence1) line << "  v1 " << t.confidence1;
         if (t.confidence2) line << "  v2 " << t.confidence2;
     }
+    if (t.verificationOffset) line << "  AR offset " << t.verificationOffset << " after +6";
 }
 
 inline void WriteTracks(std::ostream& file,const std::vector<Cl9pTrackCheck>& checks) {
@@ -134,6 +135,7 @@ inline void WriteTracks(std::ostream& file,const std::vector<Cl9pTrackCheck>& ch
         if (t.calculated) file << " v1 " << std::hex << std::setw(8) << std::setfill('0') << t.v1
             << " v2 " << std::setw(8) << t.v2 << std::dec << " confidence1 " << t.confidence1
             << " confidence2 " << t.confidence2;
+        if (t.verificationOffset) file << " verification_offset " << t.verificationOffset;
         file << '\n';
     }
 }

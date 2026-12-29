@@ -57,6 +57,9 @@ struct ScsiCommandSense {
     bool malformed = false;
     int progress = -1;
     bool otherProgress = false;
+    // The normal byte count is cleared on failure. Allow callers to
+    // distinguish an explicit zero on CHECK CONDITION from unknown data.
+    bool reportedZeroTransfer = false;
 
     bool Current() const { return hasCodes && (response==0x70 || response==0x72); }
     bool Deferred() const { return response==0x71 || response==0x73; }

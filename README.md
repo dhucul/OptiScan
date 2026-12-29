@@ -251,7 +251,7 @@ The native Win32 interface uses command cards and an in-window console. Windows 
 - **Seek time analysis** — measures command latency, including slow pairs and intermittent spikes
 - **Chipset identification** — shows the selected drive's identity, estimates its controller family from the model and reports the Windows bus type. Works with an empty tray.
 - **Disc balance check** — compares read stability at verified speed settings with three reads at each sampled location and suggests a ripping speed when measurements support one
-- **[Jitter / beta scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 31 plots timing peaks and optional beta estimates, then checks affected tracks on CL9P.
+- **[Jitter / beta scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 31 plots timing peaks and optional beta estimates, then checks every audio track against AccurateRip on CL9P.
 - **[FE/TE servo scan (LiteOn)](#liteon-scans-in-menus-31-and-33)** — menu 33 graphs focus and tracking readings. On the iHAS124 F with CL9P, it samples blank CDs or checks recorded audio for disturbances also seen in menu 31.
 
 ### Utility
@@ -603,7 +603,9 @@ If there are no shared warning seconds, the row stays hidden. With fewer than th
 
 #### Checking the audio
 
-Look at the track results to see whether a disturbance affected the audio. Menu 31 checks tracks with [peaks outside silence or a D warning](docs/scsi-quality-scan-commands.md#cl9p-peak-checks). Menu 33 checks tracks overlapping [flagged regions](docs/scsi-quality-scan-commands.md#automatic-verification-of-cl9p-servo-flags). Both compare audio from two C2 read formats and check full-track AccurateRip checksums at +6 stereo frames when references are available. No audio files are saved.
+Menu 31 checks every audio track against AccurateRip, even if the jitter scan found no peaks. The verifier checks the drive-corrected audio first, then searches for a shared offset if needed. Tracks without usable database references show **AR unavailable**. They still get full C2 checks if they overlap [peaks outside silence or a D warning](docs/scsi-quality-scan-commands.md#cl9p-peak-checks).
+
+Menu 33 checks tracks overlapping [flagged regions](docs/scsi-quality-scan-commands.md#automatic-verification-of-cl9p-servo-flags) at the drive’s +6 stereo-frame correction. Both menus compare audio from two C2 read formats. No audio files are saved.
 
 **Unconfirmed 0x20** counts sectors where the extended C2 read had only a final `0x20` byte set and the compact C2 read was clear. OptiScan reports these separately from confirmed C2 errors.
 

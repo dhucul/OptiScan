@@ -38,7 +38,15 @@ void PrintScanRange(const std::vector<Reading>& readings,bool beta) {
 using Cl9pReport::PeakName;
 
 void PrintTrackChecks(const JitterResult& r) {
-    if (r.trackChecks.empty()) return;
+    if (r.trackChecks.empty()) {
+        if (r.completed) std::cout << "  AccurateRip unavailable. Could not validate the original track boundaries.\n";
+        return;
+    }
+    if (r.completed) {
+        const auto matches=std::count_if(r.trackChecks.begin(),r.trackChecks.end(),
+            [](const auto& t){return t.Matched();});
+        std::cout << "  AccurateRip matched " << matches << '/' << r.trackChecks.size() << " tracks.\n";
+    }
     std::cout << "  Full tracks    C2 counts flagged sectors. AR = AccurateRip confidence.\n";
     for (const auto& t:r.trackChecks) {
         std::ostringstream line;
@@ -49,7 +57,8 @@ void PrintTrackChecks(const JitterResult& r) {
                 line << Console::detail::FormatDiscTime(row.lba) << ' ';
         if (n>3) line << "+" << n-3 << " more ";
         if (Cl9pJitter::DisturbanceIn(r,t.first,t.end)) line << "D ";
-        Cl9pReport::TrackEvidence(line,t);
+        if (t.NeedsRead()) Cl9pReport::TrackEvidence(line,t);
+        else line << " AR unavailable  C2 not requested";
         std::cout << line.str() << '\n';
     }
 }
@@ -230,7 +239,6 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
     list(PeakMark::Verified,"C2 clear and AccurateRip verified");
     list(PeakMark::Review,"Recheck outside silence");
     list(PeakMark::Silence,"Silent end");
-    PrintTrackChecks(r);
     if (tails) std::cout << "  Unconfirmed 0x20 on " << tails << " sector reads. Compact C2 was clear there.\n";
     std::cout << "  Silence can raise this reading. No marker proves or rules out damage.\n";
 }
@@ -275,7 +283,10 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
     Console::DrawRangeGraph(jitter,opts,Console::Color::Cyan,0);
     if (cl9p) {
         if (preview) std::cout << "  Silence, 0x6C, Q CRC, C2 and AccurateRip checks follow the last jitter interval.\n";
-        else PrintPeakGuide(r,opts);
+        else {
+            PrintPeakGuide(r,opts);
+            PrintTrackChecks(r);
+        }
         PrintScanRange(timings,false);
     }
     if (cl9p && !r.BetaEnabled()) { OpticalDetails(r); return; }
@@ -363,15 +374,23 @@ struct JitterMode {
              << "\n# trailing_sectors_excluded=" << r.totalSectors-r.covered
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
-        if (r.BetaEnabled())
+        if (r.BetaEnabled()) {
             file << "# beta_cadence=per_cd_second\n"
                     "# beta=separate snapshot after each CD second, no exact LBA or time alignment\n"
                     "# beta_after_second=exclusive end in absolute CD seconds. Blank values mean no verified estimate.\n";
+            bool any=false;
+            for (size_t i=0;i<r.cl9pBlocks.size();++i) {
+                if (!r.cl9pBlocks[i].betaRechecked) continue;
+                file << (any ? " " : "# beta_recheck_lbas=") << r.samples[i].lba;
+                any=true;
+            }
+            if (any) file << '\n';
+        }
         file << "# peak_check=CL9P local rise >= " << Cl9pJitter::peakRise
              << " raw. Median of available seconds 6-30 away on either side. Blank means unchecked.\n"
                 "# peak_audio=paired 296/294 READ CD over 75 sectors plus one for +6 stereo frames. "
                 "Silent end requires 588 consecutive zero frames spanning the nominal last frame.\n";
-        file << "# peak_result=local plus full track checks. AR v1/v2 at +6 stereo frames. Zero confidence means no match for that version.\n";
+        file << "# peak_result=local plus full track checks. AR v1/v2 at +6 stereo frames plus shared verification_offset (default 0). Zero confidence means no match for that version.\n";
         if (r.completed && !r.rawToc.empty()) file << "# raw_toc=" << r.rawToc << '\n';
         Cl9pReport::WriteTracks(file,r.trackChecks);
         if (r.completed && !r.opticalNote.empty()) file << "# optical_unavailable=" << r.opticalNote << '\n';
@@ -483,13 +502,15 @@ int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wst
 
 void OpticalDrive::PrintJitterReport(const JitterResult& r) {
     std::ostringstream report;
+    const bool havePeak=r.maxJitterSampleIndex>=0 &&
+        static_cast<size_t>(r.maxJitterSampleIndex)<r.samples.size();
     if (r.format==JitterFormat::Cl9pRaw) {
         report << "\n--- CL9P jitter (raw readings) ---\n"
                << "  One-second samples  " << r.samples.size() << "/" << r.totalSeconds
                << " in " << r.cl9pBlocks.size() << " verified intervals\n"
                << "  Raw mean           " << std::fixed << std::setprecision(1) << r.avgJitter
                << "\n  Raw maximum        " << r.maxJitter;
-        if (r.maxJitterSampleIndex>=0)
+        if (havePeak)
             report << " near LBA " << r.samples[r.maxJitterSampleIndex].lba;
         report << "\n  Excluded tail      " << r.totalSectors%75 << " sectors\n";
         if (r.BetaEnabled()) {
@@ -506,6 +527,9 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
             const DWORD expected=r.totalSeconds;
             report << "  Beta snapshots     " << count << '/' << expected
                    << " verified after individual CD seconds\n";
+            const auto rechecked=std::count_if(r.cl9pBlocks.begin(),r.cl9pBlocks.end(),
+                [](const auto& block){return block.betaRechecked;});
+            if (rechecked) report << "  Beta rechecks      " << rechecked << " (same jitter intervals)\n";
             if (count<expected)
                 report << "  Missing estimates  " << expected-count << " (blank in CSV)\n";
             if (count)
@@ -523,7 +547,7 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
            << "  Samples         " << r.samples.size() << "\n"
            << "  Average jitter  " << std::fixed << std::setprecision(1) << r.avgJitter << "\n"
            << "  Maximum jitter  " << r.maxJitter;
-    if (r.maxJitterSampleIndex>=0) report << " at LBA " << r.samples[r.maxJitterSampleIndex].lba;
+    if (havePeak) report << " at LBA " << r.samples[r.maxJitterSampleIndex].lba;
     report << "\n  Beta range      " << r.minBeta << " to " << r.maxBeta
            << " (average magnitude " << r.avgAbsBeta << ")\n"
            << "  Field interpretation is provisional. No disc quality grade is assigned.\n";
