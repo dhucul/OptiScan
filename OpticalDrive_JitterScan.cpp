@@ -156,10 +156,7 @@ void OpticalDetails(const JitterResult& r) {
                 int count=sec.optical.RepeatedQ();
                 q+=count<0 ? '?' : char('0'+std::min(9,count));
                 peaks.push_back(Cl9pJitter::ResultMark(r,row));
-                PeakMark mark=PeakMark::None;
-                for (const auto& track:r.trackChecks)
-                    if (Cl9pJitter::Intersects(track,row)) mark=std::max(mark,track.Mark());
-                audio.push_back(mark);
+                audio.push_back(Cl9pJitter::TrackMark(r,row));
             }
             std::cout << "\n  Jitter ";
             Console::SetColor(Console::Color::Cyan);
@@ -262,9 +259,8 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
         for (const auto& block:r.cl9pBlocks) {
             if (!block.beta || !block.beta->Valid() || block.first<Cl9pJitter::offset || !block.seconds)
                 continue;
-            // Use the last jitter window preceding the trigger. Beta has no
-            // independent address. Minute recovery blocks have no snapshot.
-            const auto second=block.first-Cl9pJitter::offset+block.seconds-1;
+            // Beta follows this jitter reading and has no independent address.
+            const auto second=block.first-Cl9pJitter::offset;
             plot(beta,second*75u+37,block.beta->Percent());
             asymmetry.push_back({block.beta->Percent(),DWORD(second*75u)});
         }
@@ -290,10 +286,9 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
     Console::DrawRangeGraph(beta,opts,Console::Color::Magenta,cl9p ? 2 : 0);
     if (cl9p) {
         PrintScanRange(asymmetry,true);
-        std::cout << (r.BetaPerSecond() ? "  Beta follows each CD second." : "  Beta follows each minute interval.")
-                  << " Times are approximate.\n"
+        std::cout << "  Beta follows each CD second. Times are approximate.\n"
                   << "  These ranges describe this scan only. No pass/fail limits.\n"
-                  << "  Track checks use C2 and an AccurateRip comparison.\n";
+                  << "  Track checks use C2 and an AccurateRip comparison when available.\n";
         OpticalDetails(r);
     }
 }
@@ -352,7 +347,7 @@ struct JitterMode {
             r.samples.size()>Cl9pJitter::maxSeconds ||
             r.totalSeconds!=r.totalSectors/75 || r.samples.size()>r.totalSeconds ||
             r.covered!=r.samples.size()*75 ||
-            (r.BetaPerSecond() && r.cl9pBlocks.size()!=r.samples.size()) ||
+            r.cl9pBlocks.size()!=r.samples.size() ||
             (r.completed && (r.samples.size()!=r.totalSeconds || g_interrupt.IsInterrupted()))) return false;
         ArtifactTransaction stage(filename);
         const auto temp=stage.Stage(filename);
@@ -369,8 +364,8 @@ struct JitterMode {
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
         if (r.BetaEnabled())
-            file << "# beta_cadence=" << (r.BetaPerSecond() ? "per_cd_second" : "per_minute_interval") << '\n'
-                 << "# beta=separate snapshot after the primary interval, no exact LBA or time alignment\n"
+            file << "# beta_cadence=per_cd_second\n"
+                    "# beta=separate snapshot after each CD second, no exact LBA or time alignment\n"
                     "# beta_after_second=exclusive end in absolute CD seconds. Blank values mean no verified estimate.\n";
         file << "# peak_check=CL9P local rise >= " << Cl9pJitter::peakRise
              << " raw. Median of available seconds 6-30 away on either side. Blank means unchecked.\n"
@@ -406,25 +401,22 @@ struct JitterMode {
         if (r.BetaEnabled())
             file << ",beta_after_second,beta_code,beta_high,beta_reference,beta_low,beta_estimate_pct";
         file << ",peak_class,local_rise,paired_sectors,silent_end,c2_flag,pcm_diff,disputed_c2,tail20_unconfirmed,peak_result,checked_tracks\n";
-        std::vector<std::vector<Sample>> blocks(r.cl9pBlocks.size());
         DWORD index=0;
         for (const auto& row:r.samples) {
-            if (row.lba!=index*75 || row.blockIndex>=blocks.size()) return false;
-            const auto& block=r.cl9pBlocks[row.blockIndex];
-            if (r.BetaPerSecond() && (row.blockIndex!=index || block.seconds!=1 ||
-                block.first!=index+Cl9pJitter::offset || block.Count()!=1)) return false;
-            blocks[row.blockIndex].push_back(row);
+            if (row.lba!=index*75 || row.blockIndex!=index) return false;
+            const auto& block=r.cl9pBlocks[index];
+            if (block.seconds!=1 || block.first!=index+Cl9pJitter::offset ||
+                !Cl9pJitter::ValidBlock(block,std::span(&row,1))) return false;
             file << row.lba << ',' << row.jitter << ',' << (index+Cl9pJitter::offset+1)/60
                  << ',' << int(row.packet[0]) << ',' << int(row.packet[1]) << ',' << row.blockIndex
                  << ',' << block.first << ',' << block.seconds << ',' << block.Count()
                  << ',' << int(block.summary[2]) << ',' << int(block.summary[3]) << ','
                  << std::hex << std::setfill('0');
-            if (row.bytes!=10) return false;
             for (DWORD i=0;i<row.bytes;++i) file << std::setw(2) << int(row.packet[i]);
             file << std::dec;
             if (block.beta && (!r.BetaEnabled() || !block.beta->Valid())) return false;
             if (r.BetaEnabled()) {
-                if (block.beta && blocks[row.blockIndex].size()==block.Count()) {
+                if (block.beta) {
                     const auto& b=*block.beta;
                     file << ',' << block.first+block.seconds << ',' << b.code << ',' << b.high << ','
                          << b.reference << ',' << b.low << ',' << std::fixed << std::setprecision(4)
@@ -450,8 +442,6 @@ struct JitterMode {
             file << '\n';
             ++index;
         }
-        for (size_t i=0;i<blocks.size();++i)
-            if (!Cl9pJitter::ValidBlock(r.cl9pBlocks[i],blocks[i])) return false;
         file.close();
         if (!file.good() || index!=r.samples.size() || (mayPublish && !mayPublish()) ||
             (r.completed && g_interrupt.IsInterrupted())) return false;
@@ -513,10 +503,9 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
                 sum+=pct;
                 ++count;
             }
-            const DWORD expected=r.BetaPerSecond() ? r.totalSeconds : (r.totalSeconds+Cl9pJitter::offset+59)/60;
+            const DWORD expected=r.totalSeconds;
             report << "  Beta snapshots     " << count << '/' << expected
-                   << (r.BetaPerSecond() ? " verified after individual CD seconds\n" :
-                                           " verified after minute intervals\n");
+                   << " verified after individual CD seconds\n";
             if (count<expected)
                 report << "  Missing estimates  " << expected-count << " (blank in CSV)\n";
             if (count)

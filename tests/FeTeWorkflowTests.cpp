@@ -461,6 +461,24 @@ int main() {
               r.sweep.find("# track_3=")==std::string::npos && markerAtFirstFlag(r,'V') &&
               r.text.find("100.0%")>r.text.find("Track 2  C2 / AccurateRip"),
               "a TOC crossing checks both tracks after PLDS cleanup and marks the actual span columns");
+        r=runMeasurement<FeTeMenuOperation>(Case::Cdr,disc,S::SpanRun,Cl9pJitterDevice::S::Good);
+        check(!r.status && dev.ihas.compactSectors==4001 && dev.ihas.boundary==4000 &&
+              r.has("Region C2 0/550, audio differences 0  verified") &&
+              r.sweep.find("# track_2=start 2000 end_exclusive 4000 paired 2000 ")!=std::string::npos &&
+              r.sweep.find("result verified tracks 1|2")!=std::string::npos,
+              "the CD-R overlap before track 2 is counted only once in the region and track checks");
+        {
+            auto gap=disc;
+            gap.tracks[0].startLBA=gap.tracks[0].index01LBA=32;
+            gap.rawTocEntries={{1,32,1999},{2,2000,3999},{3,4000,5999}};
+            gap.accurateRipPressings.clear();
+            auto report=sweep(S::SpanRun,gap);
+            check(!report.status && dev.ihas.compactSectors==3968 &&
+                  report.sweep.find("# raw_toc=6000 32 2000 4000\n")!=std::string::npos &&
+                  report.sweep.find("# track_1=start 32 end_exclusive 2000 paired 1968 ")!=std::string::npos &&
+                  report.sweep.find("# rescan=1 1800 1 ")!=std::string::npos,
+                  "a first pregap keeps servo rescans and preserves the original track starts for C2");
+        }
         r=sweep(S::AudioC2,disc);
         check(!r.status && r.has("Region C2 1/550") && r.has("C2 1/2000  AR match") &&
               markerAtFirstFlag(r,'!') && r.sweep.find("result read_warning tracks 1|2")!=std::string::npos,
@@ -607,6 +625,14 @@ int main() {
         check(!r.status && dev.cl9p.details==2 && !dev.cl9p.writes && !dev.sets &&
               r.sweep.find("# jitter=1800 ")!=std::string::npos,
               "menu 33 jitter rescans accept the CD-R default speeds without beta");
+        for (auto scenario:{J::ExtraOnce,J::RepeatedSecond,J::EarlySecond}) {
+            r=rescan(scenario,Case::Cdr);
+            check(!r.status && dev.cl9p.starts==7 && !dev.cl9p.writes &&
+                  r.sweep.find("# jitter_block=0 2 3 ")!=std::string::npos &&
+                  r.sweep.find("# jitter_block=5 60 11 ")!=std::string::npos &&
+                  r.has("69/69 CD seconds including reference"),
+                  "menu 33 retains short-block recovery for ambiguous CD-R rescan windows");
+        }
         r=rescan(J::Hole);
         check(!r.status && dev.cl9p.starts==3 && r.sweep.find("# jitter=150 913 227 1 ")!=std::string::npos,
               "missing jitter timestamp gets its own validated one-second recovery block");

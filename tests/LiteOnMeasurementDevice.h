@@ -167,6 +167,26 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
                                     bool in,DWORD,DWORD* got){
     auto* command=static_cast<BYTE*>(arg);
     const bool ihas=!dev.jitterMenu && dev.ihas.scenario!=IhasServoDevice::S::None;
+    if (dev.jitterMenu && command[0]==0x2b && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) {
+        using S=Cl9pJitterDevice::S;
+        const auto scenario=dev.cl9p.scenario;
+        const bool late=scenario==S::ExtraAt1806;
+        const bool gap=scenario>=S::TwoGaps && scenario<=S::TooManyGaps;
+        const DWORD at=(DWORD(command[2])<<24)|(DWORD(command[3])<<16)|(DWORD(command[4])<<8)|command[5];
+        ++dev.seeks;
+        if (scenario<S::ExtraTwice || scenario>S::TooManyGaps ||
+            dev.cl9p.running || !dev.cl9p.Restored() || dev.profile!=9 ||
+            (!gap && (dev.seeks!=1 || dev.cl9p.starts!=(late ? 1806 : 5) ||
+                      dev.cl9p.details!=dev.cl9p.starts-2)) ||
+            dev.cl9p.summaries!=dev.cl9p.starts ||
+            size!=10 || len || data || in || got || at!=(late ? 126300u : 0u))
+            throw std::runtime_error("unexpected CL9P retry seek");
+        sense={};
+        if (scenario==S::SeekSwap) dev.changed=true;
+        if (scenario==S::SeekRate) dev.read=3520;
+        if (scenario==S::SeekCancel) g_interrupt.SetInterrupted(true);
+        return scenario!=S::SeekError;
+    }
     if (dev.jitterMenu && dev.cl9p.audioReads && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) {
         if (command[0]==0xbe && command[9]) {
             if (dev.ihas.enabled) throw std::runtime_error("audio read in PLDS mode");
@@ -186,6 +206,9 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
         }
     }
     const bool timing=command[0]==0xff || !memcmp(command,"\xf1\x06\0\x06\xe6\x6c",6);
+    if (dev.jitterMenu && command[0]==0xff && command[2]==1 &&
+        (command[5]!=command[9] || command[6]!=command[10]))
+        throw std::runtime_error("menu 31 requested more than one CD second");
     if(ihas && timing && (dev.ihas.enabled || dev.ihas.focus || dev.ihas.disables!=1 ||
                            !dev.ihas.audioCommands || dev.ihas.restored!=3))
         throw std::runtime_error("jitter before monitor restoration, PLDS cleanup or audio checks");

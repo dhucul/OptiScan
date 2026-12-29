@@ -62,14 +62,14 @@ int main() {
     };
     auto live=cl9p(S::Good,plain(120*75+10));
     check(live.complete() && live.has("100.0%") && live.has("Beta unavailable") &&
-          live.has("120/120") && dev.cl9p.starts==3 && !dev.sets && !dev.seeks &&
+          live.has("120/120") && dev.cl9p.starts==120 && !dev.sets && !dev.seeks &&
           live.normal.find("trailing_sectors_excluded=10")!=std::string::npos &&
-          live.normal.find("4275,908,1,0,2,0,2,58,58,11,11,")!=std::string::npos &&
+          live.normal.find("4275,908,1,0,2,57,59,1,1,11,11,")!=std::string::npos &&
           live.normal.find("jitter,beta")==std::string::npos,
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
     check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
     live=cl9p(S::Good,plain(),Case::Cdr);
-    check(live.complete() && dev.cl9p.details==1 && !dev.cl9p.writes && !dev.sets && !dev.legacySpeedCalls,
+    check(live.complete() && dev.cl9p.details==5 && !dev.cl9p.writes && !dev.sets && !dev.legacySpeedCalls,
           "CL9P accepts a recorded CD-R reporting 8468/8468 without changing speeds");
     for (auto test:{Case::CdrLowerWrite,Case::RomWithWrite,Case::UnknownWithWrite}) {
         live=cl9p(S::Good,plain(),test);
@@ -90,22 +90,31 @@ int main() {
     unknownSession.sessionCount=0;
     live=cl9p(S::Good,unknownSession);
     check(live.status==1 && live.preserved() && !dev.cl9p.polls,"unknown session count cannot start CL9P");
-    auto beta=[](S scenario,DiscInfo d=plain()) {
-        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,Cl9pBetaCadence::PerMinute);
+    auto beta=[](S scenario,DiscInfo d=plain(75)) {
+        return runMeasurement<JitterMenuOperation>(Case::Control,std::move(d),IhasServoDevice::S::None,scenario,Cl9pBetaCadence::PerSecond);
     };
-    live=runMeasurement<JitterMenuOperation>(Case::Cdr,plain(70*75),IhasServoDevice::S::None,
-                                            S::Good,Cl9pBetaCadence::PerMinute);
-    check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 &&
-          dev.cl9p.Restored() && !dev.sets,"CD-R beta snapshots retain the original read and write speeds");
-    auto preset=[](S s,Case media=Case::CdrPreset,Cl9pBetaCadence cadence=Cl9pBetaCadence::PerMinute) {
-        return runMeasurement<JitterMenuOperation>(media,plain((cadence==Cl9pBetaCadence::PerSecond?2:70)*75),
+    for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
+        live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(120*75+10),IhasServoDevice::S::None,
+                                                S::ExtraAtBoundary,cadence);
+        check(live.complete() && dev.cl9p.starts==121 && dev.cl9p.summaries==121 && dev.cl9p.details==120 &&
+              dev.cl9p.Restored() && !dev.sets && live.has("121 for 120 CD seconds, including 1 retry.") &&
+              live.normal.find("4275,908,1,0,2,57,59,1,1,11,11,")!=std::string::npos &&
+              live.normal.find("4350,908,1,1,2,58,60,1,1,11,11,")!=std::string::npos &&
+              live.normal.find("8925,908,2,2,2,119,121,1,1,11,11,")!=std::string::npos,
+              "both modes retry only the ambiguous second and preserve minute rollovers");
+        if (cadence==Cl9pBetaCadence::PerSecond)
+            check(dev.cl9p.triggers==120 && dev.cl9p.writes==480 && live.has("120/120 verified") &&
+                  live.normal.find("# beta_cadence=per_cd_second\n")!=std::string::npos,
+                  "a repeated second triggers beta only after a valid replacement");
+        else
+            check(!dev.cl9p.triggers && !dev.cl9p.modeReads && !dev.cl9p.writes &&
+                  live.normal.find("beta_cadence=")==std::string::npos,
+                  "jitter-only retries keep all beta controls idle");
+    }
+    auto preset=[](S s,Case media=Case::CdrPreset,Cl9pBetaCadence cadence=Cl9pBetaCadence::PerSecond) {
+        return runMeasurement<JitterMenuOperation>(media,plain(2*75),
                                                 IhasServoDevice::S::None,s,cadence);
     };
-    live=preset(S::ExtraOnce);
-    check(live.complete() && live.has("2/2 verified") && dev.cl9p.starts==4 &&
-          dev.cl9p.triggers==2 && dev.cl9p.writes==8 && dev.cl9p.Restored() && !dev.sets &&
-          live.normal.find(",60,4460,434,-43,-442,8.8867")!=std::string::npos,
-          "recorded CD-R beta after a split only changes and restores the gate and trigger");
     live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.writes==8 && dev.cl9p.Restored(),
           "per-second beta verifies the CD-R preset after each snapshot");
@@ -136,46 +145,72 @@ int main() {
     live=preset(S::BetaChange);
     check(live.status==1 && live.preserved() && !live.hasTOC && dev.cl9p.writes==2,
           "a changed CD-R receives no further beta commands");
-    for (auto scenario:{S::ExtraOnce,S::RepeatedSecond}) {
-        live=runMeasurement<JitterMenuOperation>(Case::Cdr,plain(),IhasServoDevice::S::None,
-                                                scenario,Cl9pBetaCadence::PerMinute);
-        check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==3 &&
-              dev.cl9p.details==(scenario==S::ExtraOnce?2:3) && live.has("1/1 verified") &&
-              dev.cl9p.triggers==1 && dev.cl9p.Restored() && !dev.sets &&
-              live.normal.find("0,913,0,3,2,0,2,2,2,11,11,")!=std::string::npos &&
-              live.normal.find("150,908,0,5,2,1,4,3,3,11,11,")!=std::string::npos &&
-              live.normal.find(",7,4667,443,-63,-445,")!=std::string::npos,
-              "ambiguous CD-R markers use two new validated blocks and only one final beta snapshot");
-    }
-    for (auto scenario:{S::SplitShort,S::SplitCancel}) {
+    for (auto scenario:{S::ShortRetry,S::CancelRetry}) {
         live=cl9p(scenario,plain(),Case::Cdr);
-        check(live.status==(scenario==S::SplitCancel?2:1) && live.preserved() && live.partial.empty() &&
+        check(live.status==(scenario==S::CancelRetry?2:1) && live.preserved() &&
+              live.partial.find("# samples=1\n")!=std::string::npos && live.partial.find("\n75,")==std::string::npos &&
               dev.cl9p.starts==3 && !dev.cl9p.running && !dev.cl9p.triggers,
-              "a failed second half cannot publish the first half of a CD-R interval");
+              "a cancelled or short retry saves only the previous second");
     }
     live=cl9p(S::BadCount,plain(75),Case::Cdr);
     check(live.status==1 && live.preserved() && dev.cl9p.starts==3 && !dev.cl9p.details &&
-          !dev.cl9p.triggers && live.has("two CD-R jitter markers"),
+          !dev.cl9p.triggers && !dev.seeks && live.has("two CD-R jitter markers"),
           "persistent single-second CD-R overcounts stop after three attempts without collecting data");
+    for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
+        live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(5*75),IhasServoDevice::S::None,
+                                                S::ExtraTwice,cadence);
+        check(live.complete() && dev.seeks==1 && dev.cl9p.starts==7 && dev.cl9p.details==5 &&
+              dev.cl9p.triggers==(cadence==Cl9pBetaCadence::PerSecond ? 5 : 0) &&
+              live.normal.find("225,908,0,6,2,3,5,1,1,")!=std::string::npos && dev.cl9p.Restored(),
+              "CD-R repositions before the final attempt and retains only the verified reading");
+    }
+    for (auto scenario:{S::SeekError,S::SeekSwap,S::SeekRate,S::SeekCancel,S::ExtraThree}) {
+        live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(4*75),IhasServoDevice::S::None,
+                                                scenario,Cl9pBetaCadence::PerSecond);
+        check(live.status==(scenario==S::SeekCancel ? 2 : 1) && dev.seeks==1 && live.preserved() &&
+              dev.cl9p.starts==(scenario==S::ExtraThree ? 6 : 5) && dev.cl9p.details==3 &&
+              dev.cl9p.triggers==3 && dev.cl9p.Restored() &&
+              (scenario!=S::SeekSwap || (!live.hasTOC && live.partial.empty())),
+              "failed or interrupted repositioning and persistent duplicate markers cannot create a sample");
+    }
+    live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(1806*75),IhasServoDevice::S::None,
+                                            S::ExtraAt1806,Cl9pBetaCadence::PerSecond);
+    check(live.complete() && dev.seeks==1 && dev.cl9p.starts==1808 && dev.cl9p.triggers==1806 &&
+          dev.cl9p.details==1806 && dev.cl9p.Restored() &&
+          live.normal.find("135300,908,30,7,2,1804,1806,1,1,")!=std::string::npos,
+          "duplicate CD-R markers at second 1806 use one longer seek and preserve the original timestamp");
+    for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
+        live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(8*75),IhasServoDevice::S::None,
+                                                S::TwoGaps,cadence);
+        check(live.complete() && dev.cl9p.starts==15 && dev.cl9p.details==8 && dev.seeks==3 &&
+              dev.cl9p.visits[5]==4 && dev.cl9p.visits[7]==5 && dev.cl9p.Restored() &&
+              live.has("15 for 8 CD seconds, including 7 retries.") &&
+              live.normal.find("225,908,0,6,2,3,5,1,1,")!=std::string::npos &&
+              live.normal.find("375,908,0,8,2,5,7,1,1,")!=std::string::npos &&
+              (cadence==Cl9pBetaCadence::Off ? dev.cl9p.triggers==0 :
+               dev.cl9p.triggers==8 && live.normal.find(",6,4460,")!=std::string::npos &&
+               live.normal.find(",8,3584,")!=std::string::npos),
+              "one deferred CD-R pass restores disc order and keeps each snapshot with its verified reading");
+    }
+    for (auto scenario:{S::GapCancel,S::GapSwap,S::GapShort,S::GapPersistent,S::AdjacentGaps,S::TooManyGaps}) {
+        live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(16*75),IhasServoDevice::S::None,
+                                                scenario,Cl9pBetaCadence::PerSecond);
+        const bool early=scenario==S::AdjacentGaps || scenario==S::TooManyGaps;
+        check(live.status==(scenario==S::GapCancel ? 2 : 1) && live.preserved() && dev.cl9p.Restored() &&
+              dev.cl9p.visits[5]==(early ? 3 : 4) &&
+              (early || dev.cl9p.visits[7]==(scenario==S::GapPersistent ? 5 : 4)) &&
+              (scenario==S::GapSwap ? (!live.hasTOC && live.partial.empty()) :
+               live.partial.find(early ? "# samples=3\n" : "# samples=5\n")!=std::string::npos &&
+               live.partial.find(early ? "\n225," : "\n375,")==std::string::npos),
+              "unresolved CD-R gaps export only a verified prefix and respect cancellation and disc identity");
+    }
     live=preset(S::ExtraOnce,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.details==2 && dev.cl9p.triggers==2 &&
           dev.cl9p.Restored() && live.has("two CD-R jitter markers") && live.has("2/2 verified"),
           "a single-second CD-R retry takes beta only after an unambiguous replacement");
-    live=preset(S::ExtraRecovery);
-    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.summaries==4 && dev.cl9p.details==3 &&
-          dev.cl9p.triggers==2 && live.has("two CD-R jitter markers") && live.has("2/2 verified") &&
-          live.normal.find("150,908,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
-          "a CD-R overcount while filling a missing second uses a fresh block and no extra beta");
     live=cl9p(S::BadCount,plain(75));
     check(live.status==1 && live.preserved() && dev.cl9p.starts==1 && !dev.cl9p.details,
           "a single-second overcount outside CD-R still stops immediately");
-    live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(118*75),IhasServoDevice::S::None,
-                                            S::EarlyMinute,Cl9pBetaCadence::PerMinute);
-    check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==2 && dev.cl9p.Restored() &&
-          live.normal.find("4350,908,1,1,2,1,60,30,30,11,11,")!=std::string::npos &&
-          live.normal.find("8775,908,2,0,2,2,90,30,30,11,11,")!=std::string::npos &&
-          live.normal.find(",120,3584,400,50,-400,")!=std::string::npos,
-          "a CD-R minute starting with 00:73 gets two fresh halves, with beta only at the end");
     live=preset(S::EarlySecond,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.triggers==2 && dev.cl9p.Restored() &&
           live.has("early CD-R jitter marker") && live.normal.find("0,913,0,3,2,0,2,1,1,")!=std::string::npos,
@@ -186,14 +221,11 @@ int main() {
     live=cl9p(S::Duplicate,plain(),Case::Cdr);
     check(live.status==1 && live.preserved() && dev.cl9p.starts==1,
           "identical timestamps are not a CD-R frame transition");
-    live=beta(S::Good,plain(70*75));
+    live=beta(S::Good,plain(2*75));
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.triggers==2 && dev.cl9p.writes==24 &&
-          dev.cl9p.Restored() && live.normal.find(",60,4667,443,-63,-445,13.9404")!=std::string::npos &&
-          live.normal.find(",72,3584,400,50,-400,-12.5000")!=std::string::npos,
+          dev.cl9p.Restored() && live.normal.find(",3,4667,443,-63,-445,13.9404")!=std::string::npos &&
+          live.normal.find(",4,3584,400,50,-400,-12.5000")!=std::string::npos,
           "CL9P calculates signed post-interval estimates and verifies restoration");
-    live=beta(S::Hole);
-    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.triggers==1 && dev.cl9p.Restored(),
-          "a recovery read never generates a second beta snapshot");
     for (S scenario:{S::BetaWrong,S::BetaStale}) {
         live=beta(scenario);
         check(live.complete() && live.has("0/1 verified") && dev.cl9p.Restored() &&
@@ -212,7 +244,7 @@ int main() {
         check(live.status==(scenario==S::BetaCancel ? 2 : 1) && live.preserved() && dev.cl9p.Restored(),
               "restore controls after a failed write, unstable data or cancellation");
     }
-    live=beta(S::BetaRestore,plain(70*75));
+    live=beta(S::BetaRestore);
     check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
           !dev.cl9p.Restored() && live.has("beta control restoration"),"failed cleanup stops the scan and vetoes publication");
     live=beta(S::BetaChange);
@@ -409,6 +441,100 @@ int main() {
               ok.has("C2 clear and AccurateRip verified (1)  0:12") &&
               ok.normal.find(",verified,1\n")!=std::string::npos && dev.cl9p.offsetLba==1200 &&
               dev.cl9p.compactSectors==1200,"full affected track only, +6 offset boundary and both checksum matches");
+        ok=cl9p(S::PeakAudio,d,Case::Cdr);
+        check(ok.complete() && ok.has("AR match  v1 15  v2 27") && dev.cl9p.firstCompactLba==0 &&
+              dev.cl9p.compactSectors==1200,"a CD-R starting at LBA zero never requests a preceding sector");
+        for (auto scenario:{S::PeakStart,S::PeakLaterStart}) {
+            const DWORD start=scenario==S::PeakStart ? 900 : 916;
+            auto boundary=plain(start);
+            track(boundary,2,start,1199);
+            track(boundary,3,1200,1499);
+            boundary.accurateRipLookupAttempted=true;
+            auto reference=[&](DWORD from,DWORD to,int number) {
+                std::vector<std::vector<BYTE>> audio(pcm.begin()+from,pcm.begin()+to);
+                uint32_t v1=0,v2=0;
+                check(AccurateRip::CalculateCRCs(audio,number,3,v1,v2) && v1,"boundary test reference");
+                return v1;
+            };
+            boundary.accurateRipPressings={{{12,reference(0,start,1),0,false},
+                                            {13,reference(start,1200,2),0,false},{}}};
+            auto result=cl9p(scenario,boundary,Case::Cdr);
+            check(result.complete() && dev.cl9p.peakCrossings==1 && dev.cl9p.audioReads==10 &&
+                  result.normal.find(",76,0,0,0,0,76,verified,")!=std::string::npos &&
+                  result.normal.find("# track_2=start "+std::to_string(start))!=std::string::npos &&
+                  result.has("AR match  v1 13"),
+                  scenario==S::PeakStart ? "peak starting at CD-R INDEX 01 gets all 76 sectors and a verified track" :
+                      "later peak batch at CD-R INDEX 01 excludes repeated sector and verifies both tracks");
+        }
+        {
+            auto gap=d;
+            gap.tracks[0].startLBA=gap.tracks[0].index01LBA=32;
+            gap.rawTocEntries={{1,32,1199},{2,1200,1499}};
+            // Same disc audio, but only INDEX 01 onward belongs to the track.
+            std::vector<std::vector<BYTE>> first(pcm.begin()+32,pcm.end());
+            uint32_t v1=0,v2=0;
+            check(AccurateRip::CalculateCRCs(first,1,2,v1,v2) && v1 && v1!=a,"distinct reference after a 32-sector pregap");
+            gap.accurateRipPressings={{{15,v1,0,false},{}}};
+            auto result=runMeasurement<JitterMenuOperation>(Case::CdrPreset,gap,IhasServoDevice::S::None,
+                                                           S::PeakAudio,Cl9pBetaCadence::PerSecond);
+            check(result.complete() && result.has("20/20 verified") && dev.cl9p.Restored() &&
+                  result.normal.find("# optical=900 . 7 0 3 0")!=std::string::npos &&
+                  result.normal.find("# raw_toc=1500 32 1200\n")!=std::string::npos &&
+                  result.normal.find("# track_1=start 32 end_exclusive 1200 paired 1168 ")!=std::string::npos &&
+                  result.normal.find(",verified,1\n")!=std::string::npos && dev.cl9p.offsetLba==1200 &&
+                  dev.cl9p.firstCompactLba==31 && dev.cl9p.compactSectors==1169 &&
+                  result.has("C2 0/1168") && result.has("AR match  v1 15"),
+                  "CD-R transfer crosses INDEX 01 but excludes the preceding sector from track C2 and AccurateRip");
+            auto rom=cl9p(S::PeakAudio,gap,Case::Control);
+            check(rom.complete() && rom.has("AR match  v1 15") && dev.cl9p.firstCompactLba==32 &&
+                  dev.cl9p.compactSectors==1168,"pressed CD with a pregap starts C2 reads exactly at INDEX 01");
+            for (auto scenario:{S::PrefixPlain,S::PrefixExtended,S::PrefixCompact}) {
+                auto fallback=cl9p(scenario,gap,Case::Cdr);
+                check(fallback.complete() && dev.cl9p.prefixErrors==1 && dev.cl9p.directAttempts==1 &&
+                      dev.cl9p.firstCompactLba==32 && dev.cl9p.compactSectors==1168 &&
+                      fallback.has("C2 0/1168") && fallback.has("AR match  v1 15") &&
+                      fallback.normal.find(",verified,1\n")!=std::string::npos,
+                      "one direct CD-R read recovers an unreadable prefix without counting sectors twice");
+            }
+            for (auto scenario:{S::PrefixBoth,S::PrefixShort,S::PrefixDeferred}) {
+                auto failed=cl9p(scenario,gap,Case::Cdr);
+                const bool both=scenario==S::PrefixBoth;
+                check(failed.complete() && dev.cl9p.prefixErrors==(both ? 2 : 1) &&
+                      dev.cl9p.directAttempts==(both ? 1 : 0) && !dev.cl9p.compactSectors &&
+                      failed.normal.find(",unverified,1\n")!=std::string::npos,
+                      "a second failure, short transfer or deferred error ends the CD-R boundary check");
+            }
+            auto stopped=cl9p(S::PrefixCancel,gap,Case::Cdr);
+            check(stopped.status==2 && stopped.preserved() && !dev.cl9p.directAttempts,
+                  "cancel at a CD-R boundary prevents the fallback read");
+            auto swapped=cl9p(S::PrefixChange,gap,Case::Cdr);
+            check(swapped.status==1 && !swapped.hasTOC && swapped.preserved() && !dev.cl9p.directAttempts,
+                  "disc change at a CD-R boundary prevents the fallback read");
+            JitterResult edge;
+            edge.totalSectors=1500;
+            auto& sample=edge.samples.emplace_back();
+            sample.sectors=75;
+            sample.peak.emplace().pairedSectors=76;
+            Cl9pJitter::SelectTracks(gap,edge);
+            check(edge.trackChecks.size()==1 && edge.trackChecks[0].first==32,
+                  "a peak crossing INDEX 01 selects track 1 from its original start");
+            if (!edge.trackChecks.empty()) {
+                auto& t=edge.trackChecks[0];
+                t.paired=t.end-t.first;
+                t.reference=t.calculated=true;
+                t.confidence1=15;
+                check(Cl9pJitter::ResultMark(edge,sample)==PeakMark::Unknown,
+                      "a matching track cannot verify the portion of a peak in the leading pregap");
+                t.c2=1;
+                check(Cl9pJitter::ResultMark(edge,sample)==PeakMark::Warning,
+                      "partial track coverage cannot hide a read warning");
+            }
+            gap.rawTocEntries[0].originalStartLBA=0;
+            result=cl9p(S::PeakAudio,gap,Case::Cdr);
+            check(result.complete() && result.has("Optical checks unavailable") && !dev.ihas.enables &&
+                  !dev.cl9p.trackReads && result.normal.find("# raw_toc=")==std::string::npos,
+                  "a rewritten track 1 start still blocks optical and full-track checks");
+        }
         auto warning=cl9p(S::TrackC2,d);
         check(warning.complete() && warning.has("C2 1/1200") && warning.has("AR match") &&
               warning.has("C2 or audio mismatch (1)") && warning.normal.find(",read_warning,1\n")!=std::string::npos,
@@ -494,10 +620,6 @@ int main() {
     check(live.status==2 && live.preserved() && !live.partial.empty() && !live.has("100.0%") &&
           dev.cl9p.audioReads==1,"cancellation during peak read keeps the previous complete report");
     Accessibility::enabled=true;
-    live=beta(S::EmptyRecovery);
-    check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==3 &&
-          dev.cl9p.details==2 && dev.cl9p.triggers==1 && dev.cl9p.Restored(),
-          "an empty single-second recovery in minute mode is retried without extra beta");
     for (S s:{S::EmptyAlways,S::LateBusyAlways,S::LateBusyThenEmpty}) {
         live=seconds(s);
         check(live.status==1 && live.preserved() && dev.cl9p.starts==3 && !dev.cl9p.details &&
@@ -515,10 +637,6 @@ int main() {
     check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.summaries==3 && dev.cl9p.details==3 &&
           dev.cl9p.triggers==3 && dev.cl9p.Restored() && live.has("Discarded. Retrying"),
           "one-second overrun observed while busy drains before fresh measurement");
-    live=beta(S::LateBusy,plain(58*75));
-    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.triggers==1 &&
-          dev.cl9p.summaries==1 && dev.cl9p.details==1 && dev.cl9p.Restored(),
-          "busy overrun across absolute minute rolls back before beta or progress");
     live=seconds(S::LateOnce);
     check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==3 && dev.cl9p.details==3 &&
           dev.cl9p.Restored(),"discard a late interval before beta and repeat only its requested second");
@@ -535,10 +653,10 @@ int main() {
     live=seconds(S::BetaRestore);
     check(live.status==1 && live.preserved() && live.partial.empty() && dev.cl9p.starts==1 &&
           live.has("beta control restoration"),"stop on a failed per-second beta restore");
-    live=cl9p(S::Hole);
-    check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==2 &&
-          live.normal.find("150,913,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
-          "a skipped marker gets an independent one-second read and summary");
+    live=cl9p(S::EmptyOnce);
+    check(live.complete() && dev.cl9p.starts==6 && dev.cl9p.details==5 && !dev.cl9p.writes &&
+          live.normal.find("150,908,0,5,2,2,4,1,1,11,11,")!=std::string::npos,
+          "jitter only retries a missing second without repeating the earlier samples");
     for (S scenario:{S::Busy,S::OtherRate,S::BadMean,S::BadPeak,S::BadCount,S::WrongEnd,
                     S::Duplicate,S::Short,S::BadFrame,S::LostMarker,S::SpeedChanged}) {
         live=cl9p(scenario);
@@ -546,10 +664,10 @@ int main() {
               !live.has("100.0%") && ((scenario!=S::Busy && scenario!=S::OtherRate) || !dev.cl9p.starts),
               "CL9P fails closed on invalid state or evidence "+std::to_string(int(scenario)));
     }
-    live=cl9p(S::PreviousAbort);
+    live=cl9p(S::PreviousAbort,plain(75));
     check(live.complete() && dev.cl9p.polls==5 && dev.cl9p.starts==1 && live.has("stable stopped"),
           "CL9P can start after a confirmed previous abort");
-    live=cl9p(S::AbortOnce);
+    live=cl9p(S::AbortOnce,plain(75));
     check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==1 && dev.cl9p.summaries==1 &&
           live.has("aborted") && live.normal.find("0,913,")!=std::string::npos,
           "CL9P retries a stable abort with fresh data only");
@@ -560,21 +678,21 @@ int main() {
               (scenario!=S::AbortChange || !live.hasTOC),
               "persistent aborts, changed media or rates cannot yield CL9P data "+std::to_string(int(scenario)));
     }
-    live=cl9p(S::LateOnce);
+    live=cl9p(S::LateOnce,plain(75));
     check(live.complete() && live.has("Discarded. Retrying") && dev.cl9p.starts==2 &&
           dev.cl9p.summaries==1 && dev.cl9p.details==1 && live.normal.find("0,913,")!=std::string::npos,
           "a clean one-second end mismatch is discarded before fetching fresh CL9P data");
-    live=cl9p(S::LateReread);
+    live=cl9p(S::LateReread,plain(150));
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==2 && dev.cl9p.details==2 &&
-          live.normal.find("150,908,0,5,2,1,4,1,1,11,11,")!=std::string::npos,
-          "a late isolated recovery must pass its own fresh end, count and summary checks");
+          live.normal.find("75,908,0,4,2,1,3,1,1,11,11,")!=std::string::npos,
+          "a late second request must pass its own fresh end, count and summary checks");
     live=cl9p(S::WrongEnd);
     check(live.status==1 && dev.cl9p.starts==3 && !dev.cl9p.summaries && !dev.cl9p.details &&
           live.preserved() && live.partial.empty(),"persistent wrong endpoints stop after two retries");
     live=cl9p(S::FailLater,plain(70*75));
     check(live.status==1 && live.preserved() && live.partial.starts_with("# completed=false") &&
-          live.partial.find("# samples=58\n")!=std::string::npos && !live.has("100.0%"),
-          "a failed CL9P interval preserves the previous file and publishes only validated minutes");
+          live.partial.find("# samples=1\n")!=std::string::npos && !live.has("100.0%"),
+          "a failed CL9P interval preserves the previous file and publishes only verified seconds");
     live=cl9p(S::Cancel);
     check(live.status==2 && live.preserved() && dev.cl9p.polls==3 && !dev.cl9p.running &&
           !dev.cl9p.summaries && !dev.cl9p.details && !live.has("Could not verify CL9P"),
@@ -582,9 +700,9 @@ int main() {
     live=cl9p(S::CancelLater,plain(130*75));
     check(live.status==2 && live.preserved() && dev.cl9p.starts==2 && !dev.cl9p.running &&
           dev.cl9p.summaries==1 && dev.cl9p.details==1 && !dev.sets && !live.has("Could not verify CL9P") &&
-          live.partial.starts_with("# completed=false") && live.partial.find("# samples=58\n")!=std::string::npos &&
+          live.partial.starts_with("# completed=false") && live.partial.find("# samples=1\n")!=std::string::npos &&
           live.partial.find("# reason=Cancelled.")!=std::string::npos && !live.has("100.0%"),
-          "CL9P cancellation during the second interval saves only the 58 verified samples");
+          "CL9P cancellation on the second request saves the first verified sample");
     live=cl9p(S::CancelWrongSpeed,plain(130*75));
     check(live.status==2 && live.preserved() && live.partial.empty() && live.has("Could not verify CL9P") &&
           !dev.sets && dev.cl9p.starts==2 && dev.cl9p.details==1,
@@ -609,7 +727,7 @@ int main() {
           "CL99 peak extraction uses bits 11 to 15 of the product");
     live=cl9p(S::PeakWrap);
     check(live.complete() && live.has("2622 near LBA 0") &&
-          live.normal.find("0,2622,0,3,2,0,2,5,5,32,0,")!=std::string::npos,
+          live.normal.find("0,2622,0,3,2,0,2,1,1,32,0,")!=std::string::npos,
           "CL9P keeps the raw maximum when the summary peak code wraps");
     live=cl9p(S::BadWrappedPeak);
     check(live.status==1 && live.preserved() && live.partial.empty(),"reject an inconsistent high peak code");
@@ -617,7 +735,7 @@ int main() {
           !Cl9pJitter::Addressable(4800,1),"absolute 79:59 is the final inclusive CD command second");
     live=cl9p(S::Good,plain(80*60*75));
     check(live.status==1 && live.preserved() && !live.has("100.0%") && dev.cl9p.end==4800 &&
-          dev.cl9p.starts==80 && live.partial.starts_with("# completed=false") &&
+          dev.cl9p.starts==4798 && live.partial.starts_with("# completed=false") &&
           live.partial.find("# samples=4798\n")!=std::string::npos &&
           live.partial.find("# trailing_sectors_excluded=150\n")!=std::string::npos &&
           live.partial.find("359775,")!=std::string::npos && live.partial.find("absolute 79:59")!=std::string::npos,

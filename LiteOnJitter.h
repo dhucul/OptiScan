@@ -49,7 +49,7 @@ struct JitterSample : LiteOnPacket {
     DWORD blockIndex=0;    // CL9P summary that verified this row
 };
 
-enum class Cl9pBetaCadence { Off, PerMinute, PerSecond };
+enum class Cl9pBetaCadence { Off, PerSecond };
 using Cl9pBetaPrompt=std::function<Cl9pBetaCadence()>;
 
 // A separate post-interval observation. Never assign it to a jitter sector.

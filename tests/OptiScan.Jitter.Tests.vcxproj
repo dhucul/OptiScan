@@ -27,14 +27,19 @@
     <ClInclude Include="LiteOnMeasurementChecks.h" />
     <ClInclude Include="IhasServoDevice.h" />
     <ClInclude Include="Cl9pJitterDevice.h" />
-    <ClCompile Include="JitterWorkflowTests.cpp" />
+    <ClInclude Include="Cl9pTestTiming.h" />
+    <ClCompile Include="JitterWorkflowTests.cpp">
+      <ForcedIncludeFiles>$(ProjectDir)Cl9pTestTiming.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
     <ClCompile Include="..\AccurateRip.cpp" />
     <ClCompile Include="..\GuiWorker.cpp" />
     <ClCompile Include="..\DriveCharacterization.cpp" />
     <ClCompile Include="..\ScsiDrive.Capabilities.cpp" />
     <ClCompile Include="..\ScsiDrive.Probes.cpp" />
     <ClCompile Include="..\ScsiDrive.Read.cpp" />
-    <ClCompile Include="..\OpticalDrive_JitterScan.cpp" />
+    <ClCompile Include="..\OpticalDrive_JitterScan.cpp">
+      <ForcedIncludeFiles>$(ProjectDir)Cl9pTestTiming.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
     <ClCompile Include="..\ScsiDrive.LiteOnJitter.cpp" />
     <ClCompile Include="..\ScsiDrive.LiteOnFeTe.cpp" />
     <ClCompile Include="..\ScsiDrive.LiteOnScan.cpp" />

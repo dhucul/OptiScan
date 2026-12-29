@@ -7,16 +7,22 @@ struct Cl9pJitterDevice {
                    CancelLater, CancelWrongSpeed, PeakWrap, BadWrappedPeak, LateOnce, LateReread,
                    PreviousAbort, AbortOnce, AbortAlways, AbortSpeed, AbortChange, BetaWrong, BetaStale, BetaSetup, BetaCancel,
                    BetaBadIdle, BetaRestore, BetaTorn, BetaChange, EmptyOnce, EmptyAlways,
-                   EmptyCancel, EmptyChange, EmptyRecovery, LateBusy, LateBusyAlways, LateBusySpeed,
+                   EmptyCancel, EmptyChange, LateBusy, LateBusyAlways, LateBusySpeed,
                    LateBusyCancel, FarBusy, LateBusyThenEmpty, PromptRate, PromptBusy, BadIdleTime,
-                   BetaPadding, BetaAttention, ExtraOnce, RepeatedSecond, SplitShort, SplitCancel,
-                   PresetMismatch, PresetFlip, PresetDrift, ExtraRecovery,
-                   EarlyMinute, EarlySecond, EarlyAlways,
+                   BetaPadding, BetaAttention, ExtraOnce, RepeatedSecond,
+                   PresetMismatch, PresetFlip, PresetDrift,
+                   EarlySecond, EarlyAlways, ExtraAtBoundary, CancelRetry, ShortRetry,
+                   ExtraTwice, SeekError, SeekSwap, SeekRate, SeekCancel, ExtraThree, ExtraAt1806,
+                   TwoGaps, GapCancel, GapSwap, GapShort, GapPersistent, AdjacentGaps, TooManyGaps,
                    PeakQuiet, PeakAudio, PeakC2, PeakMismatch, PeakShort, PeakDisputed,
                    PeakChange, PeakCancel, PeakPlainMismatch, PeakLast, TrackC2, TrackDifferent, TrackShort,
-                   TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute };
+                   TrackBoundary, TrackCancel, TrackChange, TrackTail, TrackDispute,
+                   PeakStart, PeakLaterStart, PrefixPlain, PrefixExtended, PrefixCompact,
+                   PrefixBoth, PrefixShort, PrefixDeferred, PrefixCancel, PrefixChange };
     int audioReads=0, trackReads=0;
-    DWORD compactSectors=0, offsetLba=0;
+    int prefixErrors=0, directAttempts=0, peakCrossings=0;
+    int visits[18]{};
+    DWORD compactSectors=0, firstCompactLba=0, offsetLba=0;
     S scenario=S::None;
     DWORD start=0,end=0;
     int starts=0, summaries=0, details=0, polls=0;
@@ -41,12 +47,36 @@ struct Cl9pJitterDevice {
             const DWORD lba=(c[3]<<16)|(c[4]<<8)|c[5];
             const DWORD base=(scenario==S::PeakLast ? 19u : 12u)*75;
             const DWORD length=scenario==S::PeakLast ? 75 : 76;
+            const bool boundary=scenario==S::PeakStart || scenario==S::PeakLaterStart;
+            const DWORD index01=base+(scenario==S::PeakLaterStart ? 16u : 0u);
+            if (boundary && c[9]==0x12 && lba==index01) {
+                *got=0;
+                sense={0x70,3,0x11,5,true,{}};
+                return false;
+            }
             if (audioReads>=10) {
                 expect(!running && Restored() && lba+c[8]<=1500 && c[8] && c[8]<=16);
                 const DWORD step=c[9]==0x10 ? 2352 : c[9]==0x14 ? 2648 : 2646;
                 expect(in && len==step*c[8] && (c[9]==0x10 || c[9]==0x12 || c[9]==0x14));
                 ++trackReads;
-                if (c[9]==0x12) compactSectors+=c[8];
+                // The defect lies just before the 32-sector INDEX 01.
+                if (scenario>=S::PrefixPlain) {
+                    const BYTE field=scenario==S::PrefixExtended ? 0x14 : scenario==S::PrefixCompact ? 0x12 : 0x10;
+                    if (lba==32 && c[9]==0x10) ++directAttempts;
+                    if ((lba==31 || (scenario==S::PrefixBoth && lba==32)) && c[9]==field) {
+                        ++prefixErrors;
+                        if (scenario==S::PrefixShort) { --*got; return true; }
+                        if (scenario==S::PrefixCancel) g_interrupt.SetInterrupted(true);
+                        if (scenario==S::PrefixChange) changed=true;
+                        *got=0;
+                        sense={BYTE(scenario==S::PrefixDeferred ? 0x71 : 0x70),3,0x11,5,true,{}};
+                        return false;
+                    }
+                }
+                if (c[9]==0x12) {
+                    if (!compactSectors) firstCompactLba=lba;
+                    compactSectors+=c[8];
+                }
                 if (c[9]==0x10 && c[8]==1) offsetLba=lba;
                 for (DWORD k=0;k<c[8];++k) {
                     auto q=p+k*step;
@@ -56,6 +86,11 @@ struct Cl9pJitterDevice {
                         q[27]=BYTE(1+address%173);
                     } else if (address<base+73) q[0]=17;
                     else if (address==base+75) q[5*4+3]=1;
+                    if (preset && address==31 && c[9]==0x12) {
+                        // The preceding sector must contribute neither PCM nor C2.
+                        ++q[22];
+                        q[2645]=0x20;
+                    }
                     if (address==100 && c[9]==0x12) {
                         if (scenario==S::TrackC2) q[2645]=0x20;
                         if (scenario==S::TrackDifferent) ++q[22];
@@ -70,16 +105,23 @@ struct Cl9pJitterDevice {
                 return true;
             }
             if (c[9]==0x10) {
-                expect(!running && Restored() && in && !audioReads && lba==base && c[8]==2 && len==4704);
-                p[0]=p[2352]=17;
+                const DWORD skip=scenario==S::PeakStart ? 1 : 0;
+                expect(!running && Restored() && in && !audioReads && lba+skip==base &&
+                       c[8]==2+skip && len==2352u*c[8]);
+                p[2352*skip]=p[2352*(skip+1)]=17;
                 if (scenario==S::PeakPlainMismatch) p[2353]=1;
                 return true;
             }
             const DWORD stride=audioReads%2==0 ? 2648 : 2646;
-            expect(!running && Restored() && starts==1 && in && scenario>=S::PeakQuiet);
+            expect(!running && Restored() && starts==20 && in && scenario>=S::PeakQuiet);
             expect(c[1]==4 && !c[2] && !c[6] && !c[7] && !c[10] && !c[11]);
-            expect(lba==base+16*(audioReads/2) && c[8]==(std::min)(16UL,base+length-lba));
+            const DWORD at=base+16*(audioReads/2);
+            expect(lba==at-(boundary && at>=index01 ? 1 : 0) && c[8]==(std::min)(16UL,base+length-lba));
             expect(c[9]==(audioReads%2==0 ? 0x14 : 0x12) && len==stride*c[8]);
+            if (boundary && c[9]==0x12 && lba+1==index01) {
+                ++peakCrossings;
+                p[2645]=0x20; // The extra sector must be excluded from the peak check.
+            }
             ++audioReads;
             for (int sector=0;sector<c[8];++sector) {
                 auto* q=p+sector*stride;
@@ -107,10 +149,17 @@ struct Cl9pJitterDevice {
             end=c[9]*60u+c[10]+1;
             expect(start>=2 && end>start && c[5]==c[9] && c[9]<80 && c[6]<60 && c[10]<60);
             ++starts;
+            if (scenario>=S::TwoGaps && scenario<=S::TooManyGaps) {
+                expect(start<18);
+                if (++visits[start]==4 && start==7) {
+                    if (scenario==S::GapCancel) g_interrupt.SetInterrupted(true);
+                    if (scenario==S::GapSwap) changed=true;
+                }
+            }
             overrun=false;
             running=true;
             aborted=false;
-            if (scenario==S::Cancel || (scenario==S::SplitCancel && starts==3) ||
+            if (scenario==S::Cancel || (scenario==S::CancelRetry && starts==3) ||
                 (starts==2 && (scenario==S::CancelLater || scenario==S::CancelWrongSpeed)))
                 g_interrupt.SetInterrupted(true);
             if (scenario==S::Change) changed=true;
@@ -217,8 +266,7 @@ struct Cl9pJitterDevice {
             }
             return true;
         }
-        const bool skip=(scenario==S::Hole || scenario==S::LostMarker || scenario==S::LateReread ||
-                         scenario==S::EmptyRecovery || scenario==S::ExtraRecovery) && starts==1;
+        const bool skip=scenario==S::Hole && starts==1;
         const bool wrapped=scenario==S::PeakWrap || scenario==S::BadWrappedPeak;
         const DWORD count=end-start-skip;
         expect(starts && !running && count);
@@ -226,16 +274,24 @@ struct Cl9pJitterDevice {
             expect(!c[1] && c[3]==start/120 && len==22);
             ++summaries;
             if (scenario==S::EmptyAlways || scenario==S::LateBusyThenEmpty ||
-                (scenario==S::EmptyOnce && starts==3) || (scenario==S::EmptyRecovery && starts==2) ||
+                (scenario==S::EmptyOnce && starts==3) ||
                 scenario==S::EmptyChange || scenario==S::EmptyCancel) {
                 expect(count==1);
                 if (scenario==S::EmptyCancel) g_interrupt.SetInterrupted(true);
                 if (scenario==S::EmptyChange) changed=true;
                 return true;
             }
-            const bool extra=(starts==1 && (scenario==S::ExtraOnce || scenario==S::SplitShort ||
-                                            scenario==S::SplitCancel)) ||
-                             (starts==2 && scenario==S::ExtraRecovery);
+            const bool gap=scenario>=S::TwoGaps && scenario<=S::TooManyGaps &&
+                (scenario==S::TooManyGaps ? start>=5 && start%2==1 :
+                 start==5 || start==(scenario==S::AdjacentGaps ? 6u : 7u)) &&
+                (visits[start]<=3 || (start==7 && (scenario==S::GapPersistent ||
+                                                    (scenario==S::TwoGaps && visits[start]==4))));
+            const bool extra=gap || (scenario==S::ExtraOnce && starts==1) ||
+                             (scenario==S::ExtraAt1806 && start==1806 && starts<=1806) ||
+                             (scenario>=S::ExtraTwice && scenario<=S::ExtraThree && start==5 &&
+                              (starts<=5 || scenario==S::ExtraThree)) ||
+                             ((scenario==S::ShortRetry || scenario==S::CancelRetry) && starts==2) ||
+                             (scenario==S::ExtraAtBoundary && start==60 && starts==59);
             p[1]=BYTE(count+(scenario==S::BadCount || extra));
             p[2]=BYTE(11+(scenario==S::BadMean));
             p[3]=BYTE(11+(scenario==S::BadPeak));
@@ -249,26 +305,27 @@ struct Cl9pJitterDevice {
         expect(!memcmp(c,"\xf1\x06\x00\x06\xe6\x6c\x00\x00",8) &&
                c[8]*256u+c[9]==len && len==((count*10+3)&~3u));
         ++details;
+        if (scenario==S::GapShort && start==7 && visits[start]==4) --*got;
         if (scenario==S::Short || (scenario==S::FailLater && starts==2) ||
-            (scenario==S::SplitShort && starts==3)) --*got;
+            (scenario==S::ShortRetry && starts==3)) --*got;
         for (DWORD i=0;i<count;++i) {
             DWORD marker=start+i+1+(skip && i>=2);
-            if (scenario==S::Duplicate && i==2) --marker;
-            if (scenario==S::LostMarker && starts==2) ++marker;
+            if (scenario==S::Duplicate) --marker;
+            if (scenario==S::LostMarker) ++marker;
             p[i*10]=BYTE(marker%60);
             p[i*10+1]=BYTE(scenario==S::BadFrame ? 75 : 2);
+            if (scenario==S::Duplicate) p[i*10+1]=0;
             if (scenario==S::RepeatedSecond && starts==1 && i==2) {
                 p[i*10]=p[(i-1)*10];
                 p[i*10+1]=70;
             }
-            if (!i && ((scenario==S::EarlyMinute && starts==2 && start==60) ||
-                       (scenario==S::EarlySecond && starts==1) || scenario==S::EarlyAlways)) {
+            if (!i && ((scenario==S::EarlySecond && starts==1) || scenario==S::EarlyAlways)) {
                 p[0]=BYTE(start%60);
                 p[1]=73;
             }
             p[i*10+2]=3;
             p[i*10+3]=BYTE(starts==2 ? 145 : 140); // raw 913 or 908
-            if (scenario>=S::PeakQuiet && i==(scenario==S::PeakLast ? 19u : 12u))
+            if (scenario>=S::PeakQuiet && start+i==2+(scenario==S::PeakLast ? 19u : 12u))
                 p[i*10+3]=164; // 932, +24 above the local baseline
             if (wrapped) { p[i*10+2]=0x0a; p[i*10+3]=0x3e; }
         }

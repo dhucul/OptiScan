@@ -81,9 +81,10 @@ struct PairedReader {
     ScsiDrive& drive;
     DWORD limit;
     const std::function<bool()>& unchanged;
+    const DiscInfo* cdrToc;
     static constexpr DWORD batch=16, ext=AUDIO_SECTOR_SIZE+C2_ERROR_SIZE, compactStride=AUDIO_SECTOR_SIZE+C2_POINTER_BYTES;
     struct Buffers {
-        alignas(64) BYTE plain[2*AUDIO_SECTOR_SIZE];
+        alignas(64) BYTE plain[3*AUDIO_SECTOR_SIZE];
         alignas(64) BYTE extended[batch*ext];
         alignas(64) BYTE compact[batch*compactStride];
         ~Buffers() {
@@ -93,7 +94,7 @@ struct PairedReader {
         }
     } buffers;
     bool Current() const { return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); }
-    bool Read(DWORD lba,DWORD count,BYTE field,BYTE* data,DWORD size) {
+    bool Read(DWORD lba,DWORD count,BYTE field,BYTE* data,DWORD size,bool* retryDirect=nullptr) {
         if (!count || count>batch || lba>=limit || count>limit-lba || !Current()) return false;
         BYTE cmd[12]{0xbe,4,0,BYTE(lba>>16),BYTE(lba>>8),BYTE(lba),0,0,BYTE(count),field};
         DWORD got=0;
@@ -101,6 +102,14 @@ struct PairedReader {
         const bool ok=drive.SendSCSIWithDetails(cmd,12,data,size,sense,true,20,&got);
         if (!unchanged() || g_interrupt.IsInterrupted()) return false;
         if (ok && got==size && !sense.response) return true;
+        // A failed read may concern just the preceding sector. Never retry a
+        // partial transfer, deferred error, media change or unrelated failure.
+        if (retryDirect && !ok && !got && sense.Current() && !sense.malformed &&
+            sense.key==3 && sense.asc==0x11) {
+            *retryDirect=true;
+            std::cout << "\n  CD-R boundary read failed. Retrying once from LBA " << lba+1 << ".\n";
+            return false;
+        }
         std::ostringstream reason;
         reason << "\n  Incomplete audio check at LBA " << lba << " (" << got << '/' << size
                << " bytes, READ CD " << std::hex << unsigned(field);
@@ -109,22 +118,40 @@ struct PairedReader {
         std::cout << reason.str() << ").\n";
         return false;
     }
-    // Position with plain audio to avoid CL9P cold compact reads. Retain
-    // both sectors as an additional PCM cross-check.
+    // CL9P can reject compact reads beginning at CD-R INDEX 01. A local
+    // peak can hit a track start on any batch, including after the first.
+    bool AtTrackStart(DWORD lba) const {
+        return cdrToc && lba && std::any_of(cdrToc->tracks.begin(),cdrToc->tracks.end(),
+            [lba](const auto& track){return track.startLBA==lba;});
+    }
+
     template<class Consume>
     bool Visit(DWORD first,DWORD length,Consume consume) {
+        if (!length) return false;
         const DWORD pre=(std::min)(length,2UL);
-        if (!Read(first,pre,0x10,buffers.plain,pre*AUDIO_SECTOR_SIZE)) return false;
         for (DWORD pos=0;pos<length;) {
-            const DWORD count=(std::min)(batch,length-pos);
-            if (!Read(first+pos,count,0x14,buffers.extended,count*ext) ||
-                !Read(first+pos,count,0x12,buffers.compact,count*compactStride)) return false;
+            DWORD skip=AtTrackStart(first+pos) ? 1 : 0;
+            const DWORD count=(std::min)(batch-skip,length-pos);
+            auto readBatch=[&](bool* retryDirect) {
+                const DWORD at=first+pos-skip, request=count+skip;
+                // Position with plain audio and retain the first two sectors for comparison.
+                return (pos || Read(at,pre+skip,0x10,buffers.plain,(pre+skip)*AUDIO_SECTOR_SIZE,retryDirect)) &&
+                       Read(at,request,0x14,buffers.extended,request*ext,retryDirect) &&
+                       Read(at,request,0x12,buffers.compact,request*compactStride,retryDirect);
+            };
+            bool retryDirect=false;
+            if (!readBatch(skip ? &retryDirect : nullptr)) {
+                if (!retryDirect) return false;
+                // Reacquire the whole batch before consuming any of it.
+                skip=0;
+                if (!readBatch(nullptr)) return false;
+            }
             for (DWORD k=0;k<count;++k) {
-                const auto* pcm=buffers.compact+k*compactStride;
+                const auto* pcm=buffers.compact+(k+skip)*compactStride;
                 Cl9pPeakReview sector;
-                if (pos+k<pre && std::memcmp(buffers.plain+(pos+k)*AUDIO_SECTOR_SIZE,pcm,AUDIO_SECTOR_SIZE))
+                if (pos+k<pre && std::memcmp(buffers.plain+(k+skip)*AUDIO_SECTOR_SIZE,pcm,AUDIO_SECTOR_SIZE))
                     sector.different=true;
-                ComparePeakSector(sector,buffers.extended+k*ext,pcm);
+                ComparePeakSector(sector,buffers.extended+(k+skip)*ext,pcm);
                 consume(pos+k,pcm,sector);
             }
             pos+=count;
@@ -133,11 +160,12 @@ struct PairedReader {
     }
 };
 
-inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool()>& unchanged) {
+inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool()>& unchanged,
+                       const DiscInfo* cdrToc) {
     const size_t total=SelectPeaks(r.samples);
     if (!total) return true;
     std::cout << "\n  Checking " << total << " peak seconds for digital silence and C2. No audio saved.\n";
-    PairedReader reader{drive,r.totalSectors,unchanged,{}};
+    PairedReader reader{drive,r.totalSectors,unchanged,cdrToc,{}};
     size_t done=0;
     for (auto& row:r.samples) {
         if (!row.peak) continue;

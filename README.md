@@ -21,7 +21,7 @@ Run `OptiScan-3.71-Setup.exe` on 64-bit Windows 10 or later. Setup requires admi
 
 **New in 3.69**
 
-- On the LiteOn iHAS124 F with CL9P firmware, menu 31 graphs jitter readings for each CD second and offers beta estimates once per minute or once per second.
+- On the LiteOn iHAS124 F with CL9P firmware, menu 31 measures one CD second per request, with an optional beta estimate after each second.
 - Menu 33 graphs FE, TE and 0x6C across the disc and rescans suspect areas at one-second intervals.
 - Both menus check digital silence and repeatable optical disturbances. The Match row shows where the two scans found the same raw subchannel errors.
 - Affected tracks get C2 checks and AccurateRip verification when references are available. The AccurateRip calculations are unchanged.
@@ -584,7 +584,7 @@ OptiScan stages the CSV before replacing the previous log. Cancellation, a detec
 
 #### Choosing a scan
 
-- **Menu 31** plots [raw jitter readings](docs/scsi-quality-scan-commands.md#atapi-ihas124-f-with-cl9p) for each whole CD second. Look for peaks above the surrounding readings. For a faster scan with both graphs, enable [beta estimates](docs/scsi-quality-scan-commands.md#optional-cl9p-beta-snapshots) and choose **No** when asked to measure beta every second. This samples beta about once per CD minute. **Yes** samples it after every second and takes much longer. Each graph column shows the mean and range. Beta near zero suggests balanced peaks.
+- **Menu 31** plots [raw jitter readings](docs/scsi-quality-scan-commands.md#atapi-ihas124-f-with-cl9p) for each whole CD second. Look for peaks above the surrounding readings. Choose **Yes** to include [beta estimates](docs/scsi-quality-scan-commands.md#optional-cl9p-beta-snapshots) after each second or **No** for jitter only. Both modes measure one second at a time and can take longer than playback. A retry repeats only the affected second. On a CD-R, up to five isolated seconds with ambiguous markers can be rechecked at the end. Each graph column shows the mean and range. Beta near zero suggests balanced peaks.
 - **Menu 33** plots [likely focus error (FE, `0x24`) and tracking error (TE, `0x75`)](docs/scsi-quality-scan-commands.md#cl9p-sweep) alongside the `0x6C` signal level and span. Span measures how much the signal varies. Sustained increases trigger [one-second close-ups](docs/scsi-quality-scan-commands.md#per-second-cl9p-rescans) with three servo passes, [digital silence checks](docs/scsi-quality-scan-commands.md#digital-silence-in-the-per-second-graph) and a [separate jitter pass](docs/scsi-quality-scan-commands.md#jitter-in-the-per-second-graph).
 
 The drive takes these readings in sequence. Beta and servo readings have no exact sector timestamp. The values are uncalibrated and have no absolute pass/fail limits. OptiScan checks restoration of temporary drive settings.

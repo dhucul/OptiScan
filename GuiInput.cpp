@@ -531,11 +531,16 @@ namespace GuiInput {
     }
 
     int PromptYesNoCancel(const char* title, const char* message) {
+        return PromptYesNoCancel(title, message, false);
+    }
+
+    int PromptYesNoCancel(const char* title, const char* message, bool defaultNo) {
         std::wstring wTitle = ToWide(title ? title : "Confirm");
         std::wstring wMsg = ToWide(message ? message : "");
         int r = RunOnOwnerThread([&]() {
             return MessageBoxW(ModalOwnerWindow(), wMsg.c_str(), wTitle.c_str(),
-                MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND);
+                MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND |
+                (defaultNo ? MB_DEFBUTTON2 : MB_DEFBUTTON1));
         });
         if (r == IDYES) return 1;
         if (r == IDNO) return 0;

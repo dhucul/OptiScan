@@ -576,22 +576,39 @@ calculation below were tested on CL9P with an audio CD.
   (rounded down) returns a 22-byte summary. The first four bytes are a
   big-endian count, integer mean code and peak code. Each new start clears
   the summaries. Read the matching summary before another start.
-  If a one-second request returns a full summary with a zero count,
-  skip detail and beta and repeat that second. The same rule covers
-  recovery reads in minute mode. Empty markers, clean endpoint mismatches
-  and confirmed aborts share three attempts per request. Short transfers
-  fail immediately.
-* On a recorded CD-R, CL9P sometimes reports one extra sample or marks
-  two successive readings with the same second and increasing frame
-  numbers. The first end marker can also precede its expected boundary
-  by a few frames, such as 00:73 instead of 01:00. OptiScan discards
-  the entire ambiguous interval and measures
-  each half separately. Each new request must pass the same completion,
-  speed, timestamp and summary checks. For a one-second CD-R request that
-  returns two markers, skip details and retry that second. An early
-  marker also requires a fresh read. Both cases use the same
-  three-attempt budget as a missing marker. This includes gap recovery.
-  No detail read exceeds 60 records. Other invalid counts fail immediately.
+* Menu 31 requests one whole CD second at a time, with or without beta.
+  Both ends of the command specify the same second. A verified second
+  has exactly one detail record and one matching summary. Only that
+  second is discarded on a retry. Cancellation preserves earlier verified
+  seconds if the drive state and medium still pass all checks.
+* An empty summary or a CD-R summary with two markers for one second
+  skips the detail read and triggers a fresh measurement. On CD-R the
+  first marker can also arrive early, for example 00:73 instead of 01:00.
+  Discard that reading. These cases, clean endpoint mismatches and
+  confirmed aborts share a limit of three consecutive attempts. Short
+  transfers and other invalid counts fail immediately. For CD-R marker
+  retries in menu 31, wait 200 ms before the second attempt. Before a
+  final marker retry, use SEEK(10) to back up by one FF summary span
+  (120 seconds), clamping the address to LBA 0. For the very first second,
+  wait again instead. A one-second seek could reproduce duplicate markers
+  on the recorded test disc. Recheck the current medium,
+  stopped status and speeds before restarting. No extra jitter request
+  or beta snapshot is issued for positioning.
+* On a CD-R, if three attempts included a marker problem and ended in a
+  clean completion with unusable timing or markers, menu 31 can set that
+  second aside and continue. Only isolated interior seconds qualify, up
+  to five per disc. There is one return pass after the main sweep, with
+  at most two requests per deferred second. No other seconds are repeated.
+  Beta is sampled only after a verified jitter reading. Each pair is
+  reinserted in disc order before the peak checks. Cancellation or failure
+  saves at most the verified prefix before the first unresolved gap.
+  A full report still requires every planned second.
+* Only menu 33 uses multi-second windows for targeted rescans. For CD-R
+  windows with an extra sample, a repeated second with increasing frame
+  numbers or an early first marker, discard the suspect block. Restart
+  with three seconds or half the block, whichever is shorter. Grow the
+  request after verified reads, staying inside the window. Every request
+  must pass the same completion, speed, timestamp and summary checks.
 * The CL99 routine at `11:5A48` uses the two settings of X5225 bit 0 and
   combines two X5227–X5228 readings. At `11:5BF1` it writes ten-byte records.
   CL9P exposes these at `0x06E66C` via a read-only `F1 06` transfer. Bytes
@@ -605,11 +622,11 @@ calculation below were tested on CL9P with an audio CD.
   values and address limit are covered by CL99 analysis and simulated
   cases. Live CL9P validation covered the observed disc and value range.
 * The detail area is reused on a minute boundary and can retain stale
-  rows. Split at each absolute minute, use only the reported count and
-  require ordered, unique markers. Retry up to five skipped seconds per
-  minute individually, each with its own summary. The CSV links every
-  record to its original block. A failed minute contributes no rows.
-  A partial final second is explicitly excluded. The LBA is the nominal
+  rows. Use only the reported count and require ordered, unique markers.
+  Menu 33 splits its windows at each absolute minute and retries up to
+  five skipped seconds individually, each with its own summary. In menu
+  31 the CSV links each reading to its own one-second block. A partial
+  final second is explicitly excluded. The LBA is the nominal
   start of the window. Sampling is not sector-synchronous.
 
 The channel is an **uncalibrated jitter candidate**. Agreement with the
@@ -708,12 +725,28 @@ as menu 33. A skipped optical check has a separate reason.
 For each fully read peak without a confirmed silent end, menu 31 selects
 all tracks intersecting that nominal second. It also selects every track
 touched by a D warning, even across a boundary during silence.
-It uses the TOC starts and
-lead-out, even when a following pregap is present. Multiple peaks on the
-same track share one check. Both C2 formats are compared sector by sector
+Menus 31 and 33 use the original TOC starts and lead-out for track reads.
+Disc-wide scans begin at LBA 0 even when track 1 starts later. The leading
+pregap stays outside the track 1 checksum. A peak that straddles that
+boundary cannot earn a verified mark from a track match alone. Later
+pregaps belong to the preceding track for these checks. Multiple peaks on
+the same track share one check. Both C2 formats are compared sector by sector
 over the full track. An inconsistent pair vetoes the checksum. Any C2
 warning takes priority over matching audio checksums. A track-level
 warning can originate away from the peak.
+
+On a recorded CD-R, CL9P can reject a compact C2 read that begins exactly
+at INDEX 01. When a peak or full-track batch begins at a nonzero track
+start, the reader includes one preceding sector in that batch. This also
+applies to the initial positioning read. The extra sector is discarded
+before comparing audio, counting C2 flags, evaluating silence or computing
+checksums. The transfer limit remains 16 sectors.
+
+If the prefixed read returns no data and reports a current medium read
+error (sense key 03, ASC 11), the reader retries the whole batch once at
+INDEX 01. Only the successful batch contributes sectors. A short transfer,
+deferred or malformed error, cancellation or media change prevents this
+retry. This recovery is independent of the one-second jitter retry limit.
 
 The scan reuses the disc's AccurateRip records, requesting them by disc ID
 if needed. If no reference is available, C2 scanning still runs. OptiScan
@@ -738,31 +771,27 @@ trailers and available checksum results with confidence values.
 
 #### Optional CL9P beta snapshots
 
-The first CL9P prompt defaults to jitter only. Enable beta and choose
-**Yes** in the frequency prompt to take a snapshot after **every CD second**.
-**No** in the frequency prompt keeps the faster minute intervals. Cancel
-stops before the first interval. The CSV records `beta_cadence` as
-`per_cd_second` or `per_minute_interval`.
+Menu 31 asks once whether to include beta. **No** (the default) reads
+jitter only. **Yes** also measures beta after each verified CD second.
+**Cancel** stops before the first request. Both modes use one-second
+requests. With beta enabled the CSV records `beta_cadence` as
+`per_cd_second`.
 
 * In CL99, `04:7B1D` copies the start and end fields. The CD path at
   `04:7C8E` clears frame offsets, stores the inclusive end at X867A and
   calls `11:560E`. The loop at `11:5EA0` compares the updated position
   with that end. Equal start and end seconds request a single CD second.
   The CL9P common dump has a matching bank entry at `0F05`.
-* Per-second mode requests one such interval per 75 sectors. It requires
+* Menu 31 requests one such interval per 75 sectors. It requires
   a fresh count of one, one ten-byte record with the expected end marker,
   and matching summary codes before the beta trigger. Endpoint retries
   discard the failed request. No additional beta sample is taken for a
-  discarded interval. Each second requires its own positioning, status
-  polling, register changes and cleanup. Wall-clock time can exceed the
+  discarded interval. Each second requires positioning and status
+  polling. Beta also requires register changes and cleanup. Wall-clock time can exceed the
   playing time of the CD.
-* Minute mode triggers once after validating the interval, before any
-  missing-second retries. If a CD-R interval needed shorter reads, only
-  the last replacement block gets the snapshot. The CSV places the
-  snapshot on the last verified jitter row of that block.
 * `beta_after_second` is the exclusive end of the preceding interval in
   absolute CD seconds, including the two-second lead-in. For LBA 0 this
-  value is 3 in per-second mode. Jitter and beta are measured in sequence.
+  value is 3. Jitter and beta are measured in sequence.
   Beta has no sector timestamp. Missing estimates stay blank, including
   repeated tuples that cannot be distinguished from retained data.
 * On a CL9P audio CD, the bounded 64-second test verified 64 pairs across

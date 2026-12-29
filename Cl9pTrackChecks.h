@@ -29,13 +29,25 @@ inline bool ReviewTrack(const JitterResult& r,const JitterSample& row) {
     return OutsideSilence(row) || (row.peak && DisturbanceIn(r,row.lba,row.lba+row.sectors));
 }
 
+inline PeakMark TrackMark(const JitterResult& r,const JitterSample& row) {
+    auto worst=PeakMark::None;
+    DWORD covered=0;
+    for (const auto& t:r.trackChecks) {
+        if (!Intersects(t,row)) continue;
+        worst=(std::max)(worst,t.Mark());
+        covered+=(std::min)(t.end,row.lba+row.sectors)-(std::max)(t.first,row.lba);
+    }
+    // A second can straddle the leading pregap and track 1. A matching
+    // checksum covers only the part from INDEX 01 onward.
+    if (worst==PeakMark::Verified && covered!=row.sectors) return PeakMark::Unknown;
+    return worst;
+}
+
 inline PeakMark ResultMark(const JitterResult& r,const JitterSample& row) {
     if (!row.peak) return PeakMark::None;
     const auto local=row.peak->Mark();
     if (!ReviewTrack(r,row)) return local;
-    auto worst=PeakMark::None;
-    for (const auto& t:r.trackChecks)
-        if (Intersects(t,row)) worst=(std::max)(worst,t.Mark());
+    const auto worst=TrackMark(r,row);
     if (worst==PeakMark::None) return local;
     // Keep a silent endpoint visible next to D. Adverse or incomplete
     // evidence still takes priority, even on an otherwise silent peak.
@@ -49,7 +61,9 @@ inline void SelectAudioTracks(const DiscInfo& disc,DWORD totalSectors,
                               std::vector<Cl9pTrackCheck>& checks,Selected selected) {
     checks.clear();
     const auto& toc=disc.tracks;
-    if (toc.empty() || toc.size()>99 || toc.front().startLBA || disc.leadOutLBA!=totalSectors) return;
+    // Disc-wide measurements start at LBA 0, which can precede track 1.
+    // Full-track reads start at the actual INDEX 01, even on the first track.
+    if (toc.empty() || toc.size()>99 || disc.leadOutLBA!=totalSectors) return;
     // AccurateRip slices on the original TOC, not recovered Q indexes.
     // Do not certify an uncertain or rewritten track boundary.
     for (const auto& raw:disc.rawTocEntries)
@@ -112,10 +126,10 @@ struct TrackAudio {
 using SectorObserver=std::function<void(DWORD,const BYTE*,const Cl9pPeakReview&)>;
 inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
                                 std::vector<Cl9pTrackCheck>& checks,
-                                const std::function<bool()>& unchanged,
+                                const std::function<bool()>& unchanged,bool cdr,
                                 const SectorObserver& observe={},DWORD progressEnd=999) {
     if (checks.empty()) return true;
-    PairedReader reader{drive,disc.leadOutLBA,unchanged,{}};
+    PairedReader reader{drive,disc.leadOutLBA,unchanged,cdr ? &disc : nullptr,{}};
     if (!reader.Current()) return false;
     std::cout << "\n  Checking " << checks.size()
               << " full tracks for C2 and AccurateRip (+6). No audio saved.\n";
@@ -178,8 +192,8 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
 }
 
 inline bool CheckTracks(ScsiDrive& drive,const DiscInfo& disc,JitterResult& r,
-                        const std::function<bool()>& unchanged) {
+                        const std::function<bool()>& unchanged,bool cdr) {
     SelectTracks(disc,r);
-    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged);
+    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged,cdr);
 }
 } // namespace Cl9pJitter

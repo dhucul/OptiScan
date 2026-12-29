@@ -368,9 +368,9 @@ void PrintHelpMenu() {
 
 	PrintEntry({ "31. Jitter / Beta Scan (LiteOn)",
 		"On the iHAS124 F with CL9P, the graph shows one raw jitter reading\n"
-		"   per CD second. Look for peaks above nearby readings. Beta estimates\n"
-		"   are optional. Choose once per minute for a faster scan or once per\n"
-		"   second for more detail. Beta uses temporary drive settings.\n"
+		"   per CD second. Both modes read one second at a time. Choose Yes to\n"
+		"   measure beta after each second or No for jitter only. Beta uses\n"
+		"   temporary drive settings. Scans can take longer than playback.\n"
 		"\n"
 		"   S marks a peak that ends in digital silence. D marks a repeatable\n"
 		"   0x6C disturbance, even during silence. Peaks outside silence and\n"

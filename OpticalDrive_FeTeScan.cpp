@@ -127,7 +127,7 @@ PeakMark RegionMark(const FeTeResult& r,const ServoRegion& region) {
 }
 
 bool VerifySpans(ScsiDrive& drive,const DiscInfo& disc,FeTeResult& r,
-                 const std::function<bool()>& current) {
+                 const std::function<bool()>& current,bool cdr) {
     const auto& sweep=*r.servoSweep;
     for (const auto& row:sweep.windows) {
         for (const auto& point:row.points) {
@@ -160,7 +160,7 @@ bool VerifySpans(ScsiDrive& drive,const DiscInfo& disc,FeTeResult& r,
     if (!seconds.empty()) std::cout << "\n  Checking digital silence during paired C2 reads (+6 stereo frames).\n";
     // Tracks, sectors, close-ups and regions are all in increasing LBA order.
     size_t index=0,next=0;
-    return Cl9pJitter::CheckSelectedTracks(drive,disc,r.trackChecks,current,
+    return Cl9pJitter::CheckSelectedTracks(drive,disc,r.trackChecks,current,cdr,
         [&](DWORD lba,const BYTE* pcm,const Cl9pPeakReview& sector) {
             while (next<seconds.size() && seconds[next]->lba+75<lba) ++next;
             for (size_t j=next;j<seconds.size() && seconds[j]->lba<=lba;++j)
@@ -764,7 +764,8 @@ struct ServoMode {
         r.covered=sweep.covered;
         r.supported=!sweep.windows.empty();
         if (!current() || !status.reply || r.cleanupFailed || !r.supported ||
-            r.totalSectors!=r.covered || !VerifySpans(drive,disc,r,current) || !current()) return false;
+            r.totalSectors!=r.covered || !VerifySpans(drive,disc,r,current,caps.currentMediaProfile==0x0009) ||
+            !current()) return false;
         if (!sweep.rescans.empty()) {
             auto& jitter=r.rescanJitter;
             jitter.identity=r.identity;
