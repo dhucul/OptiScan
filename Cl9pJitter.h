@@ -96,7 +96,6 @@ class Reader {
     bool targeted=false, cdr=false;
     DWORD intervalStart=offset;
     DWORD intervalSeconds=0, rereads=0;
-    unsigned betaRechecks=0;
     std::array<BYTE,6> status{};
 
     bool Fail(const std::string& why) {
@@ -156,7 +155,7 @@ class Reader {
         return false;
     }
 
-    bool MeasureOnce(DWORD first,DWORD until,bool& retryable) {
+    bool MeasureOnce(DWORD first,DWORD until,bool& retryable,bool repeated) {
         if (until<=first || !Addressable(first,until-first))
             return Fail("Outside the supported CL9P CD address range.");
         // Once started, issue only FF status until the firmware has finished
@@ -175,6 +174,7 @@ class Reader {
                       BYTE((until-1)/60),BYTE((until-1)%60),0};
         auto runToEnd=[&] {
             if (!Send(run,nullptr,0,"FF start")) return false;
+            if (repeated && !targeted) ++r.retries.jitter;
             DWORD previous=first;
             do {
                 Sleep(120);
@@ -268,7 +268,10 @@ class Reader {
         while (first<end) {
             intervalStart=first;
             const DWORD until=first+count;
-            if (recovery || attempt) {
+            // Every start on the return pass is an extra request, including
+            // its first attempt. Only menu 33 shows individual rescans.
+            const bool repeated=recovery || attempt || revisit;
+            if (targeted && repeated) {
                 ++rereads;
                 // Show the active request on the progress strip without
                 // counting tentative rows toward overall completion.
@@ -277,7 +280,7 @@ class Reader {
                           << " samples checked in this interval  Attempt " << attempt+1 << '/' << limit << "    " << std::flush;
             }
             bool retryable=false;
-            const bool finished=MeasureOnce(first,until,retryable);
+            const bool finished=MeasureOnce(first,until,retryable,repeated);
             const char* markerRetry=nullptr;
             if (finished && Collect(first,count,rows,markerRetry)) {
                 first=until;
@@ -322,14 +325,13 @@ class Reader {
                 // Aborts, bad packets, transport and cleanup failures still stop the scan.
                 if (defer && markerSeen && Finished()) {
                     *defer=true;
-                    std::cout << "\n  " << message.str() << " Deferring this second until the end of the scan.\n";
                     return false;
                 }
                 return Fail(message.str());
             }
             if (cdr && !targeted && markerRetry && !PrepareMarkerRetry(first,attempt+2==limit)) return false;
             ++attempt;
-            std::cout << "\n  " << message.str() << " Discarded. Retrying interval.\n";
+            if (targeted) std::cout << "\n  " << message.str() << " Discarded. Retrying interval.\n";
         }
         return true;
     }
@@ -403,14 +405,14 @@ class Reader {
         // is held. Limit extra control cycles even if the latch stays stale.
         constexpr unsigned maxRechecks=5;
         const auto endpoint=status;
-        const unsigned attempts=cdr && betaRechecks<maxRechecks ? 2 : 1;
+        const unsigned attempts=cdr && r.retries.beta<maxRechecks ? 2 : 1;
         BetaReader reader(drive,unchanged,r);
         for (unsigned attempt=0;attempt<attempts;++attempt) {
             if (!Poll() || status!=endpoint || !Finished() || !SameSpeed())
                 return Fail("Drive state changed before beta measurement.");
             if (g_interrupt.IsInterrupted()) return false;
             if (attempt) {
-                ++betaRechecks;
+                ++r.retries.beta;
                 block.betaRechecked=true;
             }
             const bool measured=reader.Snapshot(block,!attempt && cdr && write==defaultRate);
@@ -533,6 +535,7 @@ public:
         if (!current()) return false;
         plan.ranges.emplace_back(0,r.totalSectors-1);
         const auto opticalStatus=drive.ReadIhasServo(caps,current,&plan);
+        r.retries.rawQ=plan.rawRetries;
         if (opticalStatus.rawInterrupted) return Fail(opticalStatus.detail);
         if (opticalStatus.cleanupFailed) {
             r.cleanupFailed=true;
@@ -569,7 +572,6 @@ public:
                   << "  Sustained 0x6C warnings get four raw P-W comparisons after servo cleanup.\n"
                   << "  Temporary PLDS mode may be used. AccurateRip checks every audio track with a reference.\n";
         Progress(r,0);
-        DWORD retries=0;
         std::vector<DWORD> gaps;
         // Preserve the CSV contract on cancellation or failure. Only the
         // contiguous, verified prefix can be exported as a partial scan.
@@ -595,7 +597,6 @@ public:
                 gaps.push_back(done);
             }
             ++done;
-            retries+=rereads;
             // Per-second scans can take hours. Preview the first minute and
             // three milestones, after the controls have been restored.
             if (preview && !deferred && scanSeconds>=240 && done<scanSeconds &&
@@ -605,9 +606,7 @@ public:
         }
         for (const DWORD gap:gaps) {
             if (!unchanged() || g_interrupt.IsInterrupted()) return incomplete();
-            std::cout << "\n  Rechecking deferred CD second " << gap+offset << ".\n";
             if (!ReadInterval(gap+offset,1,nullptr,true)) return incomplete();
-            retries+=1+rereads;
             // Gaps are visited in ascending order. Insert the new pair at
             // its disc address, keeping beta with its original jitter block.
             std::rotate(r.samples.begin()+gap,r.samples.end()-1,r.samples.end());
@@ -621,8 +620,6 @@ public:
             return Fail("Reached the CL9P limit at absolute 79:59. Unscanned trailing sectors = "+
                         std::to_string(r.totalSectors-r.covered)+".");
         }
-        std::cout << "\n  Jitter requests  " << scanSeconds+retries << " for " << scanSeconds
-                  << " CD seconds, including " << retries << (retries==1 ? " retry.\n" : " retries.\n");
         for (size_t i=0;i<r.samples.size();++i) {
             const int raw=r.samples[i].jitter;
             if (raw>r.maxJitter) {

@@ -6,6 +6,18 @@ namespace {
 Report run(Case test, DiscInfo disc=plain()) {
     return runMeasurement<JitterMenuOperation>(test,std::move(disc));
 }
+
+bool quietRetries(const Report& scan,unsigned total) {
+    const auto summary=scan.text.find("--- CL9P jitter (raw readings) ---");
+    const auto line=scan.text.find("Total retries");
+    const auto expected="Total retries      "+std::to_string(total);
+    return summary<line && line!=std::string::npos && scan.text.rfind("Total retries")==line &&
+           scan.text.compare(line,expected.size(),expected)==0 &&
+           scan.text.find_first_of(" \n",line+expected.size())==line+expected.size() &&
+           !scan.has("CL9P interval [") && !scan.has("Rereading CD seconds") &&
+           !scan.has("Retrying") && !scan.has("Deferring this second") &&
+           !scan.has("Rechecking deferred") && !scan.has(" Attempt ");
+}
 }
 
 // Python owns the working directory and inspects the actual exported files.
@@ -138,7 +150,7 @@ int main(int argc,char** argv) {
         live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(120*75+10),IhasServoDevice::S::None,
                                                 S::ExtraAtBoundary,cadence);
         check(live.complete() && dev.cl9p.starts==121 && dev.cl9p.summaries==121 && dev.cl9p.details==120 &&
-              dev.cl9p.Restored() && !dev.sets && live.has("121 for 120 CD seconds, including 1 retry.") &&
+              dev.cl9p.Restored() && !dev.sets && quietRetries(live,1) && live.has("Jitter requests    121\n") &&
               live.normal.find("4275,908,1,0,2,57,59,1,1,11,11,")!=std::string::npos &&
               live.normal.find("4350,908,1,1,2,58,60,1,1,11,11,")!=std::string::npos &&
               live.normal.find("8925,908,2,2,2,119,121,1,1,11,11,")!=std::string::npos,
@@ -157,6 +169,7 @@ int main(int argc,char** argv) {
                                                 IhasServoDevice::S::None,s,cadence);
     };
     live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
+    check(quietRetries(live,0),"a clean scan reports zero retries once in the final summary");
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.writes==8 && dev.cl9p.Restored(),
           "per-second beta verifies the CD-R preset after each snapshot");
     live=preset(S::Good,Case::CdrPreset,Cl9pBetaCadence::Off);
@@ -166,7 +179,7 @@ int main(int argc,char** argv) {
         live=preset(S::TwoLate,Case::CdrPreset,cadence);
         check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.summaries==2 &&
               dev.cl9p.details==2 && dev.cl9p.triggers==(cadence==Cl9pBetaCadence::Off ? 0 : 2) &&
-              live.has("ended at CD second 5. Discarded.") && dev.cl9p.Restored(),
+              quietRetries(live,1) && dev.cl9p.Restored(),
               "a confirmed two-second CD-R overshoot is discarded before reading any results");
     }
     for (auto s:{S::TwoLateAlways,S::ThreeLate,S::FarBusy,S::TwoLateUnstable,
@@ -182,6 +195,8 @@ int main(int argc,char** argv) {
     check(live.status==1 && dev.cl9p.starts==1 && !dev.cl9p.summaries,
           "the CD-R two-second recovery does not apply to other media");
     live=preset(S::BetaStale);
+    check(quietRetries(live,1) && live.has("(0 jitter, 1 beta)") &&
+          live.has("Jitter requests    2\n"),"a beta recheck counts once without inflating the jitter request count");
     check(live.complete() && live.has("2/2 verified") && dev.cl9p.starts==2 && dev.cl9p.triggers==3 &&
           dev.cl9p.writes==12 && dev.cl9p.Restored() && live.normal.find(",3,3584,")!=std::string::npos,
           "a clean retained beta tuple gets one fresh trigger at the same verified endpoint");
@@ -234,7 +249,8 @@ int main(int argc,char** argv) {
     }
     live=cl9p(S::BadCount,plain(75),Case::Cdr);
     check(live.status==1 && live.preserved() && dev.cl9p.starts==3 && !dev.cl9p.details &&
-          !dev.cl9p.triggers && !dev.seeks && live.has("two CD-R jitter markers"),
+          !dev.cl9p.triggers && !dev.seeks && live.has("two CD-R jitter markers") &&
+          live.has("Total retries      2\n") && !live.has("Retrying") && !live.has("Rereading CD seconds"),
           "persistent single-second CD-R overcounts stop after three attempts without collecting data");
     for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
         live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(5*75),IhasServoDevice::S::None,
@@ -259,12 +275,18 @@ int main(int argc,char** argv) {
           dev.cl9p.details==1806 && dev.cl9p.Restored() &&
           live.normal.find("135300,908,30,7,2,1804,1806,1,1,")!=std::string::npos,
           "duplicate CD-R markers at second 1806 use one longer seek and preserve the original timestamp");
+    live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(176830),IhasServoDevice::S::None,
+                                            S::DiscReplay,Cl9pBetaCadence::PerSecond);
+    check(live.complete() && quietRetries(live,2) && live.has("2 (1 jitter, 1 beta)") &&
+          live.has("Jitter requests    2358\n") && live.has("2357/2357 verified") &&
+          dev.cl9p.starts==2358 && dev.cl9p.triggers==2358,
+          "the full CD-R replay reports mixed retries once after all previews");
     for (auto cadence:{Cl9pBetaCadence::Off,Cl9pBetaCadence::PerSecond}) {
         live=runMeasurement<JitterMenuOperation>(Case::CdrPreset,plain(8*75),IhasServoDevice::S::None,
                                                 S::TwoGaps,cadence);
         check(live.complete() && dev.cl9p.starts==15 && dev.cl9p.details==8 && dev.seeks==3 &&
               dev.cl9p.visits[5]==4 && dev.cl9p.visits[7]==5 && dev.cl9p.Restored() &&
-              live.has("15 for 8 CD seconds, including 7 retries.") &&
+              quietRetries(live,7) && live.has("Jitter requests    15\n") &&
               live.has("6/8 CD seconds  Verified samples 6") &&
               live.has("7/8 CD seconds  Verified samples 7") &&
               live.normal.find("225,908,0,6,2,3,5,1,1,")!=std::string::npos &&
@@ -288,14 +310,14 @@ int main(int argc,char** argv) {
     }
     live=preset(S::ExtraOnce,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.details==2 && dev.cl9p.triggers==2 &&
-          dev.cl9p.Restored() && live.has("two CD-R jitter markers") && live.has("2/2 verified"),
+          dev.cl9p.Restored() && quietRetries(live,1) && live.has("2/2 verified"),
           "a single-second CD-R retry takes beta only after an unambiguous replacement");
     live=cl9p(S::BadCount,plain(75));
     check(live.status==1 && live.preserved() && dev.cl9p.starts==1 && !dev.cl9p.details,
           "a single-second overcount outside CD-R still stops immediately");
     live=preset(S::EarlySecond,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.complete() && dev.cl9p.starts==3 && dev.cl9p.triggers==2 && dev.cl9p.Restored() &&
-          live.has("early CD-R jitter marker") && live.normal.find("0,913,0,3,2,0,2,1,1,")!=std::string::npos,
+          quietRetries(live,1) && live.normal.find("0,913,0,3,2,0,2,1,1,")!=std::string::npos,
           "retry an early CD-R marker before decoding it as a lead-in address");
     live=preset(S::EarlyAlways,Case::CdrPreset,Cl9pBetaCadence::PerSecond);
     check(live.status==1 && dev.cl9p.starts==3 && !dev.cl9p.triggers && live.preserved(),
@@ -355,7 +377,7 @@ int main(int argc,char** argv) {
 
     Accessibility::enabled=false;
     live=seconds(S::EmptyOnce,plain(5*75));
-    check(live.complete() && live.has("returned no jitter marker") && dev.cl9p.starts==6 &&
+    check(live.complete() && quietRetries(live,1) && dev.cl9p.starts==6 &&
           dev.cl9p.summaries==6 && dev.cl9p.details==5 && dev.cl9p.triggers==5 && dev.cl9p.Restored() &&
           live.normal.find("150,908,0,5,2,2,4,1,1,11,11,")!=std::string::npos,
           "empty third second is remeasured with no stale detail or extra beta trigger");
@@ -409,6 +431,8 @@ int main(int argc,char** argv) {
             return runMeasurement<JitterMenuOperation>(Case::Control,d,scenario,jitter,Cl9pBetaCadence::Off,peer);
         };
         auto o=optical(Servo::SilentRun);
+        check(quietRetries(o,1) && o.has("(0 jitter, 1 raw Q)"),
+              "an optical raw Q retry contributes to the final count without a per-block message");
         check(o.complete() && o.has("Silent end (1)  0:12") && o.has("0x6C warning 0:11 - 0:13") &&
               o.has("Silent-end peaks within warning 0:12") && o.has("  Optic  ") && o.has("  Q CRC  ") &&
               o.normal.find("# optical=900 D 7 7 3 1 900")!=std::string::npos &&
@@ -679,6 +703,7 @@ int main(int argc,char** argv) {
             for (auto scenario:{S::PrefixPlain,S::PrefixExtended,S::PrefixCompact}) {
                 auto fallback=cl9p(scenario,gap,Case::Cdr);
                 check(fallback.complete() && dev.cl9p.prefixErrors==1 && dev.cl9p.directAttempts==1 &&
+                      quietRetries(fallback,1) && fallback.has("(0 jitter, 1 CD-R audio)") &&
                       dev.cl9p.firstCompactLba==32 && dev.cl9p.compactSectors==1168 &&
                       fallback.has("C2 0/1168") && fallback.has("AR match  v1 15") &&
                       fallback.normal.find(",verified,1\n")!=std::string::npos,
@@ -824,7 +849,7 @@ int main(int argc,char** argv) {
     }
     live=seconds(S::LateBusy);
     check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.summaries==3 && dev.cl9p.details==3 &&
-          dev.cl9p.triggers==3 && dev.cl9p.Restored() && live.has("Discarded. Retrying"),
+          dev.cl9p.triggers==3 && dev.cl9p.Restored() && quietRetries(live,1),
           "one-second overrun observed while busy drains before fresh measurement");
     live=seconds(S::LateOnce);
     check(live.complete() && dev.cl9p.starts==4 && dev.cl9p.triggers==3 && dev.cl9p.details==3 &&
@@ -858,7 +883,7 @@ int main(int argc,char** argv) {
           "CL9P can start after a confirmed previous abort");
     live=cl9p(S::AbortOnce,plain(75));
     check(live.complete() && dev.cl9p.starts==2 && dev.cl9p.details==1 && dev.cl9p.summaries==1 &&
-          live.has("aborted") && live.normal.find("0,913,")!=std::string::npos,
+          quietRetries(live,1) && live.normal.find("0,913,")!=std::string::npos,
           "CL9P retries a stable abort with fresh data only");
     for (auto scenario:{S::AbortAlways,S::AbortChange,S::AbortSpeed}) {
         live=cl9p(scenario);
@@ -868,7 +893,7 @@ int main(int argc,char** argv) {
               "persistent aborts, changed media or rates cannot yield CL9P data "+std::to_string(int(scenario)));
     }
     live=cl9p(S::LateOnce,plain(75));
-    check(live.complete() && live.has("Discarded. Retrying") && dev.cl9p.starts==2 &&
+    check(live.complete() && quietRetries(live,1) && dev.cl9p.starts==2 &&
           dev.cl9p.summaries==1 && dev.cl9p.details==1 && live.normal.find("0,913,")!=std::string::npos,
           "a clean one-second end mismatch is discarded before fetching fresh CL9P data");
     live=cl9p(S::LateReread,plain(150));

@@ -209,6 +209,9 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
             auto bytes=static_cast<BYTE*>(data);
             const bool ok=dev.ihas.Send(command,size,bytes,len,sense,in,got);
             if (ok && dev.ihas.rescan && dev.ihas.scenario==IhasServoDevice::S::SilentRun) {
+                // One stale raw Q address in menu 31's first positioning packet.
+                if (command[0]==0xbe && command[10]==1 && dev.ihas.rawReads==1 && len>=192)
+                    std::copy_n(bytes+96,96,bytes);
                 if (command[0]==0xdf && command[6]==0x88 && at>=825 && at<1050) bytes[1]=210;
                 if (command[0]==0xbe && command[10]==2 && command[8]==75 &&
                     dev.ihas.head>=900 && dev.ihas.head<=1050) bytes[10]^=1;

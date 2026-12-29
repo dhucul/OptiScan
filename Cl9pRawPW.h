@@ -52,7 +52,7 @@ inline void Candidate(RawSecond& row,DWORD at,Q q,const BYTE* pw,unsigned pass) 
 // permits one fresh packet, never a second vote or a partial merge.
 template<class Read>
 bool Block(Read& read,DWORD at,unsigned n,RawSecond* row,unsigned pass,std::string& reason,
-           bool retry=true) {
+           std::uint32_t* retryCount,bool retry=true) {
     alignas(64) std::array<BYTE,75*Slots> buf{};
     BYTE cmd[12]{0xbe,0,0,BYTE(at>>16),BYTE(at>>8),BYTE(at),0,0,BYTE(n),0,1};
     if (!n || n>75) return false;
@@ -75,8 +75,9 @@ bool Block(Read& read,DWORD at,unsigned n,RawSecond* row,unsigned pass,std::stri
         if (!failed[i] && (q[0]&15)==1) {
             if (!PositionQ(q.data(),at+i)) {
                 if (retry) {
-                    std::cout << "\n  Discarded shifted raw Q block at LBA " << at << ". Retrying once.\n";
-                    return Block(read,at,n,row,pass,reason,false);
+                    if (retryCount) ++*retryCount;
+                    else std::cout << "\n  Discarded shifted raw Q block at LBA " << at << ". Retrying once.\n";
+                    return Block(read,at,n,row,pass,reason,retryCount,false);
                 }
                 reason="Raw Q positions do not match the requested sectors."; return false;
             }
@@ -136,6 +137,7 @@ inline void Classify(RawCheck& event,std::span<RescanSecond> seconds) {
 
 template<class Read,class Current>
 bool Check(Sweep& sweep,Read& read,Current& current) {
+    auto* retryCount=sweep.jitterPeaks.empty() ? nullptr : &sweep.rawRetries;
     if (sweep.rescans.empty()) return true;
     const auto count=sweep.total/75;
     std::vector<bool> excluded(count);
@@ -187,11 +189,11 @@ bool Check(Sweep& sweep,Read& read,Current& current) {
             for (unsigned pass=0;pass<Passes && event.note.empty();++pass) {
                 std::cout << "\r  90.0%  Raw P-W comparison  LBA " << event.first
                           << "  Pass " << pass+1 << "/4     " << std::flush;
-                if (!Block(guarded,anchor,32,nullptr,pass,event.note)) break;
+                if (!Block(guarded,anchor,32,nullptr,pass,event.note,retryCount)) break;
                 for (auto& row:event.rows) {
                     const auto n=split[pass];
-                    if (!Block(guarded,row.lba,n,&row,pass,event.note) ||
-                        (n<75 && !Block(guarded,row.lba+n,75-n,&row,pass,event.note))) break;
+                    if (!Block(guarded,row.lba,n,&row,pass,event.note,retryCount) ||
+                        (n<75 && !Block(guarded,row.lba+n,75-n,&row,pass,event.note,retryCount))) break;
                     ++row.visits;
                 }
             }

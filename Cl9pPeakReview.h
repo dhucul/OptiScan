@@ -93,6 +93,7 @@ struct PairedReader {
             SecureZeroMemory(compact,sizeof compact);
         }
     } buffers;
+    DWORD* audioRetries=nullptr; // Menu 31 summarizes these after the scan.
     bool Current() const { return !g_interrupt.IsInterrupted() && unchanged() && !g_interrupt.IsInterrupted(); }
     bool Read(DWORD lba,DWORD count,BYTE field,BYTE* data,DWORD size,bool* retryDirect=nullptr) {
         if (!count || count>batch || lba>=limit || count>limit-lba || !Current()) return false;
@@ -107,7 +108,8 @@ struct PairedReader {
         if (retryDirect && !ok && !got && sense.reportedZeroTransfer && sense.Current() && !sense.malformed &&
             sense.key==3 && sense.asc==0x11) {
             *retryDirect=true;
-            std::cout << "\n  CD-R boundary read failed. Retrying once from LBA " << lba+1 << ".\n";
+            if (audioRetries) ++*audioRetries;
+            else std::cout << "\n  CD-R boundary read failed. Retrying once from LBA " << lba+1 << ".\n";
             return false;
         }
         std::ostringstream reason;
@@ -165,7 +167,7 @@ inline bool CheckPeaks(ScsiDrive& drive,JitterResult& r,const std::function<bool
     const size_t total=SelectPeaks(r.samples);
     if (!total) return true;
     std::cout << "\n  Checking " << total << " peak seconds for digital silence and C2. No audio saved.\n";
-    PairedReader reader{drive,r.totalSectors,unchanged,cdrToc,{}};
+    PairedReader reader{drive,r.totalSectors,unchanged,cdrToc,{},&r.retries.audio};
     size_t done=0;
     for (auto& row:r.samples) {
         if (!row.peak) continue;

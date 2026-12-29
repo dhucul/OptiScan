@@ -223,9 +223,9 @@ inline bool CheckSelectedTracks(ScsiDrive& drive,const DiscInfo& disc,
                                 std::vector<Cl9pTrackCheck>& checks,
                                 const std::function<bool()>& unchanged,bool cdr,
                                 const SectorObserver& observe={},DWORD progressEnd=999,
-                                SelectedAudio* selected=nullptr) {
+                                SelectedAudio* selected=nullptr,DWORD* audioRetries=nullptr) {
     if (checks.empty()) return true;
-    PairedReader reader{drive,disc.leadOutLBA,unchanged,cdr ? &disc : nullptr,{}};
+    PairedReader reader{drive,disc.leadOutLBA,unchanged,cdr ? &disc : nullptr,{},audioRetries};
     if (!reader.Current()) return false;
     const auto* refs=&disc.accurateRipPressings;
     DiscInfo lookup;
@@ -312,6 +312,6 @@ inline bool CheckTracks(ScsiDrive& drive,const DiscInfo& disc,JitterResult& r,
                         const std::function<bool()>& unchanged,bool cdr) {
     SelectTracks(disc,r);
     SelectedAudio selected;
-    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged,cdr,{},999,&selected);
+    return CheckSelectedTracks(drive,disc,r.trackChecks,unchanged,cdr,{},999,&selected,&r.retries.audio);
 }
 } // namespace Cl9pJitter

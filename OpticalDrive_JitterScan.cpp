@@ -37,6 +37,19 @@ void PrintScanRange(const std::vector<Reading>& readings,bool beta) {
 
 using Cl9pReport::PeakName;
 
+void WriteRetryTotal(std::ostream& out,const JitterResult& r) {
+    const auto& counts=r.retries;
+    out << "  Total retries      " << counts.Total();
+    if (counts.beta || counts.audio || counts.rawQ) {
+        out << " (" << counts.jitter << " jitter";
+        if (counts.beta) out << ", " << counts.beta << " beta";
+        if (counts.audio) out << ", " << counts.audio << " CD-R audio";
+        if (counts.rawQ) out << ", " << counts.rawQ << " raw Q";
+        out << ')';
+    }
+    out << '\n';
+}
+
 void PrintTrackChecks(const JitterResult& r) {
     if (r.trackChecks.empty()) {
         if (r.completed) std::cout << "  AccurateRip unavailable. Could not validate the original track boundaries.\n";
@@ -341,10 +354,13 @@ struct JitterMode {
     static bool ScanCl9p(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                          Result& r,const std::function<bool()>& unchanged,
                          const Cl9pBetaPrompt& requestBeta) {
-        return Cl9pJitter::Reader(drive,r,unchanged).Scan(caps,disc,ranges,requestBeta,
+        const bool complete=Cl9pJitter::Reader(drive,r,unchanged).Scan(caps,disc,ranges,requestBeta,
             [](const JitterResult& current) {
                 if (!Accessibility::IsEnabled()) DrawJitterGraphs(current,true);
             });
+        // Interrupted scans don't reach PrintJitterReport.
+        if (!complete && r.retries.Total()) WriteRetryTotal(std::cout,r);
+        return complete;
     }
 
     static void CompareRaw(Result& r,const DiscInfo& disc,const std::filesystem::path& folder) {
@@ -508,7 +524,9 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
         report << "\n--- CL9P jitter (raw readings) ---\n"
                << "  One-second samples  " << r.samples.size() << "/" << r.totalSeconds
                << " in " << r.cl9pBlocks.size() << " verified intervals\n"
-               << "  Raw mean           " << std::fixed << std::setprecision(1) << r.avgJitter
+               << "  Jitter requests    " << r.samples.size()+r.retries.jitter << '\n';
+        WriteRetryTotal(report,r);
+        report << "  Raw mean           " << std::fixed << std::setprecision(1) << r.avgJitter
                << "\n  Raw maximum        " << r.maxJitter;
         if (havePeak)
             report << " near LBA " << r.samples[r.maxJitterSampleIndex].lba;
@@ -527,9 +545,6 @@ void OpticalDrive::PrintJitterReport(const JitterResult& r) {
             const DWORD expected=r.totalSeconds;
             report << "  Beta snapshots     " << count << '/' << expected
                    << " verified after individual CD seconds\n";
-            const auto rechecked=std::count_if(r.cl9pBlocks.begin(),r.cl9pBlocks.end(),
-                [](const auto& block){return block.betaRechecked;});
-            if (rechecked) report << "  Beta rechecks      " << rechecked << " (same jitter intervals)\n";
             if (count<expected)
                 report << "  Missing estimates  " << expected-count << " (blank in CSV)\n";
             if (count)

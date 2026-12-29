@@ -265,6 +265,7 @@ struct Sweep {
     bool requestRescan=false;
     // Menu 31 supplies nominal peak LBAs in place of a full servo sweep.
     std::vector<std::uint32_t> jitterPeaks;
+    std::uint32_t rawRetries=0;
     std::vector<Rescan> rescans;
     std::string rescanNote;
 };

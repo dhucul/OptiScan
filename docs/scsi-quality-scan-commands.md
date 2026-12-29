@@ -609,6 +609,12 @@ calculation below were tested on CL9P with an audio CD.
   reinserted in disc order before the peak checks. Cancellation or failure
   saves at most the verified prefix before the first unresolved gap.
   A full report still requires every planned second.
+* Menu 31 keeps individual retries off the progress display. The final
+  report counts every extra jitter request, including the first request
+  on a return pass. If beta snapshots, CD-R audio batches or raw Q blocks
+  needed another try, **Total retries** includes those attempts and shows
+  the breakdown. **Jitter requests** covers only jitter measurements.
+  A failed scan still reports the reason it stopped.
 * Only menu 33 uses multi-second windows for targeted rescans. For CD-R
   windows with an extra sample, a repeated second with increasing frame
   numbers or an early first marker, discard the suspect block. Restart
