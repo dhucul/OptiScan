@@ -20,7 +20,10 @@ struct IhasServoDevice {
         AudioC2, AudioElsewhere, AudioDifferent, AudioShort, AudioChange, AudioCancel, AudioTail,
         SilentRun, SilentC2, SilentDifferent, SilentDisputed,
         RescanStale, RescanShort, RescanCancel, RescanRestore, RescanGuard, RescanSwap,
-        RepeatQCancel, RepeatQSwap, RepeatQRetry, RepeatQShift
+        RepeatQCancel, RepeatQSwap, RepeatQRetry, RepeatQShift,
+        OpeningAdvance, OpeningLate, OpeningBadQ, OpeningOutside,
+        Rotation, RotationShort, RotationCancel, RotationLateShort,
+        RotationPregap, RotationTransition
     };
     using S=Scenario;
     S scenario=S::None;
@@ -35,6 +38,19 @@ struct IhasServoDevice {
     DWORD head=0, audioCommands=0, compactSectors=0, boundary=0;
     unsigned rawReads=0;
     std::vector<std::pair<DWORD,DWORD>> qReads;
+    bool openingRead=false;
+
+    // Synthetic 9.583 sectors/turn with missed revolutions. Each pair
+    // identifies one bit of the Q record, also disturbed in raw R-W.
+    int rotationSlot(DWORD a) const {
+        if (scenario<S::Rotation) return -1;
+        if (scenario==S::RotationLateShort && a==40) return 37;
+        switch (a) {
+        case 110:return 12; case 129:return 28; case 158:return 4;
+        case 186:return 79; case 234:return 74; case 263:return 51;
+        default:return -1;
+        }
+    }
 
     void Inquiry(BYTE* data) const {
         memcpy(data+8,scenario==S::WrongVendor ? "OTHER" : "ATAPI",5);
@@ -129,12 +145,21 @@ struct IhasServoDevice {
                     !c[8] || c[8]>75 || c[9] || c[11] || len!=96u*c[8])
                     throw std::runtime_error("unexpected raw metadata read");
                 ++rawReads;
+                if (scenario==S::RotationCancel && rawReads==2) g_interrupt.SetInterrupted(true);
+                if (scenario==S::RotationShort && rawReads==2) --*got;
+                // Final 48-sector packet in the reverse fourth pass.
+                if (scenario==S::RotationLateShort && at==27 && c[8]==48) --*got;
                 for (DWORD i=0;i<c[8];++i) {
                     DWORD a=at+i,f=a+150;
                     BYTE q[12]{};
-                    BuildPositionQ(q,0,1,1,0,0,0,BYTE(f/4500),BYTE(f/75%60),BYTE(f%75));
+                    const bool pause=scenario==S::RotationPregap || scenario==S::RotationTransition;
+                    BuildPositionQ(q,0,1,pause ? 0 : 1,0,0,0,BYTE(f/4500),BYTE(f/75%60),BYTE(f%75));
                     auto pw=data+i*96;
                     for (unsigned j=0;j<96;++j) if (q[j/8]&(128>>(j%8))) pw[j]=64;
+                    if (pause)
+                        for (unsigned j=0;j<(scenario==S::RotationTransition ? 48u : 96u);++j) pw[j]|=128;
+                    if (const int slot=rotationSlot(a);slot>=0)
+                        pw[slot]^=BYTE(pause && a%2 ? 192 : 65);
                     if (scenario==S::SilentRun && ((a>=825 && a<1050) || (a>=1800 && a<2100)) &&
                         (a%75==7 || a%75==26 || a%75==0)) pw[50]^=65;
                 }
@@ -177,6 +202,8 @@ struct IhasServoDevice {
             if (c[1] || c[2] || c[6] || c[7] || !c[8] || c[8]>150 || c[9] || c[10]!=2 || c[11] ||
                 len!=c[8]*16u) throw std::runtime_error("expected Q-only metadata");
             qReads.emplace_back(at,c[8]);
+            openingRead=rescan && at==0 && c[8]<=32 &&
+                        scenario>=S::OpeningAdvance && scenario<=S::OpeningOutside;
             if (rescan && c[8]==75 && at==1800) {
                 if (scenario==S::RepeatQCancel) g_interrupt.SetInterrupted(true);
                 if (scenario==S::RepeatQSwap) changed=true;
@@ -188,6 +215,8 @@ struct IhasServoDevice {
                 if (displaced) ++frame;
                 auto* q=data+i*16;
                 BuildPositionQ(q,0,1,1,0,0,0,BYTE(frame/4500),BYTE(frame/75%60),BYTE(frame%75));
+                if (const int slot=rotationSlot(at+i);slot>=0) q[slot/8]^=BYTE(128>>(slot%8));
+                if (openingRead && scenario==S::OpeningBadQ && i<5) q[10]^=1;
                 if (scenario==S::ZeroCRC && at+i==76278)
                     BuildPositionQ(q,0,7,1,1,10,69,16,59,3); // inverted CRC = 0000
                 if (scenario==S::BlankQ && at+i==0) memset(q,0,12);
@@ -204,6 +233,13 @@ struct IhasServoDevice {
                     (scenario==S::QSparse && i%8==0)) q[10]^=1;
             }
             head=at+c[8];
+            // CL9P can advance 18 sectors before the first position query
+            // and another 30 during measurement. The old 32-sector anchor
+            // then ends at LBA 80. An end at exactly 75 must also fail.
+            if (openingRead) {
+                head+=18;
+                if (scenario==S::OpeningOutside || (scenario==S::OpeningLate && c[8]==8)) head=45;
+            }
             return true;
         }
         if (size==10 && len==16 && !memcmp(c,"\x42\0\x40\x01\0\0\0\0\x10\0",10)) {
@@ -282,7 +318,7 @@ struct IhasServoDevice {
                 (focus && c[5]!=0x23)) throw std::runtime_error("wrong rescan channel");
             const bool high=head>=1750 && head<2300;
             data[1]=c[5]==0x23 ? (focus?40:60) : c[6]==0x89 ? 200 : high?210:50;
-            if (scenario!=S::RescanStale) head+=24;
+            if (scenario!=S::RescanStale) head+=openingRead ? 30 : 24;
             if (focus && scenario==S::RescanCancel) g_interrupt.SetInterrupted(true);
             if (focus && scenario==S::RescanSwap) changed=true;
             if (focus && scenario==S::RescanShort) --*got;

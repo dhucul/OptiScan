@@ -40,11 +40,13 @@ using Cl9pReport::PeakName;
 void WriteRetryTotal(std::ostream& out,const JitterResult& r) {
     const auto& counts=r.retries;
     out << "  Total retries      " << counts.Total();
-    if (counts.beta || counts.audio || counts.rawQ) {
+    if (counts.Total()!=counts.jitter) {
         out << " (" << counts.jitter << " jitter";
         if (counts.beta) out << ", " << counts.beta << " beta";
         if (counts.audio) out << ", " << counts.audio << " CD-R audio";
         if (counts.rawQ) out << ", " << counts.rawQ << " raw Q";
+        if (counts.formattedQ) out << ", " << counts.formattedQ << " formatted Q";
+        if (counts.position) out << ", " << counts.position << " positioning";
         out << ')';
     }
     out << '\n';
@@ -114,17 +116,32 @@ void OpticalDetails(const JitterResult& r) {
     constexpr double edges[]={0.60,0.80,0.95,1.05,1.25,1.5,4.0};
     constexpr double steps[]={-15,-10,-5,5,10,15,Cl9pJitter::peakRise};
     auto time=[](const RescanSecond& s){return Console::detail::FormatDiscTime(s.lba);};
-    size_t checked=0,missing=0,events=0;
+    size_t checked=0,qSeconds=0,qFailures=0,events=0;
     for (const auto& group:r.optical) for (const auto& sec:group.seconds) {
-        if (sec.flagged) {
-            ++checked;
-            if (sec.optical.Mark()=='?') ++missing;
-        }
+        checked+=sec.optical.Mark()!='?';
+        const int count=sec.optical.RepeatedQ();
+        if (count>=0) { ++qSeconds; qFailures+=count; }
     }
-    std::cout << "\n  0x6C and Q CRC checks around " << checked << " jitter peaks, including silent ends.\n"
-              << "  D requires the same 2+ high passes for 3+ seconds across a jitter peak.\n"
-              << "  Silence and verified audio do not clear D. Q failures are subchannel evidence only.\n";
-    if (missing) std::cout << "  Peaks with insufficient 0x6C evidence  " << missing << "\n";
+    std::cout << "\n  Optical coverage  " << checked << "/" << r.totalSeconds << " seconds with usable 0x6C evidence.\n"
+              << "  Q CRC coverage    " << qSeconds << "/" << r.totalSeconds << " seconds with three matched visits.\n";
+    if (qSeconds) std::cout << "  Repeatable Q failures  " << qFailures << " addresses in checked seconds.\n";
+    std::cout << "  D requires the same 2+ high passes for 3+ consecutive seconds, independent of jitter.\n"
+              << "  Subchannel warnings alone do not establish audio damage.\n";
+    const auto& rotation=r.rotation;
+    if (rotation.planned) std::cout << "  Rotation checks   " << rotation.checked << "/" << rotation.planned
+                                  << " candidate seconds verified with four raw P-W passes.\n";
+    if (!rotation.note.empty()) std::cout << "  Rotation check incomplete. " << rotation.note << '\n';
+    if (rotation.patterns.empty() && rotation.note.empty() && qSeconds)
+        std::cout << "  No rotation pattern confirmed in checked subchannel data.\n";
+    for (const auto& pattern:rotation.patterns) {
+        std::ostringstream line;
+        line << "  Possible rotation-related subchannel defect  "
+             << Console::detail::FormatDiscTime(pattern.sites.front().lba) << " - "
+             << Console::detail::FormatDiscTime(pattern.sites.back().lba) << "  "
+             << pattern.sites.size() << " sites, about " << std::fixed << std::setprecision(2)
+             << pattern.sectorsPerTurn << " sectors per turn.\n";
+        std::cout << line.str();
+    }
     for (const auto& group:r.optical) {
         const auto& s=group.seconds;
         bool show=false;
@@ -171,7 +188,7 @@ void OpticalDetails(const JitterResult& r) {
                 std::vector<double> values;
                 for (unsigned p=0;p<Visits;++p)
                     if (sec.optical.usable&(1u<<p))
-                        values.push_back(sec.channels[SignalSpan][p].value/group.spanReference[p]);
+                        values.push_back(sec.channels[SignalSpan][p].value/sec.optical.localReference[p]);
                 const auto ratio=Median(values);
                 span+=values.size()<2 ? "?" : bars[std::upper_bound(std::begin(edges),std::end(edges),ratio)-edges];
                 optic+=sec.optical.Mark();
@@ -198,7 +215,7 @@ void OpticalDetails(const JitterResult& r) {
             std::cout << '\n';
         }
     }
-    if (!events) std::cout << "  No sustained disturbance established at the tested peaks.\n";
+    if (!events && checked) std::cout << "  No sustained disturbance established in checked seconds.\n";
     else if (!Accessibility::IsEnabled())
         std::cout << "  One column per second. Full bars = jitter +20 raw or more, 0x6C span 4x baseline or more.\n"
                   << "  Raw PW = repeated Q/R-W sites per second (9 = 9+, ? unavailable, blank unchecked).\n"
@@ -218,7 +235,12 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
         peaks.push_back(&row);
         tails+=row.peak->tail20;
     }
+    if (r.completed && !r.opticalNote.empty()) std::cout << "  Optical checks unavailable. " << r.opticalNote << '\n';
     if (peaks.empty()) {
+        if (r.completed && !r.optical.empty() && !Accessibility::IsEnabled()) {
+            OpticalOverview(r,opts);
+            std::cout << '\n';
+        }
         if (r.completed) std::cout << (r.samples.size()<14 ?
             "  Too few seconds for a local peak comparison.\n" :
             "  No local rises reached the peak screening threshold.\n");
@@ -231,7 +253,6 @@ void PrintPeakGuide(const JitterResult& r,const Console::GraphOptions& opts) {
         std::cout << "\n  S silent end   V clear C2 + AR match   R needs review   ? incomplete or disputed\n"
                   << "  ! C2 or audio difference   X no AR match   Priority  ! > X > ? > R > V > S\n";
     }
-    if (r.completed && !r.opticalNote.empty()) std::cout << "  Optical checks unavailable. " << r.opticalNote << '\n';
     std::cout << "  Checked local rises of " << Cl9pJitter::peakRise
               << "+ raw units. Times are disc minutes and seconds.\n";
     std::stable_sort(peaks.begin(),peaks.end(),[](const auto* a,const auto* b) {
@@ -318,6 +339,10 @@ void DrawJitterGraphs(const JitterResult& r,bool preview=false) {
 }
 
 struct JitterMode {
+    static void PrintIncompleteSummary(const JitterResult& r) {
+        if (r.format==JitterFormat::Cl9pRaw && (r.retries.Total() || !r.samples.empty()))
+            WriteRetryTotal(std::cout,r);
+    }
     static void PlotPartial(const JitterResult& r) { DrawJitterGraphs(r); }
     using Result=JitterResult;
     using Sample=JitterSample;
@@ -354,13 +379,10 @@ struct JitterMode {
     static bool ScanCl9p(ScsiDrive& drive,const DriveCapabilities& caps,const DiscInfo& disc,const DiscRot::AudioRanges& ranges,
                          Result& r,const std::function<bool()>& unchanged,
                          const Cl9pBetaPrompt& requestBeta) {
-        const bool complete=Cl9pJitter::Reader(drive,r,unchanged).Scan(caps,disc,ranges,requestBeta,
+        return Cl9pJitter::Reader(drive,r,unchanged).Scan(caps,disc,ranges,requestBeta,
             [](const JitterResult& current) {
                 if (!Accessibility::IsEnabled()) DrawJitterGraphs(current,true);
             });
-        // Interrupted scans don't reach PrintJitterReport.
-        if (!complete && r.retries.Total()) WriteRetryTotal(std::cout,r);
-        return complete;
     }
 
     static void CompareRaw(Result& r,const DiscInfo& disc,const std::filesystem::path& folder) {
@@ -411,6 +433,21 @@ struct JitterMode {
         Cl9pReport::WriteTracks(file,r.trackChecks);
         if (r.completed && !r.opticalNote.empty()) file << "# optical_unavailable=" << r.opticalNote << '\n';
         if (r.completed && !r.optical.empty()) {
+            file << "# rotation_coverage=" << r.rotation.checked << ' ' << r.rotation.planned
+                 << " verified and planned candidate seconds\n"
+                 << "# rotation_format=initial_sectors_per_turn site_count lba:slot:raw_pass_mask:formatted_failures ...\n";
+            if (!r.rotation.note.empty()) file << "# rotation_incomplete=" << r.rotation.note << '\n';
+            for (const auto& pattern:r.rotation.patterns) {
+                std::ostringstream row;
+                row << "# rotation=" << std::fixed << std::setprecision(6) << pattern.sectorsPerTurn
+                    << ' ' << pattern.sites.size();
+                for (const auto& s:pattern.sites) {
+                    const auto& q=r.optical.front().seconds.at(s.lba/75).optical;
+                    row << ' ' << s.lba << ':' << unsigned(s.slot) << ':' << unsigned(s.passes)
+                        << ':' << unsigned(q.qFailures[s.lba%75]);
+                }
+                file << row.str() << '\n';
+            }
             file << "# optical_format=first_lba mark usable_pass_mask high_pass_mask valid_Q_visits repeated_Q_count repeated_Q_LBAs\n"
                  << "# span_format=area first_lba jitter_peak 6C_span (three value:before:after visits, - missing)\n";
             unsigned id=0;

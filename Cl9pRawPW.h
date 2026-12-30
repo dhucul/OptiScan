@@ -1,5 +1,6 @@
 #pragma once
 #include "Cl99Servo.h"
+#include "Cl9pRotation.h"
 #include "Constants.h"
 #include <bit>
 #include <iostream>
@@ -14,6 +15,35 @@ using Q=std::array<BYTE,12>;
 inline bool ValidCRC(const Q& q) {
     const unsigned crc=SubchannelCRC16(q.data(),10), stored=q[10]*256u+q[11];
     return stored==crc || stored==(crc^0xffffu);
+}
+
+// Rotation evidence is stricter than the general one/two-bit comparison.
+// Accept one anomalous P or R-W symbol in an otherwise quiet sector.
+// The matching bit in a scratch Q copy must restore the checksum and time.
+inline void RotationCandidate(RawSecond& row,DWORD at,Q q,const BYTE* pw,unsigned pass) {
+    // P may be asserted throughout a pause. Only a departure from a stable
+    // level counts. Reject transitions with more than one dissenting symbol.
+    const unsigned high=unsigned(std::count_if(pw,pw+Slots,[](BYTE v){return (v&128)!=0;}));
+    if (high>1 && high<Slots-1) return;
+    const unsigned expectedP=high>1 ? 128u : 0u;
+    unsigned slot=Slots;
+    for (unsigned j=0;j<Slots;++j) if ((pw[j]^expectedP)&0xbf) {
+        if (slot!=Slots) return;
+        slot=j;
+    }
+    if (slot==Slots) return;
+    q[slot/8]^=Byte(128>>(slot%8));
+    const auto adr=q[0]&15;
+    if (adr==1) {
+        if (!PositionQ(q.data(),at)) return;
+    } else if ((adr!=2 && adr!=3) || q[9]!=BinToBcd(BYTE(at%75)) || !ValidCRC(q)) return;
+    for (auto& site:row.sites) {
+        if (site.lba==at && site.slot==slot) {
+            site.passes|=Byte(1u<<pass);
+            return;
+        }
+    }
+    row.sites.push_back({at,Byte(slot),Byte(Slots),Byte(1u<<pass)});
 }
 
 // Is the failed checksum consistent with a one- or two-bit Q discrepancy
@@ -52,7 +82,7 @@ inline void Candidate(RawSecond& row,DWORD at,Q q,const BYTE* pw,unsigned pass) 
 // permits one fresh packet, never a second vote or a partial merge.
 template<class Read>
 bool Block(Read& read,DWORD at,unsigned n,RawSecond* row,unsigned pass,std::string& reason,
-           std::uint32_t* retryCount,bool retry=true) {
+           std::uint32_t* retryCount,bool retry=true,bool rotation=false) {
     alignas(64) std::array<BYTE,75*Slots> buf{};
     BYTE cmd[12]{0xbe,0,0,BYTE(at>>16),BYTE(at>>8),BYTE(at),0,0,BYTE(n),0,1};
     if (!n || n>75) return false;
@@ -77,7 +107,7 @@ bool Block(Read& read,DWORD at,unsigned n,RawSecond* row,unsigned pass,std::stri
                 if (retry) {
                     if (retryCount) ++*retryCount;
                     else std::cout << "\n  Discarded shifted raw Q block at LBA " << at << ". Retrying once.\n";
-                    return Block(read,at,n,row,pass,reason,retryCount,false);
+                    return Block(read,at,n,row,pass,reason,retryCount,false,rotation);
                 }
                 reason="Raw Q positions do not match the requested sectors."; return false;
             }
@@ -88,7 +118,8 @@ bool Block(Read& read,DWORD at,unsigned n,RawSecond* row,unsigned pass,std::stri
     if (row && payload>n) { reason="Dense R-W data makes this check unreliable."; return false; }
     if (row) for (unsigned i=0;i<n;++i) if (failed[i]) {
         ++row->badQ;
-        Candidate(*row,at+i,records[i],buf.data()+Slots*i,pass);
+        if (rotation) RotationCandidate(*row,at+i,records[i],buf.data()+Slots*i,pass);
+        else Candidate(*row,at+i,records[i],buf.data()+Slots*i,pass);
     }
     return true;
 }
@@ -135,9 +166,95 @@ inline void Classify(RawCheck& event,std::span<RescanSecond> seconds) {
     }
 }
 
+inline constexpr unsigned Split[Passes]={75,34,45,27};
+
+// Request raw metadata only where the three formatted Q visits found enough
+// distinct suspect addresses to form a pattern. A formatted failure by itself
+// never establishes a site. The same slot must recur in 3 of 4 raw passes.
+template<class Read,class Current>
+bool CheckRotation(Sweep& sweep,Read& read,Current& current) {
+    auto& result=sweep.rotation;
+    result={};
+    const auto& seconds=sweep.rescans.front().seconds;
+    if (sweep.rescans.size()!=1 || seconds.size()!=sweep.total/75) return false;
+    std::vector<unsigned> addresses;
+    for (const auto& sec:seconds) {
+        if (sec.lba/75>=seconds.size() || &sec!=&seconds[sec.lba/75]) return false;
+        if (sec.optical.qVisits!=Visits) continue;
+        for (unsigned i=0;i<75;++i)
+            if (sec.optical.qFailures[i]) addresses.push_back(sec.lba+i);
+    }
+    std::vector<RawSecond> rows;
+    for (size_t i=0;i+Cl9pRotation::MinimumSites<=addresses.size();++i) {
+        const auto last=i+Cl9pRotation::MinimumSites-1;
+        if (addresses[last]-addresses[i]>Cl9pRotation::Window) continue;
+        for (auto k=i;k<=last;++k) {
+            const unsigned start=addresses[k]/75*75;
+            if (rows.empty() || rows.back().lba<start) rows.emplace_back().lba=start;
+        }
+    }
+    result.planned=unsigned(rows.size());
+    if (rows.empty()) return current();
+    bool failed=false;
+    auto guarded=[&](auto& cmd,auto& data,const char* label) {
+        if (!current() || !read(cmd,data,label) || !current()) failed=true;
+        return !failed;
+    };
+    // Preserve independent pass masks even for split packets. A short read,
+    // a shifted replacement or a missing half invalidates that entire second.
+    std::vector<bool> missing(rows.size());
+    for (unsigned pass=0;pass<Passes && result.note.empty();++pass) {
+        const unsigned n=Split[pass];
+        // Break immediate cache reuse between the forward and reverse passes.
+        const auto first=pass%2 ? rows.back().lba : rows.front().lba;
+        const DWORD margin=(std::min)(750u,sweep.total/8);
+        const DWORD anchor=first<sweep.total/2 ? sweep.total-32-margin : margin;
+        if (!Block(guarded,anchor,32,nullptr,pass,result.note,&sweep.rawRetries)) break;
+        for (size_t j=0;j<rows.size();++j) {
+            const auto i=pass%2 ? rows.size()-1-j : j;
+            if (missing[i]) continue;
+            auto& row=rows[i];
+            if (!j || j%16==0)
+                std::cout << "\r  90.0%  Rotation check  Pass " << pass+1 << "/4  "
+                          << j+1 << '/' << rows.size() << " seconds    " << std::flush;
+            std::string detail;
+            auto packet=[&](DWORD at,unsigned count) {
+                return Block(guarded,at,count,&row,pass,detail,&sweep.rawRetries,true,true);
+            };
+            if (!packet(row.lba,n) || (n<75 && !packet(row.lba+n,75-n))) {
+                if (!current()) return false;
+                missing[i]=true;
+                if (failed) {
+                    // Stop I/O, but retain other seconds with all four visits.
+                    result.note=detail;
+                    break;
+                }
+                continue;
+            }
+            ++row.visits;
+        }
+    }
+    std::cout << '\n';
+    if (!current()) return false;
+    std::vector<RawSite> sites;
+    for (const auto& row:rows) {
+        if (row.visits!=Passes) continue;
+        ++result.checked;
+        const auto& q=seconds[row.lba/75].optical;
+        for (auto s:row.sites)
+            if (std::popcount(s.passes)>=int(Required) && q.qFailures[s.lba-row.lba])
+                sites.push_back(s);
+    }
+    if (result.checked<result.planned && result.note.empty())
+        result.note="Some raw packets could not be verified.";
+    std::sort(sites.begin(),sites.end(),[](auto a,auto b){return a.lba<b.lba;});
+    result.patterns=Cl9pRotation::Find(sites);
+    return current();
+}
+
 template<class Read,class Current>
 bool Check(Sweep& sweep,Read& read,Current& current) {
-    auto* retryCount=sweep.jitterPeaks.empty() ? nullptr : &sweep.rawRetries;
+    auto* retryCount=sweep.fullOptical ? &sweep.rawRetries : nullptr;
     if (sweep.rescans.empty()) return true;
     const auto count=sweep.total/75;
     std::vector<bool> excluded(count);
@@ -185,13 +302,12 @@ bool Check(Sweep& sweep,Read& read,Current& current) {
                 if (!current() || !read(cmd,data,label) || !current()) failed=true;
                 return !failed;
             };
-            constexpr unsigned split[]={75,34,45,27};
             for (unsigned pass=0;pass<Passes && event.note.empty();++pass) {
                 std::cout << "\r  90.0%  Raw P-W comparison  LBA " << event.first
                           << "  Pass " << pass+1 << "/4     " << std::flush;
                 if (!Block(guarded,anchor,32,nullptr,pass,event.note,retryCount)) break;
                 for (auto& row:event.rows) {
-                    const auto n=split[pass];
+                    const auto n=Split[pass];
                     if (!Block(guarded,row.lba,n,&row,pass,event.note,retryCount) ||
                         (n<75 && !Block(guarded,row.lba+n,75-n,&row,pass,event.note,retryCount))) break;
                     ++row.visits;
@@ -204,6 +320,8 @@ bool Check(Sweep& sweep,Read& read,Current& current) {
             Classify(event,std::span(rows).subspan(first,i-first));
         }
     }
+    if (sweep.fullOptical && !unavailable) return CheckRotation(sweep,read,current);
+    if (sweep.fullOptical) sweep.rotation.note="Skipped after raw read failure.";
     return current();
 }
 } // namespace Cl9pRaw

@@ -522,9 +522,9 @@ public:
 
     bool CheckOptical(const DriveCapabilities& caps,const DiscInfo& disc) {
         Cl99Servo::Sweep plan;
+        plan.fullOptical=true;
         for (const auto& row:r.samples)
             if (row.peak) plan.jitterPeaks.push_back(row.lba);
-        if (plan.jitterPeaks.empty()) return true;
         std::vector<Cl9pTrackCheck> validated;
         SelectAudioTracks(disc,r.totalSectors,validated,[](const auto&){return true;});
         if (disc.sessionCount!=1 || validated.empty()) {
@@ -536,6 +536,8 @@ public:
         plan.ranges.emplace_back(0,r.totalSectors-1);
         const auto opticalStatus=drive.ReadIhasServo(caps,current,&plan);
         r.retries.rawQ=plan.rawRetries;
+        r.retries.formattedQ=plan.formattedQRetries;
+        r.retries.position=plan.positionRetries;
         if (opticalStatus.rawInterrupted) return Fail(opticalStatus.detail);
         if (opticalStatus.cleanupFailed) {
             r.cleanupFailed=true;
@@ -546,7 +548,10 @@ public:
         if (!opticalStatus.temporaryMode || plan.rescans.empty() || !opticalStatus.detail.empty()) {
             r.opticalNote=!plan.rescanNote.empty() ? plan.rescanNote :
                 !opticalStatus.detail.empty() ? opticalStatus.detail : "No verified 0x6C readings.";
-        } else r.optical=std::move(plan.rescans);
+        } else {
+            r.optical=std::move(plan.rescans);
+            r.rotation=std::move(plan.rotation);
+        }
         return true;
     }
 
@@ -568,8 +573,8 @@ public:
                   << r.totalSectors-scanSeconds*frames << " trailing sectors.\n";
         if (scanSeconds<r.totalSeconds)
             std::cout << "  CL9P ends at absolute 79:59. Only a partial scan can be saved.\n";
-        std::cout << "  All jitter peaks trigger silence, 0x6C and Q CRC checks, including silent peaks.\n"
-                  << "  Sustained 0x6C warnings get four raw P-W comparisons after servo cleanup.\n"
+        std::cout << "  Jitter peaks get silence checks. Every whole second gets 0x6C and Q CRC checks.\n"
+                  << "  Raw P-W reads check sustained disturbances and rotation patterns after servo cleanup.\n"
                   << "  Temporary PLDS mode may be used. AccurateRip checks every audio track with a reference.\n";
         Progress(r,0);
         std::vector<DWORD> gaps;

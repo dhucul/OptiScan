@@ -669,8 +669,8 @@ struct JitterResult : LiteOnMeasurementResult {
     Cl9pBetaCadence betaCadence=Cl9pBetaCadence::Off;
     bool BetaEnabled() const { return betaCadence==Cl9pBetaCadence::PerSecond; }
     struct {
-        DWORD jitter=0, beta=0, audio=0, rawQ=0;
-        DWORD Total() const { return jitter+beta+audio+rawQ; }
+        DWORD jitter=0, beta=0, audio=0, rawQ=0, formattedQ=0, position=0;
+        DWORD Total() const { return jitter+beta+audio+rawQ+formattedQ+position; }
     } retries;
 	// Aggregate jitter statistics
 	long long totalJitter = 0;
@@ -687,6 +687,7 @@ struct JitterResult : LiteOnMeasurementResult {
     std::vector<Cl9pJitterBlock> cl9pBlocks;
     std::vector<Cl9pTrackCheck> trackChecks;
     std::vector<Cl99Servo::Rescan> optical;
+    Cl99Servo::RotationCheck rotation;
     std::string opticalNote;
 };
 

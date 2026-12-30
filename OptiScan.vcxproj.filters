@@ -64,6 +64,7 @@
     <ClInclude Include="LiteOnMeasurement.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl99Servo.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Cl9pRawPW.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Cl9pRotation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnPacketChecks.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="LiteOnMeasurementWorkflow.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveTypes.h"><Filter>Header Files</Filter></ClInclude>

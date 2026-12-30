@@ -73,7 +73,8 @@ bool MatchQ(const BYTE* q,DWORD requested,DWORD& absolute) {
 
 template<class Read>
 bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::string& detail,
-                   std::uint32_t& badCrc,Cl99Servo::OpticalCheck* optical=nullptr) {
+                   std::uint32_t& badCrc,Cl99Servo::OpticalCheck* optical=nullptr,
+                   std::uint32_t* retryCount=nullptr) {
     constexpr DWORD block=150;
     if (optical && count!=optical->qFailures.size()) return false;
     alignas(16) std::array<BYTE,block*16> buffer{};
@@ -85,6 +86,7 @@ bool ReadQInterval(Read& read,DWORD at,DWORD count,Cl99Servo::Window& row,std::s
         DWORD hits=0,first=0,last=0,failed=0;
         bool shifted;
         for (int attempt=0;attempt!=2;++attempt) {
+            if (attempt && retryCount) ++*retryCount;
             if (!read(cmd,data,"READ CD (Q only)")) return false;
             hits=failed=0;
             shifted=false;
@@ -183,7 +185,7 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
                     Read& read,Control& control,CleanupRead& cleanupRead,Current& current) {
     using namespace Cl99Servo;
     auto& detail=status.detail;
-    const bool opticalOnly=!sweep.jitterPeaks.empty();
+    const bool opticalOnly=sweep.fullOptical;
     constexpr unsigned addresses[]={0x57f8,0x57f9,0x57fa,0x57fc,0x57fd,0x5756,0x55db,0x55dc,
         0x5967,0x5968,0x5969,0x596a,0x5906,0x59c0,0x55e0,0x5741,0x5743,0x5745,0x5746,0x5748};
     using State=std::array<BYTE,std::size(addresses)>;
@@ -232,11 +234,12 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
         }
         return false;
     };
-    auto position=[&](DWORD at,bool& matched) {
+    auto* qRetries=opticalOnly ? &sweep.formattedQRetries : nullptr;
+    auto position=[&](DWORD at,bool& matched,DWORD count=32) {
         Window w;
         std::uint32_t bad=0;
         std::string qDetail;
-        matched=ReadQInterval(read,at,32,w,qDetail,bad);
+        matched=ReadQInterval(read,at,count,w,qDetail,bad,nullptr,qRetries);
         // Poor Q checksums may prevent positioning on a damaged section.
         // Transport failures and medium changes must stop the rescan.
         return matched || (!qDetail.empty() && current());
@@ -244,15 +247,23 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
     auto visit=[&](RescanSecond& sec,unsigned ch,unsigned pass,int& lead) {
         const int start=int(sec.lba),limit=int(sweep.total);
         const bool focus=ch==FocusSpan,level=ch==SignalLevel;
-        for (int retry=0;retry<4;++retry) {
+        // At LBA zero we cannot start the anchor earlier to compensate for
+        // read-ahead. A 32-sector read can put the end of the span past 74.
+        // Leave room for the monitor, then try a shorter read for overshoot
+        // and longer ones if the opening Q frames cannot establish position.
+        constexpr std::array<DWORD,4> firstCounts{8,4,16,32};
+        const bool opening=opticalOnly && !start;
+        for (size_t retry=0;retry<firstCounts.size();++retry) {
             bool matched=false;
             if (retry) {
+                // The reset and anchor together make one positioning retry.
+                if (opticalOnly) ++sweep.positionRetries;
                 // A cache hit may leave the head at the last measurement.
                 const int reset=start<limit/2 ? (std::min)(limit-32,start+3000) : (std::max)(0,start-3000);
                 if (!position(reset,matched)) return false;
             }
-            const int anchor=std::clamp(start-lead,0,limit-32);
-            if (!position(anchor,matched)) return false;
+            const int anchor=opening ? 0 : std::clamp(start-lead,0,limit-32);
+            if (!position(anchor,matched,opening ? firstCounts[retry] : 32)) return false;
             if (!matched) continue;
             Signal6C signal;
             BYTE slot=0,route=0;
@@ -322,17 +333,17 @@ bool RescanMonitors(Cl99Servo::Sweep& sweep,Cl99Servo::Snapshot& status,
                     if (!restore() || !verify(read,false)) return false;
                 }
                 // Check the same requested Q slots once per pass. The regular
-                // 32-sector positioning reads use different, adaptive anchors.
+                // positioning reads use separate, adaptive anchors.
                 for (auto& sec:group.seconds) {
                     Window w;
                     std::uint32_t bad=0;
                     std::string qDetail;
-                    if (!ReadQInterval(read,sec.lba,75,w,qDetail,bad,&sec.optical) &&
+                    if (!ReadQInterval(read,sec.lba,75,w,qDetail,bad,&sec.optical,qRetries) &&
                         (qDetail.empty() || !current())) return false;
                     progress(pass,"Q CRC",sec.lba);
                 }
             }
-            AnalyzeOptical(group);
+            AnalyzeOptical(group,opticalOnly);
         }
         return true;
     };
@@ -457,7 +468,7 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
                                             Cl99Servo::Sweep* sweep,Cl99Servo::BlankSweep* blank) {
     Cl99Servo::Snapshot result;
     result.firmware=caps.firmware;
-    const bool opticalOnly=sweep && !sweep->jitterPeaks.empty();
+    const bool opticalOnly=sweep && sweep->fullOptical;
     if (!Cl99Servo::IsIhas124F(caps.model) || caps.vendor!="ATAPI" ||
         (caps.firmware!="CL99" && caps.firmware!="CL9P")) {
         result.detail="Unverified iHAS124 F identity or firmware. Servo commands skipped.";
@@ -474,6 +485,8 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         sweep->windows.clear();
         sweep->rescans.clear();
         sweep->rescanNote.clear();
+        sweep->rotation={};
+        sweep->rawRetries=sweep->formattedQRetries=sweep->positionRetries=0;
         sweep->total=sweep->covered=0;
         DWORD next=0;
         for (const auto& [first,last]:sweep->ranges) {
@@ -490,7 +503,7 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
         }
         if (opticalOnly) {
             if (sweep->ranges.size()!=1 || sweep->ranges.front().first || sweep->total<75) {
-                result.detail="Optical peak checks require one continuous audio range.";
+                result.detail="Optical checks require one continuous audio range.";
                 return result;
             }
             std::vector<bool> flags(sweep->total/75);
@@ -501,9 +514,13 @@ Cl99Servo::Snapshot ScsiDrive::ReadIhasServo(const DriveCapabilities& caps,
                 }
                 flags[lba/75]=true;
             }
-            // A one-second jitter peak can sit inside a wider span rise.
-            // Leave enough context for unflagged reference readings.
-            Cl99Servo::PlanSeconds(*sweep,flags,16);
+            // One continuous group preserves runs across all window boundaries.
+            auto& seconds=sweep->rescans.emplace_back().seconds;
+            seconds.resize(flags.size());
+            for (unsigned i=0;i<seconds.size();++i) {
+                seconds[i].lba=75*i;
+                seconds[i].flagged=flags[i];
+            }
         }
     }
     if (m_feTe.active || m_jitter.active || m_liteonScanActive) {

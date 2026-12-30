@@ -140,6 +140,7 @@
     <ClInclude Include="LiteOnMeasurement.h" />
     <ClInclude Include="Cl99Servo.h" />
     <ClInclude Include="Cl9pRawPW.h" />
+    <ClInclude Include="Cl9pRotation.h" />
     <ClInclude Include="LiteOnPacketChecks.h" />
     <ClInclude Include="LiteOnMeasurementWorkflow.h" />
     <ClInclude Include="DriveTypes.h" />

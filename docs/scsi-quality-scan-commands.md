@@ -611,10 +611,12 @@ calculation below were tested on CL9P with an audio CD.
   A full report still requires every planned second.
 * Menu 31 keeps individual retries off the progress display. The final
   report counts every extra jitter request, including the first request
-  on a return pass. If beta snapshots, CD-R audio batches or raw Q blocks
-  needed another try, **Total retries** includes those attempts and shows
-  the breakdown. **Jitter requests** covers only jitter measurements.
-  A failed scan still reports the reason it stopped.
+  on a return pass. **Total retries** also includes repeated beta snapshots,
+  CD-R audio batches, raw and formatted Q blocks, and optical positioning
+  attempts. A reset and its fresh anchor count as one positioning retry.
+  Scheduled passes do not count as retries. **Jitter requests** covers only
+  jitter measurements. A cancellation after the last reading but before
+  publication still shows the total once. Failures retain the stop reason.
 * Only menu 33 uses multi-second windows for targeted rescans. For CD-R
   windows with an extra sample, a repeated second with increasing frame
   numbers or an early first marker, discard the suspect block. Restart
@@ -708,17 +710,37 @@ reported separately as unconfirmed. No flag establishes audible damage.
 Menu 8 offers a separate C2 scan. Menu 34 runs the disc-wide AccurateRip
 comparison without the jitter and beta measurements.
 
-After checking the peak audio, menu 31 checks every jitter peak for
+After checking peak audio, menu 31 checks every whole CD second for
 [repeatable optical disturbances](#repeatable-optical-disturbances),
-including peaks marked S. This step requires a validated single-session
-audio TOC. A jitter peak can be much shorter than the optical disturbance,
-so each selected second gets 16 seconds of context on each side, clipped
-to whole CD seconds. Adjacent or overlapping windows share one scan.
-The three passes use the same position checks, 0x6C span measurement,
-threshold and Q checksum rule as menu 33. The original monitor selections
-stay in place. Temporary PLDS mode must close before whole-track checks.
+even when there are no jitter peaks. This step requires a validated
+single-session audio TOC. All three passes use the same position checks,
+0x6C span measurement and Q checksum rule as menu 33. The original monitor
+selections stay in place. Temporary PLDS mode must close before raw P-W
+or whole-track checks.
 
-**Optic** shows D for a sustained disturbance crossing a jitter peak,
+For menu 31's first optical second, the drive cannot start its positioning
+read before LBA 0. Read eight formatted Q sectors initially to leave room
+for read-ahead and the 0x6C measurement. The remaining bounded attempts
+use four, 16 and 32 sectors. Each attempt needs a majority of valid Q
+positions and forward movement with both position readings in LBAs 0–74.
+An unsuccessful visit stays missing. These positioning reads never vote
+in the three separate 75-sector Q checksum checks.
+
+For each pass, menu 31 compares each span with up to 16 neighbors on
+each side, excluding the current second. It requires at least four
+usable neighbors and a positive median. A high span reaches both 1.75
+times that median and the median plus four median absolute deviations.
+
+A long rise can raise its own local median. Menu 31 also checks for a
+step in each direction using the preceding 4 to 16 consecutive valid
+spans. It holds that reference fixed while the readings stay above the
+same threshold, including equality. This additional check needs a run
+of at least three seconds and stops at missing or nonadjacent readings.
+Scanning both directions covers rises at either end of the disc.
+The same two or more passes must be high for at least three consecutive
+seconds. Jitter peaks select neither the reference nor the warning.
+
+**Optic** shows D for a sustained disturbance anywhere in the scan,
 + for shorter repeated rises, a dot for no repeat and ? for too few
 readings. **Q CRC** shows the largest per-second count of recurring
 checksum failures in each column, capped at 9. A missing Q pass makes
@@ -726,13 +748,44 @@ the column unknown. Blank columns were outside the checks. The close-up
 for each sustained warning aligns jitter, 0x6C span, optical evidence,
 Q checks, peak status and track status at one second per column. S
 describes the audio ending. It can coexist with D and a verified track.
-The scan tests repeatability in disc time and cannot establish the
-physical cause or rotational phase.
+The summary counts complete Q visits separately from usable optical
+seconds. An address counts as a repeatable Q failure only if it failed
+all three formatted Q checks.
+
+**Rotation-related subchannel defects** are an independent experimental
+screen. Four distinct suspect addresses within 900 sectors trigger four
+raw P-W visits to the corresponding seconds, with different packet
+boundaries. Each site needs a formatted Q failure and a failed raw Q
+checksum at the same bit slot on at least three raw visits. A single
+P or R-W anomaly must coincide with that bit, and flipping the bit on a
+scratch copy must restore the checksum and expected time. Either a high
+or low P level can be normal, including a steady high level in pregaps.
+At least 95 of 96 symbols must agree on the P level. A single departure
+from that level or activity in R-W can corroborate the Q error only at
+the same symbol. The drive data and audio verdict are unchanged.
+
+The screen looks for at least four such addresses in different turns,
+using at least three distinct bit slots. It tests local CD rotation
+periods consistent with the disc radius, allowing missed turns. The
+modeled sector displacement after n turns is n times the initial period
+plus 0.00029 times n squared. The tolerance is 1.5 subcode symbols.
+The search considers up to 64 consecutive sites within 12 seconds.
+It uses each site in at most one pattern. Intervening sites outside
+that pattern remain eligible for a second pattern over the same turns.
+The spacing is an estimate. It cannot identify a scratch, determine
+absolute rotational phase or prove audio damage.
 
 Completed jitter logs retain the existing columns. Each `# span=` line
 lists the group, first LBA, jitter peak flag and three 0x6C span visits
 in `value:before:after` form. The `# optical=` records use the same fields
-as menu 33. A skipped optical check has a separate reason.
+as menu 33. A skipped optical check has a separate reason. The
+`# rotation_coverage=` record lists verified and planned candidate
+seconds. Each `# rotation=` line gives the initial sectors per turn,
+site count and the LBA, zero-based slot, raw pass mask and formatted
+failure count at each site. `# rotation_incomplete=` explains missing
+raw evidence. A raw transfer failure stops further reads. If the disc
+is unchanged, seconds with four complete visits still contribute to
+coverage and patterns. Cancellation or a media change aborts the check.
 
 Menu 31 checks every audio track against AccurateRip in both jitter-only
 and jitter/beta mode, even when the disc has no local peaks. The report

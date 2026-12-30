@@ -145,6 +145,7 @@ struct SilenceWindow {
 // Each bit identifies a pass, so a lone spike cannot vote more than once.
 struct OpticalCheck {
     unsigned usable=0, high=0;
+    std::array<double,Visits> localReference{};
     bool repeated=false;
     unsigned qVisits=0;
     std::array<Byte,75> qFailures{};
@@ -172,6 +173,15 @@ struct RescanSecond {
 struct RawSite {
     std::uint32_t lba=0;
     Byte slot=0, secondSlot=96, passes=0; // 96 means a single-symbol discrepancy.
+};
+struct RotationPattern {
+    double sectorsPerTurn=0;
+    std::vector<RawSite> sites;
+};
+struct RotationCheck {
+    unsigned planned=0, checked=0;
+    std::vector<RotationPattern> patterns;
+    std::string note;
 };
 struct RawSecond {
     std::uint32_t lba=0;
@@ -208,13 +218,22 @@ inline double Median(std::vector<double> v) {
     return (v[(v.size()-1)/2]+v[v.size()/2])/2;
 }
 
-// Compare short spans only with unflagged short spans from the same pass.
-// The sweep's threshold rule is experimental, not a calibrated defect limit.
-inline void AnalyzeOptical(Rescan& group) {
+// Reuse the reference buffer for absolute deviations.
+inline std::pair<double,double> OpticalThreshold(std::vector<double>& reference) {
+    const double baseline=reference.size()>=4 ? Median(reference) : 0;
+    if (baseline<=0) return {};
+    for (double& v:reference) v=v>baseline ? v-baseline : baseline-v;
+    return {baseline,(std::max)(1.75*baseline,baseline+4*Median(reference))};
+}
+
+// Menu 31 compares against nearby spans from the same pass, independently
+// of jitter. Menu 33 retains its unflagged reference for each targeted area.
+inline void AnalyzeOptical(Rescan& group,bool discWide=false) {
     auto& seconds=group.seconds;
     group.spanReference={};
     for (auto& s:seconds) {
         s.optical.usable=s.optical.high=0;
+        s.optical.localReference={};
         s.optical.repeated=false;
     }
     for (unsigned pass=0;pass<Visits;++pass) {
@@ -224,20 +243,62 @@ inline void AnalyzeOptical(Rescan& group) {
                    v.value<=1023 ? v.value : -1;
         };
         std::vector<double> reference;
-        for (const auto& s:seconds)
-            if (!s.flagged && span(s)>=0) reference.push_back(span(s));
-        if (reference.size()<4) continue;
-        const double baseline=Median(reference);
-        if (baseline<=0) continue;
-        group.spanReference[pass]=baseline;
-        for (double& v:reference) v=v>baseline ? v-baseline : baseline-v;
-        const double threshold=(std::max)(1.75*baseline,baseline+4*Median(reference));
-        for (auto& s:seconds) {
+        double baseline=0,threshold=0;
+        for (size_t i=0;i<seconds.size();++i) {
+            if (discWide || !i) {
+                reference.clear();
+                const auto first=discWide && i>16 ? i-16 : 0;
+                const auto end=discWide ? (std::min)(i+17,seconds.size()) : seconds.size();
+                for (auto j=first;j<end;++j)
+                    if ((discWide ? j!=i : !seconds[j].flagged) && span(seconds[j])>=0)
+                        reference.push_back(span(seconds[j]));
+                const auto limits=OpticalThreshold(reference);
+                baseline=limits.first;
+                threshold=limits.second;
+                if (!discWide) group.spanReference[pass]=baseline;
+            }
+            if (baseline<=0) continue;
+            auto& s=seconds[i];
             const int value=span(s);
             if (value<0) continue;
+            s.optical.localReference[pass]=baseline;
             s.optical.usable|=1u<<pass;
             if (value>=threshold) s.optical.high|=1u<<pass;
         }
+        if (!discWide) continue;
+        // A long rise can dominate the centered median. At a step, keep the
+        // preceding reference fixed until the rise ends. Sweep both ways so
+        // a run touching either disc edge has a reference on the other side.
+        auto sustained=[&](auto begin,auto end) {
+            auto adjacent=[](const auto& a,const auto& b) {
+                return a.lba+75==b.lba || b.lba+75==a.lba;
+            };
+            for (auto it=begin;it!=end;++it) {
+                if (it==begin || span(*it)<=span(it[-1])) continue;
+                reference.clear();
+                for (auto prev=it;prev!=begin && reference.size()<16;--prev) {
+                    const int value=span(prev[-1]);
+                    if (value<0 || !adjacent(prev[-1],*prev)) break;
+                    reference.push_back(value);
+                }
+                const auto [base,limit]=OpticalThreshold(reference);
+                if (base<=0 || span(it[-1])>=limit || span(*it)<limit) continue;
+                auto stop=it+1;
+                while (stop!=end && adjacent(stop[-1],*stop) && span(*stop)>=limit) ++stop;
+                if (stop-it<3) continue;
+                for (auto pos=it;pos!=stop;++pos) {
+                    auto& o=pos->optical;
+                    const unsigned bit=1u<<pass;
+                    if ((o.usable&bit) && !(o.high&bit)) {
+                        o.localReference[pass]=base;
+                        o.high|=bit;
+                    }
+                }
+                it=stop-1;
+            }
+        };
+        sustained(seconds.begin(),seconds.end());
+        sustained(seconds.rbegin(),seconds.rend());
     }
     // The same two or more passes must be high across three consecutive
     // seconds. Keep the warning in the margins if the run reaches a flag.
@@ -247,6 +308,7 @@ inline void AnalyzeOptical(Rescan& group) {
             OpticalCheck::Two(a.optical.high & b.optical.high & c.optical.high))
             a.optical.repeated=b.optical.repeated=c.optical.repeated=true;
     }
+    if (discWide) return;
     for (size_t i=0;i<seconds.size();) {
         if (!seconds[i].optical.repeated) { ++i; continue; }
         const auto first=i;
@@ -263,9 +325,11 @@ struct Sweep {
     std::vector<Window> windows;
     std::uint32_t covered=0, total=0;
     bool requestRescan=false;
-    // Menu 31 supplies nominal peak LBAs in place of a full servo sweep.
+    // Menu 31 requests every whole second, even without jitter peaks.
+    bool fullOptical=false;
     std::vector<std::uint32_t> jitterPeaks;
-    std::uint32_t rawRetries=0;
+    RotationCheck rotation;
+    std::uint32_t rawRetries=0, formattedQRetries=0, positionRetries=0;
     std::vector<Rescan> rescans;
     std::string rescanNote;
 };

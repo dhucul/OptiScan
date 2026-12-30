@@ -270,6 +270,10 @@ int Run(OpticalDrive& optical, DiscInfo& disc, bool& hasTOC, const std::wstring&
         }
     }
 
+    // Cancellation can arrive after 100% progress but before publication.
+    // This path and the completed report above are mutually exclusive.
+    if constexpr (requires { Mode::PrintIncompleteSummary(result); })
+        Mode::PrintIncompleteSummary(result);
     result.completed=false;
     const bool cancelled=g_interrupt.IsInterrupted();
     bool unsafeCleanup=sweep && result.cleanupFailed;

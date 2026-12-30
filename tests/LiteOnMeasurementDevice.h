@@ -33,11 +33,11 @@ enum class Case {
     ServoOpcode, BadTrialInit, MediumAtEnd, DeferredOpcode, IncompleteSense, FailedWithData,
     ShortHead, NoField, NoQualifier, MalformedSense, MalformedInit, RecoveredData,
     Cdr, CdrLowerWrite, CdrWriteChanged, RomWithWrite, UnknownWithWrite,
-    CdrPreset, RomPreset, CdrZeroPreset
+    CdrPreset, RomPreset, CdrZeroPreset, CancelAtHundred
 };
 struct Device {
     IhasServoDevice ihas;
-    bool jitterMenu=false;
+    bool jitterMenu=false, shiftedOpticalQ=false;
     Cl9pJitterDevice cl9p;
     Case test=Case::Control;
     WORD read=3520,write=5280,profile=0;
@@ -198,7 +198,15 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
         if (scenario==S::SeekCancel) g_interrupt.SetInterrupted(true);
         return scenario!=S::SeekError;
     }
-    if (dev.jitterMenu && dev.cl9p.audioReads && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) {
+    // The servo configuration read starts the optical stage even on a
+    // peak-free disc. Tests without a servo fixture can decline that stage.
+    const bool config=size==10 && len==8192 && !memcmp(command,"\xf1\x06\0\x07\x40\0\0\0\x20\0",10);
+    if (dev.jitterMenu && (config || dev.ihas.config || dev.cl9p.audioReads) && dev.cl9p.scenario!=Cl9pJitterDevice::S::None) {
+        if (config && !dev.cl9p.audioReads && dev.ihas.scenario==IhasServoDevice::S::None) {
+            sense={};
+            if (got) *got=0;
+            return false;
+        }
         if (command[0]==0xbe && command[9]) {
             if (dev.ihas.enabled) throw std::runtime_error("audio read in PLDS mode");
         } else {
@@ -208,6 +216,13 @@ bool ScsiDrive::SendSCSIWithDetails(void* arg,BYTE size,void* data,DWORD len,Scs
             const auto at=dev.ihas.head;
             auto bytes=static_cast<BYTE*>(data);
             const bool ok=dev.ihas.Send(command,size,bytes,len,sense,in,got);
+            // An otherwise valid Q record belongs to the next sector. Only
+            // the replacement 75-sector packet should contribute a visit.
+            if (ok && dev.ihas.scenario==IhasServoDevice::S::RepeatQRetry &&
+                command[0]==0xbe && command[10]==2 && command[8]==75 && !dev.shiftedOpticalQ) {
+                std::copy_n(bytes+16,16,bytes);
+                dev.shiftedOpticalQ=true;
+            }
             if (ok && dev.ihas.rescan && dev.ihas.scenario==IhasServoDevice::S::SilentRun) {
                 // One stale raw Q address in menu 31's first positioning packet.
                 if (command[0]==0xbe && command[10]==1 && dev.ihas.rawReads==1 && len>=192)
@@ -445,8 +460,15 @@ Report runMeasurement(Case test, DiscInfo disc=plain(), IhasServoDevice::S scena
     o.GetDriveRef().SetSpeed(4);
     o.GetDriveRef().SetSpeed(0);
     Report r;
-    std::ostringstream output;std::wostringstream wide;
-    auto old=std::cout.rdbuf(output.rdbuf());auto oldWide=std::wcout.rdbuf(wide.rdbuf());
+    struct Capture : std::stringbuf {
+        std::streamsize xsputn(const char* text,std::streamsize count) override {
+            if (is(Case::CancelAtHundred) && std::string_view(text,count).find("100.0%")!=std::string_view::npos)
+                g_interrupt.SetInterrupted(true);
+            return std::stringbuf::xsputn(text,count);
+        }
+    } output;
+    std::wostringstream wide;
+    auto old=std::cout.rdbuf(&output);auto oldWide=std::wcout.rdbuf(wide.rdbuf());
     int status;
     if constexpr(servo)status=o.RunFeTeWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel);
     else status=o.RunJitterWorkflow(disc,r.hasTOC,folder.wstring(),replaceWithCancel,[=] {

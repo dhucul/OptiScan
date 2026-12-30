@@ -1,6 +1,7 @@
 #include "LiteOnMeasurementChecks.h"
 #include "../Cl9pJitter.h"
 #include "../Cl9pRawCompare.h"
+#include "../Cl9pRotation.h"
 
 namespace {
 Report run(Case test, DiscInfo disc=plain()) {
@@ -121,6 +122,16 @@ int main(int argc,char** argv) {
           live.normal.find("jitter,beta")==std::string::npos,
           "CL9P validates absolute minute rollover, paired summary index and fractional tail");
     check(!dev.cl9p.writes,"jitter-only scans never write measurement registers");
+    for (auto scenario:{S::Good,S::LateOnce}) {
+        auto late=cl9p(scenario,plain(75),Case::CancelAtHundred);
+        const auto progress=late.text.find("100.0%");
+        const auto total=late.text.find("Total retries");
+        check(late.status==2 && late.preserved() && late.partial.starts_with("# completed=false") &&
+              late.has("Jitter / beta scan cancelled.") && progress<total && total==late.text.rfind("Total retries") &&
+              late.has(scenario==S::Good ? "Total retries      0\n" : "Total retries      1\n") &&
+              !late.has("--- CL9P jitter (raw readings) ---"),
+              "cancelling at 100% prints the correct retry total once and preserves the prior report");
+    }
     live=cl9p(S::Good,plain(),Case::Cdr);
     check(live.complete() && dev.cl9p.details==5 && !dev.cl9p.writes && !dev.sets && !dev.legacySpeedCalls,
           "CL9P accepts a recorded CD-R reporting 8468/8468 without changing speeds");
@@ -430,8 +441,123 @@ int main(int argc,char** argv) {
             d.accurateRipLookupAttempted=true;
             return runMeasurement<JitterMenuOperation>(Case::Control,d,scenario,jitter,Cl9pBetaCadence::Off,peer);
         };
+        auto openingReads=[](DWORD count) {
+            return std::count(dev.ihas.qReads.begin(),dev.ihas.qReads.end(),std::pair<DWORD,DWORD>{0,count});
+        };
+        const auto opening=optical(Servo::OpeningAdvance,S::Good);
+        check(opening.complete() && opening.has("20/20 seconds with usable 0x6C evidence") &&
+              opening.normal.find("# span=1 0 0 50:26:56|50:26:56|50:26:56")!=std::string::npos &&
+              openingReads(8)==3 && openingReads(75)==3 && quietRetries(opening,3),
+              "a short opening anchor keeps CL9P read-ahead inside the first second on all passes");
+        const auto late=optical(Servo::OpeningLate,S::Good);
+        check(late.complete() && late.normal.find("# span=1 0 0 50:22:52|50:22:52|50:22:52")!=std::string::npos &&
+              openingReads(4)==3 && openingReads(75)==3 && quietRetries(late,6),
+              "a span ending exactly at LBA 75 is discarded and repositioned inside second zero");
+        const auto weak=optical(Servo::OpeningBadQ,S::Good);
+        check(weak.complete() && weak.normal.find("# span=1 0 0 50:34:64|50:34:64|50:34:64")!=std::string::npos &&
+              openingReads(8)==6 && openingReads(4)==6 && openingReads(16)==3 &&
+              weak.normal.find("# optical=0 . 7 0 3 0")!=std::string::npos && quietRetries(weak,15),
+              "unreliable opening Q anchors require a majority and cannot add checksum votes");
+        const auto outside=optical(Servo::OpeningOutside,S::Good);
+        check(outside.complete() && outside.normal.find("# span=1 0 0 -|-|-")!=std::string::npos &&
+              outside.normal.find("# optical=0 ? 0 0 3 0")!=std::string::npos &&
+              outside.has("19/20 seconds with usable 0x6C evidence") && quietRetries(outside,12),
+              "four out-of-window attempts per pass leave a missing span without losing Q coverage");
+        const auto flatWarning=optical(Servo::SilentRun,S::Good);
+        check(flatWarning.complete() && flatWarning.has("No local rises") &&
+              flatWarning.has("0x6C warning 0:11 - 0:13") &&
+              flatWarning.normal.find("# span=1 900 0 210:")!=std::string::npos &&
+              flatWarning.has("20/20 seconds with three matched visits") && dev.cl9p.compactSectors==1500,
+              "a sustained disturbance without a jitter peak gets a warning and both affected track checks");
+        auto plateau=[](unsigned start,unsigned length,unsigned passes=3) {
+            Cl99Servo::Rescan area;
+            for (unsigned i=0;i<90;++i) {
+                auto& row=area.seconds.emplace_back();
+                row.lba=i*75;
+                for (unsigned p=0;p<Cl99Servo::Visits;++p) {
+                    const bool high=p<passes && i>=start && i<start+length;
+                    row.channels[Cl99Servo::SignalSpan][p]={high ? 210 : 50,row.lba+22,row.lba+55};
+                }
+            }
+            Cl99Servo::AnalyzeOptical(area,true);
+            return area;
+        };
+        auto warnings=[](const Cl99Servo::Rescan& area) {
+            return std::count_if(area.seconds.begin(),area.seconds.end(),
+                [](const auto& row){return row.optical.Mark()=='D';});
+        };
+        for (unsigned length:{16u,17u,30u}) {
+            const auto area=plateau(30,length,2);
+            check(warnings(area)==length && area.seconds[30].optical.repeated &&
+                  area.seconds[29+length].optical.repeated && area.seconds[36].optical.localReference[0]==50,
+                  "a long two-pass rise retains its reference and both endpoints");
+        }
+        check(warnings(plateau(0,30))==30 && warnings(plateau(60,30))==30 &&
+              !warnings(plateau(0,90)) && !warnings(plateau(30,30,1)),
+              "either edge can support a long rise, but a flat disc or single high pass cannot");
+        auto broken=plateau(30,30);
+        broken.seconds[45].channels[Cl99Servo::SignalSpan]={};
+        Cl99Servo::AnalyzeOptical(broken,true);
+        check(broken.seconds[45].optical.Mark()=='?' && warnings(broken)==29,
+              "missing span evidence splits a sustained rise and cannot cast a vote");
+        const auto rotation=optical(Servo::Rotation,S::Good);
+        check(rotation.complete() && rotation.has("Possible rotation-related subchannel defect") &&
+              rotation.has("6 sites, about 9.58 sectors per turn") && !rotation.has("0x6C warning") &&
+              rotation.normal.find(" 6 110:12:15:3 129:28:15:3")!=std::string::npos &&
+              !dev.ihas.enabled && !dev.cl9p.trackReads,
+              "four raw passes confirm rotating Q errors independently of both jitter and optical alerts");
+        const auto rawShort=optical(Servo::RotationShort,S::Good);
+        check(rawShort.complete() && rawShort.has("Rotation check incomplete") &&
+              rawShort.normal.find("# rotation=")==std::string::npos,
+              "short raw transfer cannot produce a rotation verdict");
+        const auto lateShort=optical(Servo::RotationLateShort,S::Good);
+        check(lateShort.complete() && lateShort.has("Rotation check incomplete") &&
+              lateShort.normal.find("# rotation_coverage=3 4 ")!=std::string::npos &&
+              lateShort.normal.find("# rotation_incomplete=Raw P-W read failed or incomplete.")!=std::string::npos &&
+              lateShort.normal.find(" 6 110:12:15:3 129:28:15:3")!=std::string::npos,
+              "a short final packet preserves coverage and a pattern from fully visited seconds only");
+        const auto pregap=optical(Servo::RotationPregap,S::Good);
+        check(pregap.complete() && pregap.normal.find(" 6 110:12:15:3 129:28:15:3")!=std::string::npos,
+              "a stable high P level permits single P or R-W discrepancies in a pregap");
+        const auto transition=optical(Servo::RotationTransition,S::Good);
+        check(transition.complete() && transition.normal.find("# rotation=")==std::string::npos,
+              "mixed P levels cannot corroborate a rotation site");
+        const auto rawCancel=optical(Servo::RotationCancel,S::Good);
+        check(rawCancel.status==2 && rawCancel.preserved() && !dev.ihas.enabled &&
+              rawCancel.partial.find("# rotation=")==std::string::npos,
+              "cancellation after optical cleanup cannot publish partial rotation evidence");
+        using Cl9pRotation::Find;
+        const auto paired=Find({{34400,12},{34405,12},{34423,45},{34428,45},{34458,46},{34463,46},
+                                {34493,47},{34498,47},{34551,83},{34556,83},{34586,85},{34591,85}});
+        check(paired.size()==2 && paired[0].sites.size()==6 && paired[1].sites.size()==6 &&
+              paired[0].sites.back().lba==34586 && paired[1].sites.front().lba==34405,
+              "interleaved marks at different angles retain both six-site rotation patterns");
+        check(Find({{110,12},{129,28},{158,4}}).empty() &&
+              Find({{110,12},{120,12},{130,12},{140,12}}).empty() &&
+              Find({{110,12},{129,28},{158,4},{186,61}}).empty(),
+              "short, fixed-slot and off-phase patterns do not trigger a rotation warning");
+        const auto baseline=optical(Servo::Live);
+        const auto reads=dev.ihas.qReads.size();
+        // Each pass starts with a 54-sector lead. The mock advances only
+        // 32 sectors, so it needs one reset and fresh anchor on each pass.
+        check(baseline.complete() && quietRetries(baseline,3) && baseline.has("(0 jitter, 3 positioning)") &&
+              reads==3*(20*2+2) && dev.ihas.positions==3*(20*2+1),
+              "three actual positioning retries exclude the scheduled optical reads");
+        const auto qRetry=optical(Servo::QRetry);
+        check(qRetry.complete() && quietRetries(qRetry,4) && qRetry.has("(0 jitter, 1 formatted Q, 3 positioning)") &&
+              dev.ihas.qReads.size()==reads+1 && dev.ihas.qReads[0]==dev.ihas.qReads[1],
+              "repeating a 32-sector formatted Q anchor counts once");
+        const auto shifted=optical(Servo::RepeatQRetry);
+        check(shifted.complete() && dev.shiftedOpticalQ && dev.ihas.qReads.size()==reads+1 &&
+              quietRetries(shifted,4) && shifted.has("(0 jitter, 1 formatted Q, 3 positioning)") &&
+              shifted.normal.find("# optical=0 . 7 0 3 0")!=std::string::npos,
+              "a repeated 75-sector Q packet counts once without adding a fourth vote");
+        const auto reposition=optical(Servo::FirstPositionOld);
+        check(reposition.complete() && quietRetries(reposition,4) && reposition.has("(0 jitter, 4 positioning)") &&
+              dev.ihas.qReads.size()==reads+2,
+              "an optical reset and fresh anchor count as one positioning retry");
         auto o=optical(Servo::SilentRun);
-        check(quietRetries(o,1) && o.has("(0 jitter, 1 raw Q)"),
+        check(quietRetries(o,4) && o.has("(0 jitter, 1 raw Q, 3 positioning)"),
               "an optical raw Q retry contributes to the final count without a per-block message");
         check(o.complete() && o.has("Silent end (1)  0:12") && o.has("0x6C warning 0:11 - 0:13") &&
               o.has("Silent-end peaks within warning 0:12") && o.has("  Optic  ") && o.has("  Q CRC  ") &&
@@ -703,7 +829,7 @@ int main(int argc,char** argv) {
             for (auto scenario:{S::PrefixPlain,S::PrefixExtended,S::PrefixCompact}) {
                 auto fallback=cl9p(scenario,gap,Case::Cdr);
                 check(fallback.complete() && dev.cl9p.prefixErrors==1 && dev.cl9p.directAttempts==1 &&
-                      quietRetries(fallback,1) && fallback.has("(0 jitter, 1 CD-R audio)") &&
+                      quietRetries(fallback,4) && fallback.has("(0 jitter, 1 CD-R audio, 3 positioning)") &&
                       dev.cl9p.firstCompactLba==32 && dev.cl9p.compactSectors==1168 &&
                       fallback.has("C2 0/1168") && fallback.has("AR match  v1 15") &&
                       fallback.normal.find(",verified,1\n")!=std::string::npos,
