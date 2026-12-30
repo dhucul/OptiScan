@@ -755,7 +755,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             mp->unresolved=unresolved-stillMissing;
         }
     }
-    std::ostringstream content;
+    log.file<<out.str();
     if (burn) {
         using Execution=SubchannelBurnResult::Execution;
         // The fallback probe can be cancelled after raw acquisition hit its
@@ -775,17 +775,11 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             burn->remainingCrcErrors=after.counts[1];
             burn->remainingTimingErrors=after.timing;
         }
-        check->Finish(content);
-    }
-    auto report=[&](std::ostream& dest,bool full) {
-        dest<<out.str();
-        if (check) {
-            check->WriteDisplacements(dest,full);
-            dest<<content.str();
-        }
-    };
-    report(std::cout,false);
-    report(log.file,true);
+        check->WriteDisplacements(log.file);
+        check->Finish(log.file);
+    } else std::cout<<out.str();
     if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
+    // Keep the verdict last in the output panel, even when saving failed.
+    if (check) check->WriteConsole(std::cout);
     return burn ? burn->complete : complete && (!missing || unresolved);
 }

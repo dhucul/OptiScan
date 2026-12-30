@@ -19,8 +19,9 @@ constexpr int Diagnostic(bool complete, bool saveFailed) {
 inline int SubchannelBurn(const SubchannelBurnResult& result, bool saveFailed) {
     using Execution = SubchannelBurnResult::Execution;
     if (result.execution == Execution::Cancelled) return 2;
-    if (result.execution != Execution::Completed || (!result.validQCrc && !result.invalidQCrc)) return 1;
-    if (!result.complete || result.affected || result.compared != result.exactMatches || result.sourceCrcErrors)
+    if (result.execution != Execution::Completed || !result.HasRawPW()) return 1;
+    if (!result.complete || result.affected || result.IncorrectPStates() ||
+        result.compared != result.exactMatches || result.sourceCrcErrors)
         return CompletedWithWarnings;
     return Diagnostic(true, saveFailed);
 }

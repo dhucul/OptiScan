@@ -29,9 +29,10 @@ struct Check {
     bool Selected(const TrackInfo& t, DWORD at) const;
     std::optional<Q> Read(ScsiDrive& drive, DWORD at, bool pause, bool boundary,
         bool& repeated, std::optional<Q>& repeat);
-    void WriteDisplacements(std::ostream& out, bool full) const;
+    void WriteDisplacements(std::ostream& out) const;
     void WriteComparison(std::ostream& out) const;
     void WriteSummary(std::ostream& out) const;
+    void WriteConsole(std::ostream& out) const;
     void Finish(std::ostream& out);
 };
 }

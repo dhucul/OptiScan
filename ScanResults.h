@@ -1005,6 +1005,12 @@ struct SubchannelBurnResult {
 	int cdgPacketsFound = 0;        // Structurally valid CD+G packs in matching reads
 	int validMsfTiming = 0;         // Initially valid position and clock
 	int pChannelCorrect = 0;        // Sectors with expected P-channel state (pause/play)
+	// Publish classifies each Q-validated sector once. An unstable P repeat
+	// is neither a confirmed match nor a confirmed pause/play mismatch.
+	int IncorrectPStates() const { return validatedPW - pChannelCorrect - unstableP; }
+	// Accepted raw rereads can establish content even when no first read
+	// was usable for comparison. Formatted Q alone cannot do so.
+	bool HasRawPW() const { return validQCrc || invalidQCrc || validatedPW; }
 	double qCrcValidPercent = 0.0;  // Percentage of CRC-tested sectors with valid Q CRC
 	bool subchannelBurned = false;  // Repeated nonzero R-W activity observed
 	std::string verdict;            // Human-readable summary of the result

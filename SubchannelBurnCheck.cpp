@@ -3,9 +3,11 @@
 #include "SubchannelBurnCheck.h"
 #include "InterruptHandler.h"
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -253,21 +255,18 @@ void Check::WriteComparison(std::ostream& out) const {
            <<" | Q "<<r.compared-r.qMatches<<" | R-W "<<r.compared-r.rwMatches<<'\n';
 }
 
-void Check::WriteDisplacements(std::ostream& out,bool full) const {
+void Check::WriteDisplacements(std::ostream& out) const {
     const auto& r=result;
     if (r.displacements.empty()) return;
-    const size_t shown=full ? r.displacements.size() : std::min<size_t>(6,r.displacements.size());
     out<<"\n=== Q displacement (first reads) ===\n"
        <<r.displacedQ<<" sectors in "<<r.displacements.size()
        <<(r.displacements.size()==1 ? " run" : " runs")<<". Offset is reported minus requested LBA.\n";
-    for (size_t i=0;i<shown;++i) {
-        const auto& run=r.displacements[i];
+    for (const auto& run:r.displacements) {
         out<<"  LBA "<<run.first<<"-"<<run.last<<" | "<<(run.frames>0 ? "+" : "")<<run.frames<<" frames";
         if (r.referenceLoaded) out<<" | Q matches source at reported LBA: "
                                   <<run.sourceMatches<<" / "<<run.last-run.first+1;
         out<<'\n';
     }
-    if (shown<r.displacements.size()) out<<"Additional runs are in the subchannel log.\n";
     if (r.referenceLoaded) {
         int shiftedMatches=0;
         int immediateReads=0, immediateMatches=0, recoveryReads=0, recoveryMatches=0;
@@ -372,26 +371,120 @@ void Check::Finish(std::ostream& out) {
     WriteSummary(out);
 }
 
-void Check::WriteSummary(std::ostream& out) const {
+static const char* ExecutionText(const SubchannelBurnResult& r) {
     using Execution=SubchannelBurnResult::Execution;
-    const auto& r=result;
-    const bool complete=r.execution==Execution::Completed;
-    const int readable=r.validQCrc+r.invalidQCrc;
-    out<<"\n=== Subchannel check summary ===\nScan execution: ";
     switch (r.execution) {
     case Execution::Completed:
-        if (!readable) out<<"FAILED - no readable raw P-W sectors";
-        else if (!r.complete) out<<"COMPLETED WITH UNRESOLVED CHECKS";
-        else out<<"COMPLETED";
-        break;
-    case Execution::Cancelled: out<<"CANCELLED by user"; break;
-    case Execution::Aborted: out<<"ABORTED after consecutive failed or empty raw P-W reads"; break;
-    case Execution::Failed: out<<"FAILED during Q analysis"; break;
-    case Execution::NotStarted: out<<"NOT STARTED"; break;
+        if (!r.HasRawPW()) return "FAILED - no readable raw P-W sectors";
+        return r.complete ? "COMPLETED" : "COMPLETED WITH UNRESOLVED CHECKS";
+    case Execution::Cancelled: return "CANCELLED by user";
+    case Execution::Aborted: return "ABORTED after consecutive failed or empty raw P-W reads";
+    case Execution::Failed: return "FAILED during Q analysis";
+    case Execution::NotStarted: return "NOT STARTED";
     }
+    return "UNKNOWN";
+}
+
+void Check::WriteConsole(std::ostream& dest) const {
+    const auto& r=result;
+    const bool finished=r.execution==SubchannelBurnResult::Execution::Completed;
+    const bool cancelled=r.execution==SubchannelBurnResult::Execution::Cancelled;
+    const int readable=r.validQCrc+r.invalidQCrc;
+    const int inferred=r.singleBit+r.multiBit;
+    const bool present=r.subchannelBurned || r.validatedPW>inferred;
+    const bool different=r.exactMatches!=r.compared;
+    std::ostringstream out;
+    out<<std::left<<std::fixed;
+    auto row=[&](const std::string& label) -> std::ostream& {
+        return out<<'\n'<<std::setw(25)<<label;
+    };
+    constexpr auto rule="==========================================================";
+    out<<'\n'<<rule<<"\n             SUBCHANNEL VERIFICATION RESULT\n"<<rule;
+    row("Scan status")<<ExecutionText(r);
+    row(r.fullScan ? "Sector coverage (full)" : "Sector coverage (quick)")<<readable<<" / "<<r.planned;
+    if (r.planned) out<<" ("<<std::setprecision(2)<<100.0*readable/r.planned<<"%)";
+    if (r.totalSampled<r.planned) row("Sectors not attempted")<<r.planned-r.totalSampled;
+    if (r.recoveryPasses) row("Recovery passes")<<r.recoveryPasses<<" completed";
+    if (!readable && r.validatedPW) row("Raw P-W source")<<"REREADS ONLY";
+    row("Subchannels present")<<(present ? "YES" : "UNCONFIRMED");
+    row("R-W content detected")<<(r.subchannelBurned ? "YES" : !r.complete ? "UNCONFIRMED" :
+        r.fullScan ? "NONE OBSERVED" : "NONE IN SAMPLE");
+    row("CD+G graphics")<<(r.cdgPacketsFound ? "STRUCTURE ONLY (parity untested)" : "UNCONFIRMED");
+    if (r.IncorrectPStates()) row("Incorrect P states")<<r.IncorrectPStates();
+    if (r.unstableP) row("Unconfirmed P repeats")<<r.unstableP;
+    if (r.unstableRW) row("Unconfirmed R-W repeats")<<r.unstableRW;
+    if (r.formattedQVerified) row("Formatted Q timing")<<"READABLE (fallback probe)";
+    row("Original SUB match");
+    if (!r.referenceLoaded) out<<"NOT COMPARED";
+    else if (!r.compared) out<<(r.totalSampled ? "NO READABLE FIRST READS" : "NOT ATTEMPTED");
+    else out<<std::setprecision(4)<<100.0*r.exactMatches/r.compared<<"% ("<<r.exactMatches<<" / "<<r.compared<<")";
+    if (r.sourceCrcErrors) row("Source SUB CRC errors")<<r.sourceCrcErrors<<" (entire file)";
+    row("Exact copy verified")<<(!r.referenceLoaded ? "NOT CHECKED" : r.verified ? "YES" : "NO");
+
+    out<<"\n\nQ-channel assessment";
+    row("  Valid first reads")<<r.validatedPW-inferred-r.recovered;
+    row("  Recovered by rereads")<<r.recovered;
+    row("  Inferred repairs")<<inferred;
+    if (finished) {
+        row("  Unresolved")<<r.unresolved;
+        if (r.tracksMissingPositions) row("  Tracks missing timing")<<r.tracksMissingPositions;
+    } else row("  Unconfirmed at stop")<<r.totalSampled-r.validatedPW;
+    if (r.displacedQ) {
+        std::map<int,int> counts;
+        for (const auto& run:r.displacements) counts[run.frames]+=int(run.last-run.first+1);
+        out<<"\nDisplacement detected";
+        for (const auto& [frames,count]:counts)
+            row("  "+std::string(frames>0 ? "+" : "")+std::to_string(frames)+
+                (std::abs(frames)==1 ? " frame" : " frames"))<<count<<" sectors";
+        row(finished ? "  Recovery success" : "  Recovered before stop")
+            <<std::setprecision(2)<<100.0*r.recoveredDisplacedQ/r.displacedQ<<"% ("
+            <<r.recoveredDisplacedQ<<" / "<<r.displacedQ<<")";
+    }
+    out<<"\n\nFINAL ASSESSMENT\n";
+    if (r.subchannelBurned) out<<"Subchannels are present. Repeated reads confirmed R-W data.\n";
+    else if (present) out<<"Q data is present.\n";
+    else out<<"Raw subchannel content could not be confirmed.\n";
+    if (cancelled) {
+        out<<"Verification was cancelled.";
+        if (r.compared && !different) out<<" All compared sectors matched.";
+        out<<'\n';
+    }
+    if (!r.referenceLoaded) out<<"No original SUB was selected for comparison.\n";
+    else if (r.verified) out<<"The subchannels match the original SUB exactly.\n";
+    else if (different) {
+        const int count=r.compared-r.exactMatches;
+        out<<count<<(count==1 ? " original read differed" : " original reads differed")<<" from the SUB.\n"
+           <<"An exact reproduction could not be established.\n";
+    } else if (!cancelled) {
+        if (!r.compared) out<<"No original reads were available for comparison.\n";
+        else if (!finished) out<<"The compared sectors matched, but verification stopped early.\n";
+        else if (r.compared<r.planned) out<<"Only the readable sectors could be compared. Those matched.\n";
+        else if (!r.complete || r.affected) {
+            out<<"The original bytes matched. An exact copy could not be verified.\n";
+            if (r.tracksMissingPositions) out<<"Too few Q positions to confirm track timing.\n";
+            if (r.unstableP || r.unstableRW)
+                out<<(r.unstableP && r.unstableRW ? "P and R-W" : r.unstableP ? "P" : "R-W")
+                   <<" repeats were not confirmed.\n";
+            if (r.identicalBadCrc) out<<"The SUB and readback share invalid Q checksums.\n";
+            if (r.unresolved) out<<"Some Q packets remain unresolved.\n";
+            if (r.recovered || inferred) out<<"Some Q packets required rereads or inferred repairs.\n";
+        } else out<<"The sample matched. Use a full scan to verify the copy.\n";
+    }
+    if (r.subchannelBurned || different) out<<"Preserve raw subchannels.\n";
+    else if (!r.complete) out<<"Do not skip subchannel extraction based on this result.\n";
+    dest<<out.str()<<rule<<'\n';
+}
+
+void Check::WriteSummary(std::ostream& out) const {
+    const auto& r=result;
+    const bool complete=r.execution==SubchannelBurnResult::Execution::Completed;
+    const int readable=r.validQCrc+r.invalidQCrc;
+    out<<"\n=== Subchannel check summary ===\nScan execution: "<<ExecutionText(r);
     out<<"\nSector coverage ("<<(r.fullScan ? "full" : "quick")<<"): "<<readable<<" / "<<r.planned
        <<" planned sectors readable";
     if (r.planned) out<<" ("<<std::fixed<<std::setprecision(2)<<100.0*readable/r.planned<<"%)";
+    if (r.totalSampled<r.planned) out<<"\nSectors not attempted: "<<r.planned-r.totalSampled;
+    if (!readable && r.validatedPW) out<<"\nRaw P-W source: REREADS ONLY";
     out<<"\nRecovery passes: ";
     if (!r.recoveryPasses && !r.affected && complete) out<<"not needed";
     else if (!r.recoveryPasses && r.totalSampled<r.planned) out<<"not started";
@@ -405,7 +498,7 @@ void Check::WriteSummary(std::ostream& out) const {
         if (r.compared)
             out<<"Exact P-W sector matches: "<<r.exactMatches<<" / "<<r.compared<<" ("
                <<std::fixed<<std::setprecision(4)<<100.0*r.exactMatches/r.compared<<"% of compared sectors)\n";
-        else out<<"Exact P-W sector matches: no readable sectors to compare\n";
+        else out<<"Exact P-W sector matches: "<<(r.totalSampled ? "no readable first reads" : "no sectors attempted")<<'\n';
         out<<"Source SUB CRC errors: "<<r.sourceCrcErrors<<" (entire file)\n";
     }
     out<<'\n';
@@ -439,6 +532,7 @@ void Check::WriteSummary(std::ostream& out) const {
            <<100.0*r.recoveredDisplacedQ/r.displacedQ<<"%) by matching rereads\n";
     }
     out<<'\n';
+    if (r.IncorrectPStates()) out<<"Incorrect P states: "<<r.IncorrectPStates()<<'\n';
     if (r.unstableP) out<<"Unconfirmed P repeats: "<<r.unstableP<<'\n';
     if (r.unstableRW) out<<"Unconfirmed R-W repeats: "<<r.unstableRW<<'\n';
     if (r.subchannelBurned)
