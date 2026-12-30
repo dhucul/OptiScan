@@ -15,6 +15,16 @@ constexpr int Diagnostic(bool complete, bool saveFailed) {
     return saveFailed ? CompletedWithWarnings : 0;
 }
 
+// Menu 18 reports the outcome of the scan independently of exact SUB fidelity.
+inline int SubchannelBurn(const SubchannelBurnResult& result, bool saveFailed) {
+    using Execution = SubchannelBurnResult::Execution;
+    if (result.execution == Execution::Cancelled) return 2;
+    if (result.execution != Execution::Completed || (!result.validQCrc && !result.invalidQCrc)) return 1;
+    if (!result.complete || result.affected || result.compared != result.exactMatches || result.sourceCrcErrors)
+        return CompletedWithWarnings;
+    return Diagnostic(true, saveFailed);
+}
+
 inline void ReportSaveFailed(int& status, const char* message) {
     if (status == 0) status = CompletedWithWarnings;
     std::cout << "[WARN] " << message;
@@ -31,7 +41,8 @@ constexpr int LeadArea(OpticalDrive::LeadAreaResult result) {
 // A completed copy, recording, scan, verification or verified erase survives a late Stop.
 // A later stop still cancels queued batch steps.
 constexpr bool Published(int operation, int status) {
-    return ((operation == 1 || operation == 2 || operation == 3 || IsLiteOnMeasurement(operation) ||
+    return (operation == 16 && (status == 0 || status == CompletedWithWarnings)) || // Menu 18
+        ((operation == 1 || operation == 2 || operation == 3 || IsLiteOnMeasurement(operation) ||
         operation == 31 || operation == 34) && status == 0) ||
         status == EraseOnlyVerified;
 }

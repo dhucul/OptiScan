@@ -4,17 +4,19 @@
 #include <iosfwd>
 #include <unordered_map>
 
-// Source comparison always uses the first read. Content evidence is only
-// published after the sector has passed the final Q timeline check.
+// Source comparison always uses the first read. Partial content can include
+// clean originals and committed repairs that pass the final Q timeline.
 namespace SubchannelBurnCheck {
 using BurnFidelity::PW;
 using BurnFidelity::Q;
 struct Check {
     SubchannelBurnResult& result;
     std::ostream& log;
+    enum class RepeatQ : BYTE { Unavailable, Different, Match };
     struct Content {
         bool pOk=false, activity=false;
         BYTE changed=0;
+        RepeatQ immediateQ=RepeatQ::Unavailable; // Diagnostic only, never a recovery vote.
         int packs=0;
     };
     std::vector<PW> reference;
@@ -27,6 +29,9 @@ struct Check {
     bool Selected(const TrackInfo& t, DWORD at) const;
     std::optional<Q> Read(ScsiDrive& drive, DWORD at, bool pause, bool boundary,
         bool& repeated, std::optional<Q>& repeat);
-    void Finish(bool complete, std::ostream& out);
+    void WriteDisplacements(std::ostream& out, bool full) const;
+    void WriteComparison(std::ostream& out) const;
+    void WriteSummary(std::ostream& out) const;
+    void Finish(std::ostream& out);
 };
 }

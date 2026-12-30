@@ -1182,9 +1182,33 @@ Choose **Yes** at the comparison prompt to select an original interleaved raw P�
 
 #### Reading the three results
 
+**Initial P–W read complete** means OptiScan has finished the first pass. If Q packets need more checks, the original SUB difference count appears before recovery. Each recovery pass shows its own progress and drive speed. “No change” refers to the speed setting. Leave the scan running until **Subchannel check summary** appears. Stopping during recovery preserves the original comparison and leaves the Q assessment incomplete.
+
+**Scan execution** tells you whether OptiScan finished the work. **COMPLETED WITH UNRESOLVED CHECKS** means the scan ran to the end but some Q, P or R–W checks still lack confirmation. The menu reports a warning. **CANCELLED** means the user stopped the scan. **ABORTED** means repeated read failures stopped acquisition. Only fully completed recovery passes count. Two matching reads can finish recovery before all four passes are needed.
+
+**Sector coverage** counts readable original sectors out of the planned full or quick scan. **Exact P–W sector matches** counts sectors whose entire original 96-byte read matched the source at the requested address, out of the sectors actually compared. A sector with several differing channels counts once. A perfect percentage on partial or sampled coverage cannot verify the disc. **Source SUB CRC errors** counts every invalid Q CRC in the source file, including identical bad packets and sectors outside quick scan windows.
+
+The Q total in the summary counts sectors that passed validation on the first read or through matching rereads. It excludes inferred CRC repairs. The report separates first reads, matching rereads, single-bit and multi-bit reconstructions, and unresolved sectors. It breaks the unresolved total down by CRC errors, timing or layout errors, and other missing or disputed reads. If the scan stops early, the report counts unconfirmed sectors among those attempted. When P or R–W repeats leave the assessment incomplete, the summary names each affected channel and gives its sector count.
+
+**SUBCHANNELS PRESENT** means repeated reads showed nonzero R–W content. Preserve raw subchannels when extracting. The exact-copy verdict depends on the original P–W comparison. CD+G detection remains a separate structural check.
+
 1. **Q integrity** shows original failures, valid metadata and timing errors separately. The scanner uses [item 17’s recovery rules](#subchannel-integrity-verification) for matching rereads and possible single-bit or multi-bit CRC reconstructions. An incomplete scan has no final Q grade. Quick mode may lack the surrounding evidence needed for reconstruction.
 2. **Subchannel content** reports P pause/play agreement with the known layout, Q timing, repeated R–W activity and possible CD+G graphics. Only P and R–W observations associated with the accepted Q packet count. If Q requires recovery, the scanner checks the corresponding raw rereads for agreement. CD+G detection checks aligned packs, known commands and operand ranges on matching R–W reads. It does not verify graphics parity or playback. Missing, empty or unstable reads leave content unconfirmed. A scan with no observed R–W data cannot rule out content outside the sectors read, including lead-in CD-TEXT.
 3. **Burn fidelity** compares the original P, Q and R–W bits independently. The report shows matching sectors and percentages for each. An exact quick result is **SAMPLED MATCH**. **VERIFIED** requires a full scan, every original raw sector matching and no unresolved or recovered read anomalies. A differing original sector remains a **MISMATCH** even if Q recovery succeeds. Without a source the report says **NOT COMPARED**. These results cover subchannels only.
+
+#### Interpreting anomalies
+
+Menu 18 stops acquisition after 200 consecutive failed or empty raw P–W requests. A readable packet resets this counter even if its Q timing or CRC fails. The peak error burst still includes all initial faults. When acquisition finishes, suspect packets go through the normal Q recovery passes.
+
+**Q displacement** reports adjacent first reads whose Q clocks agree on a shift of up to four frames in either direction. At least three position packets must support the shift. Catalog and ISRC packets can corroborate it. A value of −3 means that the packet reports an address three sectors earlier than requested. OptiScan checks the clock against the track at the reported address, including across contiguous audio tracks in the same session. A correct repeat leaves the original shift visible. The console shows up to six runs and the log lists every run in LBA order.
+
+With a SUB selected, the report counts exact Q matches at the reported addresses for diagnosis. At the requested addresses it shows how many shifted sectors matched on at least one readable reread. Immediate P–W repeats and recovery passes have separate counts. Their combined total counts each sector once, even if both matched. Only recovery passes can supply votes for a repair. The original comparison always uses the requested addresses.
+
+**Displacement recovery** counts shifted sectors resolved by a matching pair of rereads that passed the final Q timing checks. A single matching reread can help diagnose a shift but cannot confirm recovery. Even a fully recovered shift leaves the original comparison unchanged.
+
+**Partial content assessment** gives the number of Q-validated sectors out of the planned total. If acquisition or recovery stops, clean first reads and repairs completed before interruption still contribute to P and R–W statistics after passing the final Q timing checks. An interrupted pair cannot confirm content. When no sector qualifies, the report marks those channels as unassessed. Partial coverage cannot establish that R–W content is absent.
+
+**Q mismatches by CRC status** splits differing packets into four groups according to whether the source alone, the readback alone, both, or neither failed CRC. Identical packets with a bad CRC count as matches in the byte comparison and as faults in the integrity check. These counts describe the original reads even if a retry succeeds.
 
 Each scan saves a timestamped `SubchannelBurn_*.log` under `SubchannelLogs`. Search for the LBA to see affected channels, original and reread Q values, CRC checks and recovery decisions.
 

@@ -968,16 +968,32 @@ struct ComprehensiveScanResult {
 // ── Subchannel burn status result ───────────────────────────────────────────
 // First-read evidence stays separate from Q recovery.
 struct SubchannelBurnResult {
+	// A finished scan can still have unresolved Q or unconfirmed P/R-W.
+	enum class Execution { NotStarted, Completed, Cancelled, Aborted, Failed };
+	Execution execution = Execution::NotStarted;
 	bool complete = false; // Requested coverage obtained, Q resolved, P/R-W reads stable
 	bool fullScan = false;
 	bool referenceLoaded = false;
 	bool verified = false; // Exact full-disc first-read match only
 	int planned = 0, audioSectors = 0;
+	int recoveryPasses = 0; // Finished passes only, excluding a stopped pass
 	int affected = 0, recovered = 0, singleBit = 0, multiBit = 0, unresolved = 0;
+	int remainingCrcErrors = 0;
 	int metadata = 0, timingErrors = 0, remainingTimingErrors = 0;
 	int unstableRW = 0, unstableP = 0;
 	int validatedPW = 0, tracksMissingPositions = 0;
-	int compared = 0, pMatches = 0, qMatches = 0, rwMatches = 0;
+	int compared = 0, exactMatches = 0, pMatches = 0, qMatches = 0, rwMatches = 0;
+	int sourceCrcErrors = 0; // Entire loaded SUB, including sectors outside quick windows
+	// Mutually exclusive Q mismatch counts for the compared first reads.
+	int sourceOnlyBadCrc = 0, readOnlyBadCrc = 0, bothBadCrc = 0, bothValidCrc = 0;
+	int identicalBadCrc = 0; // Included in qMatches, never a clean integrity result
+	struct QDisplacement {
+		DWORD first, last;
+		int frames; // Reported address minus requested address
+		int sourceMatches; // Exact Q matches at the reported address, diagnostic only
+	};
+	std::vector<QDisplacement> displacements;
+	int displacedQ = 0, recoveredDisplacedQ = 0; // Accepted reread pairs at displaced LBAs
 	std::string fidelity;
 	bool formattedQVerified = false; // Timing fallback does not measure optional R-W content
 	int totalSampled = 0;           // Total sectors sampled

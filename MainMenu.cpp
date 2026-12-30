@@ -697,7 +697,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			break;
 		}
 
-			   // ── 16. Verify subchannel burn status ─────────────────────
+			   // ── 18. Verify subchannel burn status ─────────────────────
 		case 16: {
 			int speed = copier.SelectScanSpeed();
 			bool accepted = false;
@@ -719,11 +719,9 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			}
 			SubchannelBurnResult burnResult;
 			bool logSaveFailed = false;
-			const bool complete = copier.VerifySubchannelBurnStatus(disc, burnResult, speed, mode == 2,
+			copier.VerifySubchannelBurnStatus(disc, burnResult, speed, mode == 2,
 				source, &logSaveFailed);
-			dispatchStatus = MenuOutcome::Diagnostic(complete, logSaveFailed);
-			if (!complete)
-				Console::Warning("Subchannel assessment incomplete or cancelled. See the report above.\n");
+			dispatchStatus = MenuOutcome::SubchannelBurn(burnResult, logSaveFailed);
 			break;
 		}
 

@@ -159,7 +159,77 @@ struct Reading {
     unsigned faults;
     BYTE minIndex=1, maxIndex=0x99;
     std::optional<int> convention{};
+    bool displaced=false;
 };
+
+// Look for a running Q clock in adjacent first reads before recovery can
+// replace them. Never move a raw sector or give a neighboring packet a vote.
+void FindDisplacements(const DiscInfo& layout, std::vector<Reading>& readings,
+    const std::vector<ScanSector>& samples, SubchannelBurnCheck::Check& check) {
+    auto& result=check.result;
+    // Use the same four-frame neighborhood as the drive's pregap decoder.
+    auto offset=[&](size_t i) {
+        const auto& r=readings[i];
+        // A repeat disagreement belongs to the retry decision. Track and
+        // boundary faults may simply reflect the original packet's address.
+        if (samples[i].omitted || !(r.faults&Absolute)) return 0;
+        const Q& q=samples[i].packet;
+        // MCN/ISRC carry just the frame within a second. They may agree
+        // with a nearby shift, but cannot establish it by themselves.
+        const int delta=(q[0]&15)==1 ? Frames(q.data()+7)-150-int(r.at)
+            : (BcdToBin(q[9])+75+37-int(r.at%75))%75-37;
+        if (delta < -4 || delta > 4 || int(r.at)+delta<0) return 0;
+        return delta;
+    };
+    // Validate the original packet against the track at its reported LBA.
+    // Follow only contiguous audio extents in the same session, then apply
+    // the same confirmed Q boundaries used for the requested address.
+    auto adjacent=[&](size_t left) {
+        if (left+1>=layout.tracks.size()) return false;
+        const auto& a=layout.tracks[left];
+        const auto& b=layout.tracks[left+1];
+        return a.isAudio && b.isAudio && a.session==b.session && a.endLBA+1==b.pregapLBA;
+    };
+    auto ownerAt=[&](size_t extent,DWORD at)->std::optional<size_t> {
+        while (at<layout.tracks[extent].pregapLBA) {
+            if (!extent || !adjacent(extent-1)) return {};
+            --extent;
+        }
+        while (at>layout.tracks[extent].endLBA) {
+            if (!adjacent(extent)) return {};
+            ++extent;
+        }
+        const size_t owner=PhysicalTrack(layout,extent,at);
+        if (at<Edge(layout.tracks[owner]) || (owner!=extent && !adjacent(owner))) return {};
+        return owner;
+    };
+    for (size_t begin=0;begin<readings.size();) {
+        const int delta=offset(begin);
+        if (!delta) { ++begin; continue; }
+        Timeline shifted;
+        int positions=0, matches=0;
+        size_t end=begin;
+        for (;end<readings.size();++end) {
+            const auto& r=readings[end];
+            if (layout.tracks[r.owner].session!=layout.tracks[readings[begin].owner].session ||
+                r.at!=readings[begin].at+(end-begin) ||
+                offset(end)!=delta) break;
+            const auto& q=samples[end].packet;
+            const DWORD reported=DWORD(int(r.at)+delta);
+            const auto owner=ownerAt(r.owner,reported);
+            if (!owner || shifted.Inspect(layout,*owner,reported,q)) break;
+            if ((q[0]&15)==1) ++positions;
+            if (result.referenceLoaded && BurnFidelity::Extract(check.reference[reported])==q)
+                ++matches;
+        }
+        if (positions>=3) {
+            result.displacements.push_back({readings[begin].at,readings[end-1].at,delta,matches});
+            result.displacedQ+=int(end-begin);
+            for (size_t i=begin;i<end;++i) readings[i].displaced=true;
+        }
+        begin=end==begin ? begin+1 : end;
+    }
+}
 
 // Resolve order against both sides of a transition. A single high index
 // must not become the baseline for every later sector. Keep the longest
@@ -341,7 +411,8 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             for (DWORD at=t.pregapLBA;at<=t.endLBA;++at) if (check->Selected(t,at)) ++planned;
         burn->planned=int(planned);
         std::cout<<(burn->fullScan ? "Full scan" : "Quick scan")<<" of "<<planned<<" / "<<total
-                 <<" audio sectors. Original raw P-W reads only for comparison.\n";
+                 <<" audio sectors. "<<(burn->referenceLoaded ? "Only original P-W reads count toward the SUB comparison."
+                     : "No source SUB selected. Checking subchannel content and integrity only.")<<'\n';
         log.file<<"Planned raw P-W reads: "<<planned<<'\n';
     } else if (mp) {
         planned=mp->planned;
@@ -361,7 +432,8 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     Measurements raw;
     Timeline first;
     ProgressIndicator progress(40);
-    progress.SetLabel("  Subchannel");
+    const std::string scanLabel=burn ? "  Initial P-W read" : "  Subchannel";
+    progress.SetLabel(scanLabel);
     progress.Start();
     const auto began=std::chrono::steady_clock::now();
     auto lastUpdate=began;
@@ -412,7 +484,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 Describe(log.file,faults);
                 log.file << '\n';
             }
-            if (mp) {
+            if (mp || burn) {
                 missingRun=packet ? 0 : missingRun+1;
                 if (missingRun>=abortLimit) aborted=true;
             }
@@ -422,20 +494,24 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             if (now-lastUpdate>=std::chrono::milliseconds(500)) {
                 const double elapsed=std::chrono::duration<double>(now-began).count();
                 char label[64]{};
-                std::snprintf(label,sizeof label,"  Subchannel [%.1fx]",scanned/(75.0*elapsed));
+                std::snprintf(label,sizeof label,"%s [%.1fx]",scanLabel.c_str(),scanned/(75.0*elapsed));
                 progress.SetLabel(label);
                 lastUpdate=now;
             }
             progress.Update(int(scanned),int(planned));
-            if (aborted || raw.streak>=abortLimit) { aborted=true; break; }
+            // Menu 18 keeps readable anomalies for Q recovery. Only a run
+            // of failed or empty P-W requests stops its acquisition.
+            if (aborted || (!burn && raw.streak>=abortLimit)) { aborted=true; break; }
         }
     }
-    progress.Finish(!aborted && !Stopped());
+    const bool readFinished=Diagnostics::IntegrityComplete(aborted,Stopped(),scanned,planned);
+    progress.Finish(readFinished,-1,burn ? (readFinished ? "Initial P-W read complete" : "Initial P-W read stopped") : nullptr);
     const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
     WORD readSpeed=0, writeSpeed=0;
     const bool speedKnown=!Stopped() && m_drive.GetActualSpeed(readSpeed,writeSpeed) && readSpeed && readSpeed!=CD_SPEED_MAX;
     bool complete=Diagnostics::IntegrityComplete(aborted,Stopped(),scanned,planned);
-    if (complete) SetIndexBounds(layout,readings,samples,log.file);
+    if (complete || check) SetIndexBounds(layout,readings,samples,log.file);
+    if (check) FindDisplacements(layout,readings,samples,*check);
     // Include the index outliers in original totals and burst lengths.
     raw={};
     std::vector<unsigned> plannedPositions(layout.tracks.size()), positions(layout.tracks.size());
@@ -461,15 +537,42 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         }
     }
     errorCount=int(raw.affected);
+    if (check && complete && raw.affected) {
+        check->WriteComparison(std::cout);
+        std::cout<<"Q recovery in progress. Checking "<<raw.affected<<" sectors in up to "<<PassCount<<" passes.\n"
+                 <<"Two matching rereads are required to replace a Q packet. Stopping leaves a partial result.\n";
+    }
     Report recovery;
     PassSpeeds speeds(m_drive,scanSpeed);
+    ProgressIndicator retryProgress(22);
+    unsigned currentPass=0;
+    int passReads=0, passTotal=0;
     auto retry=[&](const Target& t,unsigned pass)->std::optional<Q> {
-        if (const auto speed=speeds.Begin(pass,Stopped); !speed.empty()) {
+        const bool newPass=check && currentPass!=pass+1;
+        if (newPass && currentPass) std::cout<<'\n'; // End the progress strip before the next log line.
+        const auto speed=speeds.Begin(pass,Stopped);
+        if (newPass) {
+            currentPass=pass+1;
+            // In a scan, each pass visits every remaining target once. A
+            // saved pair removes that target from all subsequent passes.
+            passTotal=int(raw.affected)-int(recovery.recovered.size());
+            passReads=0;
+            std::cout<<"Q recovery pass "<<currentPass<<" | Sectors to reread: "<<passTotal<<'\n';
+            if (!speed.empty()) std::cout<<"  Drive speed: "<<speed<<'\n';
+            retryProgress.SetStepMode();
+            retryProgress.SetLabel("  Q recovery pass "+std::to_string(currentPass));
+            retryProgress.Start();
+            retryProgress.Update(0,passTotal);
+        } else if (!speed.empty()) {
             std::cout << "Raw Q recovery pass " << pass+1 << " | " << speed << '\n';
-            log.file << "Pass " << pass+1 << " | " << speed << '\n';
         }
+        if (!speed.empty()) log.file<<"Pass "<<pass+1<<" | "<<speed<<'\n';
         if (Stopped()) return {};
         const auto packet=check ? check->Retry(m_drive,t,pass) : ReadRaw(m_drive,t,pass);
+        if (check) {
+            retryProgress.Update(++passReads,passTotal);
+            if (passReads==passTotal && !Stopped()) ++burn->recoveryPasses;
+        }
         log.file << "Pass " << pass+1 << " | ";
         LogPacket(log.file,t.lba,"reread",packet);
         return packet;
@@ -496,20 +599,34 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         }
         return !faults;
     };
-    if (complete) complete=CheckScan(layout,samples,recovery,retry,Stopped,leadOut,accept)==Status::Complete;
+    Status recoveryStatus=Status::Complete;
+    if (complete) {
+        recoveryStatus=CheckScan(layout,samples,recovery,retry,Stopped,leadOut,accept);
+        complete=recoveryStatus==Status::Complete;
+    }
+    if (currentPass) std::cout<<'\n';
+    const bool recoveryFinished=complete;
 
     unsigned reread=0, single=0, multi=0, unresolved=0, stillMissing=0;
     Measurements after;
     Timeline finalClock;
-    if (complete) {
+    if (complete || check) {
+        // An interrupted CheckScan may have saved pairs on different
+        // passes, in pass order. Only those committed repairs and clean
+        // originals qualify for the same final timeline check as a full scan.
+        if (!recoveryFinished) std::sort(recovery.recovered.begin(),recovery.recovered.end());
         auto listed=[](const auto& list,DWORD at) { return std::binary_search(list.begin(),list.end(),at); };
         for (size_t i=0;i<samples.size();++i) {
-            if (Stopped()) { complete=false; break; }
+            if (complete && Stopped()) {
+                complete=false;
+                if (!check) break;
+            }
             if (samples[i].omitted) continue;
             const auto& reading=readings[i];
             const auto at=reading.at;
             const auto extent=reading.owner;
             const auto initialFaults=reading.faults;
+            if (!recoveryFinished && initialFaults && !listed(recovery.recovered,at)) continue;
             const auto& q=samples[i].packet;
             const bool failed=listed(recovery.unresolved,at);
             auto candidate=finalClock;
@@ -539,6 +656,9 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 log.file << "single-bit CRC reconstructable (inferred)";
             } else {
                 ++reread;
+                // Only an accepted pair that survived the final timeline can
+                // resolve a shifted sector. A single SUB match is diagnostic.
+                if (burn && reading.displaced) ++burn->recoveredDisplacedQ;
                 log.file << "recovered by matching raw rereads";
             }
             log.file << '\n';
@@ -564,7 +684,8 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 burn->formattedQVerified=true;
         }
     }
-    complete=complete && !Stopped();
+    const bool cancelled=Stopped() || recoveryStatus==Status::Cancelled;
+    complete=complete && !cancelled;
     std::ostringstream out;
     out << "\n=== Raw Q measurements ===\nAudio sectors scanned: " << scanned << " / " << planned
         << "\nValid Q positions: " << raw.positions << "\nValid MCN/ISRC packets: " << raw.metadata
@@ -574,10 +695,11 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         << "\nInitially affected sectors: " << raw.affected << " (" << std::fixed << std::setprecision(3)
         << (scanned ? 100.0*raw.affected/scanned : 0.0) << "%)\n";
     if (raw.peak) out << "Peak error burst: " << raw.peak << " sectors starting at LBA " << raw.peakStart << '\n';
-    if (aborted) out << "Aborted after " << abortLimit << " consecutive errors.\n";
+    if (aborted) out << "Aborted after " << abortLimit
+        << (burn ? " consecutive failed or empty raw P-W reads.\n" : " consecutive errors.\n");
     const double throughput=seconds>0 ? scanned/(75.0*seconds) : 0;
     out << "Requested speed: " << (scanSpeed ? std::to_string(scanSpeed)+"x" : "Max")
-        << " | Scan time: " << std::setprecision(1) << seconds << " s | Throughput: "
+        << (burn ? " | Initial read time: " : " | Scan time: ") << std::setprecision(1) << seconds << " s | Throughput: "
         << throughput << "x\n";
     if (scanSpeed>0 && throughput>scanSpeed*1.5) out << "[WARN] Drive may be ignoring the speed limit.\n";
     if (speedKnown) out << "Drive-reported speed: " << double(readSpeed)/CD_SPEED_1X << "x\n";
@@ -611,7 +733,14 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         else if (missing) out<<"[WARN] INCOMPLETE - insufficient per-track Q timing evidence.\n";
         else if (raw.affected) out << "[WARN] RECOVERABLE - original Q defects detected. CRC reconstructions are inferred.\n";
         else out << "[OK] CLEAN - all scanned raw Q packets passed.\n";
-    } else out << "[WARN] INCOMPLETE - no final integrity grade. Recovery checks may be unfinished.\n";
+    } else {
+        if (currentPass && !recoveryFinished)
+            out<<"Q recovery interrupted. Last pass "<<currentPass<<" attempted "<<passReads<<" / "<<passTotal<<" rereads.\n";
+        if (burn && (reread || single || multi))
+            out<<"Sectors recovered before interruption: "<<reread+single+multi
+               <<" (matching rereads: "<<reread<<", CRC reconstructions: "<<single+multi<<").\n";
+        out << "[WARN] INCOMPLETE - no final integrity grade. Recovery checks may be unfinished.\n";
+    }
     if (mp) {
         mp->scanned=scanned;
         mp->affected=raw.affected-raw.counts[0];
@@ -624,23 +753,37 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             mp->unresolved=unresolved-stillMissing;
         }
     }
+    std::ostringstream content;
     if (burn) {
+        using Execution=SubchannelBurnResult::Execution;
+        // The fallback probe can be cancelled after raw acquisition hit its
+        // failure limit. Keep the abort in the read details and honor Stop.
+        burn->execution=cancelled ? Execution::Cancelled : aborted ? Execution::Aborted :
+            complete ? Execution::Completed : Execution::Failed;
         burn->tracksMissingPositions=missing;
         burn->affected=raw.affected;
         burn->validMsfTiming=raw.positions;
         burn->metadata=raw.metadata;
         burn->timingErrors=raw.timing;
+        burn->recovered=reread;
+        burn->singleBit=single;
+        burn->multiBit=multi;
         if (complete) {
-            burn->recovered=reread;
-            burn->singleBit=single;
-            burn->multiBit=multi;
             burn->unresolved=unresolved;
+            burn->remainingCrcErrors=after.counts[1];
             burn->remainingTimingErrors=after.timing;
         }
-        check->Finish(complete,out);
+        check->Finish(content);
     }
-    std::cout << out.str();
-    log.file << out.str();
+    auto report=[&](std::ostream& dest,bool full) {
+        dest<<out.str();
+        if (check) {
+            check->WriteDisplacements(dest,full);
+            dest<<content.str();
+        }
+    };
+    report(std::cout,false);
+    report(log.file,true);
     if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
     return burn ? burn->complete : complete && (!missing || unresolved);
 }

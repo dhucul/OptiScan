@@ -2166,6 +2166,25 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         });
     };
     auto has=[&](const char* value){return text.find(value)!=std::string::npos;};
+    using Execution=SubchannelBurnResult::Execution;
+    auto outcome=[&]{return MenuOutcome::SubchannelBurn(r,false);};
+    auto scanLog=[&]() -> std::string {
+        const auto mark=text.find("Subchannel log: ");
+        if (mark==std::string::npos) return {};
+        const auto first=mark+std::strlen("Subchannel log: ");
+        const auto name=text.substr(first,text.find('\n',first)-first);
+        std::ifstream file(std::filesystem::path(std::u8string(name.begin(),name.end())));
+        return std::string(std::istreambuf_iterator<char>(file),{});
+    };
+    // Restrict checks to the final summary. The detail sections also print
+    // recovery counts and cannot stand in for the user's last screen.
+    auto summariesMatch=[&](const auto& matches) {
+        auto summary=[](const std::string& report) {
+            const auto pos=report.find("=== Subchannel check summary ===");
+            return pos==report.npos ? std::string{} : report.substr(pos);
+        };
+        return matches(summary(text)) && matches(summary(scanLog()));
+    };
     sample.rawSectors={{1,2,3}};
     const auto saved=sample.rawSectors;
     source(1000);
@@ -2174,6 +2193,15 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(ok && !r.verified && r.totalSampled==r.planned && r.compared==r.totalSampled &&
         r.planned<1000 && r.planned>=500 && attempts.count(0) && attempts.count(999) &&
         !attempts.count(13) && has("SAMPLED MATCH"),"quick windows include endpoints and cannot verify the whole disc");
+    begin();
+    source(1000,[](DWORD at,PW& pw){if (at==13) pw[95]^=0x40;});
+    scan(false);
+    check(ok && !attempts.count(13) && r.sourceCrcErrors==1 && r.exactMatches==r.planned && !r.verified &&
+        summariesMatch([](const auto& s) {
+            return s.find("Sector coverage (quick)")!=s.npos && s.find("SAMPLED MATCH")!=s.npos &&
+                s.find("Source SUB CRC errors: 1 (entire file)")!=s.npos && s.find("EXACT COPY NOT VERIFIED")!=s.npos;
+        }),"quick scan reports whole-file source CRC errors separately from sampled matches");
+    source(1000);
     begin();
     scripted=[](DWORD at,unsigned){
         auto q=Position(at);
@@ -2188,6 +2216,364 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(ok && r.fullScan && r.verified && r.pMatches==1000 && r.qMatches==1000 &&
         r.rwMatches==1000 && r.compared==1000 && has("VERIFIED - every original P-W"),
         "only complete first-read P, Q and R-W matches verify the source");
+    check(has("Initial P-W read complete") && !has("Q recovery in progress") && !has("  Done") &&
+        has("=== Subchannel check summary ===") && has("Original SUB comparison: 0 / 1000 sectors differ") &&
+        has("Burn fidelity: VERIFIED") && has("Q analysis complete."),
+        "a clean scan ends with a source verdict without announcing unnecessary recovery");
+    check(r.execution==Execution::Completed && !r.recoveryPasses && outcome()==0 &&
+        MenuOutcome::StepOutcome(16,outcome(),true)==0 && summariesMatch([](const auto& s) {
+            return s.find("Scan execution: COMPLETED\n")!=s.npos && s.find("Recovery passes: not needed")!=s.npos &&
+                s.find("Exact P-W sector matches: 1000 / 1000 (100.0000%")!=s.npos &&
+                s.find("EXACT COPY VERIFIED")!=s.npos && s.find("CANCELLED")==s.npos;
+        }),"clean first reads publish a verified result with no recovery passes, even with a later Stop");
+
+    // Like the full-disc report, include a shifted run with both accepted and
+    // unresolved clocks, a bad payload, a CRC-only inference and overlapping
+    // P/Q/R-W differences. Nothing here changes the first-read comparison.
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        if (at>=100 && at<110 && (n==1 || at==109)) return Position(at-3);
+        auto q=Position(at);
+        if (at==125) q[3]^=0x10;
+        if (at==200) q[11]^=1;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned,PW& pw){if (at==100) pw[0]|=0x81;};
+    scan();
+    check(!ok && !r.complete && !r.verified && r.execution==Execution::Completed && r.recoveryPasses==4 &&
+        outcome()==MenuOutcome::CompletedWithWarnings && MenuOutcome::StepOutcome(16,outcome(),true)==outcome() &&
+        r.unresolved==2 && r.remainingCrcErrors==1 && r.remainingTimingErrors==1 &&
+        summariesMatch([](const auto& s) {
+            return s.find("Scan execution: COMPLETED WITH UNRESOLVED CHECKS")!=s.npos &&
+                s.find("1000 / 1000 planned sectors readable (100.00%)")!=s.npos &&
+                s.find("Recovery passes: 4 / 4 completed")!=s.npos &&
+                s.find("Unresolved CRC errors: 1 | Unresolved timing/layout errors: 1")!=s.npos &&
+                s.find("CANCELLED")==s.npos && s.find("interrupted")==s.npos;
+        }),"completed scan with unresolved CRC and timing errors publishes a warning instead of cancellation");
+    check(r.exactMatches==988 && r.displacedQ==10 && r.recoveredDisplacedQ==9 && r.singleBit==1 &&
+        summariesMatch([](const auto& s) {
+            return s.find("Exact P-W sector matches: 988 / 1000 (98.8000%")!=s.npos &&
+                s.find("Detected Q displacement: -3 frames")!=s.npos &&
+                s.find("Displacement recovery: 9 / 10 (90.00%)")!=s.npos &&
+                s.find("R-W content: DETECTED")!=s.npos && s.find("CD+G graphics: UNCONFIRMED")!=s.npos &&
+                s.find("FINAL VERDICT: SUBCHANNELS PRESENT | EXACT COPY NOT VERIFIED")!=s.npos &&
+                s.find("Recommendation: Preserve raw subchannels.")!=s.npos;
+        }),"summary counts overlapping differences once and separates displacement recovery from burn fidelity");
+
+    begin();
+    scripted=[](DWORD at,unsigned n) {return Position(at>=20 && at<30 && n==1 ? at-3 : at);};
+    scan();
+    check(ok && r.displacedQ==10 && r.displacements.size()==1 && r.displacements[0].frames==-3 &&
+        r.displacements[0].sourceMatches==10 && r.recovered==10 && has("Q repeat disagreements: 10") &&
+        r.qMatches==990 && !r.verified,
+        "a correct immediate repeat preserves both the first-read shift and the disagreement");
+    check(text.find("Initial P-W read complete")<text.find("Original SUB comparison: 10 / 1000") &&
+        text.find("Original SUB comparison: 10 / 1000")<text.find("Q recovery in progress") &&
+        text.find("Q recovery in progress")<text.find("Q recovery pass 1 | Sectors to reread: 10") &&
+        has("\r  Q recovery pass 2 [") && has("Drive speed: no change") &&
+        has("matching the source at the requested address: 10 / 10") && has("Burn fidelity: MISMATCH"),
+        "show first-read differences before live retry progress and retain them after Q recovery");
+    auto shiftedMatches=[](const std::string& report,int recovered) {
+        return report.find("matching the source at the requested address: 10 / 10")!=report.npos &&
+            report.find("Immediate P-W repeats: 10 / 10")!=report.npos &&
+            report.find("Recovery passes: "+std::to_string(recovered)+" / 10")!=report.npos;
+    };
+    check(shiftedMatches(text,10) && shiftedMatches(scanLog(),10),
+        "overlapping immediate and recovery matches count each displaced sector once");
+    check(r.execution==Execution::Completed && r.recoveryPasses==2 && outcome()==MenuOutcome::CompletedWithWarnings &&
+        has("Recovery passes: 2 / 4 completed (no further passes needed)") &&
+        has("Displacement recovery: 10 / 10 (100.00%)") && has("EXACT COPY NOT VERIFIED"),
+        "an early end after two good passes still reports original differences");
+    begin();
+    scripted=[](DWORD at,unsigned n) {return Position(at>=20 && at<30 && n!=2 ? at-3 : at);};
+    scan();
+    check(!ok && r.displacedQ==10 && r.qMatches==990 && !r.verified && !r.recovered && r.unresolved==10 &&
+        shiftedMatches(text,0) && shiftedMatches(scanLog(),0) && summariesMatch([](const auto& s) {
+            return s.find("Unresolved: 10")!=s.npos && s.find("Displacement recovery: 0 / 10 (0.00%)")!=s.npos;
+        }),"immediate-only matches explain displaced Q without voting for recovery");
+
+    begin();
+    scan(true,false);
+    check(ok && !r.referenceLoaded && summariesMatch([](const auto& s) {
+        return s.find("1000 / 1000 attempted sectors had valid Q without CRC inference")!=s.npos &&
+            s.find("Valid on first read: 1000")!=s.npos && s.find("Inferred CRC repairs: 0")!=s.npos &&
+            s.find("Source SUB CRC errors:")==s.npos && s.find("Exact P-W sector matches:")==s.npos &&
+            s.find("NO SOURCE COMPARISON")!=s.npos;
+    }),"a clean scan without a SUB identifies all Q packets as valid first reads");
+    begin();
+    scripted=[](DWORD at,unsigned) {
+        auto q=Position(at);
+        if (at==120) q[11]^=1;
+        return q;
+    };
+    scan(true,false);
+    check(ok && !r.referenceLoaded && r.validatedPW==1000 && r.singleBit==1 && summariesMatch([](const auto& s) {
+        return s.find("999 / 1000 attempted sectors had valid Q without CRC inference")!=s.npos &&
+            s.find("Valid on first read: 999")!=s.npos && s.find("Recovered by matching rereads: 0")!=s.npos &&
+            s.find("Inferred CRC repairs: 1 (1 single-bit, 0 multi-bit)")!=s.npos && s.find("Unresolved: 0")!=s.npos;
+    }),"a reconstructed CRC without a SUB is distinct from Q read back as valid");
+
+    for (int mask : {0x80,0x01,0x81}) {
+        begin();
+        mutatePW=[mask](DWORD at,unsigned n,PW& pw) {
+            if (at==10 && n==2) pw[0]^=BYTE(mask);
+        };
+        scan();
+        const bool p=(mask&0x80)!=0, rw=(mask&1)!=0;
+        check(!ok && !r.complete && !r.verified && !r.affected && r.unstableP==int(p) && r.unstableRW==int(rw) &&
+            summariesMatch([&](const auto& s) {
+                return s.find("COMPLETED WITH UNRESOLVED CHECKS")!=s.npos && s.find("CANCELLED")==s.npos &&
+                    (s.find("Unconfirmed P repeats: 1")!=s.npos)==p &&
+                    (s.find("Unconfirmed R-W repeats: 1")!=s.npos)==rw;
+            }),p && rw ? "summary identifies both unstable channels on the same sector" :
+                p ? "summary identifies a P-only repeat failure" : "summary identifies an R-W-only repeat failure");
+    }
+
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if ((at==110 || at==220) && n==1) q[11]^=1;
+        if (at==220 && n==3) g_interrupt.SetInterrupted(true);
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned n,PW& pw) {
+        if ((at==110 || at==220) && n>=2) {pw[0]|=9;pw[1]|=6;}
+    };
+    scan();
+    check(!ok && !r.complete && !r.verified && r.recovered==1 && r.validatedPW==999 &&
+        r.pChannelCorrect==999 && r.rwDataPresent==1 && r.cdgPacketsFound==1 &&
+        r.rwMatches==1000 && r.qMatches==998 && has("Partial content assessment: 999 / 1000") &&
+        has("Sectors recovered before interruption: 1 (matching rereads: 1, CRC reconstructions: 0)") &&
+        has("INCOMPLETE") && has("Q analysis interrupted") && !has("RECOVERABLE"),
+        "cancelling the second Q repair keeps P and R-W from the accepted first pair only");
+    check(has("Q recovery interrupted. Last pass 2 attempted 2 / 2 rereads.") &&
+        has("Q analysis incomplete. 999 / 1000") && has("Sectors with repeated nonzero R-W data: 1.") &&
+        summariesMatch([](const auto& s) {
+            return s.find("Valid on first read: 998")!=s.npos && s.find("Recovered by matching rereads: 1")!=s.npos &&
+                s.find("Unconfirmed at interruption: 1")!=s.npos && s.find("Unresolved:")==s.npos;
+        }),
+        "an interrupted pass reports attempts separately from accepted sectors in the final summary");
+    check(r.execution==Execution::Cancelled && outcome()==2 && r.recoveryPasses==1 &&
+        summariesMatch([](const auto& s) {
+            return s.find("Scan execution: CANCELLED")!=s.npos && s.find("Recovery passes: 1 / 4 completed")!=s.npos &&
+                s.find("Unresolved CRC errors:")==s.npos && s.find("Scan execution: COMPLETED")==s.npos;
+        }),"Stop during the last reread of a pass counts only previously completed passes");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if ((at==220 && n==1) || ((at==110 || at==330) && n<=2)) q[11]^=1;
+        if (at==330 && n==4) g_interrupt.SetInterrupted(true);
+        return q;
+    };
+    scan();
+    check(!ok && r.recovered==2 && r.validatedPW==999 && r.pChannelCorrect==999 &&
+        r.qMatches==997 && !r.verified && has("Sectors recovered before interruption: 2") &&
+        has("Q recovery pass 3 | Sectors to reread: 2"),
+        "partial analysis retains repairs completed in a different order from the physical LBAs");
+
+    begin();
+    scripted=[](DWORD at,unsigned) {return Position(at>=100 && at<900 && at%100<10 ? at-3 : at);};
+    scan(true,false);
+    {
+        const auto log=scanLog();
+        auto previous=log.find("=== Q displacement");
+        bool ordered=previous!=std::string::npos;
+        for (int i=1;i<=8;++i) {
+            const auto label="  LBA "+std::to_string(i*100)+"-"+std::to_string(i*100+9)+" | -3 frames";
+            const auto current=log.find(label);
+            ordered=ordered && current!=log.npos && current>previous && log.rfind(label)==current &&
+                (text.find(label)!=text.npos)==(i<=6);
+            previous=current;
+        }
+        check(ordered && r.displacements.size()==8 && has("Additional runs") &&
+            log.find("Additional runs")==log.npos,
+            "all eight shifts are logged once in LBA order while the console shows only six");
+    }
+
+    {
+        const auto originalTracks=sample.tracks;
+        auto next=sample.tracks.front();
+        next.trackNumber=2;
+        next.startLBA=next.pregapLBA=500;
+        sample.tracks.front().endLBA=499;
+        sample.tracks.push_back(next);
+        auto clock=[](DWORD at) {
+            auto q=Position(at);
+            if (at>=500) BuildPositionQ(q.data(),0,2,1,0,BYTE((at-500)/75),BYTE((at-500)%75),
+                0,BYTE((at+150)/75),BYTE(at%75));
+            return q;
+        };
+        source(1000,[&](DWORD at,PW& pw){BurnFidelity::Overlay(pw,clock(at));});
+        for (int shift : {-3,3}) {
+            begin();
+            const DWORD first=shift<0 ? 500 : 497;
+            scripted=[=](DWORD at,unsigned) {
+                return clock(at>=first && at<first+3 ? DWORD(int(at)+shift) : at);
+            };
+            scan();
+            check(!ok && r.displacedQ==3 && r.displacements.size()==1 &&
+                r.displacements[0].frames==shift && r.displacements[0].sourceMatches==3 &&
+                r.qMatches==997 && r.unresolved==3 && has("Track mismatches: 3 / 3") && !r.verified,
+                shift<0 ? "backward displacement validates against the preceding track without moving Q" :
+                    "forward displacement validates against the following track without moving Q");
+        }
+        sample.tracks.back().session=2;
+        scan(true,false);
+        check(!r.displacedQ && r.unresolved==3,"displacement cannot borrow a clock from a different session");
+        sample.tracks=originalTracks;
+    }
+
+    // Reproduce the 200-sector burst in a 338-frame pause. Include a
+    // catalog packet crossing a second and two damaged CRCs within the run.
+    {
+        const auto originalTracks=sample.tracks;
+        auto next=sample.tracks.front();
+        next.trackNumber=2;
+        next.pregapLBA=500;
+        next.startLBA=838;
+        next.qIndexes=QTrackIndexes{500,838};
+        sample.tracks.front().endLBA=499;
+        sample.tracks.push_back(next);
+        auto clock=[](DWORD at) {
+            auto q=Position(at);
+            if (at==597) EncodeMCN(q.data(),"0075677229726",BYTE(at%75));
+            else if (at>=500) {
+                const DWORD relative=at<838 ? 837-at : at-838;
+                BuildPositionQ(q.data(),0,2,at<838 ? 0 : 1,0,BYTE(relative/75),BYTE(relative%75),
+                    0,BYTE((at+150)/75),BYTE(at%75));
+            }
+            return q;
+        };
+        auto pause=[](DWORD at,PW& pw) {
+            if (at>=500 && at<838) for (auto& b:pw) b|=0x80;
+        };
+        source(1000,[&](DWORD at,PW& pw) {
+            BurnFidelity::Overlay(pw,clock(at));
+            pause(at,pw);
+            if (at==710) pw[95]^=0x40; // Source CRC fault overlaps the displaced region.
+        });
+        const auto snapshot=bytes();
+        begin();
+        scripted=[&](DWORD at,unsigned n) {
+            if (at<553 || at>752 || n>2) return clock(at);
+            auto q=clock(at-3);
+            if (at==621 || at==663) q[11]^=1;
+            return q;
+        };
+        mutatePW=[&](DWORD at,unsigned,PW& pw){pause(at,pw);};
+        scan();
+        check(ok && r.totalSampled==1000 && r.affected==200 && r.invalidQCrc==2 && r.timingErrors==198 &&
+            r.recovered==200 && !r.unresolved && r.pChannelCorrect==1000 && !has("Aborted after") &&
+            has("Peak error burst: 200 sectors starting at LBA 553"),
+            "198 displaced pregap clocks and two CRC faults reach recovery and the end of the disc");
+        check(r.displacedQ==198 && r.displacements.size()==3 && r.displacements[0].first==553 &&
+            r.displacements[0].last==620 && r.displacements[0].frames==-3 &&
+            r.displacements[0].sourceMatches==68 && has("Q matches source at reported LBA: 68 / 68") &&
+            r.qMatches==800 && !r.verified &&
+            has("MISMATCH") && bytes()==snapshot,
+            "neighboring Q reads identify -3 frames without realigning the original SUB comparison");
+        check(r.sourceOnlyBadCrc==1 && r.readOnlyBadCrc==2 && r.bothValidCrc==197 && !r.bothBadCrc &&
+            r.displacements.size()==3 && r.displacements.back().sourceMatches==88,
+            "a displaced read can also have a bad source CRC at its requested LBA");
+        sample.tracks=originalTracks;
+    }
+    begin();
+    scripted=[](DWORD at,unsigned) {return Position(at>=100 && at<315 ? at+2 : at);};
+    scan(true,false);
+    check(!ok && r.totalSampled==1000 && r.displacedQ==215 && r.displacements.size()==1 &&
+        r.unresolved==215 && r.validatedPW==785 && attempts[120]==5 && has("+2 frames") &&
+        !has("Q matches source") && !has("Aborted after") && !r.verified,
+        "persistent forward displacement without a SUB remains unresolved after all four passes");
+    begin();
+    scripted=[](DWORD at,unsigned) {
+        if (at>=100 && at<110) return Position(at+(at%2 ? 2 : 1));
+        if (at>=120 && at<130) {
+            Packet q{};
+            EncodeMCN(q.data(),"0075677229726",BYTE((at-3)%75));
+            return q;
+        }
+        return Position(at);
+    };
+    scan(true,false);
+    check(!ok && !r.displacedQ && r.displacements.empty() && r.unresolved==20,
+        "inconsistent neighboring clocks and metadata alone cannot establish a displacement");
+    begin();
+    scripted=[](DWORD at,unsigned) {return Position(at>=11 && at<=27 ? at+1 : at);};
+    scan(false,false);
+    check(!ok && r.timingErrors==4 && !r.displacedQ && !attempts.count(13),
+        "a gap between quick windows separates two pairs of shifted reads");
+    begin();
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (at>=100 && at<=300 && n==1) q[11]^=1;
+        return q;
+    };
+    scan(true,false);
+    check(ok && r.totalSampled==1000 && r.invalidQCrc==201 && r.recovered==201 && !has("Aborted after"),
+        "more than 200 consecutive readable CRC failures can recover");
+    begin();
+    source(1000,[](DWORD at,PW& pw) {
+        if (at==100 || at==102 || at==104) pw[95]^=0x40;
+        if (at==103) BurnFidelity::Overlay(pw,Position(at+1));
+    });
+    scripted=[](DWORD at,unsigned n) {
+        auto q=Position(at);
+        if (n==1 && (at==101 || at==102 || at==104)) q[11]^=at==102 ? 2 : 1;
+        return q;
+    };
+    scan();
+    check(ok && r.compared==1000 && r.qMatches==996 && r.sourceOnlyBadCrc==1 && r.readOnlyBadCrc==1 &&
+        r.bothBadCrc==1 && r.bothValidCrc==1 && r.identicalBadCrc==1 && r.recovered==3 &&
+        !r.verified && has("Q mismatches by CRC status: 4") && has("included in matches): 1"),
+        "CRC breakdown partitions original mismatches and counts identical bad packets separately");
+    check(r.sourceCrcErrors==3 && r.exactMatches==996 && has("Source SUB CRC errors: 3 (entire file)"),
+        "source total includes identical bad packets and counts each invalid source once");
+    source(1000);
+    begin();
+    scripted=[](DWORD at,unsigned)->std::optional<Packet> {
+        if (at>=100 && at!=299) return {};
+        auto q=Position(at);
+        if (at==299) q[11]^=1;
+        return q;
+    };
+    mutatePW=[](DWORD at,unsigned,PW& pw) {
+        if (at==12) {pw[0]|=9;pw[1]|=6;}
+        if (at==299) pw[2]|=1;
+    };
+    scan();
+    check(!ok && r.totalSampled==500 && r.readFailures==399 && r.validatedPW==100 &&
+        r.pChannelCorrect==100 && r.rwDataPresent==1 && r.cdgPacketsFound==1 && !r.verified &&
+        has("200 consecutive failed or empty raw P-W reads") && has("Partial content assessment: 100 / 1000") &&
+        has("INCOMPLETE - MISMATCH"),"a readable CRC fault resets the I/O streak and partial content excludes it");
+    check(has("Initial P-W read stopped") && !has("Q recovery in progress") &&
+        has("Original SUB comparison: 2 / 101 sectors differ") && has("P 0 | Q 1 | R-W 2"),
+        "count a sector with overlapping Q and R-W differences only once among readable first reads");
+    check(r.execution==Execution::Aborted && outcome()==1 && summariesMatch([](const auto& s) {
+        return s.find("Scan execution: ABORTED")!=s.npos && s.find("CANCELLED")==s.npos &&
+            s.find("Recovery passes: not started")!=s.npos && s.find("101 / 1000 planned sectors readable (10.10%)")!=s.npos &&
+            s.find("Exact P-W sector matches: 99 / 101 (98.0198%")!=s.npos;
+    }),"a read failure abort reports comparison and planned coverage with separate denominators");
+    begin();
+    mutatePW=[](DWORD,unsigned,PW& pw){pw.fill(0);};
+    scan();
+    check(!ok && r.emptySubchannel==200 && !r.readFailures && !r.validatedPW && !r.compared &&
+        has("not assessed") && !has("0 / 0 Q-validated"),"empty P-W responses cannot establish content or coverage");
+    check(summariesMatch([](const auto& s) {
+        return s.find("Exact P-W sector matches: no readable sectors")!=s.npos &&
+            s.find("FINAL VERDICT: SUBCHANNEL CONTENT UNCONFIRMED")!=s.npos && s.find("0 / 0")==s.npos;
+    }),"empty coverage does not produce a percentage for an empty SUB comparison");
+    begin();
+    mutatePW=[](DWORD at,unsigned,PW& pw) {
+        if (at==15 || at==111) pw[0]|=1;
+        if (at==111) g_interrupt.SetInterrupted(true);
+    };
+    scan();
+    check(!ok && r.totalSampled==112 && r.validatedPW==112 && r.rwDataPresent==1 && r.unstableRW==1 &&
+        r.unstableP==1 && has("Partial content assessment") && !r.verified,
+        "cancellation keeps earlier repeated R-W but cannot confirm an interrupted repeat");
+    check(r.execution==Execution::Cancelled && outcome()==2 && !r.recoveryPasses &&
+        has("Scan execution: CANCELLED") && has("Recovery passes: not started") && !has("Scan execution: COMPLETED"),
+        "Stop during the first pass preserves cancellation before recovery begins");
 
     // A matched pair can be CRC-valid and at the right LBA but still
     // identify the wrong track, elapsed clock or index. Later speeds win.
@@ -2250,7 +2636,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     scan();
     check(ok && r.recovered==1 && r.rwDataPresent==1 && r.cdgPacketsFound==1 &&
         r.pChannelCorrect==999 && r.pMatches==1000 && r.rwMatches==1000 &&
-        r.qMatches==999 && !r.verified && has("R-W content was observed"),
+        r.qMatches==999 && !r.verified && has("R-W content: DETECTED") &&
+        has("CD+G graphics: STRUCTURE DETECTED (parity not tested)"),
         "corrected Q pair contributes P and R-W while fidelity uses the first raw read");
     begin();
     scripted=[](DWORD at,unsigned n) {
@@ -2328,15 +2715,13 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         r.unresolved==0 && !r.verified && r.qMatches==66 && r.pMatches==70 && r.rwMatches==70 &&
         has("RECOVERABLE") && has("MISMATCH") && tocReads==1,
         "rereads and inferred CRCs never overwrite original Q differences, including the last sector");
+    check(summariesMatch([](const auto& s) {
+        return s.find("67 / 70 attempted sectors had valid Q without CRC inference")!=s.npos &&
+            s.find("Valid on first read: 66")!=s.npos && s.find("Recovered by matching rereads: 1")!=s.npos &&
+            s.find("Inferred CRC repairs: 3 (1 single-bit, 2 multi-bit)")!=s.npos && s.find("Unresolved: 0")!=s.npos;
+    }),"summary separates matching rereads from both kinds of inferred CRC repair");
     check(bytes()==original && sample.rawSectors==saved,"burn check leaves the supplied SUB and captured image unchanged");
-    const auto mark=text.find("Subchannel log: ");
-    std::string detail;
-    if (mark!=std::string::npos) {
-        const auto first=mark+std::strlen("Subchannel log: ");
-        const auto name=text.substr(first,text.find('\n',first)-first);
-        std::ifstream file(std::filesystem::path(std::u8string(name.begin(),name.end())));
-        detail.assign(std::istreambuf_iterator<char>(file),{});
-    }
+    const auto detail=scanLog();
     check(detail.find("LBA 40 | original SUB mismatch: Q")!=std::string::npos &&
         detail.find("LBA 40 original Q=")!=std::string::npos &&
         detail.find("LBA 40 result: multi-bit CRC reconstructable")!=std::string::npos &&
@@ -2403,6 +2788,18 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     scan();
     check(!ok && r.readFailures==1 && r.recovered==1 && r.compared==69 && !r.verified && has("INCOMPLETE"),
         "Q recovery cannot fill a hole in P-W comparison coverage");
+    check(r.execution==Execution::Completed && outcome()==MenuOutcome::CompletedWithWarnings &&
+        has("69 / 70 planned sectors readable (98.57%)") && has("Exact P-W sector matches: 69 / 69 (100.0000%") &&
+        has("EXACT COPY NOT VERIFIED"),"perfect matches among readable sectors cannot hide a missing first read");
+    begin();
+    scripted=[](DWORD at,unsigned)->std::optional<Packet> {
+        if (at==30) return {};
+        return Position(at);
+    };
+    scan();
+    check(r.unresolved==1 && !r.remainingCrcErrors && !r.remainingTimingErrors &&
+        has("Other unresolved Q sectors (missing or disputed reads): 1") && !has("CANCELLED"),
+        "an unreadable sector contributes to neither CRC nor timing faults");
     begin();
     scripted=[](DWORD at,unsigned n)->std::optional<Packet> {
         if (at==5 && n==1) return {};
@@ -2432,13 +2829,16 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         return q;
     };
     scan();
-    check(!ok && !r.verified && !r.complete && has("INCOMPLETE") && !has("RECOVERABLE"),
-        "cancellation during Q rereads cannot publish a final match");
+    check(!ok && !r.verified && !r.complete && r.validatedPW==69 && r.pChannelCorrect==69 &&
+        has("Partial content assessment: 69 / 70") && has("INCOMPLETE") && !has("RECOVERABLE"),
+        "cancellation during Q rereads keeps clean initial content without a final match");
     begin();
     source(69);
     scan();
     check(!ok && !r.referenceLoaded && !r.verified && !rawReads && has("6720 bytes"),
         "short SUB rejected before drive reads");
+    check(r.execution==Execution::NotStarted && outcome()==1 && !has("CANCELLED") && !has("Scan execution: COMPLETED"),
+        "invalid SUB input fails before scanning without claiming cancellation");
     begin();
     source(71);
     scan();
@@ -3005,7 +3405,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             Reset(Mode::Good);
             logFailed=false;
             text=Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4,false,{},&logFailed);});
-            check(MenuOutcome::Diagnostic(ok,logFailed)==MenuOutcome::CompletedWithWarnings && burn.complete,
+            check(ok && MenuOutcome::SubchannelBurn(burn,logFailed)==MenuOutcome::CompletedWithWarnings && burn.complete,
                   "18: a lost burn check log warns without changing coverage");
             Reset(Mode::BadQ);
             text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4,&logFailed);});
@@ -3998,11 +4398,12 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
     Reset(Mode::RawRW);
     text=Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4);});
     check(ok && burn.complete && burn.subchannelBurned && burn.rwDataPresent>0 &&
-        text.find("R-W content was observed; preserve raw subchannels")!=std::string::npos,
+        text.find("R-W content: DETECTED")!=std::string::npos && text.find("Recommendation: Preserve raw subchannels.")!=std::string::npos,
         "18: a complete positive R-W observation still recommends preservation");
     Reset(Mode::CancelQProbe);
-    Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4);});
-    check(!ok && !burn.complete, "18: cancelling the formatted fallback never publishes a completed result");
+    text=Capture([&]{ok=drive.VerifySubchannelBurnStatus(disc,burn,4);});
+    check(!ok && !burn.complete && MenuOutcome::SubchannelBurn(burn,false)==2 &&
+        text.find("Scan execution: CANCELLED")!=text.npos, "18: cancelling the formatted fallback never publishes a completed result");
     failures+=RunBurnChecks(drive,disc);
     for (Mode scenario : {Mode::FailSeeks,Mode::PartialSeeks,Mode::OriginFail,Mode::Good}) {
         Reset(scenario); std::vector<SeekTimeResult> seeks;
