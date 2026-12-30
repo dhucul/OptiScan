@@ -1,5 +1,6 @@
 #pragma once
 #include "DiagnosticEvidence.h"
+#include "BuildInfo.h"
 #include "AnalysisTypes.h"
 #include <array>
 #include <filesystem>
@@ -520,7 +521,7 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
 inline bool SaveMap(const std::filesystem::path& path,const Scan& scan,const DiscInfo& disc,
                     const std::string& report) {
     std::ofstream out(path);
-    out<<report<<"\n"<<scan.telemetry.str()
+    out<<BuildInfo::Current().log<<report<<"\n"<<scan.telemetry.str()
        <<"\n# Attempt = audio group/C2 count, - unavailable, ! failed, ? freshness unconfirmed.\n"
        <<"LBA,Track,Region,Grid,PrimaryAudio,Matched,Independent,Primary,Confirmation,Recurring,SpeedVariation,ConfirmationAudio,Q,FinalAudio,MissingC2\n";
     for (const auto& [at,p]:scan.data) {

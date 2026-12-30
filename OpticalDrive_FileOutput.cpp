@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "CopyQRecovery.h"
 #include "CopyWorkflow.h"
 #include <algorithm>
@@ -333,6 +334,7 @@ bool OpticalDrive::SaveReadLog(const DiscInfo& disc, const std::wstring& filenam
 	}
 
 	log << "# Sector Read Log\n";
+	log << BuildInfo::Current().log;
 	WritePregapDetails(log, disc.pregapDiagnostics);
     if (q) q->Write(log);
 	log << "# Format: LBA,Track,ReadTime(ms)\n";
@@ -387,6 +389,7 @@ bool OpticalDrive::SaveSecureRipLog(const SecureRipResult& result, const std::ws
 
 	// Header with configuration
 	out << "# Secure Rip Log\n";
+	out << BuildInfo::Current().log;
 	out << "# Mode: " << log.modeName << "\n";
 	out << "# Passes: " << log.minPasses << "-" << log.maxPasses
 		<< ", Required matches: " << log.requiredMatches << "\n";

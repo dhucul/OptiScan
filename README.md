@@ -1569,6 +1569,10 @@ The target Windows platform is taken from the installed SDK (`SDKDDKVer.h`), and
 
 ## Building
 
+At startup the output panel shows the full path of the running executable, its build date and time in UTC, and its Debug or Release configuration. Use these details to tell a Visual Studio build from an installed copy. The build time comes from the executable's link timestamp and stays the same when the file is copied.
+
+New scan logs carry the same information. Text logs label the executable and build date near the top. CSV logs use comment lines beginning with `# executable=`, `# build_utc=` and `# configuration=`. The full path can include your Windows username, so review it before sharing a log.
+
 Requires **Visual Studio 2026** with the **Desktop development with C++** workload, the MSVC `v145` toolset, and a Windows 10 or 11 SDK. The project targets x64 and uses C++20.
 
 Open `OptiScan.slnx` in Visual Studio and build the `Release | x64` configuration, or run the following from a Visual Studio Developer PowerShell configured for an x64 host and target:

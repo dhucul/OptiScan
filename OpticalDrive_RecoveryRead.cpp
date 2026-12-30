@@ -17,6 +17,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "CopyQRecovery.h"
 #include "C2Sampling.h"
 #include "RecoveryRipWorkflow.h"
@@ -905,6 +906,7 @@ bool OpticalDrive::SaveRecoveryReport(const RecoveryRipResult& result,
 	out << "# ==============================\n";
 	out << "# Drive-Independent Recovery Rip Report\n";
 	out << "# ==============================\n";
+	out << BuildInfo::Current().log;
 	out << "#\n";
 	if (q) q->Write(out);
 	out << "# Assessment:        " << result.assessment << "\n";

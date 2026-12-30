@@ -1,5 +1,6 @@
 #pragma once
 #include "ScanResults.h"
+#include "BuildInfo.h"
 #include "ArtifactTransaction.h"
 #include "InterruptHandler.h"
 #include <fstream>
@@ -311,6 +312,7 @@ inline bool Save(const BlerResult& result,const std::filesystem::path& target) {
     std::ofstream out(transaction.Stage(target));
     if (!out) return false;
     out<<"# C2 Error Scan (Quick)\n";
+    out<<BuildInfo::Current().csv;
     Summary(out,result,"# ");
     out<<"#\n# Assessment: "<<result.qualityRating<<"\n"
        <<"# Method: "<<result.measurementMethod<<" (single pass)\n"

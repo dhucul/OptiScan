@@ -3,6 +3,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "PioneerVendor.h"
+#include "BuildInfo.h"
 #include "ScsiDrive.h"
 #include "Constants.h"
 #include "ConsoleColors.h"
@@ -674,6 +675,7 @@ bool SavePioneerPureReadSummary(const std::wstring& filename,
     if (!log) return false;
 
     log << "# Pioneer Real-Time PureRead Rip Summary\n";
+    log << BuildInfo::Current().log;
     log << "Workflow: " << workflow << "\n";
     log << "Read phase: " << readOutcome << "\n";
     log << "PureRead error sectors: " << summary.errorSectors << "\n";

@@ -2,6 +2,7 @@
 // establish intent, and incomplete observations must never count as votes.
 #define NOMINMAX
 #include "ProtectionCheck.h"
+#include "BuildInfo.h"
 #include "ArtifactTransaction.h"
 #include "BurnFidelity.h"
 #include "C2Sampling.h"
@@ -509,6 +510,7 @@ void WriteReport(std::ostream& out, const ProtectionCheckResult& result, int ses
     if (console) out << "\nResult: ";
     else out << "COPY-PROTECTION CHECK REPORT\nProtection likely: " << verdict << '\n';
     out << result.verdict << "\n\n";
+    if (!console) out << BuildInfo::Current().log << '\n';
     if (session) out << "Disc layout covers all sessions. Audio samples cover session " << session << ".\n";
     out << "  Disc layout    " << result.layoutSummary << '\n'
         << "  Audio          " << result.audioSummary << '\n'

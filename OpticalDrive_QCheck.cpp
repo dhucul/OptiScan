@@ -16,6 +16,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "InterruptHandler.h"
 #include "ConsoleGraph.h"
 #include "QualityScanSession.h"
@@ -2206,6 +2207,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 	log << "# ==============================\n";
 	log << "# CD Quality Scan Log\n";
 	log << "# ==============================\n";
+	log << BuildInfo::Current().csv;
 	log << "#\n";
 	if (!result.scanMethod.empty())
 		log << "# Scan Method:           " << result.scanMethod << "\n";

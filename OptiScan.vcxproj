@@ -82,6 +82,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="Accessibility.h" />
+    <ClInclude Include="BuildInfo.h" />
     <ClInclude Include="ArtifactTransaction.h" />
     <ClInclude Include="TrackFileOutput.h" />
     <ClInclude Include="NumericInput.h" />

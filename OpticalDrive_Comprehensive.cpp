@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "ScanMeasurementReporting.h"
 #include "ComprehensiveQuality.h"
 #include <iostream>
@@ -181,6 +182,7 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 
 	file << "COMPREHENSIVE DISC QUALITY REPORT\n";
 	file << "==================================\n\n";
+	file << BuildInfo::Current().log << '\n';
 
 	file << "Overall Assessment\n";
 	file << "------------------\n";

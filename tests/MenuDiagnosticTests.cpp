@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "../OpticalDrive.h"
+#include "../BuildInfo.h"
 #include "../MainMenu.h"
 #include "../CopyWorkflow.h"
 #include "../ArtifactTransaction.h"
@@ -2193,6 +2194,26 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(ok && !r.verified && r.totalSampled==r.planned && r.compared==r.totalSampled &&
         r.planned<1000 && r.planned>=500 && attempts.count(0) && attempts.count(999) &&
         !attempts.count(13) && has("SAMPLED MATCH"),"quick windows include endpoints and cannot verify the whole disc");
+    {
+        const auto& build=BuildInfo::Current();
+        const auto log=scanLog();
+        const auto exe=BuildInfo::ExecutablePath();
+        const auto stamp=BuildInfo::FormatTimestamp(BuildInfo::LinkTimestamp());
+        check(std::filesystem::path(exe).is_absolute() && build.startup.find(exe)!=build.startup.npos &&
+            build.startup.find(stamp)!=build.startup.npos && log.starts_with("# OptiScan raw P-W burn check") &&
+            log.find("# Executable: "+BuildInfo::Utf8(exe)+"\n")!=log.npos &&
+            log.find("# Build date/time: "+BuildInfo::Utf8(stamp))!=log.npos &&
+            log.find(build.log)<log.find("Planned raw P-W reads:") && log.find(build.log)==log.rfind(build.log),
+            "startup and the burn log identify the same running executable and build once");
+        const auto longPath=L"C:\\音楽\\"+std::wstring(300,L'x')+L"\\OptiScan.exe";
+        const auto example=BuildInfo::Describe(longPath,1704067200);
+        check(example.startup.find(longPath)!=example.startup.npos &&
+            example.startup.find(L"2024-01-01 00:00:00 UTC")!=example.startup.npos &&
+            example.log.find("C:\\音楽\\"+std::string(300,'x')+"\\OptiScan.exe")!=example.log.npos &&
+            example.csv.find("# build_utc=2024-01-01 00:00:00 UTC\n")!=example.csv.npos &&
+            BuildInfo::FormatTimestamp(0)==L"unavailable" && BuildInfo::FormatTimestamp(MAXDWORD)==L"unavailable",
+            "long Unicode paths and UTC dates survive formatting without inventing missing timestamps");
+    }
     begin();
     source(1000,[](DWORD at,PW& pw){if (at==13) pw[95]^=0x40;});
     scan(false);
@@ -2354,6 +2375,7 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         }),
         "an interrupted pass reports attempts separately from accepted sectors in the final summary");
     check(r.execution==Execution::Cancelled && outcome()==2 && r.recoveryPasses==1 &&
+        scanLog().find(BuildInfo::Current().log)!=std::string::npos &&
         summariesMatch([](const auto& s) {
             return s.find("Scan execution: CANCELLED")!=s.npos && s.find("Recovery passes: 1 / 4 completed")!=s.npos &&
                 s.find("Unresolved CRC errors:")==s.npos && s.find("Scan execution: COMPLETED")==s.npos;
@@ -2914,6 +2936,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         surfaceRead=[&](DWORD,int&){locked &= trayDepth==1;return true;};
         run();
         check(ok && boundaryReads.size()==1000 && !geometryAddress &&
+            contents(csv).starts_with(BuildInfo::Current().csv) &&
             contents(csv).find("All 1000 sectors")!=std::string::npos &&
             contents(html).find("\"velocity\":0,\"pitch\":0,\"tracks\":[[1,0,0,999]],\"runs\":[[1000,0]]")!=std::string::npos,
             "11: a clean disc produces a compact all-good radial map and the clean CSV summary");
@@ -4262,6 +4285,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             data<<log.rdbuf();
             detail=data.str();
         }
+        check(detail.starts_with("# OptiScan raw Q integrity scan") && detail.find(BuildInfo::Current().log)!=detail.npos,
+            "17: the integrity log identifies the executable and build after its scan header");
         check(detail.find("LBA 40 original Q=")!=std::string::npos && detail.find(" stored=")!=std::string::npos &&
             detail.find(" calculated=")!=std::string::npos && detail.find("Pass 4 | no change (no eligible read rate) | actual read speed 4.0x (704 kB/s)")!=std::string::npos &&
             has("Raw Q recovery pass 4 | no change (no eligible read rate) | actual read speed 4.0x") &&

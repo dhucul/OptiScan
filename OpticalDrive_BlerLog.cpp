@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "BlerReport.h"
 #include "ArtifactTransaction.h"
 #include "InterruptHandler.h"
@@ -10,6 +11,7 @@ namespace {
 bool WriteDetailed(std::ostream& log,const BlerResult& result) {
     const auto& scan=*result.blerScan;
     log<<"# BLER Scan (Detailed)\n";
+    log<<BuildInfo::Current().csv;
     BlerReport::Summary(log,result,"# ");
     log<<"# ClusterIndex,StartLBA,EndLBA,SectorCount,ErrorCount\n";
     size_t index=0;
@@ -30,6 +32,7 @@ bool WriteCounters(std::ostream& log,const BlerResult& result) {
 	log << "# ==============================\n";
 	log << "# BLER Quality Scan Log\n";
 	log << "# ==============================\n";
+	log << BuildInfo::Current().csv;
 	log << "#\n";
 	log << "# Quality Rating:        ";
 	if (result.HasConfirmedFailure())

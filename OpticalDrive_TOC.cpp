@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "AccurateRip.h"
 #include "FileUtils.h"
 #include "InterruptHandler.h"
@@ -2092,6 +2093,7 @@ static std::filesystem::path SavePregapLog(const DiscInfo& disc, wchar_t driveLe
 		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
 	std::ostringstream log;
 	log << PregapHistory::Header << "\n# Completed (local): " << stamp << '\n';
+	log << BuildInfo::Current().log;
 	if (driveLetter) log << "# Drive: " << static_cast<char>(driveLetter) << ":\n";
 	log << "# " << summary << "\n# TOC starts (track=LBA):";
 	for (const auto& track : disc.tracks) log << ' ' << track.trackNumber << '=' << track.startLBA;

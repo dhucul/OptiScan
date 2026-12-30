@@ -7,6 +7,7 @@
 // ============================================================================
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "AccurateRip.h"
 #include "InterruptHandler.h"
 #include "MenuHelpers.h"
@@ -386,6 +387,7 @@ bool OpticalDrive::SaveDiscFingerprint(const DiscFingerprint& fingerprint, const
 	if (!file) return false;
 
 	file << "# Disc Fingerprint\n";
+	file << BuildInfo::Current().log;
 	file << "# Generated: " << fingerprint.generationTime << "\n\n";
 	file << "[CDDB]\nDiscID=" << fingerprint.cddb.discIdHex << "\n";
 	file << "TrackCount=" << fingerprint.cddb.trackCount << "\n";

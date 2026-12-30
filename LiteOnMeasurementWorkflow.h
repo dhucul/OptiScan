@@ -2,6 +2,7 @@
 // Shared policy for the two LiteOn scans. Each mode supplies
 // its own command transport, measurements, raw layout and summary.
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "MainMenu.h"
 #include "DriveSettingsGuard.h"
 #include "ArtifactTransaction.h"
@@ -209,6 +210,7 @@ bool Save(const typename Mode::Result& r, const std::wstring& filename,
          << "\n# sectors_covered=" << r.covered << "\n# sectors_planned=" << r.totalSectors
          << "\n# read_speed_KB_s=" << (r.measuredSpeedKB ? std::to_string(r.measuredSpeedKB) : "unknown")
          << "\n# speed_cleanup_failed=" << (r.cleanupFailed ? "true" : "false") << "\n";
+    file << BuildInfo::Current().csv;
     if (!r.reason.empty()) file << "# reason=" << r.reason << "\n";
     file << "lba," << Mode::columns << ",sectors,reported_lba,raw_packet_hex\n";
     const DWORD expectedBytes=Mode::PacketSize(r);

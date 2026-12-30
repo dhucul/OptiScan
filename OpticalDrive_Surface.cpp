@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "LeadAreaToc.h"
 #include "GuiSink.h"
 #include "SurfaceMapPlot.h"
@@ -624,6 +625,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 			Console::Error("Cannot create surface map reports.\n");
 			return false;
 		}
+		mapFile << BuildInfo::Current().csv;
 		// Same inner address convention as Pioneer CD Check. No inspection
 		// session is started. Zeroes select the labelled nominal model.
 		PioneerVendor vendor(m_drive);

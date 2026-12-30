@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "BalanceLocation.h"
 #include "InterruptHandler.h"
 #include "ConsoleColor.h"
@@ -968,6 +969,7 @@ bool OpticalDrive::SaveDiscRotLog(const DiscRotAnalysis& analysis, const std::ws
 
 	fprintf(f, "# ==============================\n");
 	fprintf(f, "# Disc Rot Analysis Report\n");
+	fputs(BuildInfo::Current().log.c_str(),f);
 	std::ostringstream c1Summary;
 	c1Summary << "# Disc layout: " << analysis.discIdentity << "\n";
     if (!analysis.qualityScanMethod.empty()) Diagnostics::PrintQualitySpeed(c1Summary,"# Phase 0 ",analysis.qualityRequestedSpeed,true,analysis.qualitySpeedAccepted);

@@ -1,6 +1,7 @@
 // Menu 31. Raw jitter readings and beta estimates.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
+#include "BuildInfo.h"
 #include "Cl9pJitter.h"
 #include "Cl9pCheckReport.h"
 #include "Cl9pRawCompare.h"
@@ -411,6 +412,7 @@ struct JitterMode {
              << "\n# whole_seconds_planned=" << r.totalSeconds << "\n# samples=" << r.samples.size()
              << "\n# trailing_sectors_excluded=" << r.totalSectors-r.covered
              << "\n# initial_read_speed_KB_s=" << r.measuredSpeedKB << "\n";
+        file << BuildInfo::Current().csv;
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
         if (r.BetaEnabled()) {
             file << "# beta_cadence=per_cd_second\n"

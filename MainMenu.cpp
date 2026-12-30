@@ -1,4 +1,5 @@
 #include "MainMenu.h"
+#include "BuildInfo.h"
 #include "CdRwErase.h"
 #include "Recording.h"
 #include "AccurateRip.h"
@@ -829,7 +830,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
                 std::string comparison;
                 if (Diagnostics::SaveDiagnostic(workDir,true,history,[&](const auto& file) {
                         std::ofstream out(file,std::ios::binary);
-                        out<<balanceReport;
+                        out<<BuildInfo::Current().log<<balanceReport;
                         out.close();
                         return bool(out);
                     },path,comparison)) {

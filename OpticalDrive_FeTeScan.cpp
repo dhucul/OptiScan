@@ -1,6 +1,7 @@
 // Menu 33. Servo observations and CL9P span screening.
 #define NOMINMAX
 #include "LiteOnMeasurementWorkflow.h"
+#include "BuildInfo.h"
 #include "ConsoleGraph.h"
 #include "Cl9pCheckReport.h"
 #include "Cl9pRawCompare.h"
@@ -87,6 +88,7 @@ int RunBlank(ScsiDrive& drive,const std::wstring& folder,OpticalDrive::Measureme
         << "\n# writable_sectors=" << plan.sectors << "\n# planned_samples=" << plan.Count()
         << "\n# speed=drive controlled\n# units=raw, axis names inferred"
         << "\n# DF 02 09 brackets each trace-matched DF 08 02 observation. No exact sample LBA.\n"
+        << BuildInfo::Current().csv
         << "target_lba,before_lba,after_lba,focus_24,tracking_75,raw_packet_hex\n";
     for (const auto& row:plan.rows)
         csv << row.target << ',' << row.before << ',' << row.after << ',' << int(row.reply.reading.s24)
@@ -817,6 +819,7 @@ struct ServoMode {
              << "# span_profile=pipe-separated start:sectors:span:bad_crc:before:after:track:end_track:"
                 "gain_576a:gain_5733:gain_577b:positioned:median:threshold:flag. -1 means unavailable.\n"
              << "# q_sectors_traversed=" << r.covered << "\n# q_sectors_planned=" << r.totalSectors << "\n";
+        file << BuildInfo::Current().csv;
         if (!r.reason.empty()) file << "# reason=" << r.reason << '\n';
         if (r.completed && !r.rawToc.empty()) file << "# raw_toc=" << r.rawToc << '\n';
         WriteChecks(file,r);
@@ -874,6 +877,7 @@ struct ServoMode {
         const auto& reading=snapshot.reply->reading;
         file << "# experimental=true\n# unpositioned=true\n# units=unknown\n"
              << "# source=DF 08 02 with matching AF F2 77 01 0C 00 trace\n"
+             << BuildInfo::Current().csv
              << "vendor,model,firmware,selector_75,selector_24,raw_packet_hex\n"
              << "ATAPI,iHAS124 F," << snapshot.firmware << ',' << int(reading.s75) << ','
              << int(reading.s24) << ',' << snapshot.RawHex() << '\n';

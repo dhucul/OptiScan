@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "DiagnosticAssessment.h"
 #include "FileUtils.h"
 #include "InterruptHandler.h"
@@ -46,6 +47,7 @@ public:
             CloseHandle(handle);
             file.open(path, std::ios::app);
             file << (burn ? "# OptiScan raw P-W burn check" : "# OptiScan raw Q integrity scan") << " | local time " << stamp << '\n';
+            file << BuildInfo::Current().log;
             break;
         }
     }

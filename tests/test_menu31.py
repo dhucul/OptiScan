@@ -7,6 +7,7 @@ No physical drive, saved disc image or network connection is used.
 """
 
 import csv
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -56,6 +57,20 @@ class Menu31(unittest.TestCase):
         self.assertEqual(list(folder.glob(".optiscan-stage-*")), [])
         return Scan(*map(int, process.stdout.split()), folder / "jitter_scan.csv",
                     folder / "jitter_scan_partial.csv")
+
+    def test_build_metadata_in_full_and_partial_csv(self):
+        with EXE.open("rb") as image:
+            image.seek(0x3C)
+            pe = int.from_bytes(image.read(4), "little")
+            image.seek(pe + 8)
+            linked = int.from_bytes(image.read(4), "little")
+        stamp = datetime.fromtimestamp(linked, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        for path in (self.scan("rollover").log, self.scan("limit").partial):
+            meta, rows = read_log(path)
+            self.assertTrue(Path(meta["executable"]).samefile(EXE))
+            self.assertEqual(meta["build_utc"], stamp)
+            self.assertIn(meta["configuration"], ("Debug x64", "Release x64"))
+            self.assertTrue(rows)
 
     def test_beta_rollover_and_trailing_sectors(self):
         result = self.scan("rollover")

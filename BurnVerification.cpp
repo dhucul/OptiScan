@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "BurnVerification.h"
+#include "BuildInfo.h"
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
@@ -481,7 +482,8 @@ std::filesystem::path SaveBurnLog(const std::filesystem::path& root, const std::
     char stamp[32]{};
     std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d-%02d-%02d-%03d",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
-    const auto text = std::string("# OptiScan burn verification\n# Completed (local): ") + stamp + "\n" + report;
+    const auto text = std::string("# OptiScan burn verification\n# Completed (local): ") + stamp + "\n"
+        + BuildInfo::Current().log + report;
     if (text.size() > MAXDWORD) return {};
     for (int i = 0; i < 100; ++i) {
         const auto file = directory / (std::string("Burn_") + stamp +

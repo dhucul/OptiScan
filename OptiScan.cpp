@@ -7,6 +7,7 @@
 #include "OptiScanWorkflowHost.h"
 
 #include "AccessibleAnnounce.h"
+#include "BuildInfo.h"
 #include "Drive.h"
 #include "FileUtils.h"
 #include "FontLoader.h"
@@ -457,6 +458,7 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    UpdateWindow(hWnd);
 
    BindGuiSinksToMainWindow(hWnd);
+   AppendInfoText(hInfoEdit, BuildInfo::Current().startup.c_str());
 
    return TRUE;
 }

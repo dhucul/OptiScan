@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
+#include "BuildInfo.h"
 #include "PregapHistory.h"
 #include "PregapCrc.h"
 #include "PregapBudget.h"
@@ -1160,6 +1161,9 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         std::all_of(firstCoverage.begin(), firstCoverage.end(), [](bool read) { return read; }) &&
         readsAtSpeed.size() == 3 && sweepReads.size() == 3 && !readsAtSpeed[2].empty());
     const auto text = ReadLog(ReportedLog());
+    Expect("pregap logs keep the history header and identify the running build before the scan data",
+        text.starts_with(PregapHistory::Header) && text.find(BuildInfo::Current().log)<text.find("# === Pregap scan ===") &&
+        text.find(BuildInfo::Current().log)==text.rfind(BuildInfo::Current().log));
     Expect("Track 1 log records both sides, packets, clocks and every read format",
         text.find("First track pass 1 LBA 31 Q unavailable") != std::string::npos &&
         text.find("scanning LBA 0-106") != std::string::npos &&
