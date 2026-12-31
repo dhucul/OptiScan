@@ -30,6 +30,11 @@ struct Report {
     // Disputed packets must not be silently corrected by the writer.
     std::vector<DWORD> vetoed;
     std::vector<std::string> passSpeeds;
+    // Menu 1 only. In physical capture order, before Q repairs or offset correction.
+    std::vector<std::array<BYTE,SUBCHANNEL_SIZE>> originalPW;
+    size_t audioChecked=0, timingErrors=0, displaced=0, recoveredDisplaced=0;
+    size_t validatedAudio=0, missingClocks=0;
+    void PrintCaptureQuality(std::ostream& out,const char* prefix="") const;
     void PrintSummary(std::ostream& out) const;
     void Write(std::ostream& out) const;
 };
@@ -59,7 +64,10 @@ struct ScanSector {
 // known track, index or clock. Keep trying until the scan accepts a pair.
 using AcceptPair = std::function<bool(size_t, const PregapCrc::Packet&)>;
 Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Report& report,
-    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept);
+    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept,
+    bool includeData = false);
+Status CheckCopy(DiscInfo& disc, Report& report, const Read& reread, const Stop& stopped,
+    const ReadLeadOut& leadOut);
 inline constexpr unsigned PassCount = 4;
 bool Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int maxSpeed,
     RecoveryCheckpoint* checkpoint = nullptr, const Stop& sourceChanged = {});

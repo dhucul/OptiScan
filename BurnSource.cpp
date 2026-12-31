@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include "BurnSource.h"
 #include "WriteDiscInternal.h"
+#include "SubchannelTimeline.h"
+#include <sstream>
 #include "Preservation.h"
 #include "ImageSource.h"
 #include <algorithm>
@@ -321,9 +323,77 @@ BurnSource::State BurnSource::Check(const std::wstring& bin, const std::wstring&
     }
 }
 
+// Run the same independent Q analysis as Menu 18 on the pinned SUB. The
+// resulting observations never authorize a write or override a manifest veto.
+static std::string ReviewSubchannels(const BurnFidelity::Image& image,
+    std::vector<BurnFidelity::PW> captured,bool generated,size_t prior,size_t inferred) {
+    std::ostringstream out;
+    out<<"\n=== Source subchannels before writing ===\n";
+    if (captured.empty() || image.tracks.empty())
+        return out.str()+"No usable full-length SUB. "+image.reason+"\n";
+    DiscInfo layout;
+    std::array<bool,100> inCue{};
+    for (const auto& t:image.tracks) {
+        if (t.number<1 || t.number>99 || t.cueEdge>t.toc || t.toc>=image.sectors ||
+            (!layout.tracks.empty() && t.cueEdge<=layout.tracks.back().startLBA))
+            return out.str()+"Cannot establish the CUE track layout.\n";
+        if (!layout.tracks.empty()) layout.tracks.back().endLBA=t.cueEdge-1;
+        auto& track=layout.tracks.emplace_back();
+        inCue[t.number]=true;
+        track.trackNumber=t.number;
+        track.startLBA=t.toc;
+        track.pregapLBA=t.cueEdge;
+        track.endLBA=image.sectors-1;
+    }
+    SubchannelBurnResult result;
+    SubchannelBurnCheck::Check check(result,out);
+    check.reference=std::move(captured);
+    const auto clocks=SubchannelTimeline::InspectSourceQ(layout,check);
+    // A track can have a perfectly good independent Q clock and still be
+    // absent from the lead-in TOC that the recorder will build from the CUE.
+    unsigned unexpected=0;
+    for (size_t n=1;n<clocks.size();++n) {
+        const auto& clock=clocks[n];
+        if (inCue[n] || clock.firstObserved==MAXDWORD) continue;
+        ++unexpected;
+        out<<"[WARN] "<<(clock.timed ? "Unexpected SUB track " : "Unconfirmed SUB track number ")
+           <<n<<" absent from CUE | First Q position LBA "<<clock.firstObserved;
+        if (clock.timed) out<<" | INDEX 01 LBA "<<clock.start;
+        out<<'\n';
+    }
+    out<<(generated ? "Generated playback P/Q" : "Saved SUB")<<" | "<<image.sectors<<" sectors\n"
+       <<"Source Q CRC errors: "<<result.sourceCrcErrors<<" | Timing/layout errors: "<<result.sourceLayoutErrors
+       <<" | Tracks lacking timing: "<<result.sourceTracksMissingPositions
+       <<" | Track numbers absent from CUE: "<<unexpected<<"\n"
+       <<"Prior repairs in manifest: "<<prior<<" | Marked inferred: "<<inferred<<"\n"
+       <<"Validated Q repairs in memory: "<<image.repaired<<" | CRC errors left unrepaired: "
+       <<result.sourceCrcErrors-int(image.repaired)<<"\n";
+    for (const auto& t:image.tracks) {
+        const auto& clock=clocks[t.number];
+        if (!clock.timed) continue;
+        if (clock.start!=t.toc)
+            out<<"Track "<<t.number<<" INDEX 01 | SUB LBA "<<clock.start<<" | CUE LBA "<<t.toc<<"\n";
+        if (clock.firstPosition<t.cueEdge || (clock.firstPosition>t.cueEdge && clock.firstPosition &&
+            check.sourceQuality[clock.firstPosition-1]==SubchannelBurnCheck::Check::SourceQ::Valid &&
+            (BurnFidelity::Extract(check.reference[clock.firstPosition-1])[0]&15)==1))
+            out<<"Track "<<t.number<<" first Q position LBA "<<clock.firstPosition
+               <<" | CUE track edge LBA "<<t.cueEdge<<"\n";
+    }
+    if (image.mode==BurnMode::RawAsSaved) out<<"Raw as saved preserves errors and placeholders unchanged.\n";
+    else if (image.ready) {
+        size_t changed=0;
+        for (size_t i=0;i<image.sub.size();++i) changed+=check.reference[i]!=image.sub[i];
+        out<<(image.mode==BurnMode::Playback ? "Playback P/Q prepared at CUE starts" : "Archival P-W prepared")
+           <<" | Sectors changed in memory: "<<changed<<" (includes repairs)\n";
+    } else out<<"Automatic raw writing unavailable. "<<image.reason<<"\n";
+    out<<"Source files unchanged. SAO regenerates subchannels and cannot preserve raw R-W.\n";
+    return out.str();
+}
+
 BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const std::wstring& bin,
     const std::wstring& cue, const std::wstring& sub, BurnMode mode, DWORD sectors,
-    const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped) {
+    const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped,
+    bool reviewSubchannels) {
     BurnFidelity::Image image;
     image.mode = mode;
     image.sectors = sectors;
@@ -340,12 +410,18 @@ BurnFidelity::Image WriteDiscInternal::InspectSource(BurnSource& source, const s
     }
     // Incomplete still means a declared, hash-matched source. A missing,
     // mismatched or corrupt file association is never eligible for an override.
+    std::vector<BurnFidelity::PW> captured;
+    const auto prior=std::count(history.repaired.begin(),history.repaired.end(),true);
+    const auto inferred=std::count(history.inferred.begin(),history.inferred.end(),true);
     if (state == BurnSource::State::Associated ||
         (state == BurnSource::State::Incomplete && mode == BurnMode::RawAsSaved)) {
         if (image.Load(sub, stopped, std::move(history.repaired), std::move(history.inferred),
-            std::move(history.confirmedGaps), std::move(history.programEdges), std::move(history.vetoed)) &&
+            std::move(history.confirmedGaps), std::move(history.programEdges), std::move(history.vetoed),
+            reviewSubchannels ? &captured : nullptr) &&
             state == BurnSource::State::Incomplete)
             image.reason = std::string(BurnSource::IncompletePW) + " " + image.reason;
     }
+    if (reviewSubchannels && !sub.empty() && !stopped())
+        image.subchannelReview=ReviewSubchannels(image,std::move(captured),source.HasGeneratedPW(),prior,inferred);
     return image;
 }

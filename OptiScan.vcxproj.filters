@@ -46,6 +46,7 @@
     <ClInclude Include="QRecoveryRead.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="QRecoverySpeed.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SubchannelBurnCheck.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SubchannelTimeline.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="Drive.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DriveReadiness.h"><Filter>Header Files</Filter></ClInclude>
@@ -190,6 +191,7 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="CdRwErase.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnSource.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SubchannelTimeline.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnFidelity.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="BurnVerification.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="OpticalDrive_WriteVerify.cpp"><Filter>Source Files</Filter></ClCompile>

@@ -407,7 +407,8 @@ std::optional<DWORD> DecodeLeadOut(const std::array<BYTE,12>& toc, int lastTrack
 }
 
 static Status CheckCapture(const Capture& capture, Report& report, const Read& reread, const Stop& stopped,
-    RecoveryCheckpoint* checkpoint, const ReadLeadOut& leadOut, const AcceptPair& accept = {}) {
+    RecoveryCheckpoint* checkpoint, const ReadLeadOut& leadOut, const AcceptPair& accept = {},
+    bool includeData = false) {
     const auto& disc = capture.disc;
     report = {};
     if (!disc.includeSubchannel) return Status::Complete;
@@ -418,7 +419,7 @@ static Status CheckCapture(const Capture& capture, Report& report, const Read& r
     evidence.reserve(disc.tracks.size());
     std::vector<bool> intact(capture.Size());
     for (const auto& t : disc.tracks) {
-        if (capture.scan && !t.isAudio) continue;
+        if (capture.scan && !includeData && !t.isAudio) continue;
         if (disc.selectedSession > 0 && t.session != disc.selectedSession) continue;
         const DWORD first = disc.pregapMode == PregapMode::Skip ? t.startLBA : t.pregapLBA;
         if (t.endLBA < first) continue;
@@ -584,8 +585,17 @@ Status Check(DiscInfo& disc, Report& report, const Read& reread, const Stop& sto
 }
 
 Status CheckScan(const DiscInfo& layout, std::vector<ScanSector>& samples, Report& report,
-    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept) {
-    return CheckCapture({layout, nullptr, &samples}, report, reread, stopped, nullptr, leadOut, accept);
+    const Read& reread, const Stop& stopped, const ReadLeadOut& leadOut, const AcceptPair& accept,
+    bool includeData) {
+    return CheckCapture({layout, nullptr, &samples}, report, reread, stopped, nullptr, leadOut, accept, includeData);
+}
+
+void Report::PrintCaptureQuality(std::ostream& out,const char* prefix) const {
+    if (!audioChecked) return;
+    out<<prefix<<"Captured audio Q | Validated coverage "<<validatedAudio<<" / "<<audioChecked
+       <<" (inferred CRCs excluded) | Tracks lacking timing "<<missingClocks
+       <<'\n'<<prefix<<"Initial timing/layout errors "<<timingErrors<<" | Displaced "<<displaced
+       <<" | Displaced recovered by rereads "<<recoveredDisplaced<<'\n';
 }
 
 void Report::PrintSummary(std::ostream& out) const {
@@ -593,7 +603,9 @@ void Report::PrintSummary(std::ostream& out) const {
         out << "[SKIP] Q-channel integrity | CRC check skipped. No subchannels captured.\n";
         return;
     }
-    out << (unresolved.empty() ? "[OK] " : "[WARN] ") << "Q-channel integrity | CRC | "
+    PrintCaptureQuality(out);
+    out << (unresolved.empty() && !missingClocks ? "[OK] " : "[WARN] ")
+        << (audioChecked ? "Q-channel integrity | CRC and timing | " : "Q-channel integrity | CRC | ")
         << checked << " checked | " << recovered.size() + unresolved.size() << " errors found | "
         << recovered.size() << " recovered | " << unresolved.size() << " unresolved | "
         << reads << " rereads\n";
@@ -634,11 +646,14 @@ void Report::PrintSummary(std::ostream& out) const {
 
 void Report::Write(std::ostream& out) const {
     if (!checked) return;
-    out << "# Q CRC: " << checked << " checked, " << recovered.size() + unresolved.size()
+    if (!originalPW.empty()) out<<"# Original P-W saved in .original.sub in captured sector order.\n";
+    PrintCaptureQuality(out,"# ");
+    out << (audioChecked ? "# Q CRC and timing: " : "# Q CRC: ") << checked << " checked, " << recovered.size() + unresolved.size()
         << " invalid, " << reads << " rereads, " << recovered.size()
         << " recovered, " << unresolved.size() << " unresolved\n";
     for (const auto& speed : passSpeeds) out << "# Q CRC recovery " << speed << '\n';
-    for (const auto lba : recovered) out << "# Q CRC recovered LBA " << lba << '\n';
+    const auto label=timingErrors ? "# Q" : "# Q CRC";
+    for (const auto lba : recovered) out << label << " recovered LBA " << lba << '\n';
     for (const auto lba : crcOnly) out << "# Q CRC-only repair LBA " << lba << '\n';
     for (const auto lba : multiBit) out << "# Q multi-bit CRC reconstructed (inferred) LBA " << lba << '\n';
     for (const auto lba : pregap) out << "# Q pregap CRC reconstructed (inferred) LBA " << lba << '\n';
@@ -649,6 +664,6 @@ void Report::Write(std::ostream& out) const {
     for (const auto& edge : programEdges)
         out << "# Q audio track " << edge.track << (edge.lba == edge.start ? " first" : " last")
             << " sector CRC reconstructed (inferred) LBA " << edge.lba << '\n';
-    for (const auto lba : unresolved) out << "# Q CRC unresolved LBA " << lba << '\n';
+    for (const auto lba : unresolved) out << label << " unresolved LBA " << lba << '\n';
 }
 }

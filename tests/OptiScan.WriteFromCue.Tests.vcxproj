@@ -43,6 +43,7 @@
     <ClCompile Include="..\OpticalDrive_WriteDisc_CueParse.cpp" />
     <ClCompile Include="..\OpticalDrive_WriteDisc_CDText.cpp" />
     <ClCompile Include="..\BurnSource.cpp" />
+    <ClCompile Include="..\SubchannelTimeline.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

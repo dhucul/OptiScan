@@ -27,7 +27,8 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         report = {};
         return !stopped();
     }
-    Console::Info("Checking Q-channel CRCs in the captured subchannels...\n");
+    Console::Info(checkpoint ? "Checking Q-channel CRCs in the captured subchannels...\n" :
+        "Checking captured Q checksums, addresses, pregaps and track timing...\n");
     PassSpeeds speeds(drive, maxSpeed);
     auto read = [&](const Target& t, unsigned pass) -> std::optional<PregapCrc::Packet> {
         if (const auto speed = speeds.Begin(pass, stopped); !speed.empty()) {
@@ -49,7 +50,8 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
         if (!checkSource()) return {};
         return end;
     };
-    const auto status = Check(disc, report, read, stopped, checkpoint, leadOut);
+    const auto status = checkpoint ? Check(disc, report, read, stopped, checkpoint, leadOut)
+                                   : CheckCopy(disc, report, read, stopped, leadOut);
     if (status == Status::CheckpointError) {
         Console::Error("Could not save a confirmed Q repair to the recovery checkpoint.\n");
         return false;
@@ -60,7 +62,7 @@ bool CopyQRecovery::Run(ScsiDrive& drive, DiscInfo& disc, Report& report, int ma
     }
     if (status == Status::Cancelled || !checkSource()) return false;
     if (!report.unresolved.empty()) {
-        Console::Warning("Q CRC errors remain in ");
+        Console::Warning("Unresolved Q packets remain in ");
         std::cout << report.unresolved.size()
             << " sectors. Keeping the original Q bytes. Raw P-W preservation is uncertain.\n";
     }

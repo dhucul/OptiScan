@@ -12,6 +12,7 @@ using BurnFidelity::Q;
 struct Check {
     SubchannelBurnResult& result;
     std::ostream& log;
+    bool preparedStream=false;
     enum class RepeatQ : BYTE { Unavailable, Different, Match };
     enum class SourceQ : BYTE { Valid, BadCrc, BadLayout, NoTiming };
     struct Content {
@@ -24,10 +25,14 @@ struct Check {
     std::vector<SourceQ> sourceQuality;
     std::vector<Content> initial;
     std::unordered_map<DWORD,std::vector<PW>> retries;
-    Check(SubchannelBurnResult& result, std::ostream& log) : result(result), log(log) {}
+    Check(SubchannelBurnResult& result, std::ostream& log, bool prepared=false)
+        : result(result), log(log), preparedStream(prepared) {}
+    const char* ReferenceName() const { return preparedStream ? "prepared write stream" : "SUB"; }
+    const char* ReferenceLabel() const { return preparedStream ? "prepared stream" : "source"; }
     std::optional<Q> Retry(ScsiDrive& drive, const CopyQRecovery::Target& t, unsigned pass);
     void Publish(DWORD at, bool pause, const Q& accepted, bool retried, bool inferred, bool timed);
-    bool Prepare(const DiscInfo& layout, const std::wstring& path, DWORD total);
+    bool Prepare(const DiscInfo& layout, const std::wstring& path, DWORD total,
+        const BurnFidelity::Image* prepared=nullptr);
     bool Selected(const TrackInfo& t, DWORD at) const;
     std::optional<Q> Read(ScsiDrive& drive, DWORD at, bool pause, PW& pw);
     void Repeat(ScsiDrive& drive, DWORD at, const PW& pw, bool boundary, bool clean,

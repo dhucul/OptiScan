@@ -16,6 +16,11 @@ constexpr DWORD LeadOut = 90 * 75;
 constexpr DWORD Stride = AUDIO_SECTOR_SIZE + SUBCHANNEL_SIZE;
 constexpr int QWindowRadius = 6;
 bool PlausibleStart(DWORD at, int elapsed, DWORD toc);
+// A flat zero clock is meaningful only at a directly observed displaced
+// gap. Callers must also confirm the transition and three elapsed positions.
+constexpr bool FrozenCountdown(DWORD edge,DWORD toc,unsigned count,bool allZero,bool directLast) {
+    return edge>=toc && count>=2 && allZero && directLast;
+}
 // For a running INDEX 00 clock, LBA + remaining frames is constant
 // throughout the gap. Distant positions can veto but never supply local votes.
 struct PregapCountdown {
@@ -97,6 +102,8 @@ struct Image {
     std::vector<Track> tracks;
     std::vector<PW> sub;
     std::vector<BYTE> cdText;
+    bool comprehensive = false; // Menu 3 opt-in, never triggers a second write.
+    std::string subchannelReview;
     unsigned repaired = 0;
     bool missingAudio = false; // Known unrecovered sectors in a matching source manifest
     bool ready = false; // validated raw stream
@@ -109,7 +116,8 @@ struct Image {
     bool Load(const std::wstring& file, const std::function<bool()>& stopped,
         std::vector<bool> repairedSlots = {}, std::vector<bool> inferredSlots = {},
         std::vector<QTrackIndexes> confirmedGaps = {},
-        std::vector<CopyQRecovery::ProgramEdge> programEdges = {}, std::vector<bool> vetoedSlots = {});
+        std::vector<CopyQRecovery::ProgramEdge> programEdges = {}, std::vector<bool> vetoedSlots = {},
+        std::vector<PW>* captured = nullptr);
     bool Analyze(const std::function<bool()>& stopped);
     Track Expected(const Track& source, bool rawWritten = true) const;
     std::string Changes() const;

@@ -143,13 +143,15 @@ struct Findings {
 };
 } // namespace
 
-Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
+Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstring& bin,
     const BurnFidelity::Image& image, WriteMethod method) {
+    auto& drive=recorder.GetDriveRef();
     const bool rawWritten = method == WriteMethod::RawPW;
     using namespace BurnFidelity;
     const bool archival = image.mode == BurnMode::Archival;
     const bool compareSource = UsesCapturedQ(image.mode, rawWritten);
     std::ostringstream log;
+    log<<image.subchannelReview<<"Verification level: "<<(image.comprehensive ? "comprehensive" : "standard")<<'\n';
     const auto filename = std::filesystem::path(bin).u8string();
     log << "Drive " << char(drive.GetDriveLetter()) << ": | "
         << (image.mode == BurnMode::RawAsSaved ? "Raw P-W as saved (unverified)" :
@@ -370,7 +372,13 @@ Recording WriteDiscInternal::VerifyBurn(ScsiDrive& drive, const std::wstring& bi
         log << "Verification cancelled after audio readback.\n";
         return finish(Recording::Inconclusive);
     }
-    return finish(overall);
+    if (!image.comprehensive) return finish(overall);
+    if (!medium.Unchanged()) return changed();
+    SubchannelBurnResult q;
+    recorder.VerifyPreparedSubchannels(image,rawWritten,q,log,[&]{return medium.Unchanged();});
+    if (!medium.Unchanged()) return changed();
+    log<<"Standard readback: "<<Describe(overall)<<'\n';
+    return finish(WithSubchannels(overall,q,rawWritten));
 }
 
 void ReportRecording(Recording result, int* outcome) {

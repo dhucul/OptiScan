@@ -65,6 +65,7 @@
     <ClCompile Include="CueSheetImportTests.cpp" />
     <ClCompile Include="AuditRegressionTests.cpp" />
     <ClCompile Include="..\BurnSource.cpp" />
+    <ClCompile Include="..\SubchannelTimeline.cpp" />
     <ClCompile Include="..\BurnFidelity.cpp" />
     <ClCompile Include="..\CopyQRecovery.cpp" />
     <ClCompile Include="..\CopyResults.cpp" />

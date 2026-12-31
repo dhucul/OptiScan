@@ -103,7 +103,7 @@ static std::optional<Q> Correct(const std::vector<PW>& sub, DWORD at,
 bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped,
     std::vector<bool> repairedSlots, std::vector<bool> inferredSlots,
     std::vector<QTrackIndexes> confirmedGaps, std::vector<CopyQRecovery::ProgramEdge> programEdges,
-    std::vector<bool> vetoedSlots) {
+    std::vector<bool> vetoedSlots, std::vector<PW>* captured) {
     priorVetoes = std::move(vetoedSlots);
     priorProgramEdges = std::move(programEdges);
     confirmedPregaps = std::move(confirmedGaps);
@@ -123,6 +123,7 @@ bool Image::Load(const std::wstring& file, const std::function<bool()>& stopped,
     if (!in || in.tellg() != bytes) return false;
     sub.resize(sectors);
     if (!in.seekg(0).read(reinterpret_cast<char*>(sub.data()), bytes)) return false;
+    if (captured) *captured=sub; // Before any validation repair or playback normalization.
     return Analyze(stopped);
 }
 
@@ -510,7 +511,13 @@ bool Image::ValidateRaw(const std::function<bool()>& stopped) {
         }
         const int adr = q[0] & 15;
         if (adr == 2 || adr == 3) {
-            if (q[9] != BinToBcd(BYTE(i % 75))) return false;
+            // Playback normalization can replace an undecodable identifier
+            // with a position. Archival mode would retain those malformed bytes.
+            if ((q[0]&0x40) || (mode==BurnMode::Archival && !PregapCrc::DecodeQMetadata(q)) ||
+                q[9] != BinToBcd(BYTE(i % 75))) {
+                reason="invalid audio metadata at LBA "+std::to_string(i);
+                return false;
+            }
             continue;
         }
         const int number = BcdToBin(q[1]), idx = BcdToBin(q[2]);
@@ -749,8 +756,7 @@ static bool PlaybackClocksAgree(const std::vector<PW>& sub, const Track& t) {
 
     // A displaced short gap can have a frozen zero countdown. As in the
     // scanner, require both transitions and three direct elapsed clocks.
-    const bool frozen = !consistent && allZero && countdowns >= 2 &&
-        t.edge >= t.toc && directLast;
+    const bool frozen = !consistent && FrozenCountdown(t.edge,t.toc,countdowns,allZero,directLast);
     if (!consistent && !frozen) return false;
     unsigned elapsed = 0;
     for (DWORD at = t.index01; at <= t.lastPosition && at <= t.index01 + 3; ++at) {

@@ -34,6 +34,9 @@ enum class Disc { Blank, Appendable, Complete, RecordedCdr };
 enum class Fault { None, ShortPage, WrongPage, ShortHeader, ShortLength, StuckTest, ShortWrite,
     Changed, LeadTimeout, LeadShort, LeadStop, LeadRejected, StopClose, Release, RejectLayout };
 struct Device {
+    int verification=1,verificationChoices=0;
+    bool comprehensive=false,damageQ=false,sourceIntact=false,shiftStart=false,badControl=false,extraTrack=false;
+    std::string review;
     Fault fault = Fault::None;
     int imageChoice = 1, modeChoice = 1, layouts = 0, leads = 0, audioAttempts = 0;
     int reopens = 0, closes = 0, verified = 0, selected = 0, lost = 0, eraseOnly = 0;
@@ -94,6 +97,16 @@ void RunImage(const std::string& layout = audio, int subSectors = 0, const std::
         for (int i = 0; i < subSectors; ++i) {
             BYTE q[12]{}, packed[96]{}, raw[96]{};
             BuildPositionQ(q, 0, 1, 1, 0, BYTE(i / 75), BYTE(i % 75), 0, BYTE(2 + i / 75), BYTE(i % 75));
+            if (dev.extraTrack && i>=500)
+                BuildPositionQ(q,0,2,1,0,BYTE((i-500)/75),BYTE((i-500)%75),0,BYTE(2+i/75),BYTE(i%75));
+            if (dev.shiftStart) BuildPositionQ(q,0,1,i ? 1 : 0,0,BYTE(i ? (i-1)/75 : 0),
+                BYTE(i ? (i-1)%75 : 1),0,BYTE(2+i/75),BYTE(i%75));
+            if (dev.badControl && i==100) {
+                EncodeMCN(q,"0075677229726",BYTE(i%75));
+                q[0]|=0x40;
+                SubchannelFillCRC(q);
+            }
+            if (dev.damageQ && i==100) q[11]^=1;
             BuildPackedSubchannel(packed, q, false);
             InterleaveSubchannel(packed, raw);
             sub.write(reinterpret_cast<const char*>(raw), sizeof(raw));
@@ -116,6 +129,12 @@ void RunImage(const std::string& layout = audio, int subSectors = 0, const std::
     OpticalDrive recorder;
     wchar_t letter = L'X';
     RunWriteDiscWorkflow(recorder, dev.folder.wstring(), letter, &dev.status);
+    if (dev.damageQ) {
+        std::ifstream in(dev.folder/"album.sub",std::ios::binary);
+        BurnFidelity::PW pw{};
+        dev.sourceIntact=bool(in.seekg(100*96).read(reinterpret_cast<char*>(pw.data()),96)) &&
+            !BurnFidelity::Valid(BurnFidelity::Extract(pw));
+    }
     if (!loss.empty()) fs::remove(dev.folder / "album.manifest.json");
     if (subSectors) fs::remove(dev.folder / "album.sub");
 }
@@ -154,6 +173,8 @@ std::wstring PromptForFile(const wchar_t*, const wchar_t*, const wchar_t*, const
     return (dev.folder / "album.cue").wstring();
 }
 bool PromptYesNo(const char* title, const char* message, bool defaultNo) {
+    if (std::string(title)=="Confirm raw P-W as saved" && dev.extraTrack)
+        return defaultNo && !dev.selected && !dev.eraseRequests;
     if (std::string(title) == "Write this disc?") {
         dev.preview = true;
         if (dev.tryRewrite) {
@@ -179,6 +200,12 @@ int PromptYesNoCancel(const char* title, const char*) {
 int PromptInt(const char* title, const char*, int, int, int value, bool* ok) {
     *ok = true;
     if (std::string(title) == "Audio CD write mode") return dev.modeChoice;
+    if (std::string(title) == "Post-burn verification") {
+        Require(dev.image && value==1,"only Menu 3 offers a default standard scan");
+        ++dev.verificationChoices;
+        *ok=dev.verification!=0;
+        return dev.verification;
+    }
     if (std::strstr(title, "CD-RW")) return dev.imageChoice;
     if (std::string(title) == "Erase only") return 1;
     if (std::string(title) == "Use power calibration?") {
@@ -332,7 +359,7 @@ namespace WriteDiscInternal {
 BurnFidelity::Result TryRawPW(ScsiDrive&, const std::wstring& bin,
     const std::shared_ptr<BurnFidelity::Image>& image, int, bool simulate) {
     ++dev.rawCalls;
-    Require(!simulate && image->CanWriteRaw() && !image->repaired, "unexpected raw attempt");
+    Require(!simulate && image->CanWriteRaw() && image->repaired==unsigned(dev.damageQ), "unexpected raw attempt");
     dev.sub = image->sub;
     std::ifstream in(bin, std::ios::binary);
     dev.rawAudio.resize(image->sectors * stride);
@@ -340,7 +367,9 @@ BurnFidelity::Result TryRawPW(ScsiDrive&, const std::wstring& bin,
     if (dev.fault == Fault::Release) return BurnFidelity::AfterMediaRelease(BurnFidelity::Result::Written, false);
     return dev.unavailable ? BurnFidelity::Result::Unavailable : BurnFidelity::Result::Written;
 }
-Recording VerifyBurn(ScsiDrive&, const std::wstring&, const BurnFidelity::Image&, WriteMethod method) {
+Recording VerifyBurn(OpticalDrive&, const std::wstring&, const BurnFidelity::Image& image, WriteMethod method) {
+    dev.comprehensive=image.comprehensive;
+    dev.review=image.subchannelReview;
     ++dev.verified;
     if (dev.image && dev.tryRewrite) dev.lockedThroughReadback = !CanModifyBin();
     return method == WriteMethod::RawPW ? Recording::Verified : Recording::SaoLayoutMatch;
@@ -537,6 +566,49 @@ int main() {
         return Intact();
     });
 
+    test("3: Q preflight reports the captured error and repairs only the write stream", [] {
+        dev.damageQ=true;
+        dev.modeChoice=2;
+        RunImage(audio,length);
+        return dev.rawCalls==1 && dev.verified==1 && dev.sourceIntact && !dev.comprehensive &&
+            dev.verificationChoices==1 && dev.review.find("Source Q CRC errors: 1")!=std::string::npos &&
+            dev.review.find("Validated Q repairs in memory: 1")!=std::string::npos &&
+            BurnFidelity::Valid(BurnFidelity::Extract(dev.sub.at(100)));
+    });
+    test("3: comprehensive verification is carried through the pinned raw write plan", [] {
+        dev.verification=2;
+        RunImage(audio,length);
+        return dev.comprehensive && dev.verificationChoices==1 && dev.rawCalls==1 && dev.verified==1;
+    });
+    test("3: a shifted source clock is disclosed separately from intentional playback retiming", [] {
+        dev.shiftStart=true;
+        RunImage(audio,length);
+        return dev.verified && dev.review.find("SUB LBA 1 | CUE LBA 0")!=std::string::npos &&
+            dev.review.find("Timing/layout errors: 0")!=std::string::npos &&
+            dev.review.find("Sectors changed in memory: 1000")!=std::string::npos;
+    });
+    test("3: independent SUB tracks missing from the CUE are disclosed even in as-saved mode", [] {
+        dev.modeChoice=3;
+        dev.extraTrack=true;
+        RunImage(audio,length);
+        return dev.verified && dev.rawCalls==1 &&
+            dev.review.find("[WARN] Unexpected SUB track 2 absent from CUE")!=std::string::npos &&
+            dev.review.find("Track numbers absent from CUE: 1")!=std::string::npos &&
+            dev.review.find("INDEX 01 LBA 500")!=std::string::npos &&
+            BurnFidelity::Extract(dev.sub.at(500))[1]==2;
+    });
+    test("3: data-flagged audio metadata cannot reach automatic raw recording", [] {
+        dev.badControl=true;
+        dev.medium=Disc::Complete;
+        RunImage(audio,length);
+        return !dev.fallback.empty() && !dev.selected && !dev.rawCalls && !dev.eraseRequests;
+    });
+    test("3: cancelling the verification choice precedes erase and recording", [] {
+        dev.verification=0;
+        dev.medium=Disc::Complete;
+        RunImage(audio,length);
+        return dev.status==2 && dev.verificationChoices==1 && !dev.eraseRequests && !dev.rawCalls && !dev.verified;
+    });
     test("3: check full image capacity before CD-RW erase", [] {
         dev.medium = Disc::Complete;
         dev.capacity = length - 1;

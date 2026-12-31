@@ -28,6 +28,7 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
         return;
     }
     WriteDiscInternal::SourceReview review;
+    review.menu3 = true;
     if (!review.Pin(binFile, cueFile)) return;
     if (legacySubchannel) {
         Console::Warning("This older subchannel CUE changes track starts and AccurateRip IDs. "
@@ -64,10 +65,13 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
 
     // Give the user a chance to stop before requesting or erasing any media.
     const bool forcedSimulation = WorkflowChecks::SimulationRequested();
-    if (audioOnly && !forcedSimulation &&
-        !review.Check(binFile, cueFile, subFile, mode, validatedSectors, validatedTracks, mcn)) {
-        if (g_interrupt.IsInterrupted()) cancel();
-        return;
+    std::shared_ptr<BurnFidelity::Image> plan;
+    if (audioOnly && !forcedSimulation) {
+        plan=review.Check(binFile, cueFile, subFile, mode, validatedSectors, validatedTracks, mcn);
+        if (!plan) {
+            if (g_interrupt.IsInterrupted()) cancel();
+            return;
+        }
     }
 
     if (!PrepareFileWriter(copier, audioDrive) || g_interrupt.IsInterrupted()) {
@@ -134,6 +138,17 @@ void RunWriteDiscWorkflow(OpticalDrive& copier, const std::wstring& workDir,
     bool useCal = false;
     if (!simulate) {
         bool ok = false;
+        if (plan) {
+            const int level=GetMenuChoice("Post-burn verification",
+                "1. Standard (recommended) - audio, TOC, pregaps and sampled Q\n"
+                "2. Comprehensive - also scan every audio sector using Menu 18\n\n"
+                "Raw P-W burns are compared with the prepared write stream.\n"
+                "Recorder-generated subchannels can only be checked for integrity.\n"
+                "The extra read and retries can take several minutes.",
+                1,2,1,&ok);
+            if (!ok || g_interrupt.IsInterrupted()) return cancel();
+            plan->comprehensive=level==2;
+        }
         useCal = GetMenuChoice("Use power calibration?",
             "Optical Power Calibration tunes laser power to the loaded disc.\n\n"
             "1. Yes (recommended)\n2. No", 1, 2, 1, &ok) == 1;

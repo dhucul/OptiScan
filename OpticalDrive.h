@@ -16,7 +16,7 @@ enum class PioneerCdCheckScanMode;
 struct PioneerCdCheckSummary;
 struct SurfaceMapPlot;
 namespace WriteDiscInternal { class SourceReview; }
-namespace BurnFidelity { enum class Result; }
+namespace BurnFidelity { enum class Result; struct Image; }
 namespace CopyQRecovery { struct Report; }
 class RecoveryCheckpoint;
 class ArtifactTransaction;
@@ -196,6 +196,8 @@ public:
 	bool SaveComprehensiveReport(const ComprehensiveScanResult& result, const std::wstring& filename);
 
 	// Subchannel burn verification
+    void VerifyPreparedSubchannels(const BurnFidelity::Image& image, bool rawWritten,
+        SubchannelBurnResult& result, std::ostream& log, const std::function<bool()>& sameMedium);
 	bool VerifySubchannelBurnStatus(const DiscInfo& disc, SubchannelBurnResult& result, int scanSpeed = 8,
 		bool fullScan = false, const std::wstring& sourceSub = {}, bool* logSaveFailed = nullptr);
 
@@ -337,7 +339,8 @@ private:
         BalanceProbeEvidence& evidence, const DiscRot::AudioRanges& audio, int speedLimitKB=0);
 	bool RunSubchannelScan(const DiscInfo& disc, int& errorCount, int speed,
 		SubchannelBurnResult* burn, const std::wstring& sourceSub, bool* logSaveFailed,
-		MultiPassQ* multi = nullptr);
+		MultiPassQ* multi = nullptr, const BurnFidelity::Image* prepared = nullptr,
+        const std::function<bool()>& sameMedium = {});
 	ScsiDrive m_drive;
 	// A missing serial number limits reuse to this open device handle.
 	struct C2History {

@@ -38,13 +38,15 @@ void PrintHelpMenu() {
 	PrintSection("Ripping");
 
 	PrintEntry({ "1. Copy Disc",
-		"Rips audio tracks to WAV/FLAC files with optional AccurateRip verification.\n"
+		"Copies a disc to a BIN/CUE image with optional AccurateRip verification.\n"
 		"   Supports drive offset correction, subchannel extraction, pre-gap extraction,\n"
 		"   secure rip modes (burst/standard/paranoid), and detailed logging.\n"
 		"   Every image also gets a JSON preservation manifest with CRC32, MD5,\n"
 		"   SHA-1, and SHA-256 hashes. Mixed-mode data tracks are mode-detected\n"
 		"   and checked using their sync, address, EDC, and ECC fields; raw P-W\n"
 		"   subchannel is captured for audio and data sectors when selected.\n"
+		"   Physical captures keep .original.sub alongside the working .sub.\n"
+		"   Suspect audio Q addresses and clocks are retried before saving.\n"
 		"   A conservative disc write-offset estimate is recorded, never applied.",
 		"Creating high-quality digital backups of your audio CDs." });
 
@@ -61,8 +63,9 @@ void PrintHelpMenu() {
 
 	PrintEntry({ "3. Write Disc (.bin/.cue/.sub Files)",
 		"Burns audio data back to a blank CD-R/CD-RW from .bin/.cue/.sub files.\n"
-		"   Supports writing audio images previously ripped with this tool,\n"
-		"   including subchannel data restoration when .sub files are present.",
+		"   Reviews the source SUB and planned timing changes before recording.\n"
+		"   Choose standard verification or add a full Menu 18 readback.\n"
+		"   Raw P-W readback uses the prepared stream as its reference.",
 		"Creating accurate copies of audio CDs from previously ripped images." });
 
 	PrintEntry({ "4. Write Tracks to Disc Using Current Disc's Pregaps",

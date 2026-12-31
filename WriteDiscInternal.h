@@ -15,7 +15,8 @@ namespace WriteDiscInternal {
     // No recorder access or fallback prompts. Any Q reconstruction stays in this image.
     BurnFidelity::Image InspectSource(BurnSource& source, const std::wstring& bin,
         const std::wstring& cue, const std::wstring& sub, BurnMode mode, DWORD sectors,
-        const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped);
+        const std::vector<OpticalDrive::TrackWriteInfo>& tracks, const std::function<bool()>& stopped,
+        bool reviewSubchannels = false);
 
     // Keep the reviewed source locked through drive selection, blanking and write.
     class SourceReview {
@@ -23,6 +24,7 @@ namespace WriteDiscInternal {
         std::wstring bin, cue, sub;
         std::shared_ptr<BurnFidelity::Image> checked;
     public:
+        bool menu3 = false;
         bool Pin(const std::wstring& binFile, const std::wstring& cueFile);
         std::shared_ptr<BurnFidelity::Image> Check(const std::wstring& binFile,
             const std::wstring& cueFile, const std::wstring& subFile, BurnMode mode,
@@ -49,8 +51,20 @@ namespace WriteDiscInternal {
         bool Changed() const { return evidence.mediumChanged; }
     };
 
-    Recording VerifyBurn(ScsiDrive& drive, const std::wstring& bin,
+    Recording VerifyBurn(OpticalDrive& recorder, const std::wstring& bin,
         const BurnFidelity::Image& image, WriteMethod method);
+
+    // Extra verification cannot turn a failed or inconclusive standard
+    // check into a pass. Only repeated differences warrant that verdict.
+    inline Recording WithSubchannels(Recording standard,const SubchannelBurnResult& q,bool rawWritten) {
+        if (standard==Recording::Differences || q.confirmedQDifferences ||
+            q.repeatedPDifferences || q.repeatedRWDifferences) return Recording::Differences;
+        if (standard==Recording::ReferenceMismatch) return standard;
+        if (q.execution!=SubchannelBurnResult::Execution::Completed || !q.complete ||
+            !q.fullScan || !q.planned || q.ValidatedQ()!=q.planned ||
+            q.IncorrectPStates() || (rawWritten && !q.verified)) return Recording::Inconclusive;
+        return standard;
+    }
 
     // Feed SEND CUE SHEET and the SAO write-batch boundaries the very same
     // pauses used by the normalized raw P-W stream. Preserve the input CUE.

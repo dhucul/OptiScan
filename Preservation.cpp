@@ -703,6 +703,12 @@ bool WritePreservationManifest(const DiscInfo& disc,
 		out << ']';
 	};
     if (const auto* q = context.qRecovery; q && q->checked) {
+        if (!q->originalPW.empty()) {
+            out<<"  \"subchannel_capture\": {\"original_pw_sectors\": "<<q->originalPW.size()
+               <<", \"audio_checked\": "<<q->audioChecked<<", \"validated_audio_q\": "<<q->validatedAudio
+               <<", \"tracks_missing_timing\": "<<q->missingClocks<<", \"initial_timing_errors\": "<<q->timingErrors
+               <<", \"displaced\": "<<q->displaced<<", \"displaced_recovered\": "<<q->recoveredDisplaced<<"},\n";
+        }
         out << "  \"q_crc\": {\"checked\": " << q->checked
             << ", \"invalid\": " << q->recovered.size() + q->unresolved.size()
             << ", \"rereads\": " << q->reads << ", \"recovered_lbas\": ";

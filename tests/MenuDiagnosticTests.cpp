@@ -17,6 +17,7 @@
 #include "../InterruptHandler.h"
 #include "../Recording.h"
 #include "../BurnFidelity.h"
+#include "../WriteDiscInternal.h"
 #include "../PioneerVendor.h"
 #include <filesystem>
 #include <fstream>
@@ -50,6 +51,15 @@ Packet Position(DWORD at, BYTE index=1) {
     const DWORD absolute=at+150;
     BuildPositionQ(q.data(),0,1,index,BYTE(at/4500),BYTE(at/75%60),BYTE(at%75),
         BYTE(absolute/4500),BYTE(absolute/75%60),BYTE(absolute%75));
+    return q;
+}
+// Track 2 has a TOC start at 500. The original Q transition can differ.
+Packet TwoTrackQ(DWORD at,DWORD edge,DWORD start,bool frozen=false) {
+    if (at<edge) return Position(at);
+    const DWORD relative=at<start ? (frozen ? 0 : start-at) : at-start;
+    Packet q{};
+    BuildPositionQ(q.data(),0,2,at<start ? 0 : 1,0,BYTE(relative/75),BYTE(relative%75),
+        0,BYTE(2+at/75),BYTE(at%75));
     return q;
 }
 bool verificationFixture=false;
@@ -183,6 +193,147 @@ int RunCopyChecks(OpticalDrive& drive, const std::filesystem::path& folder) {
         return value;
     };
     auto stopped=[] { return g_interrupt.IsInterrupted(); };
+
+    {
+        setup(100);
+        disc.includeSubchannel=true;
+        disc.rawSectors.assign(100,std::vector<BYTE>(RAW_SECTOR_SIZE,0x5a));
+        std::vector<BurnFidelity::PW> before;
+        for (DWORD at=0;at<100;++at) {
+            BurnFidelity::PW pw{};
+            pw[0]=0x81;
+            auto packet=Position(at>=40 && at<45 ? at-3 : at);
+            if (at==65) {
+                EncodeMCN(packet.data(),"0075677229726",BYTE(at));
+                packet[0]|=0x40;
+                SubchannelFillCRC(packet.data());
+            }
+            BurnFidelity::Overlay(pw,packet);
+            before.push_back(pw);
+            std::copy(pw.begin(),pw.end(),disc.rawSectors[at].begin()+A);
+            disc.readLog.emplace_back(at,1,1.0);
+        }
+        const auto saved=disc.rawSectors;
+        scripted=[](DWORD at,unsigned){return Position(at);};
+        bool copied=false;
+        Capture([&]{copied=CopyQRecovery::Run(drive.GetDriveRef(),disc,q,4);});
+        bool bytesUnchanged=true;
+        for (DWORD at=0;at<100;++at) {
+            auto expected=before[at];
+            BurnFidelity::Overlay(expected,Position(at));
+            bytesUnchanged=bytesUnchanged && std::equal(expected.begin(),expected.end(),disc.rawSectors[at].begin()+A)
+                && std::equal(saved[at].begin(),saved[at].begin()+A,disc.rawSectors[at].begin());
+        }
+        check(copied && q.recovered.size()==6 && q.reads==12 && q.timingErrors==6 && q.displaced==5 &&
+            q.recoveredDisplaced==5 && q.validatedAudio==100 && q.originalPW==before && bytesUnchanged,
+            "targeted recovery replaces displaced and invalid metadata Q only after matching rereads");
+        const auto base=(folder/L"captured").wstring();
+        ArtifactTransaction publication(base,stopped);
+        PreservationManifestContext context;
+        context.qRecovery=&q;
+        bool published=DiscCopy::StageLogs(drive,disc,q,nullptr,publication,base,context.artifacts) &&
+            PublishPreservationSet(publication,disc,context,base+L".manifest.json");
+        std::ifstream file(base+L".original.sub",std::ios::binary);
+        const std::string original(std::istreambuf_iterator<char>(file),{});
+        check(published && original==std::string(reinterpret_cast<const char*>(before.data()),before.size()*96) &&
+            contents(base+L".manifest.json").find("captured.original.sub")!=std::string::npos &&
+            contents(base+L".log").find("Validated coverage 100 / 100")!=std::string::npos,
+            "the untouched original P-W and the capture report participate in manifest publication");
+        disc.rawSectors=saved;
+        const auto status=CopyQRecovery::CheckCopy(disc,q,
+            [](const auto& t,unsigned){return Position(t.lba-1);},stopped,{});
+        check(status==CopyQRecovery::Status::Complete && q.unresolved.size()==6 && q.vetoed.size()==6 &&
+            q.validatedAudio==94 && disc.rawSectors==saved,
+            "consistent repeats at the wrong address never become repairs");
+        unsigned reads=0;
+        const auto interrupted=CopyQRecovery::CheckCopy(disc,q,
+            [&](const auto& t,unsigned){++reads;return Position(t.lba);},[&]{return reads>=7;},{});
+        check(interrupted==CopyQRecovery::Status::Cancelled && disc.rawSectors==saved,
+            "cancelling after a reread pair leaves the working capture untouched");
+        disc.tracks[0].endLBA=39;
+        add(40,99,true);
+        auto& second=disc.tracks[1];
+        second.index01LBA=second.startLBA=50;
+        auto clock=[](DWORD at){
+            auto packet=Position(at);
+            if(at>=40) BuildPositionQ(packet.data(),0,2,at<50 ? 0 : 1,0,0,
+                BYTE(at<50 ? 50-at : at-50),0,BYTE(2+at/75),BYTE(at%75));
+            return packet;
+        };
+        for (DWORD at=0;at<100;++at) {
+            auto packet=clock(at);
+            if (at==40) { packet[5]=9; SubchannelFillCRC(packet.data()); }
+            BurnFidelity::PW pw{};
+            BurnFidelity::Overlay(pw,packet);
+            std::copy(pw.begin(),pw.end(),disc.rawSectors[at].begin()+A);
+        }
+        const auto gap=CopyQRecovery::CheckCopy(disc,q,
+            [&](const auto& t,unsigned){return clock(t.lba);},stopped,{});
+        check(gap==CopyQRecovery::Status::Complete && q.reads==2 && q.recovered==std::vector<DWORD>{40} &&
+            q.validatedAudio==100 && q.timingErrors==1,"a bad first countdown is the only pregap reread target");
+    }
+
+    for (bool frozen:{false,true}) {
+        setup(500);
+        add(500,999,true);
+        disc.includeSubchannel=true;
+        auto& second=disc.tracks[1];
+        second.pregapUnresolved=!frozen;
+        const DWORD edge=frozen ? 503 : 490, start=frozen ? 505 : 500;
+        if (frozen) second.qIndexes=QTrackIndexes{edge,start};
+        std::vector<BurnFidelity::PW> captured(1000);
+        for (DWORD at=0;at<1000;++at) {
+            auto& pw=captured[at];
+            pw.fill(at>=edge && at<start ? 0x82 : 0x02);
+            BurnFidelity::Overlay(pw,TwoTrackQ(at,edge,start,frozen));
+            auto& bytes=disc.rawSectors.emplace_back(RAW_SECTOR_SIZE,BYTE{0x55});
+            std::copy(pw.begin(),pw.end(),bytes.begin()+A);
+        }
+        const auto saved=disc.rawSectors;
+        auto repeat=[&](const CopyQRecovery::Target& t,unsigned) {
+            return BurnFidelity::Extract(captured[t.lba]);
+        };
+        const auto status=CopyQRecovery::CheckCopy(disc,q,repeat,stopped,{});
+        const auto file=(folder/(frozen ? L"flat.sub" : L"unresolved.sub")).wstring();
+        std::ofstream(file,std::ios::binary).write(reinterpret_cast<const char*>(captured.data()),1000*96);
+        std::vector<bool> veto(1000);
+        for (DWORD at:q.vetoed) veto.at(at)=true;
+        BurnFidelity::Image image;
+        image.sectors=1000;
+        image.tracks.emplace_back(1,0,0);
+        image.tracks.emplace_back(2,500,500);
+        image.mode=frozen ? BurnMode::Playback : BurnMode::Archival;
+        check(status==CopyQRecovery::Status::Complete && q.originalPW==captured && saved==disc.rawSectors &&
+            disc.tracks[0].endLBA==499 && second.pregapLBA==500 && second.startLBA==500 &&
+            second.pregapUnresolved==!frozen && second.qIndexes.has_value()==frozen &&
+            q.validatedAudio==1000 && !q.reads && q.unresolved.empty() && q.vetoed.empty() &&
+            image.Load(file,stopped,{},{},{},{},veto) &&
+            (frozen ? image.tracks[1].playbackEdge==498ul : image.sub==captured),
+            frozen ? "a confirmed displaced frozen gap survives copy and playback preparation" :
+            "a captured countdown resolves a provisional split for archival writing without changing the TOC");
+        if (frozen) {
+            second.qIndexes.reset();
+            second.pregapUnresolved=true;
+            check(CopyQRecovery::CheckCopy(disc,q,repeat,stopped,{})==CopyQRecovery::Status::Complete &&
+                q.originalPW==captured && saved==disc.rawSectors && !q.reads && q.validatedAudio==1000 &&
+                !second.qIndexes && second.pregapLBA==500 && second.startLBA==500,
+                "independent elapsed clocks resolve a missing Q start after the provisional TOC edge");
+            second.pregapUnresolved=false;
+            second.qIndexes=QTrackIndexes{edge,start};
+        }
+        // A bad elapsed clock cannot confer credibility on the gap.
+        auto bad=TwoTrackQ(start+1,edge,start,frozen);
+        bad[5]=0;
+        SubchannelFillCRC(bad.data());
+        BurnFidelity::Overlay(captured[start+1],bad);
+        std::copy(captured[start+1].begin(),captured[start+1].end(),disc.rawSectors[start+1].begin()+A);
+        const auto damaged=disc.rawSectors;
+        check(CopyQRecovery::CheckCopy(disc,q,repeat,stopped,{})==CopyQRecovery::Status::Complete &&
+            q.originalPW==captured && disc.rawSectors==damaged &&
+            std::find(q.vetoed.begin(),q.vetoed.end(),edge)!=q.vetoed.end(),
+            frozen ? "a broken elapsed clock cannot validate a frozen gap" :
+            "a provisional split still rejects an uncorroborated countdown");
+    }
 
     setup(3);
     cfg.minPasses=cfg.maxPasses=cfg.requiredMatches=1;
@@ -2284,6 +2435,90 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         SubchannelFillCRC(q.data());
         return q;
     };
+    {
+        BurnFidelity::Image plan;
+        plan.sectors=1000;
+        plan.tracks.emplace_back(1,0,0);
+        plan.sub.resize(plan.sectors);
+        for (DWORD at=0;at<plan.sectors;++at) BurnFidelity::Overlay(plan.sub[at],Position(at));
+        plan.sub[100][95]^=0x40;
+        auto run=[&](bool raw,const std::function<bool()>& same=[] {return true;}) {
+            std::ostringstream log;
+            text=Capture([&]{drive.VerifyPreparedSubchannels(plan,raw,r,log,same);});
+            logText=log.str();
+            return WriteDiscInternal::WithSubchannels(Recording::Verified,r,raw);
+        };
+        begin();
+        check(plan.Analyze([]{return false;}) && plan.repaired==1 && run(true)==Recording::Verified &&
+            r.verified && r.validatedQMatches==1000 && logged("prepared raw P-W stream") &&
+            field("Exact stream verified","YES") && !has("Exact copy verified") &&
+            logged("Validated Q fidelity") && field("Validated Q coverage","100.00% (1000 / 1000)"),
+            "Menu 3 comprehensive readback compares the actual prepared stream after in-memory repair");
+        begin();
+        scripted=[&](DWORD at,unsigned){return at==100 ? controlChange(at) : Position(at);};
+        check(run(true)==Recording::Differences && r.confirmedQDifferences==1 &&
+            logged("Confirmed burn differences"),"Menu 3 repeated Q differences override a clean audio readback");
+        begin();
+        scripted=[](DWORD at,unsigned n){return Position(at>=200 && at<210 && n==1 ? at-3 : at);};
+        check(run(true)==Recording::Inconclusive && r.displacedQ==10 && r.recoveredDisplacedQ==10 &&
+            !r.confirmedQDifferences && r.validatedQMatches==1000 && !r.verified,
+            "Menu 3 displaced readback cannot prove either a burn error or an exact P-W copy");
+        const auto detailed=scanLog();
+        check(field("Stream matches on retry","10 sectors") &&
+            has("All validated Q packets matched the prepared write stream at the requested address.") &&
+            has("10 original reads differed from the prepared write stream.") &&
+            logged("Stream matches on retry") && !logged("SUB ") && !has("the SUB") &&
+            detailed.find("validated Q matches prepared write stream after rereads")!=std::string::npos &&
+            detailed.find("matching the prepared stream at the requested address")!=std::string::npos &&
+            detailed.find("SUB ")==std::string::npos,
+            "Menu 3 console and both logs consistently identify the prepared stream on recovery");
+        begin();
+        check(run(false)==Recording::Verified && !r.referenceLoaded && !r.verified &&
+            logged("Integrity only") && field("Validated Q fidelity","NOT COMPARED") &&
+            WriteDiscInternal::WithSubchannels(Recording::Differences,r,false)==Recording::Differences,
+            "Menu 3 recorder-generated subchannels have no fabricated exact reference");
+        begin();
+        check(run(true,[]{return rawReads<50;})==Recording::Inconclusive && !r.verified &&
+            !r.validatedQMatches && logged("Results discarded") && !has("SUBCHANNEL VERIFICATION RESULT"),
+            "Menu 3 disc changes discard comprehensive readback evidence");
+        begin();
+        scripted=[](DWORD at,unsigned) { if (at==95) g_interrupt.SetInterrupted(true); return Position(at); };
+        check(run(true)==Recording::Inconclusive && r.execution==Execution::Cancelled &&
+            !r.verified && logged("CANCELLED"),"Menu 3 stopping the extra scan preserves the recorded-disc outcome");
+        for (bool frozen:{false,true}) {
+            begin();
+            plan={};
+            plan.mode=BurnMode::Archival;
+            plan.sectors=1000;
+            plan.tracks.emplace_back(1,0,0);
+            plan.tracks.emplace_back(2,500,500);
+            plan.sub.resize(1000);
+            scripted=[frozen](DWORD at,unsigned) {
+                if (frozen) return TwoTrackQ(at,503,505,true);
+                auto q=TwoTrackQ(at,499,499);
+                if (at==499) EncodeMCN(q.data(),"0075677229726",BYTE(at%75));
+                return q;
+            };
+            mutatePW=[frozen](DWORD at,unsigned,PW& pw) {
+                if (frozen && at>=503 && at<505) for (auto& s:pw) s|=0x80;
+            };
+            for (DWORD at=0;at<1000;++at) {
+                BurnFidelity::Overlay(plan.sub[at],*scripted(at,0));
+                mutatePW(at,0,plan.sub[at]);
+            }
+            const auto before=plan.sub;
+            const bool ready=plan.Analyze([]{return false;});
+            const auto result=run(true);
+            check(ready && r.execution==Execution::Completed && r.planned==1000 && r.compared==1000 &&
+                r.validatedQMatches==1000 && !r.sourceLayoutErrors && !r.timingErrors && plan.sub==before &&
+                (frozen ? result==Recording::Verified && !r.affected :
+                    !plan.tracks[1].exactEdge && plan.tracks[1].index01==499 &&
+                    logged("boundary unconfirmed") && has("for scan coverage only") &&
+                    WriteDiscInternal::WithSubchannels(Recording::Inconclusive,r,true)==Recording::Inconclusive),
+                frozen ? "Menu 3 reads a corroborated frozen countdown without spurious timing defects" :
+                "Menu 3 scans every sector when metadata covers INDEX 01 before the CUE edge");
+        }
+    }
     for (bool original : {false,true}) {
         begin();
         readOnlyCD=original;

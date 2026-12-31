@@ -879,6 +879,14 @@ When ripping, OptiScan asks whether to include subchannel data. Enabling it crea
 
 ### Automatic Q-channel recovery
 
+**Menu 1** also checks audio sector addresses, track and index order, metadata control flags, elapsed time and pregap countdowns using the same timing checks as Menu 18. A packet with a good CRC can still belong to a nearby sector. OptiScan reports displacement runs and requests fresh reads at the intended addresses. The other packets in the pregap establish the prevailing countdown convention. A neighboring sector never supplies a replacement.
+
+If the prescan left a gap unresolved, a consistent captured countdown and supporting program clocks on both sides can establish the boundary for analysis. The TOC and saved sector order stay unchanged. A frozen zero countdown at or after the TOC start requires direct transitions and three consecutive elapsed positions.
+
+When you capture physical subchannels, the copy includes two files. **`AudioCD.original.sub`** holds the captured 96-byte P–W records before Q recovery. **`AudioCD.sub`** is the working image named by the CUE. Both are covered by the preservation manifest. The original follows capture order for the selected session and skips any gaps omitted at extraction. If you save pregaps separately, the original retains the captured gaps in sequence. Keep it with the manifest. Audio-only and generated playback images have no original P–W capture.
+
+The copy report separates matching rereads, inferred CRCs, displaced sectors and unresolved packets. Validated audio Q coverage excludes inferred CRCs and tracks lacking a running clock. Recovery of Q alone cannot establish the accuracy of P or R–W.
+
 With subchannel extraction enabled, **Copy Disc** (including Burst and Secure) and **Recovery Rip** check every captured Q-channel CRC before saving. Only failed packets are reread. OptiScan makes up to four passes in disc order. For audio it reads a single sector, then windows of up to three and seven sectors, then a single sector again. Recovery uses up to four of the slowest read settings confirmed by earlier speed commands and matching readbacks on the same drive session and disc, bounded by the starting speed and configured limit. Recording performance descriptors alone never qualify a speed. It can reuse a rate or leave the setting alone if no safe change is available. Each pass shows the actual read speed reported by the drive in kB/s and approximate CD multiples, or “unavailable” if the drive cannot report it. This is a drive setting, not measured transfer throughput.
 
 Two separate rereads must return the same CRC-valid Q packet. Position packets must identify the requested disc address. Catalog and ISRC packets must decode correctly and carry the expected frame within the second. Recovery replaces only Q bits and preserves the original audio, data, P and R–W channels.
@@ -1250,6 +1258,8 @@ OptiScan checks the declared SUB before asking for a blank disc or offering CD-R
 
 ### Subchannel Writing
 
+Menu 3 reviews the associated SUB before selecting a recorder. It reports CRC and timing problems, missing clocks, validated repairs and differences between independently measured Q starts and the CUE. It lists any extra track numbers found in the SUB, including in Raw P-W as saved mode. Playback changes and repairs apply in memory. The source files and original capture stay unchanged. A file with an invalid association cannot supply a reference.
+
 For audio images with a companion SUB, **Write disc** offers three choices before you select the recorder.
 
 | Mode | When to use it | Program timing |
@@ -1312,6 +1322,10 @@ OptiScan asks before SAO drops CUE pre-emphasis flags, catalog numbers or ISRCs.
 A short sector transfer, disc change or uncertain lead-in write stops recording. If you see **Finalization unconfirmed**, the drive received the recording but session closure or release could not be confirmed. Check the disc before attempting another write. If OptiScan cannot confirm the same disc throughout readback, verification is inconclusive.
 
 ### Post-Write Verification
+
+**Menu 3** offers **Standard** (default) and **Comprehensive** before erasing or recording. Comprehensive adds a full Menu 18 scan after standard verification. For a raw P–W burn the reference is the program stream actually prepared for the recorder, including playback timing changes and accepted repairs. A prepared-stream match does not certify that a normalized copy is identical to the source disc. When the recorder generates the subchannels, the extra check assesses integrity only. Test writes skip readback.
+
+The burn log contains the source review and the extra scan summary. A separate subchannel log contains sector details. When a metadata packet hides a transition, the full scan can still compare the recorded sectors. The boundary remains unconfirmed. Repeatable P, Q or R–W differences count as discrepancies. Missing coverage, unresolved reads, or a raw comparison that falls short of an exact match can leave verification inconclusive. Stopping verification never starts another write.
 
 Leave the disc in the recorder. OptiScan checks track numbers, TOC starts and lead-out against the CUE and BIN. It compares pregaps and Q starts with the selected layout and checks that each preceding program belongs to the expected track. For raw recordings, it checks TOC control flags such as pre-emphasis. Archival verification also checks the control flags in sampled Q positions. A separate **TOC/Q timing** check samples countdown and elapsed clocks around each TOC start. The summary lists differences and inconclusive readings separately. If the recorder cannot reopen or you cancel verification after a successful write, OptiScan reports the disc as recorded. Confirmed differences take priority over incomplete checks. A batch stops at that disc.
 

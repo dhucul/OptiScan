@@ -121,6 +121,7 @@
     <ClInclude Include="QRecoveryRead.h" />
     <ClInclude Include="QRecoverySpeed.h" />
     <ClInclude Include="SubchannelBurnCheck.h" />
+    <ClInclude Include="SubchannelTimeline.h" />
     <ClInclude Include="CueSheetImport.h" />
     <ClInclude Include="DiscTypes.h" />
     <ClInclude Include="Drive.h" />
@@ -267,6 +268,7 @@
     <ClCompile Include="OpticalDrive_WriteDisc_Media.cpp" />
     <ClCompile Include="CdRwErase.cpp" />
     <ClCompile Include="BurnSource.cpp" />
+    <ClCompile Include="SubchannelTimeline.cpp" />
     <ClCompile Include="BurnFidelity.cpp" />
     <ClCompile Include="BurnVerification.cpp" />
     <ClCompile Include="OpticalDrive_WriteVerify.cpp" />

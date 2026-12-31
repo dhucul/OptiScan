@@ -62,8 +62,9 @@ std::shared_ptr<BurnFidelity::Image> WriteDiscInternal::SourceReview::Check(
     }
     if (!Pin(binFile, cueFile)) return {};
     auto image = std::make_shared<BurnFidelity::Image>(InspectSource(source, binFile,
-        cueFile, subFile, mode, sectors, tracks, [] { return g_interrupt.IsInterrupted(); }));
+        cueFile, subFile, mode, sectors, tracks, [] { return g_interrupt.IsInterrupted(); },menu3));
     if (g_interrupt.IsInterrupted()) return {};
+    if (!image->subchannelReview.empty()) std::cout<<image->subchannelReview;
     if (mode == BurnMode::Archival && source.HasGeneratedPW()) {
         Console::Error(image->reason.c_str());
         std::cout << '\n';
@@ -140,7 +141,7 @@ Recording OpticalDrive::WriteDisc(const std::wstring& binFile,
     WriteDiscInternal::ApplyPlaybackPregaps(*image, tracks);
     using WriteDiscInternal::WriteMethod;
     const auto completed = [&](WriteMethod method) {
-        return audioOnly ? WriteDiscInternal::VerifyBurn(m_drive, binFile, *image, method)
+        return audioOnly ? WriteDiscInternal::VerifyBurn(*this, binFile, *image, method)
                          : Recording::Inconclusive;
     };
 

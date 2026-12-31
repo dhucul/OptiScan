@@ -5,6 +5,7 @@
 #include "WriteDiscInternal.h"
 #include "ArtifactTransaction.h"
 #include <algorithm>
+#include <fstream>
 #include <new>
 #include <ostream>
 
@@ -100,6 +101,7 @@ void PrintCopyResults(std::ostream& out, OpticalDrive& copier, const DiscInfo& d
         if (!warnings.preEmphasis.empty()) out << "[WARN] " << warnings.preEmphasis << '\n';
     }
     if (!prepared) q.PrintSummary(out);
+    if (!q.originalPW.empty()) out<<"Original P-W preserved in the .original.sub file. The CUE uses the working .sub.\n";
     if (!hasAudio)
         out << "[N/A] Burn suitability | The audio CD writer requires audio tracks.\n";
     else if (hasData)
@@ -135,7 +137,7 @@ uint64_t SpaceRequired(const DiscInfo& disc, bool generateSub, const SecureRipCo
     const uint64_t secureRows = config.mode > SecureRipMode::Disabled
         ? static_cast<uint64_t>(config.maxPasses) + 1 : 0; // sweeps plus rescue
     const uint64_t perSector = (sub ? RAW_SECTOR_SIZE : AUDIO_SECTOR_SIZE)
-        + 96 + (disc.includeSubchannel ? 192 : 0) + 96 * secureRows;
+        + 96 + (disc.includeSubchannel ? 192 + SUBCHANNEL_SIZE : 0) + 96 * secureRows;
     for (const auto& t : disc.tracks) {
         if (disc.selectedSession && disc.selectedSession != t.session) continue;
         const DWORD start = disc.pregapMode == PregapMode::Skip ? t.startLBA : t.pregapLBA;
@@ -177,6 +179,23 @@ bool StageLogs(OpticalDrive& drive, const DiscInfo& disc, const CopyQRecovery::R
     const SecureRipResult* secure, ArtifactTransaction& publication, const std::wstring& base,
     std::vector<std::wstring>& artifacts) {
     if (publication.Stopped() || disc.readLog.empty()) return false;
+    if (!q.originalPW.empty()) {
+        if (!disc.includeSubchannel || q.originalPW.size()!=disc.rawSectors.size()) return false;
+        const auto original=publication.StageNamed(base+L".original.sub");
+        if (original.empty()) return false;
+        std::ofstream file(original,std::ios::binary);
+        file.write(reinterpret_cast<const char*>(q.originalPW.data()),
+            std::streamsize(q.originalPW.size())*SUBCHANNEL_SIZE);
+        file.close();
+        if (!file || publication.Stopped()) return false;
+        // Verify the independently archived bytes before hashing and publishing.
+        std::ifstream saved(original,std::ios::binary);
+        std::array<BYTE,SUBCHANNEL_SIZE> pw{};
+        for (const auto& expected:q.originalPW)
+            if (!saved.read(reinterpret_cast<char*>(pw.data()),pw.size()) || pw!=expected) return false;
+        if (saved.peek()!=std::char_traits<char>::eof() || saved.bad()) return false;
+        artifacts.push_back(original.wstring());
+    }
     const auto readPath = publication.StageNamed(base + L".log");
     if (readPath.empty() || !drive.SaveReadLog(disc, readPath.wstring(), &q)) return false;
     artifacts.push_back(readPath.wstring());
