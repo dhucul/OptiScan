@@ -984,6 +984,18 @@ struct SubchannelBurnResult {
 	int validatedPW = 0, tracksMissingPositions = 0;
 	int compared = 0, exactMatches = 0, pMatches = 0, qMatches = 0, rwMatches = 0;
 	int sourceCrcErrors = 0; // Entire loaded SUB, including sectors outside quick windows
+	int sourceLayoutErrors = 0; // CRC-valid Q inconsistent with the source's own clocks
+	int sourceTracksMissingPositions = 0;
+	int timingExcludedQ = 0; // Raw packets lacking a track clock on either side
+	int confirmedLayoutDifferences = 0; // Subset of confirmed Q differences
+	// Only real packets at the requested LBA that passed the final timeline.
+	// The four outcomes partition ValidatedQ() when a reference was loaded.
+	int validatedQMatches = 0, invalidSourceQDifferences = 0;
+	int confirmedQDifferences = 0, unconfirmedQDifferences = 0;
+	int restoredQMatches = 0; // First Q differed, accepted rereads match the SUB
+	int repeatedPDifferences = 0, repeatedRWDifferences = 0;
+	int RawQ() const { return validatedPW - singleBit - multiBit; }
+	int ValidatedQ() const { return RawQ() - timingExcludedQ; }
 	// Mutually exclusive Q mismatch counts for the compared first reads.
 	int sourceOnlyBadCrc = 0, readOnlyBadCrc = 0, bothBadCrc = 0, bothValidCrc = 0;
 	int identicalBadCrc = 0; // Included in qMatches, never a clean integrity result

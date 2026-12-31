@@ -36,6 +36,7 @@ namespace {
 enum class Mode { SecureCapture, Good, NoAudio, HalfAudio, NoRaw, EmptyRaw, HalfRaw, FormattedOnly, RawRW, BadCrc,
     BadQ, FailSeeks, PartialSeeks, PairFail, OriginFail, CancelControl, CancelQProbe };
 Mode mode = Mode::Good;
+bool readOnlyCD=false;
 using Packet = BurnFidelity::Q;
 std::filesystem::path logRoot;
 std::function<std::optional<Packet>(DWORD,unsigned)> scripted;
@@ -123,7 +124,7 @@ void Reset(Mode next) {
     surfaceMedia=MediaIdentity{1,7};trayReady=lockAccepted=true;signalChange=false;
     trayDepth=lockCalls=unlockCalls=identityQueries=0;
     scripted={}; mutatePW={}; attempts.clear(); qWindows.clear(); formatted=tocReads=0; leadOut=70;
-    mode = next; audioReads = rawReads = seekCalls = 0; boundaryReads.clear();
+    mode = next; readOnlyCD=false; audioReads = rawReads = seekCalls = 0; boundaryReads.clear();
     g_interrupt.SetInterrupted(false);
 }
 std::string Capture(const std::function<void()>& run) {
@@ -1962,7 +1963,11 @@ bool ScsiDrive::ReadSectorsAudioOnly(DWORD at,DWORD count,BYTE* data,C2ReadTrace
     return !onAudioBlock || onAudioBlock(at,count,data,*trace);
 }
 bool ScsiDrive::TestOverread(bool) { return false; }
-bool ScsiDrive::GetMediaProfile(WORD& profile, std::string& name) { profile = 0x0009; name = "CD-R"; return true; }
+bool ScsiDrive::GetMediaProfile(WORD& profile, std::string& name) {
+    profile=readOnlyCD ? 0x0008 : 0x0009;
+    name=readOnlyCD ? "CD-ROM" : "CD-R";
+    return true;
+}
 bool ScsiDrive::ReadSectorAudioOnly(DWORD at, BYTE* audio, C2ReadTrace*) {
     ++audioReads;
     if (verifyRead) return verifyRead(at,audio);
@@ -2202,6 +2207,9 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(field("Exact copy verified","NO") && field("R-W content detected","NONE IN SAMPLE") &&
         has("The sample matched. Use a full scan to verify the copy."),
         "a perfect sample is qualified on screen");
+    check(r.ValidatedQ()==r.planned && r.validatedQMatches==r.planned &&
+        field("Validated Q coverage","100.00% ("+std::to_string(r.planned)+" / "+std::to_string(r.planned)+")") &&
+        has("CD-R vs SUB, sample"),"quick Q coverage is scoped to the planned sample");
     {
         const auto& build=BuildInfo::Current();
         const auto& log=logText;
@@ -2262,6 +2270,61 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
                 s.find("Exact P-W sector matches: 1000 / 1000 (100.0000%")!=s.npos &&
                 s.find("EXACT COPY VERIFIED")!=s.npos && s.find("CANCELLED")==s.npos;
         }),"clean first reads publish a verified result with no recovery passes, even with a later Stop");
+    check(field("Validated Q fidelity","100.0000% (1000 / 1000)") &&
+        field("Validated Q coverage","100.00% (1000 / 1000)") &&
+        field("Source SUB integrity","NO Q PACKET ERRORS DETECTED") && !r.confirmedQDifferences &&
+        logged("Validated Q fidelity") && logged("Validated Q coverage"),
+        "a full clean scan publishes both Q percentages on screen and in the log");
+
+    // Valid control changes differ from a clock shift. They need a second
+    // observation before a source disagreement can be called repeatable.
+    auto controlChange=[](DWORD at) {
+        auto q=Position(at);
+        q[0]^=0x20;
+        SubchannelFillCRC(q.data());
+        return q;
+    };
+    for (bool original : {false,true}) {
+        begin();
+        readOnlyCD=original;
+        scripted=[&](DWORD at,unsigned) { return at==100 ? controlChange(at) : Position(at); };
+        scan();
+        check(ok && !r.verified && attempts[100]==2 && r.confirmedQDifferences==1 &&
+            !r.invalidSourceQDifferences && !r.unconfirmedQDifferences &&
+            field("Validated Q fidelity","99.9000% (999 / 1000)") && field("  Q differences","1") &&
+            has("Confirmed burn differences")==!original && has("Confirmed disc differences")==original &&
+            logged("LBA 100 | confirmed Q difference vs valid SUB at requested address"),
+            original ? "a repeatable difference on a CD-ROM is not attributed to a burn" :
+                "a valid Q change outside a boundary is repeated before reporting a CD-R difference");
+    }
+    begin();
+    scripted=[&](DWORD at,unsigned n) {return at==100 && n==1 ? controlChange(at) : Position(at);};
+    scan();
+    check(ok && !r.verified && r.exactMatches==999 && r.restoredQMatches==1 && !r.confirmedQDifferences &&
+        field("Validated Q fidelity","100.0000% (1000 / 1000)") && field("Q matched SUB on retry","1 sector"),
+        "a one-off difference is a readback problem when the accepted pair matches the SUB");
+    begin();
+    scripted=[&](DWORD at,unsigned n) {
+        if (at!=100) return Position(at);
+        if (n>1) return controlChange(at);
+        auto q=Position(at);
+        q[11]^=1;
+        return q;
+    };
+    scan();
+    check(ok && r.recovered==1 && r.confirmedQDifferences==1 && r.validatedQMatches==999 &&
+        !r.restoredQMatches && field("Validated Q fidelity","99.9000% (999 / 1000)"),
+        "an accepted reread pair is compared at the requested address, never assumed to match");
+    begin();
+    scripted=[&](DWORD at,unsigned) {
+        if (at==100) { g_interrupt.SetInterrupted(true); return controlChange(at); }
+        return Position(at);
+    };
+    scan();
+    check(!ok && r.execution==Execution::Cancelled && r.unconfirmedQDifferences==1 &&
+        !r.confirmedQDifferences && field("Unconfirmed Q diffs","1") &&
+        field("Validated Q coverage","10.10% (101 / 1000)") && has("CD-R vs SUB, partial"),
+        "cancellation before confirmation leaves a valid single observation unconfirmed");
 
     // Like the full-disc report, include a shifted run with both accepted and
     // unresolved clocks, a bad payload, a CRC-only inference and overlapping
@@ -2304,6 +2367,11 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         field("  -3 frames","10 sectors") && field("  Recovery success","90.00% (9 / 10)") &&
         has("12 original reads differed from the SUB.\nAn exact reproduction could not be established.\nPreserve raw subchannels."),
         "completed console report separates coverage, original fidelity, Q recovery and unresolved checks");
+    check(r.ValidatedQ()==997 && r.validatedQMatches==997 && r.restoredQMatches==9 &&
+        !r.confirmedQDifferences && field("Validated Q coverage","99.70% (997 / 1000)") &&
+        field("Validated Q fidelity","100.0000% (997 / 997)") && field("  Q matches shifted SUB","10 / 10") &&
+        has("All validated Q packets matched the SUB at the requested address.") && !r.verified,
+        "shifted reads, CRC inferences and unresolved packets never inflate validated Q fidelity or coverage");
 
     begin();
     scripted=[](DWORD at,unsigned n) {return Position(at>=20 && at<30 && n==1 ? at-3 : at);};
@@ -2347,6 +2415,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
             s.find("NO SOURCE COMPARISON")!=s.npos;
     }),"a clean scan without a SUB identifies all Q packets as valid first reads");
     check(field("Original SUB match","NOT COMPARED") && field("Exact copy verified","NOT CHECKED") &&
+        field("Validated Q fidelity","NOT COMPARED") && field("Validated Q coverage","100.00% (1000 / 1000)") &&
+        !has("Confirmed burn differences") && !has("Source SUB integrity") &&
         field("  Valid first reads","1000") && !has("Displacement detected") && !has("Source SUB CRC errors"),
         "console distinguishes an omitted SUB from a failed comparison");
     begin();
@@ -2487,6 +2557,25 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         sample.tracks.back().session=2;
         scan(true,false);
         check(!r.displacedQ && r.unresolved==3,"displacement cannot borrow a clock from a different session");
+        sample.tracks.back().session=sample.tracks.front().session;
+        // Both images have internally consistent clocks, but the reference
+        // begins track 2 one sector earlier. Neither side has a bad packet.
+        begin();
+        scripted=[&](DWORD at,unsigned){return clock(at);};
+        source(1000,[](DWORD at,PW& pw) {
+            if (at<499) return;
+            Packet q{};
+            BuildPositionQ(q.data(),0,2,1,0,BYTE((at-499)/75),BYTE((at-499)%75),
+                0,BYTE((at+150)/75),BYTE(at%75));
+            BurnFidelity::Overlay(pw,q);
+        });
+        scan();
+        check(ok && !r.sourceLayoutErrors && !r.invalidSourceQDifferences && r.confirmedQDifferences==501 &&
+            r.confirmedLayoutDifferences==501 && r.validatedQMatches==499 && r.ValidatedQ()==1000 &&
+            field("Source SUB integrity","NO Q PACKET ERRORS DETECTED") &&
+            field("  Of these, layout","501 (track, index or relative time)") &&
+            logged("LBA 499 | confirmed track, index or relative time difference") &&
+            !has("suspect source packets"),"a one-frame track start change is a repeatable layout difference");
         sample.tracks=originalTracks;
     }
 
@@ -2542,6 +2631,31 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         check(r.sourceOnlyBadCrc==1 && r.readOnlyBadCrc==2 && r.bothValidCrc==197 && !r.bothBadCrc &&
             r.displacements.size()==3 && r.displacements.back().sourceMatches==88,
             "a displaced read can also have a bad source CRC at its requested LBA");
+        auto outlier=[&](DWORD at) {
+            auto q=clock(at);
+            if (at==500) {
+                q[5]=BinToBcd(38); // 4:38 rather than the prevailing 4:37.
+                SubchannelFillCRC(q.data());
+            }
+            return q;
+        };
+        for (bool onSource:{true,false}) {
+            begin();
+            source(1000,[&](DWORD at,PW& pw) {
+                BurnFidelity::Overlay(pw,onSource ? outlier(at) : clock(at));
+                pause(at,pw);
+            });
+            scripted=[&](DWORD at,unsigned){return onSource ? clock(at) : outlier(at);};
+            mutatePW=[&](DWORD at,unsigned,PW& pw){pause(at,pw);};
+            scan();
+            check(!r.confirmedQDifferences && r.validatedQMatches==999 && (onSource ?
+                ok && r.sourceLayoutErrors==1 && r.invalidSourceQDifferences==1 &&
+                field("SUB timing/layout errors","1 (entire file)") :
+                !ok && !r.sourceLayoutErrors && r.timingErrors==1 && r.unresolved==1 &&
+                r.ValidatedQ()==999 && attempts[500]==6),
+                onSource ? "one early source countdown outlier cannot invalidate the rest of the gap" :
+                    "the drive countdown convention also comes from the gap, not the first packet");
+        }
         sample.tracks=originalTracks;
     }
     begin();
@@ -2595,6 +2709,19 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         "CRC breakdown partitions original mismatches and counts identical bad packets separately");
     check(r.sourceCrcErrors==3 && r.exactMatches==996 && logged("Source SUB CRC errors: 3 (entire file)"),
         "source total includes identical bad packets and counts each invalid source once");
+    check(r.sourceLayoutErrors==1 && r.invalidSourceQDifferences==4 && r.validatedQMatches==996 &&
+        !r.confirmedQDifferences && field("Validated Q fidelity","99.6000% (996 / 1000)") &&
+        field("Source SUB integrity","QUESTIONABLE") && field("Q diffs vs invalid SUB","4") &&
+        logged("LBA 103 | validated Q differs from SUB with timing/layout conflict") &&
+        has("All validated Q differences involved suspect source packets."),
+        "bad source CRCs and CRC-valid misplaced source packets lower literal fidelity without accusing the burn");
+    begin();
+    source(1000,[](DWORD,PW& pw){pw[95]^=0x40;});
+    scan();
+    check(ok && !r.verified && r.invalidSourceQDifferences==1000 && !r.confirmedQDifferences &&
+        field("Validated Q fidelity","0.0000% (0 / 1000)") && field("Confirmed differences","NOT ASSESSED") &&
+        !has("Confirmed burn differences"),
+        "a wholly invalid source has measurable literal fidelity but no trustworthy burn comparison");
     source(1000);
     begin();
     scripted=[](DWORD at,unsigned)->std::optional<Packet> {
@@ -2628,6 +2755,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(!ok && r.emptySubchannel==200 && !r.readFailures && !r.validatedPW && !r.compared &&
         logged("not assessed") && !logged("0 / 0 Q-validated"),"empty P-W responses cannot establish content or coverage");
     check(field("Original SUB match","NO READABLE FIRST READS") && field("Subchannels present","UNCONFIRMED") &&
+        field("Validated Q fidelity","NO VALIDATED Q") && field("Validated Q coverage","0.00% (0 / 1000)") &&
+        field("Confirmed differences","NOT ASSESSED") &&
         field("R-W content detected","UNCONFIRMED") && !has("0 / 0") && logSummaryMatches([](const auto& s) {
         return s.find("Exact P-W sector matches: no readable first reads")!=s.npos &&
             s.find("FINAL VERDICT: SUBCHANNEL CONTENT UNCONFIRMED")!=s.npos && s.find("0 / 0")==s.npos;
@@ -2738,6 +2867,38 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         EncodeMCN(q.data(),"0075677229726",BYTE(at%75));
         return q;
     };
+    for (bool onSource:{true,false}) {
+        begin();
+        auto code=[&](DWORD at,bool bad) {
+            if (at!=100 && at!=101) return Position(at);
+            auto q=metadata(at);
+            if (at==101) EncodeISRC(q.data(),"USABC1200001",BYTE(at%75));
+            if (bad) {q[0]|=0x40;SubchannelFillCRC(q.data());}
+            return q;
+        };
+        source(1000,[&](DWORD at,PW& pw) {BurnFidelity::Overlay(pw,code(at,onSource));});
+        scripted=[&](DWORD at,unsigned){return code(at,!onSource);};
+        scan();
+        check(!r.confirmedQDifferences && r.validatedQMatches==998 && !r.sourceCrcErrors &&
+            (onSource ? ok && r.metadata==2 && r.sourceLayoutErrors==2 && r.invalidSourceQDifferences==2 :
+            !ok && !r.metadata && !r.sourceLayoutErrors && r.unresolved==2 && r.ValidatedQ()==998 &&
+            logged("Invalid Q format or control: 2 / 2")),
+            onSource ? "MCN and ISRC packets with data control cannot serve as valid audio references" :
+                "repeated MCN and ISRC reads flagged as data fail audio validation");
+    }
+    for (bool onSource:{true,false}) {
+        begin();
+        source(1000,[&](DWORD at,PW& pw) {if (onSource) BurnFidelity::Overlay(pw,metadata(at));});
+        scripted=[&](DWORD at,unsigned){return onSource ? Position(at) : metadata(at);};
+        scan();
+        check(!r.ValidatedQ() && r.timingExcludedQ==1000 && r.compared==1000 &&
+            !r.confirmedQDifferences && field("Validated Q coverage","0.00% (0 / 1000)") &&
+            field("Confirmed differences","NOT ASSESSED") && logged("Excluded for timing") &&
+            (onSource ? r.sourceTracksMissingPositions==1 && field("Source SUB integrity","INSUFFICIENT TIMING") :
+                r.tracksMissingPositions==1 && !r.sourceTracksMissingPositions),
+            onSource ? "an MCN-only SUB cannot establish a comparison clock" :
+                "MCN-only drive reads cannot establish full validated coverage");
+    }
     begin();
     scripted=[&](DWORD at,unsigned){return metadata(at);};
     source(1000,[&](DWORD at,PW& pw){BurnFidelity::Overlay(pw,metadata(at));});
@@ -2770,6 +2931,19 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     check(!ok && r.validMsfTiming==501 && r.tracksMissingPositions==1 &&
         logged("Track 2 has insufficient") && !logged("[OK] CLEAN"),
         "a well-covered track cannot supply a different track's missing second clock");
+    source(1000,[&](DWORD at,PW& pw){BurnFidelity::Overlay(pw,*scripted(at,1));});
+    begin();
+    scripted=[&](DWORD at,unsigned){
+        if (at<500) return at==100 ? controlChange(at) : Position(at);
+        Packet q{};
+        BuildPositionQ(q.data(),0,2,1,0,BYTE((at-500)/75),BYTE((at-500)%75),
+            0,BYTE((at+150)/75),BYTE(at%75));
+        return q;
+    };
+    scan();
+    check(r.ValidatedQ()==500 && r.sourceTracksMissingPositions==1 && r.confirmedQDifferences==1 &&
+        r.validatedQMatches==499 && field("Validated Q coverage","50.00% (500 / 1000)") &&
+        logged("Source track 2 has insufficient"),"one missing source track clock leaves other tracks comparable");
     sample.tracks.pop_back();
     sample.tracks.front().endLBA=999;
     source(1000);
@@ -2800,6 +2974,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     mutatePW=[](DWORD,unsigned,PW& pw){pw[0]|=1;};
     scan();
     check(!ok && r.execution==Execution::Completed && r.readFailures==70 && r.recovered==70 &&
+        field("Validated Q fidelity","100.0000% (70 / 70)") && field("Validated Q coverage","100.00% (70 / 70)") &&
+        !r.restoredQMatches && !r.confirmedQDifferences &&
         r.formattedQVerified && !r.compared && !r.verified && outcome()==MenuOutcome::CompletedWithWarnings &&
         field("Scan status","COMPLETED WITH UNRESOLVED CHECKS") && field("Sector coverage (full)","0 / 70 (0.00%)") &&
         field("Raw P-W source","REREADS ONLY") && field("R-W content detected","YES") &&
@@ -2859,6 +3035,9 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     };
     scan();
     check(ok && !r.verified && r.pMatches==69 && r.qMatches==70 && r.rwMatches==69 &&
+        r.repeatedPDifferences==1 && r.repeatedRWDifferences==1 && !r.confirmedQDifferences &&
+        field("  Other channels","P 1 | R-W 1") && has("Repeated differences were confined to P and R-W.") &&
+        field("Validated Q fidelity","100.0000% (70 / 70)") &&
         r.pChannelCorrect==69 && r.rwDataPresent==1 && r.subchannelBurned && logged("MISMATCH"),
         "independent masks expose even a single repeated R-W bit and a P difference");
     begin();
@@ -2868,6 +3047,7 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     };
     scan();
     check(!ok && r.unstableP==1 && r.unstableRW==1 && !r.rwDataPresent &&
+        !r.repeatedPDifferences && !r.repeatedRWDifferences &&
         !r.verified && r.compared==70 && logged("UNCONFIRMED") &&
         has("P and R-W repeats were not confirmed.") && !has("read errors prevent verification"),
         "contradictory P or R-W reads block a verified grade even with a matching first read");
@@ -2977,6 +3157,7 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     };
     scan();
     check(ok && r.exactMatches==70 && r.identicalBadCrc==1 && !r.verified &&
+        field("Validated Q coverage","98.57% (69 / 70)") && !r.confirmedQDifferences &&
         has("The SUB and readback share invalid Q checksums.") && !has("read errors prevent verification"),
         "an invalid checksum shared with the source is identified even when the original bytes match");
     begin();
@@ -3031,6 +3212,18 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     sample.tracks[1].isAudio=false;
     scan();
     check(!ok && !r.referenceLoaded && !rawReads,"mixed data and audio cannot produce false whole-SUB verification");
+    sample.tracks.resize(1);
+    sample.tracks.front().endLBA=24999;
+    sample.leadOutLBA=25000;
+    begin();
+    scripted=[](DWORD at,unsigned)->std::optional<Packet>{
+        if (at==100) return {};
+        return Position(at);
+    };
+    scan(true,false);
+    check(!ok && r.unresolved==1 && field("Sector coverage (full)","24999 / 25000 (99.9960%)") &&
+        field("Validated Q coverage","99.9960% (24999 / 25000)") && logged("99.9960%"),
+        "a single missing sector on a long disc cannot round either coverage result up to 100 percent");
     Reset(Mode::Good);
     return failures;
 }

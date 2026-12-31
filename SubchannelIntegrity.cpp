@@ -112,6 +112,21 @@ size_t PhysicalTrack(const DiscInfo& layout, size_t extent, DWORD at) {
     return extent;
 }
 
+// Checks that require only this packet and its requested address. The data
+// control bit is invalid on audio tracks for metadata as well as positions.
+unsigned PacketFaults(DWORD at, const Q& q) {
+    if (!BurnFidelity::Valid(q)) return BadCrc;
+    if ((q[0]&15)!=1) {
+        if ((q[0]&0x40) || !PregapCrc::DecodeQMetadata(q)) return Invalid;
+        return q[9]==BinToBcd(BYTE(at%75)) ? 0u : Absolute;
+    }
+    unsigned faults=0;
+    if (q[6] || (q[0]&0x40)) faults|=Invalid;
+    if (Frames(q.data()+7)!=int(at)+150) faults|=Absolute;
+    if (q[2]>0x99 || (q[2]&15)>9) faults|=Index|Invalid;
+    return faults;
+}
+
 // Walk positions in physical order. Never move the TOC or rediscover
 // a pregap. Metadata has an absolute frame but no running track clock.
 struct Timeline {
@@ -120,22 +135,15 @@ struct Timeline {
     std::optional<int> convention;
 
     unsigned Inspect(const DiscInfo& layout, size_t extent, DWORD at, const Q& q) {
-        if (!BurnFidelity::Valid(q)) return BadCrc;
-        if ((q[0]&15)!=1) {
-            if (!PregapCrc::DecodeQMetadata(q)) return Invalid;
-            return q[9]==BinToBcd(BYTE(at%75)) ? 0u : Absolute;
-        }
+        unsigned faults=PacketFaults(at,q);
+        if ((faults&BadCrc) || (q[0]&15)!=1) return faults;
         const auto* t = &layout.tracks[extent];
         if (owner != t) {
             owner=t;
             previousIndex=0;
             convention.reset();
         }
-        unsigned faults = 0;
-        if (q[6] || (q[0]&0x40)) faults |= Invalid;
-        if (Frames(q.data()+7) != int(at)+150) faults |= Absolute;
         if (q[1]!=BinToBcd(BYTE(t->trackNumber))) faults |= Track | Boundary;
-        if (q[2]>0x99 || (q[2]&15)>9) faults |= Index | Invalid;
         if (faults) return faults;
         const DWORD start=Start(*t);
         const int relative=Frames(q.data()+3);
@@ -161,7 +169,7 @@ struct Reading {
     unsigned faults;
     BYTE minIndex=1, maxIndex=0x99;
     std::optional<int> convention{};
-    bool displaced=false;
+    bool displaced=false, accepted=false;
 };
 
 // Look for a running Q clock in adjacent first reads before recovery can
@@ -233,35 +241,46 @@ void FindDisplacements(const DiscInfo& layout, std::vector<Reading>& readings,
     }
 }
 
-// Resolve order against both sides of a transition. A single high index
-// must not become the baseline for every later sector. Keep the longest
-// nondecreasing sequence of independently valid program positions per track.
+// Keep the longest nondecreasing sequence. A single high track or index
+// must not become the baseline for every later sector.
+struct OrderedPositions {
+    std::vector<size_t> tails, predecessor;
+    explicit OrderedPositions(size_t size) : predecessor(size) {}
+    void Add(size_t i, const auto& key) {
+        auto next=std::upper_bound(tails.begin(),tails.end(),key(i),
+            [&](auto value,size_t slot){return value<key(slot);});
+        predecessor[i]=next==tails.begin() ? predecessor.size() : *(next-1);
+        if (next==tails.end()) tails.push_back(i);
+        else *next=i;
+    }
+    size_t Last() const { return tails.empty() ? predecessor.size() : tails.back(); }
+};
+
 // A discarded packet is a retry target, never a vote for a nearby CRC.
 void SetIndexBounds(const DiscInfo& layout,std::vector<Reading>& readings,
-    std::vector<ScanSector>& samples,std::ostream& log) {
-    std::vector<size_t> tails, predecessor(samples.size());
+    std::vector<ScanSector>& samples,std::ostream* log, bool voteCountdown) {
+    OrderedPositions order(samples.size());
     auto index=[&](size_t i){return samples[i].packet[2];};
     for (size_t begin=0;begin<readings.size();) {
         const auto track=readings[begin].owner;
         const auto start=Start(layout.tracks[track]);
-        tails.clear();
+        order.tails.clear();
         size_t end=begin;
-        std::optional<int> convention;
+        int votes[2]{};
         for (;end<readings.size() && readings[end].owner==track;++end) {
             const auto& sample=samples[end];
             const auto& r=readings[end];
             if (sample.omitted || r.faults || (sample.packet[0]&15)!=1) continue;
             if (r.at<start) {
-                convention=int(start-r.at)-Frames(sample.packet.data()+3);
+                // Inspect has already restricted the delta to zero or one.
+                ++votes[int(start-r.at)-Frames(sample.packet.data()+3)];
                 continue;
             }
-            auto next=std::upper_bound(tails.begin(),tails.end(),index(end),
-                [&](BYTE value,size_t slot){return value<index(slot);});
-            predecessor[end]=next==tails.begin() ? samples.size() : *(next-1);
-            if (next==tails.end()) tails.push_back(end);
-            else *next=end;
+            order.Add(end,index);
         }
-        size_t anchor=tails.empty() ? samples.size() : tails.back();
+        std::optional<int> convention;
+        if (votes[0]!=votes[1]) convention=votes[1]>votes[0] ? 1 : 0;
+        size_t anchor=order.Last();
         BYTE high=0x99;
         for (size_t i=end;i>begin;) {
             --i;
@@ -269,16 +288,27 @@ void SetIndexBounds(const DiscInfo& layout,std::vector<Reading>& readings,
             r.maxIndex=high;
             if (r.at<start) {
                 r.convention=convention;
+                if (voteCountdown && !r.faults && !samples[i].omitted && (samples[i].packet[0]&15)==1 &&
+                    (!convention || int(start-r.at)-Frames(samples[i].packet.data()+3)!=*convention)) {
+                    r.faults=Countdown;
+                    samples[i].retry=true;
+                    if (log) {
+                        LogPacket(*log,r.at,"original",samples[i].packet);
+                        *log<<"LBA "<<r.at<<" initial | Pregap countdown errors\n";
+                    }
+                }
                 continue;
             }
             if (i==anchor) {
                 high=index(i);
-                anchor=predecessor[i];
+                anchor=order.predecessor[i];
             } else if (!samples[i].omitted && !r.faults && (samples[i].packet[0]&15)==1) {
                 r.faults=Index;
                 samples[i].retry=true;
-                LogPacket(log,r.at,"original",samples[i].packet);
-                log<<"LBA "<<r.at<<" initial | Index progression errors\n";
+                if (log) {
+                    LogPacket(*log,r.at,"original",samples[i].packet);
+                    *log<<"LBA "<<r.at<<" initial | Index progression errors\n";
+                }
             }
         }
         BYTE low=1;
@@ -289,6 +319,113 @@ void SetIndexBounds(const DiscInfo& layout,std::vector<Reading>& readings,
                 low=index(i);
         }
         begin=end;
+    }
+}
+
+// An elapsed position gives an independent INDEX 01 estimate (LBA - elapsed).
+// A lone outlier cannot move the start, and a tie cannot establish one.
+std::optional<DWORD> ProgramStart(std::vector<DWORD>& votes) {
+    if (votes.empty()) return {};
+    const auto middle=votes.begin()+votes.size()/2;
+    std::nth_element(votes.begin(),middle,votes.end());
+    if (std::count(votes.begin(),votes.end(),*middle)<=int(votes.size()/2)) return {};
+    return *middle;
+}
+
+// The SUB covers LBA 0 through lead-out, even for a quick scan. Derive its
+// clocks before comparing them to the inserted disc. The disc can identify
+// a track with no source clock, but cannot supply that missing clock.
+void InspectSourceQ(const DiscInfo& layout,SubchannelBurnCheck::Check& check) {
+    using SourceQ=SubchannelBurnCheck::Check::SourceQ;
+    const DWORD count=DWORD(check.reference.size());
+    std::vector<ScanSector> samples(count);
+    std::vector<Reading> readings;
+    readings.reserve(count);
+    std::array<std::vector<DWORD>,100> votes;
+    for (DWORD at=0;at<count;++at) {
+        auto& q=samples[at].packet;
+        q=BurnFidelity::Extract(check.reference[at]);
+        auto& r=readings.emplace_back(Reading{at,0,PacketFaults(at,q)});
+        if (r.faults || (q[0]&15)!=1) continue;
+        const int elapsed=Frames(q.data()+3);
+        if (!q[1] || q[1]>0x99 || (q[1]&15)>9 || elapsed<0 || (q[2] && elapsed>int(at))) {
+            r.faults=Invalid;
+            continue;
+        }
+        r.owner=BcdToBin(q[1]);
+        if (q[2]) votes[r.owner].push_back(at-DWORD(elapsed));
+    }
+    DiscInfo source;
+    source.tracks.resize(votes.size()); // Indexed by the packet's track number.
+    std::array<bool,100> known{};
+    for (size_t n=1;n<votes.size();++n) {
+        const auto start=ProgramStart(votes[n]);
+        if (!start) continue;
+        auto& t=source.tracks[n];
+        t.trackNumber=int(n);
+        t.startLBA=*start;
+        known[n]=true;
+    }
+    {
+        OrderedPositions order(count);
+        for (auto& r:readings) {
+            if (!r.owner) continue;
+            if (!known[r.owner]) {
+                samples[r.at].omitted=true; // No consistent elapsed clock.
+                continue;
+            }
+            Timeline independent;
+            r.faults=independent.Inspect(source,r.owner,r.at,samples[r.at].packet);
+            if (!r.faults) order.Add(r.at,[&](size_t i){return readings[i].owner;});
+        }
+        size_t anchor=order.Last();
+        for (auto it=readings.rbegin();it!=readings.rend();++it) {
+            if (it->at==anchor) anchor=order.predecessor[anchor];
+            else if (it->owner && !it->faults && !samples[it->at].omitted) it->faults=Track;
+        }
+    }
+    // Carry the preceding owner across metadata and damaged packets so
+    // they cannot split the countdown votes or the index-order check.
+    size_t previous=0;
+    for (auto& r:readings) {
+        if (!r.owner || r.faults || samples[r.at].omitted) r.owner=previous;
+        else previous=r.owner;
+    }
+    SetIndexBounds(source,readings,samples,nullptr,true);
+    std::array<unsigned,100> positions{};
+    for (const auto& r:readings) {
+        const auto& q=samples[r.at].packet;
+        if (!r.faults && !samples[r.at].omitted && (q[0]&15)==1 && q[2]) ++positions[r.owner];
+    }
+    std::array<bool,100> timed{};
+    for (size_t n=1;n<known.size();++n) {
+        if (!known[n]) continue;
+        const auto start=Start(source.tracks[n]);
+        // Only an actual one-sector program can be anchored by one position.
+        const bool single=start+1==count || (n<99 && known[n+1] && Start(source.tracks[n+1])==start+1);
+        timed[n]=positions[n]>=(single ? 1u : 2u);
+    }
+    for (const auto& t:layout.tracks) {
+        if (timed[t.trackNumber]) continue;
+        ++check.result.sourceTracksMissingPositions;
+        check.log<<"Source track "<<t.trackNumber<<" has insufficient program Q positions.\n";
+    }
+    check.sourceQuality.resize(count,SourceQ::Valid);
+    size_t extent=0;
+    for (const auto& r:readings) {
+        while (r.at>layout.tracks[extent].endLBA) ++extent;
+        if (r.faults&BadCrc) {
+            check.sourceQuality[r.at]=SourceQ::BadCrc;
+            ++check.result.sourceCrcErrors;
+        } else if (r.faults) {
+            check.sourceQuality[r.at]=SourceQ::BadLayout;
+            ++check.result.sourceLayoutErrors;
+        } else {
+            const auto& q=samples[r.at].packet;
+            const auto track=(q[0]&15)==1 ? BcdToBin(q[1]) :
+                layout.tracks[PhysicalTrack(layout,extent,r.at)].trackNumber;
+            if (!timed[track]) check.sourceQuality[r.at]=SourceQ::NoTiming;
+        }
     }
 }
 
@@ -407,13 +544,14 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
             return false;
         }
+        if (burn->referenceLoaded) InspectSourceQ(layout,*check);
         m_drive.GetMediaProfile(burn->mediaProfile,burn->mediaTypeName);
         planned=0;
         for (const auto& t : layout.tracks) if (t.isAudio)
             for (DWORD at=t.pregapLBA;at<=t.endLBA;++at) if (check->Selected(t,at)) ++planned;
         burn->planned=int(planned);
         std::cout<<(burn->fullScan ? "Full scan" : "Quick scan")<<" of "<<planned<<" / "<<total
-                 <<" audio sectors. "<<(burn->referenceLoaded ? "Only original P-W reads count toward the SUB comparison."
+                 <<" audio sectors. "<<(burn->referenceLoaded ? "Comparing original P-W and validated Q separately against the SUB."
                      : "No source SUB selected. Checking subchannel content and integrity only.")<<'\n';
         log.file<<"Planned raw P-W reads: "<<planned<<'\n';
     } else if (mp) {
@@ -459,8 +597,9 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             ++scanned;
             const Target target{at,t.pregapLBA,t.endLBA,true};
             bool repeated=false;
-            const auto packet=check ? check->Read(m_drive,at,at>=Edge(t) && at<Start(t),
-                NearBoundary(t,at),repeated,sample.boundaryRead) : ReadRaw(m_drive,target,0);
+            BurnFidelity::PW rawPW{};
+            const auto packet=check ? check->Read(m_drive,at,at>=Edge(t) && at<Start(t),rawPW)
+                                    : ReadRaw(m_drive,target,0);
             unsigned faults=ReadFailed;
             if (packet) {
                 sample.packet=*packet;
@@ -468,10 +607,13 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 // or advance the index used to judge the following sector.
                 auto candidate=first;
                 candidate.previousIndex=0; // SetIndexBounds checks order with both neighbors available.
+                if (check) candidate.convention.reset(); // Vote across the gap before choosing its clock.
                 faults=candidate.Inspect(layout,owner,at,*packet);
                 // Agree on the complete packet, never just a track/index
                 // pair. An unstable boundary needs a fresh pair on retry.
-                if (!check && !faults && NearBoundary(t,at) && !Stopped()) {
+                if (check) {
+                    check->Repeat(m_drive,at,rawPW,NearBoundary(t,at),!faults,repeated,sample.boundaryRead);
+                } else if (!faults && NearBoundary(t,at) && !Stopped()) {
                     sample.boundaryRead=ReadRaw(m_drive,target,0);
                     repeated=true;
                 }
@@ -512,7 +654,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     WORD readSpeed=0, writeSpeed=0;
     const bool speedKnown=!Stopped() && m_drive.GetActualSpeed(readSpeed,writeSpeed) && readSpeed && readSpeed!=CD_SPEED_MAX;
     bool complete=Diagnostics::IntegrityComplete(aborted,Stopped(),scanned,planned);
-    if (complete || check) SetIndexBounds(layout,readings,samples,log.file);
+    if (complete || check) SetIndexBounds(layout,readings,samples,&log.file,check.has_value());
     if (check) FindDisplacements(layout,readings,samples,*check);
     // Include the index outliers in original totals and burst lengths.
     raw={};
@@ -624,7 +766,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 if (!check) break;
             }
             if (samples[i].omitted) continue;
-            const auto& reading=readings[i];
+            auto& reading=readings[i];
             const auto at=reading.at;
             const auto extent=reading.owner;
             const auto initialFaults=reading.faults;
@@ -636,8 +778,9 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             if (!faults) {
                 finalClock=candidate;
                 const auto& t=layout.tracks[extent];
-                if ((q[0]&15)==1 && at>=Start(t)) ++positions[extent];
-                if (check) check->Publish(at,at<Start(t),q,initialFaults!=0,listed(recovery.crcOnly,at));
+                reading.accepted=true;
+                if ((q[0]&15)==1 && at>=Start(t) && (!check || !listed(recovery.crcOnly,at)))
+                    ++positions[extent];
             }
             after.Count(faults,at);
             if (!initialFaults && !faults) continue;
@@ -670,6 +813,18 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                          << '\n';
             }
             if (!failed) LogPacket(log.file,at,initialFaults ? "analysis packet" : "original",q);
+        }
+        // Metadata supplies only the frame within a second. Wait for the
+        // track's final raw position count before publishing any comparisons.
+        if (check) {
+            for (size_t i=0;i<readings.size();++i) {
+                const auto& r=readings[i];
+                if (!r.accepted) continue;
+                const auto& t=layout.tracks[r.owner];
+                const bool timed=positions[r.owner]>=(t.endLBA==Start(t) ? 1u : 2u);
+                check->Publish(r.at,r.at<Start(t),samples[i].packet,r.faults!=0,
+                    listed(recovery.crcOnly,r.at),timed);
+            }
         }
     }
     m_drive.SetSpeed(0);

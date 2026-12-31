@@ -91,10 +91,6 @@ bool Check::Prepare(const DiscInfo& layout, const std::wstring& path, DWORD tota
         return false;
     }
     result.referenceLoaded=true;
-    // The source total describes the whole file, even if the drive scan is
-    // sampled or stops early. Identical bad packets count here too.
-    for (const auto& pw:reference)
-        if (!BurnFidelity::Valid(BurnFidelity::Extract(pw))) ++result.sourceCrcErrors;
     return true;
 }
 
@@ -111,12 +107,10 @@ bool Check::Selected(const TrackInfo& t, DWORD at) const {
         (t.qIndexes && closeTo(t.qIndexes->index00LBA));
 }
 
-std::optional<Q> Check::Read(ScsiDrive& drive, DWORD at, bool pause, bool boundary,
-    bool& repeated, std::optional<Q>& repeat) {
+std::optional<Q> Check::Read(ScsiDrive& drive, DWORD at, bool pause, PW& pw) {
     auto& r=result;
     ++r.totalSampled;
     std::array<BYTE,AUDIO_SECTOR_SIZE> discard{};
-    PW pw{};
     if (!drive.ReadSector(at,discard.data(),pw.data())) {
         ++r.readFailures;
         log<<"LBA "<<at<<" | P-W read failed\n";
@@ -138,6 +132,7 @@ std::optional<Q> Check::Read(ScsiDrive& drive, DWORD at, bool pause, bool bounda
     BYTE diff=0;
     if (r.referenceLoaded) {
         diff=Differences(pw,reference[at]);
+        observation.sourceDiff=diff;
         ++r.compared;
         if (!(diff&0x80)) ++r.pMatches;
         if (!(diff&0x40)) {
@@ -173,22 +168,34 @@ std::optional<Q> Check::Read(ScsiDrive& drive, DWORD at, bool pause, bool bounda
             }
         }
     }
-    if (!observation.activity && !(diff&0x3f) && !(boundary && valid)) return q;
+    return q;
+}
+
+void Check::Repeat(ScsiDrive& drive,DWORD at,const PW& pw,bool boundary,bool clean,
+    bool& repeated,std::optional<Q>& repeat) {
+    auto& observation=initial[at];
+    const auto diff=observation.sourceDiff;
+    // Confirm plausible differences while the drive is at the requested
+    // address. A shifted packet or bad CRC must go through recovery instead.
+    const bool confirm=clean && result.referenceLoaded && diff && sourceQuality[at]==SourceQ::Valid;
+    if (!observation.activity && !(diff&0x3f) && !confirm &&
+        !(boundary && BurnFidelity::Valid(BurnFidelity::Extract(pw)))) return;
     // A cancelled repeat is not evidence that either channel was stable.
     if (g_interrupt.IsInterrupted() || g_interrupt.CheckEscapeKey()) {
         observation.changed=0xff;
-        return q;
+        return;
     }
     repeated=true;
+    std::array<BYTE,AUDIO_SECTOR_SIZE> discard{};
     PW again{};
     const bool readable=drive.ReadSector(at,discard.data(),again.data()) && !Empty(again);
     if (readable) {
         repeat=BurnFidelity::Extract(again);
-        if (r.referenceLoaded)
+        if (result.referenceLoaded)
             observation.immediateQ=*repeat==BurnFidelity::Extract(reference[at]) ? RepeatQ::Match : RepeatQ::Different;
     }
     observation.changed=readable ? Differences(pw,again) : 0xff;
-    return q;
+    observation.repeatedQ=readable && !(observation.changed&0x40);
 }
 
 std::optional<Q> Check::Retry(ScsiDrive& drive,const CopyQRecovery::Target& t,unsigned pass) {
@@ -203,7 +210,48 @@ std::optional<Q> Check::Retry(ScsiDrive& drive,const CopyQRecovery::Target& t,un
     return BurnFidelity::Extract(pw);
 }
 
-void Check::Publish(DWORD at,bool pause,const Q& accepted,bool retried,bool inferred) {
+// The final clock has already accepted this raw packet. Never realign it
+// using the displacement diagnostic or compare inferred CRC bytes.
+void Check::CompareValidated(DWORD at,const Q& accepted,const Content& content) {
+    auto& r=result;
+    const auto quality=sourceQuality[at];
+    const auto source=BurnFidelity::Extract(reference[at]);
+    if (accepted==source) {
+        ++r.validatedQMatches;
+        if (initial[at].sourceDiff&0x40) {
+            ++r.restoredQMatches;
+            log<<"LBA "<<at<<" | validated Q matches SUB after rereads\n";
+        }
+    } else if (quality!=SourceQ::Valid) {
+        ++r.invalidSourceQDifferences;
+        log<<"LBA "<<at<<" | validated Q differs from SUB with "
+           <<(quality==SourceQ::BadCrc ? "invalid CRC" : "timing/layout conflict")<<'\n';
+    } else if (content.repeatedQ) {
+        ++r.confirmedQDifferences;
+        log<<"LBA "<<at<<" | confirmed Q difference vs valid SUB at requested address\n";
+        if ((accepted[0]&15)==1 && (source[0]&15)==1 &&
+            !std::equal(accepted.begin()+1,accepted.begin()+6,source.begin()+1)) {
+            ++r.confirmedLayoutDifferences;
+            log<<"LBA "<<at<<" | confirmed track, index or relative time difference\n";
+        }
+    } else {
+        ++r.unconfirmedQDifferences;
+        log<<"LBA "<<at<<" | Q difference without repeat confirmation\n";
+    }
+    // P and R-W do not participate in the Q fidelity percentage. Require
+    // matching Q on both raw reads and agreement on the channel in question.
+    if (!content.repeatedQ || quality!=SourceQ::Valid) return;
+    if ((content.sourceDiff&0x80) && !(content.changed&0x80)) {
+        ++r.repeatedPDifferences;
+        log<<"LBA "<<at<<" | repeated P difference vs SUB\n";
+    }
+    if ((content.sourceDiff&0x3f) && !(content.changed&0x3f)) {
+        ++r.repeatedRWDifferences;
+        log<<"LBA "<<at<<" | repeated R-W difference vs SUB\n";
+    }
+}
+
+void Check::Publish(DWORD at,bool pause,const Q& accepted,bool retried,bool inferred,bool timed) {
     auto& r=result;
     Content content=initial[at];
     if (retried) {
@@ -226,9 +274,15 @@ void Check::Publish(DWORD at,bool pause,const Q& accepted,bool retried,bool infe
             }
         }
         log<<"LBA "<<at<<" | P-W rereads associated with accepted Q: "<<votes<<'\n';
+        content.repeatedQ=votes>=2 && !inferred;
+        if (first && r.referenceLoaded) content.sourceDiff=Differences(*first,reference[at]);
         if (votes<2) content.changed=0xff;
     }
     ++r.validatedPW;
+    if (!inferred) {
+        if (!timed || (r.referenceLoaded && sourceQuality[at]==SourceQ::NoTiming)) ++r.timingExcludedQ;
+        else if (r.referenceLoaded) CompareValidated(at,accepted,content);
+    }
     if (content.changed&0x80) {
         ++r.unstableP;
         log<<"LBA "<<at<<" | P not confirmed\n";
@@ -337,7 +391,9 @@ void Check::Finish(std::ostream& out) {
         r.fidelity="NOT COMPARED - no original SUB selected.";
     } else {
         const bool different=r.exactMatches!=r.compared;
-        r.verified=r.fullScan && r.complete && r.compared==r.audioSectors && !different && !r.affected;
+        const bool missingTiming=r.timingExcludedQ || r.sourceTracksMissingPositions;
+        r.verified=r.fullScan && r.complete && r.compared==r.audioSectors && !different && !r.affected &&
+            !missingTiming && !r.sourceLayoutErrors && !r.sourceCrcErrors;
         if (r.compared!=r.planned) r.fidelity=different
             ? "INCOMPLETE - MISMATCH observed in readable sectors. Some coverage is missing."
             : "INCOMPLETE - insufficient raw comparison coverage.";
@@ -345,6 +401,7 @@ void Check::Finish(std::ostream& out) {
             ? "INCOMPLETE - MISMATCH observed in original reads. Q analysis interrupted."
             : "INCOMPLETE - original reads match. Q analysis interrupted.";
         else if (different) r.fidelity="MISMATCH - original P-W differs from the source SUB.";
+        else if (missingTiming) r.fidelity="UNCONFIRMED - insufficient track timing evidence.";
         else if (!r.complete || r.affected) r.fidelity="UNCONFIRMED - initial bytes match but readback has anomalies.";
         else if (r.verified) r.fidelity="VERIFIED - every original P-W sector matches the source SUB.";
         else r.fidelity="SAMPLED MATCH - use a full scan for verification.";
@@ -385,6 +442,63 @@ static const char* ExecutionText(const SubchannelBurnResult& r) {
     return "UNKNOWN";
 }
 
+// Two decimal places can round a few missing sectors on a long CD to 100%.
+static int CoveragePrecision(int count,int total) {
+    if (count<=0 || count>=total) return 2;
+    return std::min(count,total-count)*20000LL<=total ? 4 : 2;
+}
+
+void Check::WriteQEvidence(std::ostream& dest,bool detailed) const {
+    const auto& r=result;
+    const int validated=r.ValidatedQ();
+    std::ostringstream out;
+    out<<std::left<<std::fixed;
+    auto row=[&](const char* label) -> std::ostream& {
+        return out<<'\n'<<std::setw(25)<<label;
+    };
+    auto percent=[&](int count,int total,int precision) {
+        if (!total) out<<"NO DATA";
+        else out<<std::setprecision(precision)<<100.0*count/total<<"% ("<<count<<" / "<<total<<")";
+    };
+    out<<"\n\nValidated Q at the requested address";
+    if (detailed) out<<"\nIncludes clean reads and accepted reread pairs. Inferred repairs are excluded.";
+    row("Validated Q fidelity");
+    if (!r.referenceLoaded) out<<"NOT COMPARED";
+    else if (!validated) out<<"NO VALIDATED Q";
+    else percent(r.validatedQMatches,validated,4);
+    row("Validated Q coverage");
+    percent(validated,r.planned,CoveragePrecision(validated,r.planned));
+    if (r.timingExcludedQ) row("Excluded for timing")<<r.timingExcludedQ<<" sectors";
+    if (r.referenceLoaded) {
+        row("Source SUB integrity")<<(r.sourceCrcErrors || r.sourceLayoutErrors ?
+            "QUESTIONABLE" : r.sourceTracksMissingPositions ? "INSUFFICIENT TIMING" : "NO Q PACKET ERRORS DETECTED");
+        if (r.sourceTracksMissingPositions) row("SUB tracks lack timing")<<r.sourceTracksMissingPositions;
+        if (detailed) out<<"\nSource SUB CRC errors: "<<r.sourceCrcErrors<<" (entire file)";
+        else if (r.sourceCrcErrors) row("Source SUB CRC errors")<<r.sourceCrcErrors<<" (entire file)";
+        if (r.sourceLayoutErrors) row("SUB timing/layout errors")<<r.sourceLayoutErrors<<" (entire file)";
+        if (r.identicalBadCrc) row("Shared bad Q CRCs")<<r.identicalBadCrc<<" (first reads)";
+        if (r.invalidSourceQDifferences) row("Q diffs vs invalid SUB")<<r.invalidSourceQDifferences;
+        if (r.restoredQMatches) row("Q matched SUB on retry")<<r.restoredQMatches<<(r.restoredQMatches==1 ? " sector" : " sectors");
+        if (r.unconfirmedQDifferences) row("Unconfirmed Q diffs")<<r.unconfirmedQDifferences;
+        if (validated>r.invalidSourceQDifferences+r.unconfirmedQDifferences) {
+            const bool recordable=r.mediaProfile==0x0009 || r.mediaProfile==0x000a;
+            out<<(recordable ? "\nConfirmed burn differences" : "\nConfirmed disc differences")
+               <<" ("<<(r.mediaTypeName.empty() ? "disc" : r.mediaTypeName)<<" vs SUB";
+            if (!r.fullScan) out<<", sample";
+            if (r.execution!=SubchannelBurnResult::Execution::Completed) out<<", partial";
+            out<<")";
+            row("  Q differences")<<r.confirmedQDifferences;
+            if (r.confirmedLayoutDifferences)
+                row("  Of these, layout")<<r.confirmedLayoutDifferences<<" (track, index or relative time)";
+            row("  Other channels")<<"P "<<r.repeatedPDifferences<<" | R-W "<<r.repeatedRWDifferences;
+        } else row("Confirmed differences")<<"NOT ASSESSED";
+        if (detailed)
+            out<<"\nConfirmed counts require repeat agreement and a valid source Q. Channels can overlap."
+               <<"\nA repeatable difference establishes a disc/SUB discrepancy. Its cause is unknown.";
+    }
+    dest<<out.str();
+}
+
 void Check::WriteConsole(std::ostream& dest) const {
     const auto& r=result;
     const bool finished=r.execution==SubchannelBurnResult::Execution::Completed;
@@ -402,7 +516,7 @@ void Check::WriteConsole(std::ostream& dest) const {
     out<<'\n'<<rule<<"\n             SUBCHANNEL VERIFICATION RESULT\n"<<rule;
     row("Scan status")<<ExecutionText(r);
     row(r.fullScan ? "Sector coverage (full)" : "Sector coverage (quick)")<<readable<<" / "<<r.planned;
-    if (r.planned) out<<" ("<<std::setprecision(2)<<100.0*readable/r.planned<<"%)";
+    if (r.planned) out<<" ("<<std::setprecision(CoveragePrecision(readable,r.planned))<<100.0*readable/r.planned<<"%)";
     if (r.totalSampled<r.planned) row("Sectors not attempted")<<r.planned-r.totalSampled;
     if (r.recoveryPasses) row("Recovery passes")<<r.recoveryPasses<<" completed";
     if (!readable && r.validatedPW) row("Raw P-W source")<<"REREADS ONLY";
@@ -414,15 +528,18 @@ void Check::WriteConsole(std::ostream& dest) const {
     if (r.unstableP) row("Unconfirmed P repeats")<<r.unstableP;
     if (r.unstableRW) row("Unconfirmed R-W repeats")<<r.unstableRW;
     if (r.formattedQVerified) row("Formatted Q timing")<<"READABLE (fallback probe)";
+    out<<"\n\nFirst-read P-W comparison";
     row("Original SUB match");
     if (!r.referenceLoaded) out<<"NOT COMPARED";
     else if (!r.compared) out<<(r.totalSampled ? "NO READABLE FIRST READS" : "NOT ATTEMPTED");
     else out<<std::setprecision(4)<<100.0*r.exactMatches/r.compared<<"% ("<<r.exactMatches<<" / "<<r.compared<<")";
-    if (r.sourceCrcErrors) row("Source SUB CRC errors")<<r.sourceCrcErrors<<" (entire file)";
     row("Exact copy verified")<<(!r.referenceLoaded ? "NOT CHECKED" : r.verified ? "YES" : "NO");
+    WriteQEvidence(out,false);
 
-    out<<"\n\nQ-channel assessment";
-    row("  Valid first reads")<<r.validatedPW-inferred-r.recovered;
+    out<<"\n\nDrive readback (Q channel)";
+    row("  Valid first reads")<<r.RawQ()-r.recovered;
+    if (r.invalidQCrc) row("  First-read CRC errors")<<r.invalidQCrc;
+    if (r.readFailures || r.emptySubchannel) row("  Failed / empty reads")<<r.readFailures<<" / "<<r.emptySubchannel;
     row("  Recovered by rereads")<<r.recovered;
     row("  Inferred repairs")<<inferred;
     if (finished) {
@@ -436,8 +553,14 @@ void Check::WriteConsole(std::ostream& dest) const {
         for (const auto& [frames,count]:counts)
             row("  "+std::string(frames>0 ? "+" : "")+std::to_string(frames)+
                 (std::abs(frames)==1 ? " frame" : " frames"))<<count<<" sectors";
+        if (r.referenceLoaded) {
+            int shifted=0;
+            for (const auto& run:r.displacements) shifted+=run.sourceMatches;
+            row("  Q matches shifted SUB")<<shifted<<" / "<<r.displacedQ;
+        }
         row(finished ? "  Recovery success" : "  Recovered before stop")
-            <<std::setprecision(2)<<100.0*r.recoveredDisplacedQ/r.displacedQ<<"% ("
+            <<std::setprecision(CoveragePrecision(r.recoveredDisplacedQ,r.displacedQ))
+            <<100.0*r.recoveredDisplacedQ/r.displacedQ<<"% ("
             <<r.recoveredDisplacedQ<<" / "<<r.displacedQ<<")";
     }
     out<<"\n\nFINAL ASSESSMENT\n";
@@ -449,6 +572,21 @@ void Check::WriteConsole(std::ostream& dest) const {
         if (r.compared && !different) out<<" All compared sectors matched.";
         out<<'\n';
     }
+    if (r.referenceLoaded && r.ValidatedQ() && !r.verified) {
+        if (r.validatedQMatches==r.ValidatedQ())
+            out<<"All validated Q packets matched the SUB at the requested address.\n";
+        else if (r.invalidSourceQDifferences==r.ValidatedQ()-r.validatedQMatches)
+            out<<"All validated Q differences involved suspect source packets.\n";
+        if (r.confirmedLayoutDifferences)
+            out<<"The disc and SUB have different track, index or elapsed timing.\n";
+        if (r.confirmedQDifferences)
+            out<<"Repeated reads confirm a Q difference. Its cause is unknown.\n";
+        else if (r.repeatedPDifferences || r.repeatedRWDifferences)
+            out<<"Repeated differences were confined to "
+               <<(r.repeatedPDifferences && r.repeatedRWDifferences ? "P and R-W" :
+                    r.repeatedPDifferences ? "P" : "R-W")<<".\n";
+    }
+    if (r.timingExcludedQ) out<<"Sectors without enough track timing evidence were excluded from Q comparison.\n";
     if (!r.referenceLoaded) out<<"No original SUB was selected for comparison.\n";
     else if (r.verified) out<<"The subchannels match the original SUB exactly.\n";
     else if (different) {
@@ -459,7 +597,7 @@ void Check::WriteConsole(std::ostream& dest) const {
         if (!r.compared) out<<"No original reads were available for comparison.\n";
         else if (!finished) out<<"The compared sectors matched, but verification stopped early.\n";
         else if (r.compared<r.planned) out<<"Only the readable sectors could be compared. Those matched.\n";
-        else if (!r.complete || r.affected) {
+        else if (!r.complete || r.affected || r.sourceTracksMissingPositions || r.timingExcludedQ) {
             out<<"The original bytes matched. An exact copy could not be verified.\n";
             if (r.tracksMissingPositions) out<<"Too few Q positions to confirm track timing.\n";
             if (r.unstableP || r.unstableRW)
@@ -482,7 +620,8 @@ void Check::WriteSummary(std::ostream& out) const {
     out<<"\n=== Subchannel check summary ===\nScan execution: "<<ExecutionText(r);
     out<<"\nSector coverage ("<<(r.fullScan ? "full" : "quick")<<"): "<<readable<<" / "<<r.planned
        <<" planned sectors readable";
-    if (r.planned) out<<" ("<<std::fixed<<std::setprecision(2)<<100.0*readable/r.planned<<"%)";
+    if (r.planned) out<<" ("<<std::fixed<<std::setprecision(CoveragePrecision(readable,r.planned))
+                      <<100.0*readable/r.planned<<"%)";
     if (r.totalSampled<r.planned) out<<"\nSectors not attempted: "<<r.planned-r.totalSampled;
     if (!readable && r.validatedPW) out<<"\nRaw P-W source: REREADS ONLY";
     out<<"\nRecovery passes: ";
@@ -499,14 +638,14 @@ void Check::WriteSummary(std::ostream& out) const {
             out<<"Exact P-W sector matches: "<<r.exactMatches<<" / "<<r.compared<<" ("
                <<std::fixed<<std::setprecision(4)<<100.0*r.exactMatches/r.compared<<"% of compared sectors)\n";
         else out<<"Exact P-W sector matches: "<<(r.totalSampled ? "no readable first reads" : "no sectors attempted")<<'\n';
-        out<<"Source SUB CRC errors: "<<r.sourceCrcErrors<<" (entire file)\n";
     }
+    WriteQEvidence(out,true);
     out<<'\n';
     if (!complete) out<<"Q analysis incomplete. ";
     else if (r.unresolved || r.tracksMissingPositions) out<<"Q analysis finished with unresolved checks.\n  ";
     else out<<"Q analysis complete. ";
     const int inferred=r.singleBit+r.multiBit;
-    const int readValid=r.validatedPW-inferred;
+    const int readValid=r.RawQ();
     if (r.totalSampled) {
         out<<readValid<<" / "<<r.totalSampled<<" attempted sectors had valid Q without CRC inference.\n"
            <<"  Valid on first read: "<<readValid-r.recovered<<" | Recovered by matching rereads: "<<r.recovered
@@ -528,7 +667,8 @@ void Check::WriteSummary(std::ostream& out) const {
         out<<"Detected Q displacement:";
         for (int frames:offsets) out<<" "<<(frames>0 ? "+" : "")<<frames;
         out<<" frames\nDisplacement recovery"<<(complete ? "" : " before interruption")<<": "
-           <<r.recoveredDisplacedQ<<" / "<<r.displacedQ<<" ("<<std::fixed<<std::setprecision(2)
+           <<r.recoveredDisplacedQ<<" / "<<r.displacedQ<<" ("<<std::fixed
+           <<std::setprecision(CoveragePrecision(r.recoveredDisplacedQ,r.displacedQ))
            <<100.0*r.recoveredDisplacedQ/r.displacedQ<<"%) by matching rereads\n";
     }
     out<<'\n';

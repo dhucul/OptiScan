@@ -1180,7 +1180,7 @@ Menu item **18** checks the disc in the drive. Select the scan speed and choose 
 
 Choose **Yes** at the comparison prompt to select an original interleaved raw P–W `.sub` file. It must contain 96 bytes per sector from LBA 0 through the sector before lead-out, including pregaps. Comparison requires a contiguous single-session audio disc. Split files, mixed-mode layouts and images with missing sectors cannot be aligned reliably from a standalone SUB. Choose **No** for a content and integrity check without a reference.
 
-#### Reading the three results
+#### Reading the console report
 
 **Initial P–W read complete** means OptiScan has finished the first pass. If Q packets need more checks, the original SUB difference count appears before recovery. Each recovery pass shows its own progress and drive speed. “No change” refers to the speed setting. Stopping during recovery preserves the original comparison and leaves the Q assessment incomplete.
 
@@ -1189,6 +1189,20 @@ Look for **SUBCHANNEL VERIFICATION RESULT** at the end of the scan in the OptiSc
 **Scan status** tells you whether OptiScan finished the work. **COMPLETED WITH UNRESOLVED CHECKS** means the scan ran to the end but some Q, P or R–W checks still lack confirmation. The menu reports a warning. **CANCELLED** means the user stopped the scan. **ABORTED** means repeated read failures stopped acquisition. Only fully completed recovery passes count. Two matching reads can finish recovery before all four passes are needed.
 
 **Sector coverage** counts readable original sectors out of the planned full or quick scan. **Original SUB match** shows the percentage of compared sectors whose entire original 96-byte read matched the source at the requested address. A sector with several differing channels counts once. A perfect percentage on partial or sampled coverage cannot verify the disc. **Source SUB CRC errors** counts every invalid Q CRC in the source file, including identical bad packets and sectors outside quick scan windows.
+
+**Validated Q fidelity** compares each accepted 12-byte Q packet against the SUB at the requested sector. **Validated Q coverage** shows how many planned sectors produced those packets. The scanner accepts clean first reads and matching pairs of raw rereads that pass the final timing and layout checks. Inferred CRC repairs, unresolved packets and unattempted sectors stay outside the fidelity calculation. A missing first read can count toward Q coverage after recovery. It still leaves a gap in the original P–W comparison.
+
+Each track needs two consistent program positions to establish timing, or one for a one-sector program. Catalog and ISRC packets carry only a frame within a second. A track made up entirely of metadata cannot establish a clock on either side. **Excluded for timing** counts packets withheld from validated Q and confirmed differences. The first-read P–W comparison still includes them. Catalog and ISRC packets marked as data on an audio track fail the control check even with a correct CRC.
+
+For example, 291,054 accepted packets matching out of 299,110 planned sectors give **100.0000% Q fidelity** at **97.31% Q coverage**. That result describes only the accepted Q packets. It leaves 8,056 sectors outside that comparison and says nothing about whether all P or R–W bytes match.
+
+| Evidence | How to interpret it |
+|---|---|
+| **Drive readback** | Failed reads, CRC errors and displaced addresses describe the drive's returns. **Q matched SUB on retry** counts initial Q differences that disappeared after matching rereads. A neighboring address never substitutes for the requested one. |
+| **Source SUB integrity** | OptiScan checks the whole SUB and derives each track start from the sector address and elapsed time in its position packets. It checks the pregap countdown convention across each gap separately for the SUB and disc. A disagreement with a damaged source packet lowers literal Q fidelity and appears separately. **Shared bad Q CRCs** counts identical invalid packets in the SUB and first read. |
+| **Confirmed burn differences** | On CD-R and CD-RW, the counts require a valid source Q packet and repeatable readback at the requested address. On other media the heading says **Confirmed disc differences**. The layout count is the subset of Q differences involving track number, index or relative time. A shifted track start can affect many sectors. These counts cannot establish whether the writer, reader or original capture caused the difference. |
+
+OptiScan requests a repeat when a plausible difference would otherwise have only one observation. P and R–W are counted independently when the reads agree on Q and on the channel in question. A sector can appear in several channel counts. A single unconfirmed Q difference, such as one interrupted by Stop, is displayed separately. Quick and partial results apply only to the sectors checked.
 
 **Sectors not attempted** counts planned sectors the drive never reached before cancellation or an abort. If every first read failed, **Raw P–W source** can still say **REREADS ONLY**. Matching raw rereads can confirm content while original comparison coverage remains zero. A formatted Q timing probe alone cannot confirm raw data.
 

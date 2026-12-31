@@ -21,7 +21,8 @@ inline int SubchannelBurn(const SubchannelBurnResult& result, bool saveFailed) {
     if (result.execution == Execution::Cancelled) return 2;
     if (result.execution != Execution::Completed || !result.HasRawPW()) return 1;
     if (!result.complete || result.affected || result.IncorrectPStates() ||
-        result.compared != result.exactMatches || result.sourceCrcErrors)
+        result.compared != result.exactMatches || result.sourceCrcErrors || result.sourceLayoutErrors ||
+        result.sourceTracksMissingPositions || result.timingExcludedQ)
         return CompletedWithWarnings;
     return Diagnostic(true, saveFailed);
 }

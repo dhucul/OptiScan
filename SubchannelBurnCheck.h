@@ -4,8 +4,8 @@
 #include <iosfwd>
 #include <unordered_map>
 
-// Source comparison always uses the first read. Partial content can include
-// clean originals and committed repairs that pass the final Q timeline.
+// Exact P-W comparison uses only first reads. Validated Q comparison can
+// also use a committed pair of raw rereads, never a CRC reconstruction.
 namespace SubchannelBurnCheck {
 using BurnFidelity::PW;
 using BurnFidelity::Q;
@@ -13,22 +13,27 @@ struct Check {
     SubchannelBurnResult& result;
     std::ostream& log;
     enum class RepeatQ : BYTE { Unavailable, Different, Match };
+    enum class SourceQ : BYTE { Valid, BadCrc, BadLayout, NoTiming };
     struct Content {
-        bool pOk=false, activity=false;
-        BYTE changed=0;
+        bool pOk=false, activity=false, repeatedQ=false;
+        BYTE changed=0, sourceDiff=0;
         RepeatQ immediateQ=RepeatQ::Unavailable; // Diagnostic only, never a recovery vote.
         int packs=0;
     };
     std::vector<PW> reference;
+    std::vector<SourceQ> sourceQuality;
     std::vector<Content> initial;
     std::unordered_map<DWORD,std::vector<PW>> retries;
     Check(SubchannelBurnResult& result, std::ostream& log) : result(result), log(log) {}
     std::optional<Q> Retry(ScsiDrive& drive, const CopyQRecovery::Target& t, unsigned pass);
-    void Publish(DWORD at, bool pause, const Q& accepted, bool retried, bool inferred);
+    void Publish(DWORD at, bool pause, const Q& accepted, bool retried, bool inferred, bool timed);
     bool Prepare(const DiscInfo& layout, const std::wstring& path, DWORD total);
     bool Selected(const TrackInfo& t, DWORD at) const;
-    std::optional<Q> Read(ScsiDrive& drive, DWORD at, bool pause, bool boundary,
+    std::optional<Q> Read(ScsiDrive& drive, DWORD at, bool pause, PW& pw);
+    void Repeat(ScsiDrive& drive, DWORD at, const PW& pw, bool boundary, bool clean,
         bool& repeated, std::optional<Q>& repeat);
+    void CompareValidated(DWORD at, const Q& accepted, const Content& content);
+    void WriteQEvidence(std::ostream& out, bool detailed) const;
     void WriteDisplacements(std::ostream& out) const;
     void WriteComparison(std::ostream& out) const;
     void WriteSummary(std::ostream& out) const;
