@@ -10,6 +10,8 @@
 #include "../SurfaceMapPlot.h"
 #include "../SurfaceMapView.h"
 #include "../MultiPassVerification.h"
+#include "../PlayerCompatibility.h"
+#include "../SubchannelBurnCheck.h"
 #include "../ComprehensiveQuality.h"
 #include "../Preservation.h"
 #include "../DiagnosticAssessment.h"
@@ -2319,6 +2321,13 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     SubchannelBurnResult r;
     using Execution=SubchannelBurnResult::Execution;
     auto outcome=[&]{return MenuOutcome::SubchannelBurn(r,false);};
+    auto playerPanel=[&] {
+        PlayerCompatibility::Layout layout;
+        layout.audio=layout.assessed=static_cast<int>(sample.tracks.size());
+        return Capture([&] {
+            PlayerCompatibility::Print(layout,16,MenuOutcome::Completed(outcome()),SubchannelBurnCheck::Advice(r));
+        });
+    };
     auto scanLog=[&]() -> std::string {
         const auto mark=text.find("Subchannel log: ");
         if (mark==std::string::npos) return {};
@@ -2812,6 +2821,12 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
             field("  Of these, layout","501 (track, index or relative time)") &&
             logged("LBA 499 | confirmed track, index or relative time difference") &&
             !has("suspect source packets"),"a one-frame track start change is a repeatable layout difference");
+        const auto panel=playerPanel();
+        check(panel.find("Track seeking risk    HIGH")!=panel.npos &&
+            panel.find("NOT TESTED BY THIS CHECK")!=panel.npos &&
+            panel.find("Write disc (3) > original CUE")!=panel.npos &&
+            panel.find("Copy disc (1)")==panel.npos && panel.find("_Playback.cue")==panel.npos,
+            "a confirmed timing mismatch calls for the verified original image even with internally valid track starts");
         sample.tracks=originalTracks;
     }
 
@@ -3278,6 +3293,19 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         field("Validated Q fidelity","100.0000% (70 / 70)") &&
         r.pChannelCorrect==69 && r.rwDataPresent==1 && r.subchannelBurned && logged("MISMATCH"),
         "independent masks expose even a single repeated R-W bit and a P difference");
+    check(playerPanel().find("Track seeking risk    MODERATE")!=std::string::npos,
+        "a real P problem remains a timing warning alongside different R-W content");
+    begin();
+    mutatePW=[](DWORD at,unsigned,PW& pw){ if (at==9) pw[3]^=1; };
+    scan();
+    {
+        const auto panel=playerPanel();
+        check(ok && r.pMatches==70 && r.qMatches==70 && r.repeatedRWDifferences==1 &&
+            has("Further testing recommended") && panel.find("Track seeking risk    LOW")!=panel.npos &&
+            panel.find("CD+G")!=panel.npos && panel.find("Pre-gap Extraction 1")!=panel.npos &&
+            panel.find("Pre-gap Extraction 4")==panel.npos && panel.find("Write disc (3)")==panel.npos,
+            "R-W differences alone preserve graphics and do not suggest timing repairs");
+    }
     begin();
     mutatePW=[](DWORD at,unsigned n,PW& pw){
         if (at==14 && n==2) pw[8]^=0x80;
@@ -3845,6 +3873,9 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         Publish(audit,disc,result,published,report);
         check(result.advice.action==DiscAdvice::Action::Replace,
               "12: confirmed audio failure outranks uncertain Q evidence");
+        const auto mixedEvidence=PlayerCompatibility::Assess({},10,true,result.advice);
+        check(mixedEvidence.testAudio && mixedEvidence.testTiming && mixedEvidence.replace,
+              "12: the player assessment retains both failed audio and incomplete Q coverage");
         check(result.unresolved==3 && result.confirmedFailures==1 && published[0].allMatch &&
               published[0].FinalVerdict()==AudioVerdict::Unresolved && published[1].Unresolved() &&
               report.str().find("Requested passes: identical 2")!=std::string::npos &&
@@ -4049,6 +4080,7 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             ok=drive.RunMultiPassVerification(disc,rows,3,8,MultiPassMode::Full,&summary,folder.wstring());
             std::cout<<"Finished verification\n";
             console.Finish(ok,false);
+            PlayerCompatibility::Print(PlayerCompatibility::Inspect(disc),10,ok,console.Scan());
         });
         check(text.find("Finished verification\n\n=== Disc recommendation ===\nFurther testing recommended\n")!=text.npos &&
             text.find("Further testing recommended")==text.rfind("Further testing recommended") &&
@@ -4062,6 +4094,9 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             summary.report.find("Track 1:")!=std::string::npos && summary.report.find("outer:")!=std::string::npos &&
             disc.rawSectors==before && drive.GetDriveRef().GetCurrentSpeed()==16*CD_SPEED_1X,
             "12: production Q recovery, inference, coverage and region reports leave audio and settings intact");
+        check(text.find("CONSISTENT IN TESTED READS")!=text.npos &&
+            text.find("Track seeking risk    MODERATE")!=text.npos && text.find("NOT TESTED BY THIS CHECK")==text.npos,
+            "12: consistent audio remains visible when the multi-pass check recovers Q");
         Reset(Mode::NoRaw);
         call();
         check(ok && !summary.unresolved && rows[0].allMatch && text.find("Q integrity: INCOMPLETE")!=std::string::npos &&
@@ -4069,6 +4104,10 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             text.find("Initially affected 0")!=std::string::npos &&
             text.find("Raw Q anomalies: no shared samples")!=std::string::npos,
             "12: unavailable raw Q cannot fail the audio vote or claim clean subchannels");
+        const auto withoutQ=PlayerCompatibility::Assess({},10,ok,summary.advice);
+        check(withoutQ.testTiming && !withoutQ.testAudio &&
+            std::string_view(withoutQ.audio)=="CONSISTENT IN TESTED READS",
+            "12: missing Q leaves verified read agreement visible");
         Reset(Mode::Good);
         call();
         check(ok && text.find("Baseline: MultiPass_")!=std::string::npos &&

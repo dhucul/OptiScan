@@ -4,6 +4,7 @@
 #include "BatchPrescan.h"
 #include "ConsoleFormat.h"
 #include "DiscAdvice.h"
+#include "PlayerCompatibility.h"
 #include "Drive.h"
 #include "FileUtils.h"
 #include "GuiWorker.h"
@@ -254,12 +255,16 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
 int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool prescanned,
                        std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     auto pregap = prescanned && g_hasTOC ? g_disc.pregapAdvice : std::nullopt;
+    auto layout = pregap ? PlayerCompatibility::Inspect(g_disc) : PlayerCompatibility::Layout{};
     const auto source = g_disc.mediaIdentity;
     // Copy, write using the source layout, and compare original vs copy.
     // The source warning belongs before the timing is used or the disc changes.
     if (pregap && (operation == 1 || operation == 4 || operation == 11)) {
         DiscAdvice::ConsoleSummary::PrintSource(*pregap);
+        if (layout.audio && (operation == 1 || pregap->action != DiscAdvice::Action::None))
+            PlayerCompatibility::Print(layout, 0, true, std::nullopt);
         pregap.reset();
+        layout = {};
     }
 
     const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir, g_audioDrive,
@@ -273,16 +278,28 @@ int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool p
                 [](const auto& track) { return track.isAudio; }))
             g_disc.pregapAdvice = DiscAdvice::CheckLayout;
         pregap = g_disc.pregapAdvice;
+        layout = PlayerCompatibility::Inspect(g_disc);
     }
-    if (!completed && step != 2 && pregap && pregap->action != DiscAdvice::Action::None) {
+    if (!completed && step != 2 && pregap) {
         // A diagnostic may be unsupported even after a valid source scan.
         // Preserve the warning only if we can still identify the scanned disc.
-        if (!source || !g_hasTOC || g_disc.mediaIdentity != source ||
+        if ((!advice.Scan() && pregap->action == DiscAdvice::Action::None) ||
+            !source || !g_hasTOC || g_disc.mediaIdentity != source ||
             !g_copier.GetDriveRef().IsOpen() || g_copier.GetDriveRef().ReadMediaIdentity() != source)
             pregap.reset();
     }
     const bool cancelled = MenuOutcome::StepOutcome(operation, status, g_interrupt.IsInterrupted()) == 2;
-    advice.Finish(completed, cancelled, pregap);
+    // Only a completed check of the same stamped source can affect a later
+    // copy. File writers and disc swaps never contribute readback findings.
+    if (completed && !cancelled && pregap && source && g_hasTOC && g_disc.mediaIdentity == source &&
+        advice.Scan() && advice.Scan()->action == DiscAdvice::Action::Replace) {
+        if (advice.Scan()->evidence == DiscAdvice::Evidence::BurnLayout)
+            g_disc.confirmedBurnLayoutMismatch = true;
+        else
+            g_disc.confirmedReadRisk = true;
+    }
+    if (advice.Finish(completed, cancelled, pregap))
+        PlayerCompatibility::Print(pregap ? layout : PlayerCompatibility::Layout{}, operation, completed, advice.Scan());
     return status;
 }
 

@@ -1102,6 +1102,26 @@ For conflicting and unknown results, the preceding track retains the audio up to
 
 The console shows one row per track. The summary counts recovered, reconstructed, Q-confirmed, CRC-recovered, unverified, conflicting and unknown gaps separately. Audio read errors appear on the affected rows.
 
+### Standalone CD Player Compatibility Assessment
+
+The console shows a separate playback estimate below the disc recommendation. It lists the tracks worth testing and suggests copy settings. The [Audiolab 9000CDT](https://www.audiolab.co.uk/products/9000cdt) has a read-ahead buffer that can help with disc-reading errors. Its ability to reconstruct damaged track timing is undocumented. The estimate uses the computer drive's observations. OptiScan does not connect to or test the transport.
+
+On the 9000CDT, play through each suspect transition and then select that track directly. Listen for a missing opening, skip or dropout. For Track 1, try starting from stop. A pregap rescan alone cannot verify audio. **Check CD against AccurateRip (34)** can verify audio against the reference, while **Multi-pass verification (12)** checks read consistency.
+
+| Estimated seeking risk | Observations | Listening advice |
+|---|---|---|
+| Low | Verified boundaries or confirmed zero gaps, with no timing warnings | Keep the original if it plays and seeks reliably. |
+| Moderate | TOC only, Q-confirmed, recovered, reconstructed, one CRC repair or unverified gap, or another subchannel warning | Test direct track selection. Consider a listening copy for recurring problems. |
+| High | Conflicting or unknown boundaries, a TOC-less recovery, at least two CRC-recovered or unverified tracks combined, or a confirmed layout fault on a recorded disc | Confirm the layout independently before writing. |
+
+These categories are troubleshooting guidance, not measured failure probabilities. The existing disc recommendation still governs evidence of audio damage. Nothing here changes a scan result or starts a recording.
+
+The list shows every suspect track, with unresolved boundaries first. Multi-pass verification reports audio agreement separately from Q warnings. In Batch Run, a confirmed read failure continues to guide copy settings while OptiScan can reuse the same validated disc identity. A disc change or a fresh TOC clears that history.
+
+If **Verify subchannel burn status (18)** confirms that a recording has different track timing from a valid reference SUB, check that the original BIN, CUE and SUB belong together. Verify the audio and timing, then use the original image for a replacement. Copying the faulty recording can repeat the error. Differences confined to R–W content leave the seeking estimate unchanged. Check any CD+G graphics against the original before copying.
+
+For a listening copy with established timing, **Copy disc (1)** → **Subchannel Data 1** → **Pre-gap Extraction 4** generates fresh P/Q. Select **Error Handling 1** and **Rip Mode 3 (Secure - Standard)** or **4 (Secure - Paranoid)** for suspect reads. Verify the audio and copy results. In **Write disc (3)** open the saved playback CUE, choose **1. Playback compatibility**, then **2. Comprehensive** verification. This image discards original R–W graphics and extra indexes. For a separate backup use **Pre-gap Extraction 1** with subchannel capture. If timing remains unresolved, keep the backup and rescan before writing. A raw capture can retain errors.
+
 ### Automatic disc recommendations
 
 Look for **Disc recommendation** at the bottom of the OptiScan console. In **Rescan disc (27)** it appears below the track list and the completion message. An audio layout recovered without a normal pregap assessment calls for further testing. When both the pregap scan and the selected check have findings, the console shows the stronger recommendation with its reason and next step. Saved reports retain their own findings.

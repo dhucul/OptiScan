@@ -14,13 +14,23 @@ inline DiscAdvice::Recommendation Advice(const SubchannelBurnResult& r) {
         (r.mediaProfile == 0x0009 || r.mediaProfile == 0x000a) &&
         !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions)
         return DiscAdvice::Replace("Repeated reads confirm different track timing from the reference SUB.",
-            "Verify the SUB belongs to this recording before writing a replacement.");
+            "Verify the SUB belongs to this recording before writing a replacement.").For(DiscAdvice::Evidence::BurnLayout);
     if (r.IncorrectPStates() > 0)
         return DiscAdvice::Test("The P-channel pause state disagrees with the expected track layout.",
             "Check the track transitions and repeat the subchannel burn check (18) on another drive.");
     if (r.unresolved || r.singleBit || r.multiBit || r.tracksMissingPositions ||
-        r.confirmedQDifferences || r.repeatedPDifferences || r.repeatedRWDifferences)
+        r.confirmedQDifferences || r.repeatedPDifferences)
         return DiscAdvice::CheckQ;
+    if (r.repeatedRWDifferences) {
+        // Only separate optional content when the P and Q comparisons support it.
+        if (!r.complete || r.unstableP || r.timingExcludedQ || r.sourceCrcErrors ||
+            r.sourceLayoutErrors || r.sourceTracksMissingPositions || r.ValidatedQ() <= 0 ||
+            r.validatedQMatches != r.ValidatedQ() || r.pMatches != r.compared)
+            return DiscAdvice::CheckQ;
+        return DiscAdvice::Test("Repeated differences are confined to R-W content.",
+            "Check the original SUB and any CD+G graphics before making another copy.")
+            .For(DiscAdvice::Evidence::RWOnly);
+    }
     if (r.complete && r.HasRawPW() && !r.affected && r.compared == r.exactMatches &&
         !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions &&
         !r.timingExcludedQ) return DiscAdvice::Clean;

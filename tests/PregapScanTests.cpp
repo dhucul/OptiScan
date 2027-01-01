@@ -2,6 +2,7 @@
 #include "OpticalDrive.h"
 #include "BuildInfo.h"
 #include "DiscAdvice.h"
+#include "PlayerCompatibility.h"
 #include "ConsoleFormat.h"
 #include "MenuHelpers.h"
 #include "PregapHistory.h"
@@ -895,6 +896,10 @@ static void TestCrcRecovery(OpticalDrive& drive, DiscInfo& disc, std::ostringstr
             log.find("Q boundary 52280 to 52305 (25 frames)") != std::string::npos &&
             log.find("# Q-boundary-v1 ") == std::string::npos);
         const auto output = display.str();
+        Expect("the player assessment distinguishes corrected Q packets from Q confirmation",
+            disc.tracks[3].pregapStatus == PregapStatus::CrcRecovered &&
+            disc.tracks[2].pregapStatus == PregapStatus::QConfirmed &&
+            PlayerCompatibility::Inspect(disc).repaired == 1);
         Expect("only the CRC-recovered row and summary reach the console",
             output.find("Track  4: 0:25 ( 25 frames) [CRC-recovered]") != std::string::npos &&
             output.find("1 CRC-recovered") != std::string::npos && output.find("LBA") == std::string::npos &&
@@ -1373,7 +1378,85 @@ static void TestLargeHistory(OpticalDrive& drive, DiscInfo& disc, std::ostringst
     reportRoot = logs.root;
 }
 
+static void PlayerAssessmentTests() {
+    using namespace PlayerCompatibility;
+    DiscInfo sample;
+    sample.tracks.resize(2);
+    sample.tracks[0].trackNumber = 1;
+    sample.tracks[1].trackNumber = 2;
+    sample.tracks[0].pregapStatus = PregapStatus::Verified;
+    auto assess = [&](PregapStatus status) {
+        sample.tracks[1].pregapStatus = status;
+        return Assess(Inspect(sample), 25, true, std::nullopt);
+    };
+    for (auto status : {PregapStatus::Verified, PregapStatus::NoGap}) {
+        const auto a = assess(status);
+        Expect("verified audio boundaries and measured zeros have low seek risk",
+            a.risk == Risk::Low && a.copy == Copy::Backup && !a.replace);
+    }
+    for (auto status : {PregapStatus::QConfirmed, PregapStatus::Reconstructed,
+                        PregapStatus::Recovered, PregapStatus::CrcRecovered}) {
+        const auto a = assess(status);
+        Expect("a recovered boundary suggests testing and a generated playback image",
+            a.risk == Risk::Moderate && a.copy == Copy::Playback && !a.replace &&
+            Inspect(sample).checkTracks == std::vector<int>{2});
+    }
+    sample.tracks[0].pregapStatus = PregapStatus::CrcRecovered;
+    Expect("two CRC repairs raise seek risk without inferring audio damage",
+        assess(PregapStatus::CrcRecovered).risk == Risk::High && !Inspect(sample).probeFailed);
+    Expect("unverified timing postpones writing even with multiple warnings",
+        assess(PregapStatus::Unverified).copy == Copy::Hold && Inspect(sample).SensitiveTracks() == 2);
+    sample.tracks[0].pregapStatus = PregapStatus::TocOnly;
+    Expect("a TOC-only first track calls for a timing check",
+        assess(PregapStatus::Verified).risk == Risk::Moderate &&
+        Inspect(sample).checkTracks == std::vector<int>{1});
+    sample.tracks[0].pregapStatus = PregapStatus::Verified;
+    for (auto status : {PregapStatus::Unknown, PregapStatus::Conflicting, PregapStatus::Overlap}) {
+        const auto a = assess(status);
+        Expect("unresolved boundaries withhold the generated image and write",
+            a.risk == Risk::High && a.copy == Copy::Hold && !a.replace);
+    }
+    Expect("missing timing does not become a verified zero",
+        assess(PregapStatus::NotScanned).risk == Risk::NotAssessed);
+    sample.tracks[1].pregapStatus = PregapStatus::Verified;
+    sample.subchannelWarnings.emplace().tocQMismatch.push_back(2);
+    Expect("independent TOC/Q warning survives a verified row",
+        Assess(Inspect(sample),25,true,{}).risk == Risk::Moderate);
+    sample.subchannelWarnings.reset();
+    sample.tracks[1].hasPreemphasis = true;
+    const auto layout = Inspect(sample);
+    const auto failure = Assess(layout, 10, true, DiscAdvice::ReadFailures);
+    std::ostringstream settings;
+    PrintCopy(settings, layout, failure);
+    Expect("audio problems have independent risk and strict extraction settings",
+        failure.risk == Risk::Low && failure.replace && settings.str().find("Secure - Paranoid") != std::string::npos &&
+        settings.str().find("decline SAO") != std::string::npos);
+    sample.tracks[1].isAudio = false;
+    Expect("mixed sessions cannot offer an audio-only playback image",
+        Assess(Inspect(sample),25,true,{}).copy == Copy::Mixed);
+    sample.sessionCount = 2;
+    sample.tracks[1].session = 2;
+    Expect("an enhanced disc copies the audio session only",
+        Inspect(sample).firstSession && !Inspect(sample).mixed && Inspect(sample).audio == 1);
+    DiscInfo album;
+    album.tracks.resize(23);
+    for (int i=0; i<23; ++i) {
+        album.tracks[i].trackNumber=i+1;
+        album.tracks[i].pregapStatus=PregapStatus::QConfirmed;
+    }
+    album.tracks[10].pregapStatus=PregapStatus::Unknown;
+    album.tracks[21].pregapStatus=PregapStatus::Conflicting;
+    const auto albumLayout=Inspect(album);
+    std::ostringstream tracks;
+    PrintTracks(tracks,albumLayout.checkTracks);
+    Expect("every suspect track is shown, with late unresolved starts first and long lists wrapped",
+        tracks.str()=="Tracks to test        11, 22, 1, 2, 3, 4, 5, 6, 7, 8,\n"
+                      "                      9, 10, 12, 13, 14, 15, 16, 17, 18, 19,\n"
+                      "                      20, 21, 23\n");
+}
+
 int main(int argc, char**) {
+    PlayerAssessmentTests();
     {
         using std::chrono::seconds;
         const std::chrono::steady_clock::time_point start{};
@@ -1398,6 +1481,9 @@ int main(int argc, char**) {
     recovery = Recovery::Good;
     DiscInfo disc; OpticalDrive drive;
     Expect("supplied 21-track scan succeeds", drive.ReadTOC(disc));
+    Expect("normal prescan stores all 21 real timing results for the player assessment",
+        PlayerCompatibility::Inspect(disc).assessed == 21 &&
+        PlayerCompatibility::Inspect(disc).checkTracks.empty());
     const auto firstLog = ReportedLog();
     const auto firstText = ReadLog(firstLog);
     Expect("one completed scan saves a readable log before hidden-track detection without copying",
@@ -2180,6 +2266,9 @@ int main(int argc, char**) {
         display.str().find("[WARN] Subchannel anomalies | Conflicting pregaps: 2") != std::string::npos &&
         ReadLog(ReportedLog()).find("Conflicting pregaps: 2") != std::string::npos);
     Expect("conflicting pregaps need a rescan, never automatic replacement", testingOnly());
+    Expect("the player assessment keeps the actual conflicting track",
+        disc.tracks[1].pregapStatus == PregapStatus::Conflicting &&
+        PlayerCompatibility::Inspect(disc).conflicting);
     Expect("cancel during independent confirmation", !verify(7,7,Recovery::CancelPass) &&
         !readsAfterCancel && !hiddenCalls && !audioProbes && speed == 0);
     Expect("narrow reads recover final 15 frames", verify(15,0,Recovery::TailOnly) &&
@@ -2195,6 +2284,8 @@ int main(int argc, char**) {
         disc.tracks[1].pregapLBA == 2995 && display.str().find("[unverified]") != std::string::npos &&
         disc.pregapDiagnostics.find("CRC=0") == std::string::npos);
     Expect("a retained unverified measurement prompts testing", testingOnly());
+    Expect("the player assessment does not trust a retained unverified length",
+        PlayerCompatibility::Inspect(disc).unverified == 1);
     Expect("noisy P does not override Q", verify(5,5,Recovery::PNoise) &&
         disc.tracks[1].pregapLBA == 2995 && disc.pregapDiagnostics.find("P corroborates") == std::string::npos);
     Expect("diagnose partial transfers", verify(5,5,Recovery::ShortTransfer) &&
@@ -2222,6 +2313,8 @@ int main(int argc, char**) {
         display.str().find("sampled audio unreadable") != std::string::npos &&
         display.str().find("sampled audio OK") == std::string::npos);
     Expect("a failed audio probe alone cannot establish repeated failures", testingOnly());
+    Expect("an unknown boundary and failed audio probe remain separate",
+        disc.tracks[1].pregapStatus == PregapStatus::Unknown && PlayerCompatibility::Inspect(disc).probeFailed);
     Expect("skipped scans clear the previous diagnostic log",
         drive.ReadTOC(disc, true) && disc.pregapDiagnostics.empty());
     for (auto method : {Recovery::RawDelayed, Recovery::QOnly, Recovery::AudioSingle,

@@ -485,6 +485,9 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
             "Repeat verification on a different drive or at a stable read speed.");
     else if (!q.complete) result.advice = DiscAdvice::CheckQ;
     else result.advice = DiscAdvice::Clean;
+    result.advice.timingWarning = !q.complete || q.unresolved || q.inferred;
+    result.advice.consistentAudio = result.complete && !result.limited && !result.unresolved &&
+        total.identical == total.total && !total.failures && !additionalAudio;
     h.comparable=result.complete && !scan.speedLimited && !scan.unprepared && !scan.missingC2;
     out<<"\n=== Multi-Pass Verification | "<<Name(scan.mode)<<" | "<<scan.passes<<" passes ===\n"
        <<"Audio coverage: "<<total.total<<" / "<<h.coverage<<" sectors ("

@@ -51,6 +51,13 @@ struct Track1PregapAnchor {
 	int lastCountdown; // Relative time at INDEX 01 minus one, either 0 or 1.
 };
 
+// Outcome of the last pregap measurement, independent of the extraction
+// boundary. A measured zero and an unavailable boundary can share an LBA.
+enum class PregapStatus {
+	NotScanned, Verified, NoGap, TocOnly, QConfirmed, Recovered, Reconstructed,
+	CrcRecovered, Unverified, Conflicting, Unknown, Overlap
+};
+
 // ── Track descriptor ────────────────────────────────────────────────────────
 // Describes a single track from the disc's Table of Contents (TOC).
 struct TrackInfo {
@@ -68,6 +75,7 @@ struct TrackInfo {
 	// Only the scan can distinguish a failed boundary from a measured zero
 	// when both use the TOC start as the extraction boundary.
 	bool pregapUnresolved = false;
+	PregapStatus pregapStatus = PregapStatus::NotScanned;
 };
 
 // ── CD-TEXT metadata ────────────────────────────────────────────────────────
@@ -137,6 +145,9 @@ struct DiscInfo {
 	DWORD rawLeadOutLBA = 0;                            // Original lead-out LBA before clamping
 	std::string pregapDiagnostics; // Detailed Q/P scan evidence for rip log headers
 	std::optional<DiscAdvice::Recommendation> pregapAdvice; // Reused only with this TOC and media identity.
+	// Retain confirmed source problems across checks sharing a validated TOC.
+	bool confirmedReadRisk = false;
+	bool confirmedBurnLayoutMismatch = false;
 	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
 	std::optional<Track1PregapAnchor> track1PregapAnchor;

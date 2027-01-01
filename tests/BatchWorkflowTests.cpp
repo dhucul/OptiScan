@@ -142,7 +142,7 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     if (g_hasTOC && sim.Is("servo-replaced")) return MediaIdentity{m_openSession, sim.medium + 1};
     // Warm start queries once before refresh, then twice for each full scan.
     if (sim.Is("unstable-counter") && sim.ids > 1 && sim.ids % 2 == 1) return {};
-    if (sim.Is("no-counter") || sim.Is("advice-fail-no-id") || (sim.Is("first-missing") && sim.ids == 1) ||
+    if (sim.Is("no-counter") || sim.Is("copy-no-id") || sim.Is("advice-fail-no-id") || (sim.Is("first-missing") && sim.ids == 1) ||
         (sim.Is("refresh-missing") && sim.ids == 2) ||
         (sim.Is("missing-at-dispatch") && sim.ids == 4) ||
         (sim.Is("returns-at-dispatch") && sim.ids < 3)) return {};
@@ -160,8 +160,21 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
     disc.tracks.front().isAudio = !sim.dataOnly && !sim.Is("mixed");
     if (sim.Is("mixed")) disc.tracks.back().isAudio = true;
     disc.leadOutLBA = 10000 * sim.medium;
-    if (sim.fault.starts_with("advice-") || sim.Is("cancel-advice"))
+    if (sim.fault.starts_with("advice-") || sim.Is("cancel-advice")) {
         disc.pregapAdvice = sim.medium == 1 ? DiscAdvice::Pregap({.unverified = true}) : DiscAdvice::Clean;
+        disc.tracks.front().trackNumber = 1;
+        disc.tracks.front().pregapStatus = sim.medium == 1 ? PregapStatus::Unverified : PregapStatus::Verified;
+    }
+    if (sim.fault.starts_with("copy-")) {
+        disc.tracks.front().trackNumber = 1;
+        disc.tracks.front().pregapStatus = PregapStatus::Verified;
+        disc.pregapAdvice = DiscAdvice::Clean;
+    }
+    if (sim.Is("player")) {
+        disc.tracks.front().trackNumber = 1;
+        disc.tracks.front().pregapStatus = PregapStatus::Reconstructed;
+        disc.pregapAdvice = DiscAdvice::Clean;
+    }
     return true;
 }
 bool OpticalDrive::ReadCDText(DiscInfo&) {
@@ -217,6 +230,28 @@ wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
                        wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     sim.operations.push_back(op);
+    if (sim.fault.starts_with("copy-")) {
+        if (op == 5) DiscAdvice::Uncorrectable.Print(std::cout);
+        if (op == 6) DiscAdvice::Clean.Print(std::cout);
+        if (op == 16)
+            DiscAdvice::BurnMismatch.For(DiscAdvice::Evidence::BurnLayout).Print(std::cout);
+        if (sim.Is("copy-swap") && sim.operations.size() == 1) ++sim.medium;
+        return 0;
+    }
+    if (sim.Is("player")) {
+        DiscAdvice::Clean.Print(std::cout);
+        return 0;
+    }
+    if (op == 25 && sim.Is("player-rescan")) {
+        disc = {};
+        hasTOC = true;
+        disc.tracks.resize(1);
+        disc.tracks.front().trackNumber = 1;
+        disc.tracks.front().pregapStatus = PregapStatus::CrcRecovered;
+        disc.pregapAdvice = DiscAdvice::CheckQ;
+        std::cout << "Disc rescan complete.\n";
+        return 0;
+    }
     if (op == 25 && sim.fault.starts_with("recovered-")) {
         disc = {};
         hasTOC = true;
@@ -329,6 +364,35 @@ void Check(bool ok, const std::string& label) {
 }
 
 void Tests() {
+    constexpr auto panel = "=== Standalone CD Player Compatibility Assessment ===";
+    Check(Run("7 1","copy-failure") == 0 && sim.reads == 1 && CountLinesContaining(panel) == 2 &&
+          CountLinesContaining("Playback copy recommended") == 2 && CountLinesContaining("Secure - Paranoid") == 2 &&
+          CountLinesContaining("Pre-gap Extraction 4") == 2 && CountLinesContaining("2 - Comprehensive") == 2 &&
+          !CountLinesContaining("Optional backup") && !CountLinesContaining("Keep the original"),
+          "Confirmed read damage follows the verified source into Copy Disc");
+    Check(Run("7 8 1","copy-failure") == 0 && sim.reads == 1 &&
+          CountLinesContaining("No action suggested by this scan") == 1 &&
+          CountLinesContaining("Secure - Paranoid") == 3 && CountLinesContaining("An earlier scan") == 2,
+          "A clean follow-up keeps its own verdict without erasing earlier damage");
+    for (const auto fault : {"copy-swap", "copy-no-id"})
+        Check(Run("7 1",fault) == 0 && sim.reads == 2 && CountLinesContaining("Optional backup") == 1 &&
+              CountLinesContaining("Secure - Paranoid") == 1 && !CountLinesContaining("An earlier scan"),
+              std::string(fault) + " never transfers earlier failures to an unidentified or different disc");
+    Check(Run("18 1","copy-layout") == 0 && sim.reads == 1 &&
+          CountLinesContaining("Do not copy this recording") == 2 &&
+          CountLinesContaining("Write disc (3) > original CUE") == 2 && !CountLinesContaining("Copy disc (1)"),
+          "The failed recording remains unsuitable as a timing source when Copy Disc starts");
+    Check(Run("27","player-rescan") == 0 && CountLinesContaining(panel) == 1 &&
+          sim.log.str().find("Further testing recommended") < sim.log.str().find(panel) &&
+          CountLinesContaining("Audiolab 9000CDT") && CountLinesContaining("NOT TESTED BY THIS CHECK") &&
+          CountLinesContaining("CRC-RECOVERED") && CountLinesContaining("MODERATE") &&
+          CountLinesContaining("Pre-gap Extraction 4") && CountLinesContaining("Secure - Standard") &&
+          CountLinesContaining("_Playback.cue") && CountLinesContaining("1. Playback compatibility") &&
+          CountLinesContaining("2 - Comprehensive") && !CountLinesContaining("Replacement disc recommended"),
+          "The playback assessment and correct menu choices follow the original rescan recommendation");
+    Check(Run("34 7","player") == 0 && sim.reads == 1 && CountLinesContaining(panel) == 2 &&
+          CountLinesContaining("VERIFIED (AccurateRip)") == 1 && CountLinesContaining("RECONSTRUCTED") == 2,
+          "Only the successful reference check claims audio verification, while the TOC remains reusable");
     Check(Run("7 8", "advice") == 0 && CountLinesContaining("=== Disc recommendation ===") == 2 &&
           CountLinesContaining("Replacement disc recommended") == 1 &&
           CountLinesContaining("Further testing recommended") == 1 &&
@@ -336,11 +400,14 @@ void Tests() {
           sim.log.str().find("Finished 6\n\n=== Disc recommendation ===\nNo action suggested by this scan.\n") != std::string::npos,
           "Batch steps show the strongest recommendation last and keep log-only advice separate");
     Check(Run("7", "cancel-advice") == 2 && !CountLinesContaining("Disc recommendation") &&
-          !CountLinesContaining("Further testing recommended"), "Cancelled step has no recommendation");
+          !CountLinesContaining("Further testing recommended") && !CountLinesContaining(panel),
+          "Cancelled step has no recommendation or player assessment");
     Check(Run("7 8", "advice-same") == 0 && sim.reads == 1 &&
+          CountLinesContaining("Wait to write") == 2 && !CountLinesContaining("Pre-gap Extraction 4") &&
           CountLinesContaining("Further testing recommended") == 2 && !CountLinesContaining("No action suggested"),
           "Reusing the same TOC preserves its warning for both diagnostic steps");
     Check(Run("7 8", "advice-swap") == 0 && sim.reads == 2 &&
+          CountLinesContaining("Wait to write") == 1 && CountLinesContaining("Optional backup") == 1 &&
           CountLinesContaining("Further testing recommended") == 1 &&
           CountLinesContaining("No action suggested by this scan") == 1,
           "A new disc replaces the first disc's warning");
@@ -350,7 +417,7 @@ void Tests() {
           sim.log.str().find("Scan unavailable.") < sim.log.str().find("Further testing recommended"),
           "Failed diagnostic preserves the independently verified source warning");
     for (auto fault : {"advice-fail-swap", "advice-fail-invalid", "advice-fail-no-id"})
-        Check(Run("7", fault) == 1 && !CountLinesContaining("Further testing recommended"),
+        Check(Run("7", fault) == 1 && !CountLinesContaining("Further testing recommended") && !CountLinesContaining(panel),
               std::string(fault) + " suppresses a stale source result after failure");
     for (auto input : {"1", "4", "13"}) {
         Check(Run(input, "advice-source") == 0 && CountLinesContaining("Source disc recommendation") == 1 &&
@@ -360,12 +427,17 @@ void Tests() {
               (input[0] != '4' || (CountLinesContaining("Replacement disc recommended") == 1 &&
                sim.log.str().find("Replacement disc recommended") > sim.log.str().find("Starting "))),
               std::string(input) + " warns before using the source timing and separates any readback result");
+        if (input[0] == '4')
+            Check(CountLinesContaining(panel) == 2 && CountLinesContaining("Wait to write") == 1 &&
+                  CountLinesContaining("CHECK READBACK") == 1 && CountLinesContaining("Pregap integrity      NOT ASSESSED") == 1,
+                  "The recorded disc does not inherit timing from the source disc");
     }
     Check(Run("27", "recovered-audio") == 0 &&
           sim.log.str().find("Disc rescan complete.\n\n=== Disc recommendation ===\nFurther testing recommended") != std::string::npos &&
-          CountLinesContaining("recovered track boundaries") == 1 && !CountLinesContaining("No action suggested"),
+          CountLinesContaining("recovered track boundaries") == 1 && !CountLinesContaining("No action suggested") &&
+          CountLinesContaining("Track seeking risk    HIGH") && CountLinesContaining("Wait to write"),
           "A recovered audio layout without a normal pregap report needs further testing");
-    Check(Run("27", "recovered-data") == 0 && !CountLinesContaining("Disc recommendation"),
+    Check(Run("27", "recovered-data") == 0 && !CountLinesContaining("Disc recommendation") && !CountLinesContaining(panel),
           "No audio timing verdict for a data-only rescan");
     for (auto input : {"", " ", "-32", "disc32x", "3.2", "7-10", "7+8", "15,0", "15 35 999 17",
                        "7 9999999999999999999999 8", "29,32,", "7,,8", ",15", "7;8", "34 36 37"}) {

@@ -2040,17 +2040,36 @@ static double ProbePregapAudioReadable(ScsiDrive& drive, DWORD windowStart, DWOR
 
 // Write each result as one complete row. Keep troubleshooting detail out
 // of the live display without losing it from the standard and secure logs.
-static void PrintPregapRow(std::ostream& details, int track, std::optional<DWORD> frames,
-	std::string_view status) {
+static std::string_view PregapLabel(PregapStatus status) {
+	switch (status) {
+	case PregapStatus::Verified: return "verified";
+	case PregapStatus::NoGap: return "confirmed no pregap";
+	case PregapStatus::TocOnly: return "TOC only";
+	case PregapStatus::QConfirmed: return "Q-confirmed";
+	case PregapStatus::Recovered: return "recovered";
+	case PregapStatus::Reconstructed: return "reconstructed";
+	case PregapStatus::CrcRecovered: return "CRC-recovered";
+	case PregapStatus::Unverified: return "unverified";
+	case PregapStatus::Conflicting: return "conflicting";
+	case PregapStatus::Unknown: return "unknown";
+	case PregapStatus::Overlap: return "overlaps previous start";
+	default: return {};
+	}
+}
+
+static void PrintPregapRow(std::ostream& details, TrackInfo& track, std::optional<DWORD> frames,
+	PregapStatus status, std::string_view note = {}) {
+	track.pregapStatus = status;
+	const auto label = PregapLabel(status);
 	std::ostringstream row;
-	row << "  Track " << std::setw(2) << track << ": ";
+	row << "  Track " << std::setw(2) << track.trackNumber << ": ";
 	if (frames) {
 		row << *frames / 75 << ":" << std::setfill('0') << std::setw(2) << *frames % 75
 			<< std::setfill(' ') << " (" << std::setw(3) << *frames << " frames)";
 	} else {
 		row << std::left << std::setw(17) << "--:--";
 	}
-	if (!status.empty()) row << " [" << status << "]";
+	if (!label.empty() || !note.empty()) row << " [" << label << note << "]";
 	row << '\n';
 	std::cout << row.str();
 	details << row.str();
@@ -2151,7 +2170,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	int recoveredCount = 0, unknownCount = 0, audioWarnings = 0;
 	int unverifiedCount = 0, conflictingCount = 0, reconstructedCount = 0, qConfirmedCount = 0;
 	SubchannelWarnings warnings;
-	std::string_view firstStatus = "TOC";
+	PregapStatus firstStatus = PregapStatus::NotScanned;
 	bool votedFirstPregap = false;
 	std::optional<Track1PregapAnchor> firstAnchor;
 	ScopedDriveSpeed restoreOnFailure(m_drive, 4);
@@ -2170,7 +2189,6 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
 				disc.tracks[0].index01LBA = track1Start;
-				firstStatus = "default";
 			}
 			else {
 				constexpr DWORD MAX_PREGAP_SEARCH = 225;
@@ -2221,7 +2239,6 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			if (disc.tocRepaired && !disc.tocLBAsRecovered) {
 				disc.tracks[0].pregapLBA = 0;
 				disc.tracks[0].index01LBA = track1Start;
-				firstStatus = "default";
 			}
 			else {
 				DWORD firstIndex0 = track1Start;
@@ -2367,7 +2384,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			// The protection scan may sample the prefix only after both
 			// the earlier INDEX 00 run and the final transition are confirmed.
 			if (verified && votedFirstPregap) firstAnchor = longAnchor;
-			firstStatus = verified ? "verified" : "TOC only";
+			firstStatus = verified ? PregapStatus::Verified : PregapStatus::TocOnly;
 			details << "First track Q verification: " << matches << " matching passes.\n";
 			if (!verified && t.startLBA <= SHORT_GAP && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
 				FirstTrackScan scan(m_drive, disc, details);
@@ -2380,14 +2397,14 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 					<< ", CRC=" << stats.badCrc << ", non-position=" << stats.nonPosition
 					<< ", invalid=" << stats.invalid << ", displaced >4=" << stats.stale << ".\n";
 				switch (result) {
-				case FirstTrackScan::Result::Direct: firstStatus = "Q-confirmed"; ++qConfirmedCount; break;
-				case FirstTrackScan::Result::Timing: firstStatus = "reconstructed"; ++reconstructedCount; break;
+				case FirstTrackScan::Result::Direct: firstStatus = PregapStatus::QConfirmed; ++qConfirmedCount; break;
+				case FirstTrackScan::Result::Timing: firstStatus = PregapStatus::Reconstructed; ++reconstructedCount; break;
 				case FirstTrackScan::Result::TocMismatch:
 					warnings.tocQMismatch.push_back(t.trackNumber);
 					details << "    Retaining TOC start at LBA " << t.startLBA << ".\n";
 					break;
 				case FirstTrackScan::Result::Repaired:
-					firstStatus = "CRC-recovered";
+					firstStatus = PregapStatus::CrcRecovered;
 					warnings.crcRepair.push_back(t.trackNumber);
 					break;
 				default:
@@ -2399,10 +2416,11 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		}
 	}
 	if (!disc.tracks.empty() && !g_interrupt.IsInterrupted()) {
-		const auto& t = disc.tracks.front();
+		auto& t = disc.tracks.front();
 		if (t.isAudio && (!disc.selectedSession || t.session == disc.selectedSession)) {
 			initial.Report(t.trackNumber);
-			PrintPregapRow(details, t.trackNumber, t.index01LBA - t.pregapLBA, firstStatus);
+			PrintPregapRow(details, t, t.index01LBA - t.pregapLBA, firstStatus,
+				firstStatus == PregapStatus::NotScanned ? "default" : "");
 		}
 	}
 
@@ -2636,12 +2654,13 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				if (result.conflicting) ++conflictingCount;
 				else ++unknownCount;
 				disc.tracks[i].pregapUnresolved = true;
-				std::string status = result.conflicting ? "conflicting" : "unknown";
+				const auto status = result.conflicting ? PregapStatus::Conflicting : PregapStatus::Unknown;
+				std::string_view note;
 				if (audioOk < 0.999) {
 					++audioWarnings;
-					status += audioOk > 0.0 ? ", audio read errors" : ", sampled audio unreadable";
+					note = audioOk > 0.0 ? ", audio read errors" : ", sampled audio unreadable";
 				}
-				PrintPregapRow(details, targetTrack, std::nullopt, status);
+				PrintPregapRow(details, disc.tracks[i], std::nullopt, status, note);
 				details << "    Sampled audio readable: " << audioOk * 100
 					<< "%. Keeping TOC start without INDEX 00.\n";
 				continue; // ReadFullTOC left the preceding track intact.
@@ -2654,7 +2673,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			disc.tracks[i].qIndexes.reset();
 			disc.tracks[i].pregapUnresolved = true;
 			++conflictingCount;
-			PrintPregapRow(details, targetTrack, std::nullopt, "overlaps previous start");
+			PrintPregapRow(details, disc.tracks[i], std::nullopt, PregapStatus::Overlap);
 			continue;
 		}
 		disc.tracks[i].pregapLBA = pregapStart;
@@ -2668,18 +2687,18 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		if (crcRecovered) warnings.crcRepair.push_back(targetTrack);
 		else if (qConfirmed) ++qConfirmedCount;
 		else if (reconstructed) ++reconstructedCount;
-		const char* status = "";
-		if (normalOnly) status = "unverified";
-		else if (crcRecovered) status = "CRC-recovered";
-		else if (qConfirmed) status = "Q-confirmed";
-		else if (reconstructed) status = "reconstructed";
-		else if ((verify && (frames || original != pregapStart)) || pCorroborated) status = "verified";
-		else if ((verify || needsRecovery) && !frames) status = "confirmed no pregap";
+		auto status = PregapStatus::NotScanned;
+		if (normalOnly) status = PregapStatus::Unverified;
+		else if (crcRecovered) status = PregapStatus::CrcRecovered;
+		else if (qConfirmed) status = PregapStatus::QConfirmed;
+		else if (reconstructed) status = PregapStatus::Reconstructed;
+		else if ((verify && (frames || original != pregapStart)) || pCorroborated) status = PregapStatus::Verified;
+		else if ((verify || needsRecovery) && !frames) status = PregapStatus::NoGap;
 		else if (needsRecovery) {
-			status = "recovered";
+			status = PregapStatus::Recovered;
 			++recoveredCount;
 		}
-		PrintPregapRow(details, targetTrack, frames, status);
+		PrintPregapRow(details, disc.tracks[i], frames, status);
 	}
 
 	m_drive.SetSpeed(0);
@@ -2710,7 +2729,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				.unresolved = unknownCount || conflictingCount,
 				.unverified = unverifiedCount > 0,
 				.subchannelWarning = !notice.empty(),
-				.tocOnly = firstStatus == "TOC only"
+				.tocOnly = firstStatus == PregapStatus::TocOnly
 			});
 			disc.pregapAdvice = advice;
 			if (!DiscAdvice::ConsoleSummary::Active()) advice.Print(std::cout, "  ");
@@ -2737,6 +2756,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 
 bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 	disc.pregapAdvice.reset();
+	disc.confirmedReadRisk = disc.confirmedBurnLayoutMismatch = false;
 	// Preserve caller options but invalidate every old layout before I/O.
 	disc.tracks.clear();
 	disc.rawTocEntries.clear();
