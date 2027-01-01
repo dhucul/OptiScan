@@ -707,7 +707,14 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         b.sites = {{13,C2}};
         check(advice(a,b)==Action::Test, "One C2 hit moving to a new sector is not persistent");
         b.sites[14]=C2;
-        check(advice(a,b)==Action::Replace, "More positive C2 sectors on the same measurement grid");
+        check(advice(a,b)==Action::Test, "Disjoint growth calls for confirmation before replacement");
+        auto growing=DiscAdvice::CheckC2;
+        CompareHistory(a,b,&growing);
+        check(growing.detail.find("1 -> 2")!=std::string::npos &&
+            growing.detail.find("shared affected addresses 0")!=std::string::npos &&
+            growing.detail.find("Earlier LBAs 12")!=std::string::npos &&
+            growing.detail.find("Current LBAs 13 14")!=std::string::npos,
+            "Disjoint counts include both recheck ranges and overlap");
         a.sites.clear();
         check(advice(a,b)==Action::Test, "A clean baseline cannot corroborate new C2 activity");
         a.sites=b.sites;
@@ -736,6 +743,22 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
         b=a;
         b.sites={{12,Sampled},{15,Sampled|C2},{16,Sampled|C2}};
         check(advice(a,b)==Action::Test, "Extra adaptive samples cannot inflate the C2 trend");
+        a.sites={{14,Sampled|Confirmed|ConfirmationDifference}}; b=a;
+        auto differ=DiscAdvice::CheckAudio;
+        differ.consistentAudio=true;
+        CompareHistory(a,b,&differ);
+        check(differ.action==Action::Replace && differ.audioConflict && !differ.consistentAudio,
+            "12: matching confirmation differences override earlier audio agreement");
+        b.sites={{14,Sampled|ConfirmationDifference}};
+        check(advice(a,b)==Action::Test,"12: unconfirmed addresses do not qualify");
+        b=a; b.confirmation="1 1 1";
+        check(advice(a,b)==Action::Test,"12: different confirmation conditions cannot confirm disagreements");
+        a.sites={{14,Sampled|C2}}; b=a;
+        auto c2only=DiscAdvice::CheckC2;
+        c2only.consistentAudio=true; c2only.timingWarning=true;
+        CompareHistory(a,b,&c2only);
+        check(c2only.action==Action::Replace && c2only.consistentAudio && c2only.timingWarning,
+            "12: recurring C2 preserves the measured audio and Q results");
     }
     const auto key=HistoryKey(h);
     auto incompatible=[&](auto modify){auto changed=h;modify(changed);return HistoryKey(changed)!=key;};

@@ -639,6 +639,20 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     const bool recoveryFinished=complete;
 
     unsigned reread=0, single=0, multi=0, unresolved=0, stillMissing=0;
+    DiscAdvice::Starts starts;
+    // Only attribute observations at an actual edge. A missing command
+    // recovered by a retry alone is not a defective Q packet.
+    auto noteEdge = [&](size_t owner, DWORD at, DiscAdvice::Priority priority, const char* reason) {
+        for (size_t i=owner; i<layout.tracks.size() && i<=owner+1; ++i) {
+            const auto& track=layout.tracks[i];
+            if (!track.isAudio || track.session!=layout.tracks[owner].session) continue;
+            const auto distance=[&](DWORD edge){ return at>edge ? at-edge : edge-at; };
+            const auto d0=distance(Edge(track)), d1=distance(Start(track));
+            if ((std::min)(d0,d1)>4) continue;
+            starts.Add({track.trackNumber,priority,std::string(d0<d1 ? "INDEX 00 " : "INDEX 01 ")+reason,at});
+            break;
+        }
+    };
     Measurements after;
     Timeline finalClock;
     if (complete || check) {
@@ -671,6 +685,12 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             }
             after.Count(faults,at);
             if (!initialFaults && !faults) continue;
+            if (faults) {
+                if (faults!=ReadFailed) noteEdge(extent,at,DiscAdvice::Priority::Unresolved,"Q unresolved");
+            }
+            else if (listed(recovery.crcOnly,at)) noteEdge(extent,at,DiscAdvice::Priority::Reconstructed,"Q inferred by CRC");
+            else if (initialFaults!=ReadFailed && (q[0]&15)==1)
+                noteEdge(extent,at,DiscAdvice::Priority::Recovered,"Q recovered by matching rereads");
             if (mp) mp->sites[at]|=faults ? MultiPassQ::Unresolved :
                 listed(recovery.crcOnly,at) ? MultiPassQ::Inferred : MultiPassQ::Reread;
             log.file << "LBA " << at << " result: ";
@@ -709,8 +729,11 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
                 if (!r.accepted) continue;
                 const auto& t=layout.tracks[r.owner];
                 const bool timed=positions[r.owner]>=(t.endLBA==Start(t) ? 1u : 2u);
+                const auto incorrect=burn->IncorrectPStates(), differences=burn->repeatedPDifferences;
                 check->Publish(r.at,r.at<Start(t),samples[i].packet,r.faults!=0,
                     listed(recovery.crcOnly,r.at),timed);
+                if (burn->IncorrectPStates()>incorrect || (!burn->SourceProblem() && burn->repeatedPDifferences>differences))
+                    noteEdge(r.owner,r.at,DiscAdvice::Priority::Active,"P pause differs");
             }
         }
     }
@@ -786,6 +809,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         out << "[WARN] INCOMPLETE - no final integrity grade. Recovery checks may be unfinished.\n";
     }
     if (mp) {
+        if (complete) mp->starts=starts;
         mp->scanned=scanned;
         mp->affected=raw.affected-raw.counts[0];
         mp->crc=raw.counts[1];
@@ -810,6 +834,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         // failure limit. Keep the abort in the read details and honor Stop.
         burn->execution=cancelled ? Execution::Cancelled : aborted ? Execution::Aborted :
             complete ? Execution::Completed : Execution::Failed;
+        if (complete) burn->starts.Merge(starts);
         burn->tracksMissingPositions=missing;
         burn->affected=raw.affected;
         burn->validMsfTiming=raw.positions;
@@ -820,6 +845,7 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         burn->multiBit=multi;
         if (complete) {
             burn->unresolved=unresolved;
+            burn->missingReads=stillMissing;
             burn->remainingCrcErrors=after.counts[1];
             burn->remainingTimingErrors=after.timing;
         }
@@ -834,8 +860,14 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
     } else {
         std::cout<<out.str();
         if (!mp && complete) {
-            const auto advice = (unresolved || missing || single || multi) ?
-                DiscAdvice::CheckQ : DiscAdvice::Clean;
+            const bool incomplete=missing || stillMissing;
+            auto advice = (unresolved>stillMissing || single || multi) ? DiscAdvice::CheckQ :
+                incomplete ? DiscAdvice::Test("The drive did not provide enough Q positions.",
+                    "Repeat the subchannel scan on another drive.").For(DiscAdvice::Evidence::Coverage) :
+                DiscAdvice::Clean;
+            advice.incompleteQ=incomplete;
+            advice.starts=starts;
+            advice.timingWarning=!starts.items.empty();
             advice.Print(log.file);
             advice.Print(std::cout);
         }

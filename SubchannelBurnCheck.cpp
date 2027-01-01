@@ -246,6 +246,23 @@ void Check::CompareValidated(DWORD at,const Q& accepted,const Content& content) 
         if ((accepted[0]&15)==1 && (source[0]&15)==1 &&
             !std::equal(accepted.begin()+1,accepted.begin()+6,source.begin()+1)) {
             ++r.confirmedLayoutDifferences;
+            // Both clocks were independently validated. Elapsed time at
+            // the same LBA gives the signed difference between INDEX 01s.
+            const int track=BcdToBin((std::max)(source[1],accepted[1]));
+            const bool sameTrack=accepted[1]==source[1];
+            const bool program=sameTrack && accepted[2] && source[2];
+            const bool countdown=sameTrack && !accepted[2] && !source[2];
+            const bool secondary=program && std::equal(accepted.begin()+3,accepted.begin()+6,source.begin()+3);
+            if (countdown || secondary) ++r.indexOnlyDifferences;
+            DiscAdvice::Start start{track,DiscAdvice::Priority::Active,
+                countdown ? "INDEX 00 countdown differs" : secondary ? "secondary index differs" : "track start differs",at};
+            if (program && !secondary) {
+                auto elapsed=[](const Q& q) {
+                    return (BcdToBin(q[3])*60+BcdToBin(q[4]))*75+BcdToBin(q[5]);
+                };
+                start.shift=elapsed(source)-elapsed(accepted);
+            }
+            if (!r.SourceProblem() && !secondary) r.starts.Add(start);
             log<<"LBA "<<at<<" | confirmed track, index or relative time difference\n";
         }
     } else {
@@ -501,7 +518,7 @@ void Check::WriteQEvidence(std::ostream& dest,bool detailed) const {
             <<r.restoredQMatches<<(r.restoredQMatches==1 ? " sector" : " sectors");
         if (r.unconfirmedQDifferences) row("Unconfirmed Q diffs")<<r.unconfirmedQDifferences;
         if (validated>r.invalidSourceQDifferences+r.unconfirmedQDifferences) {
-            const bool recordable=r.mediaProfile==0x0009 || r.mediaProfile==0x000a;
+            const bool recordable=r.Recordable();
             out<<(recordable ? "\nConfirmed burn differences" : "\nConfirmed disc differences")
                <<" ("<<(r.mediaTypeName.empty() ? "disc" : r.mediaTypeName)<<(preparedStream ? " vs prepared P-W" : " vs SUB");
             if (!r.fullScan) out<<", sample";

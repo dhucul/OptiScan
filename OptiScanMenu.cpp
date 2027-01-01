@@ -5,6 +5,7 @@
 #include "ConsoleFormat.h"
 #include "DiscAdvice.h"
 #include "PlayerCompatibility.h"
+#include "ListeningChecklist.h"
 #include "Drive.h"
 #include "FileUtils.h"
 #include "GuiWorker.h"
@@ -251,18 +252,100 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
     return !g_interrupt.IsInterrupted();
 }
 
+static void ShowPlayback(const PlayerCompatibility::Layout& layout, int operation, bool completed,
+                         const std::optional<DiscAdvice::Recommendation>& scan,
+                         const std::optional<DiscAdvice::Recommendation>& source) {
+    const auto report=PlayerCompatibility::Report(layout,operation,completed,scan);
+    std::cout << report << std::flush;
+    const bool readback=operation==3 || operation==4 || operation==33;
+    // A recorded disc with confirmed differences returns a non-success
+    // status. Its observed starts still belong on a recorded-copy sheet.
+    if ((!completed && !(readback && scan && scan->action!=DiscAdvice::Action::None)) ||
+        g_interrupt.IsInterrupted()) return;
+    auto starts=layout.starts;
+    if (scan) starts.Merge(scan->starts);
+    if (starts.items.empty()) return;
+    auto decision=scan.value_or(DiscAdvice::Recommendation{});
+    if (source) decision.Consider(*source);
+    decision.starts={};
+    std::ostringstream saved;
+    decision.Print(saved);
+    saved << report;
+    const auto a=PlayerCompatibility::Assess(layout,operation,completed,scan);
+    const bool recording=readback || (scan && scan->recordable) || layout.priorBurnMismatch;
+    ListeningChecklist::Save(g_workDir.empty() ? GetWorkingDirectory() : g_workDir, saved.str(), starts.Tracks(),
+        recording,a,a.copy==PlayerCompatibility::Copy::OriginalImage || (readback && a.replace));
+}
+
+// Group completed observations by validated medium, even if a later
+// operation ejects it. Never feed this display-only recap into the next step.
+struct BatchFindings {
+    struct Entry {
+        std::optional<MediaIdentity> id;
+        int firstStep;
+        bool recording;
+        DiscAdvice::Recommendation finding;
+    };
+    std::vector<Entry> entries;
+    int step=0;
+    void Add(std::optional<MediaIdentity> id, bool recording, DiscAdvice::Recommendation finding) {
+        for (auto& e:entries)
+            if (id && !recording && e.id==id && !e.recording) {
+                e.finding.Consider(finding);
+                return;
+            }
+        entries.push_back({id,step,recording,std::move(finding)});
+    }
+    void Print() const {
+        if (entries.empty()) return;
+        std::ostringstream out;
+        out << "\n=== Batch listening summary ===\n";
+        for (const auto& e:entries) {
+            out << (e.recording ? "Recorded copy" : "Source") << " (step " << e.firstStep << ") - ";
+            const auto& f=e.finding;
+            if (f.evidence==DiscAdvice::Evidence::BurnLayout) out << "Validate the original image before replacing the recording.";
+            else if (f.action==DiscAdvice::Action::Replace) out << (e.recording ?
+                "Verify the source before replacing this recording." : "Prioritize secure recovery and independent verification.");
+            else if (f.action==DiscAdvice::Action::Test) out << "Further checks pending. " << f.reason;
+            else if (!f.starts.items.empty()) out << "Check recovered starts on the stereo.";
+            else out << "See individual scan coverage.";
+            out << '\n';
+            const auto tracks=f.starts.Tracks();
+            if (!tracks.empty()) {
+                out << "  Outstanding stereo checks:";
+                for (int track:tracks) out << " " << track;
+                out << '\n';
+            }
+        }
+        std::cout << out.str() << std::flush;
+    }
+};
+
 // Both GUI buttons and batch steps enter here after validating the source.
 int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool prescanned,
-                       std::shared_ptr<const SurfaceMapPlot>* finalMap) {
+                       std::shared_ptr<const SurfaceMapPlot>* finalMap, BatchFindings* batch) {
     auto pregap = prescanned && g_hasTOC ? g_disc.pregapAdvice : std::nullopt;
     auto layout = pregap ? PlayerCompatibility::Inspect(g_disc) : PlayerCompatibility::Layout{};
     const auto source = g_disc.mediaIdentity;
     // Copy, write using the source layout, and compare original vs copy.
     // The source warning belongs before the timing is used or the disc changes.
     if (pregap && (operation == 1 || operation == 4 || operation == 11)) {
-        DiscAdvice::ConsoleSummary::PrintSource(*pregap);
-        if (layout.audio && (operation == 1 || pregap->action != DiscAdvice::Action::None))
-            PlayerCompatibility::Print(layout, 0, true, std::nullopt);
+        auto finding=*pregap;
+        if (layout.priorBurnMismatch)
+            finding.Consider(DiscAdvice::BurnMismatch.For(DiscAdvice::Evidence::BurnLayout));
+        if (layout.priorReadRisk)
+            finding.Consider(DiscAdvice::Replace("Earlier checks found serious read problems on this source."));
+        const bool warn=finding.action!=DiscAdvice::Action::None || !layout.checkTracks.empty();
+        if (warn && operation==4)
+            std::cout << "Do not reuse suspect timing for Write tracks until independently checked.\n";
+        if (warn && operation==11)
+            std::cout << "Original comparison disc: this finding applies to the original. A CRC difference cannot identify which disc is wrong.\n";
+        DiscAdvice::ConsoleSummary::PrintSource(finding);
+        if (layout.audio && (operation==1 || warn)) ShowPlayback(layout,0,true,{},finding);
+        if (batch && warn) {
+            finding.starts=layout.starts;
+            batch->Add(source,false,finding);
+        }
         pregap.reset();
         layout = {};
     }
@@ -283,7 +366,7 @@ int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool p
     if (!completed && step != 2 && pregap) {
         // A diagnostic may be unsupported even after a valid source scan.
         // Preserve the warning only if we can still identify the scanned disc.
-        if ((!advice.Scan() && pregap->action == DiscAdvice::Action::None) ||
+        if ((!advice.Scan() && pregap->action == DiscAdvice::Action::None && layout.checkTracks.empty()) ||
             !source || !g_hasTOC || g_disc.mediaIdentity != source ||
             !g_copier.GetDriveRef().IsOpen() || g_copier.GetDriveRef().ReadMediaIdentity() != source)
             pregap.reset();
@@ -292,14 +375,25 @@ int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool p
     // Only a completed check of the same stamped source can affect a later
     // copy. File writers and disc swaps never contribute readback findings.
     if (completed && !cancelled && pregap && source && g_hasTOC && g_disc.mediaIdentity == source &&
-        advice.Scan() && advice.Scan()->action == DiscAdvice::Action::Replace) {
-        if (advice.Scan()->evidence == DiscAdvice::Evidence::BurnLayout)
-            g_disc.confirmedBurnLayoutMismatch = true;
-        else
-            g_disc.confirmedReadRisk = true;
+        advice.Scan()) {
+        const auto& scan=*advice.Scan();
+        g_disc.earlierStarts.Merge(scan.starts);
+        if (scan.action==DiscAdvice::Action::Replace) {
+            if (scan.evidence==DiscAdvice::Evidence::BurnLayout) g_disc.confirmedBurnLayoutMismatch=true;
+            else g_disc.confirmedReadRisk=true;
+        }
     }
-    if (advice.Finish(completed, cancelled, pregap))
-        PlayerCompatibility::Print(pregap ? layout : PlayerCompatibility::Layout{}, operation, completed, advice.Scan());
+    if (advice.Finish(completed, cancelled, pregap, pregap && !layout.checkTracks.empty())) {
+        const auto active=pregap ? layout : PlayerCompatibility::Layout{};
+        ShowPlayback(active,operation,completed,advice.Scan(),pregap);
+        if (batch && (completed || HasRecordedDisc(step)) && !cancelled && !g_interrupt.IsInterrupted()) {
+            auto finding=advice.Scan().value_or(DiscAdvice::Recommendation{});
+            if (pregap) finding.Consider(*pregap);
+            finding.starts.Merge(active.starts);
+            batch->Add(pregap ? g_disc.mediaIdentity : std::nullopt,
+                operation==3 || operation==4 || operation==33,finding);
+        }
+    }
     return status;
 }
 
@@ -319,6 +413,7 @@ void RunMenuBatch(HWND owner, const std::string& raw) {
     }
     Console::Info((summary + "\n").c_str());
 
+    BatchFindings findings;
     int batchStatus = 0;
     size_t stepsRun = 0;
     BatchPrescan prescan;
@@ -334,14 +429,15 @@ void RunMenuBatch(HWND owner, const std::string& raw) {
         bool dispatched = false;
         int step = 1;
         try {
-            DiscAdvice::ConsoleSummary advice(op == 25);
+            findings.step=int(i+1);
+            DiscAdvice::ConsoleSummary advice(op == 25,true);
             ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), op);
             ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), op);
             if (PrepareBatchStep(owner, choice - 1, op, prescan) && !g_interrupt.IsInterrupted()) {
                 dispatched = true;
                 ++stepsRun;
                 const int status = DispatchWithAdvice(advice, op, ButtonNeedsPrescan(choice - 1),
-                    op == 9 && i + 1 == choices.size() ? &finalMap : nullptr);
+                    op == 9 && i + 1 == choices.size() ? &finalMap : nullptr,&findings);
                 step = MenuOutcome::StepOutcome(op, status, g_interrupt.IsInterrupted());
             } else if (g_interrupt.IsInterrupted()) {
                 step = 2;
@@ -369,6 +465,7 @@ void RunMenuBatch(HWND owner, const std::string& raw) {
     // the last marker or change the worker's completion notification.
     GuiWorker::SetOutcome(batchStatus, true);
     Console::Info("\n");
+    if (MenuOutcome::Completed(batchStatus) || HasRecordedDisc(batchStatus)) findings.Print();
     if (MenuOutcome::Completed(batchStatus)) {
         if (batchStatus == MenuOutcome::CompletedWithWarnings)
             Console::Warning("Batch completed with warnings.\n");

@@ -317,6 +317,7 @@ OpticalDrive::LeadAreaResult OpticalDrive::CheckLeadAreas(DiscInfo& disc, int sc
 		std::cout << "  [WARN] C2 probe failed at audio LBA " << *at
 			<< (evidence.mediumErrors > errors ? " (medium error).\n" : " (command failure).\n");
 	}
+	const bool probeMediumError = evidence.mediumErrors != 0;
 	constexpr BoundaryRange pre{-kBoundarySectors, -1};
 	const bool tryPre = inner.first == 0;
 	BoundaryCounts negative, start, end, overread;
@@ -503,6 +504,12 @@ OpticalDrive::LeadAreaResult OpticalDrive::CheckLeadAreas(DiscInfo& disc, int sc
 			<< probeFailures << (probeFailures == 1 ? " other failed command.\n" : " other failed commands.\n");
 	}
 	std::cout << "  Only the drive-reported TOC and sampled sectors were checked.\n";
+	// Optional overreads do not measure the recorded program.
+	auto advice = start.ReadProblem() || end.ReadProblem() || probeMediumError ? DiscAdvice::CheckAudio :
+		start.Activity() || end.Activity() || probeActivity ? DiscAdvice::CheckC2 :
+		!complete ? DiscAdvice::CheckMeasurement : DiscAdvice::Clean;
+	advice.detail = "Lead check covers audio boundary samples only. Unsupported overreads do not establish audio damage.";
+	advice.Print(std::cout);
 	if (!complete) return LeadAreaResult::Failed;
 	return (optionalProblem || activity) ? LeadAreaResult::CompletedWithWarnings : LeadAreaResult::Completed;
 }
@@ -648,7 +655,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 	int totalC2Errors = 0;
 	int failedReads = 0;
 	int errorSectors = 0;
-	int reviewOnly = 0, unconfirmedBits = 0, conflicts = 0, changedAudio = 0, unavailable = 0;
+	int retriedReads = 0, reviewOnly = 0, unconfirmedBits = 0, conflicts = 0, changedAudio = 0, unavailable = 0;
 	bool headerWritten = false;
 
 	for (const auto& t : disc.tracks) {
@@ -678,6 +685,7 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 			if (!readOk) ++failedReads;
 			const bool review = readOk && !c2Errors && event.Flagged();
 			if (review) ++reviewOnly;
+			if (readOk && (event.recovered || event.retryFault)) ++retriedReads;
 			if (readOk) {
 				if (!unconfirmed.empty()) unconfirmed[lba] = static_cast<uint16_t>(trace.unconfirmed);
 				unconfirmedBits += trace.unconfirmed;
@@ -805,6 +813,13 @@ bool OpticalDrive::GenerateSurfaceMap(DiscInfo& disc, const std::wstring& filena
 			std::cout << "  (No C2 activity or failed reads in this pass)\n";
 	}
 	std::cout << std::string(60, '=') << "\n";
+	auto advice = failedReads || changedAudio ? DiscAdvice::CheckAudio :
+		errorSectors ? DiscAdvice::CheckC2 :
+		retriedReads ? DiscAdvice::CheckRetries :
+		reviewOnly || conflicts ? DiscAdvice::CheckMeasurement : DiscAdvice::Clean;
+	advice.detail = "Surface scan: " + std::to_string(failedReads) + " failed reads, " +
+		std::to_string(retriedReads) + " retried reads, " + std::to_string(changedAudio) + " changed audio rereads in " + std::to_string(scannedSectors) + " sectors.";
+	advice.Print(std::cout);
 	// Queue the picture after the reports and identity checks have succeeded.
 	// Never rescan the disc or reopen a file on the UI thread.
 	try {

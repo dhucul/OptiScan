@@ -10,6 +10,7 @@
 #include "PregapCrc.h"
 #include "PregapBudget.h"
 #include "DiscAdvice.h"
+#include "PlayerCompatibility.h"
 #include <string_view>
 #include <iostream>
 #include <fstream>
@@ -1561,6 +1562,7 @@ struct PregapResult {
 	bool reconstructed = false;
 	bool crcRecovered = false;
 	bool pCorroborated = false;
+	bool metadataExplained = false;
 };
 
 PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackInfo& prev,
@@ -1592,12 +1594,14 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	probe.ReportBudget(details);
 	if (g_interrupt.IsInterrupted()) return {};
 
+	bool explained = false;
 	// Report cumulative failures even when a later pass found the boundary.
 	LogRejectedQ(details, probe.stats);
 	if (!original) {
 		// Metadata can explain a missing position, never a conflicting observation.
 		if (probe.metadata.Explains() && !probe.exhausted && !probe.conflicts &&
 			!probe.splitBoundaries && !probe.crcRecovered && (!rebuilt || rebuilt->index01 == track.startLBA)) {
+			explained = !probe.metadata.UnresolvedDamage();
 			details << "    Validated " << (((*probe.metadata.packet)[0] & 15) == 2 ? "MCN" : "ISRC")
 				<< " at LBA " << missingPosition << " explains the missing position.\n";
 			if (!edge && probe.metadata.UnresolvedDamage()) {
@@ -1619,8 +1623,8 @@ PregapResult RecoverPregap(ScsiDrive& drive, const DiscInfo& disc, const TrackIn
 	// Find and Confirm have already enforced the Q voting and outlier rules.
 	// P corroboration can change the display, never the accepted boundary.
 	if (edge) return {.boundary = QBoundary{*edge, track.startLBA},
-		.pCorroborated = probe.PauseEdge(*edge) || probe.DelayedPauseEdge(*edge)};
-	if (rebuilt) return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered};
+		.pCorroborated = probe.PauseEdge(*edge) || probe.DelayedPauseEdge(*edge), .metadataExplained = explained};
+	if (rebuilt) return {rebuilt, false, !probe.crcRecovered, probe.crcRecovered, false, explained};
 	// A split between complete boundary measurements deserves a warning,
 	// but only repeated contrary evidence can discard a normal estimate.
 	const bool contradicted = probe.contraryLBA || probe.conflicts >= 2;
@@ -2359,7 +2363,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	// last prefix frame separately, retaining all prefix audio on failure.
 	if (!disc.tracks.empty() && disc.tracks.front().isAudio &&
 		(!disc.tocRepaired || disc.tocLBAsRecovered) && !g_interrupt.IsInterrupted()) {
-		const auto& t = disc.tracks.front();
+		auto& t = disc.tracks.front();
+		t.probeHistory = {};
 		if (!disc.selectedSession || t.session == disc.selectedSession) {
 			std::optional<Track1PregapAnchor> longAnchor;
 			if (t.startLBA > SHORT_GAP) {
@@ -2387,6 +2392,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			firstStatus = verified ? PregapStatus::Verified : PregapStatus::TocOnly;
 			details << "First track Q verification: " << matches << " matching passes.\n";
 			if (!verified && t.startLBA <= SHORT_GAP && t.trackNumber == 1 && !g_interrupt.IsInterrupted()) {
+				t.probeHistory.advanced = true;
 				FirstTrackScan scan(m_drive, disc, details);
 				const auto result = scan.Run();
 				scan.ReportBudget(details);
@@ -2604,6 +2610,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 		bool reconstructed = false;
 		bool qConfirmed = false;
 		bool crcRecovered = false;
+		auto& history = disc.tracks[i].probeHistory;
+		history = {};
 		if (needsRecovery || verify) {
 			details << "  Track " << std::setw(2) << targetTrack << " normal scan at LBA " << trackStart;
 			if (verify) details << " measured " << trackStart - original << " frames";
@@ -2614,6 +2622,10 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				verify ? std::optional<DWORD>(original) : std::nullopt, details, warnings,
 				trackSkipped ? MAXDWORD : missingPosition);
 			if (g_interrupt.IsInterrupted()) break;
+			history.advanced = needsRecovery;
+			history.metadataExplained = result.metadataExplained;
+			history.pSupported = result.pCorroborated;
+			if (verify) history.initialEdge = original;
 			// Keep the TOC mismatch diagnostic when long-gap verification
 			// cannot establish both boundaries.
 			if (verify && trackStart - original > SHORT_GAP && !result.boundary) {
@@ -2734,6 +2746,11 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 			disc.pregapAdvice = advice;
 			if (!DiscAdvice::ConsoleSummary::Active()) advice.Print(std::cout, "  ");
 			advice.Print(details, "  ");
+			const auto layout = PlayerCompatibility::Inspect(disc);
+			if (!layout.checkTracks.empty()) {
+				details << "Test these starts on a regular CD player, including recovered starts.\n";
+				layout.starts.Print(details, "  ");
+			}
 		}
 		disc.pregapDiagnostics = PregapHistory::GroupObservations(details.view());
 		if (saveLog) {
@@ -2757,6 +2774,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
 	disc.pregapAdvice.reset();
 	disc.confirmedReadRisk = disc.confirmedBurnLayoutMismatch = false;
+	disc.earlierStarts = {};
 	// Preserve caller options but invalidate every old layout before I/O.
 	disc.tracks.clear();
 	disc.rawTocEntries.clear();

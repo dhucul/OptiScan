@@ -106,6 +106,8 @@
     <ClInclude Include="DiagnosticAssessment.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscAdvice.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="PlayerCompatibility.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="BoundaryRescan.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="ListeningChecklist.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscBalanceAssessment.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticHistory.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>

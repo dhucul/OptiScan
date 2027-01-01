@@ -389,6 +389,7 @@ OpticalDrive::PioneerQualityFallbackResult OpticalDrive::RunPioneerVendorQuality
 	result.peaks = qc.peaks;
 	result.sustainedC1Rating = qc.sustainedC1Rating;
 	CopyPioneerCdCheckEvidence(qc, result);
+	result.hardwareAdvice = qc.hardwareAdvice;
 
 	result.perSecondC1.reserve(qc.samples.size());
 	result.perSecondC2.reserve(qc.samples.size());

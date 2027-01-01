@@ -129,6 +129,7 @@ struct C2VerificationReport {
 // (0xE9/0xEB), Pioneer (0x3B/0x3C), or LiteOn/MediaTek (0xDF/0xF3)
 // vendor commands.  Aggregate CIRC decoder statistics per time slice.
 struct QCheckResult {
+    std::optional<DiscAdvice::Recommendation> hardwareAdvice;
 	DiscRot::AudioRanges audioRanges;
 	std::string discIdentity;
     Diagnostics::QualityProbe probe;
@@ -728,6 +729,7 @@ struct BlerTrack {
 };
 
 struct BlerResult {
+    std::optional<DiscAdvice::Recommendation> hardwareAdvice;
     // Quick and detailed scans share the same negotiated pointer evidence.
     // Pioneer vendor samples stay on their independent counter path.
     std::optional<QuickC2::Evidence> quickC2;
@@ -833,12 +835,29 @@ struct BlerResult {
 	bool CanAssessC2() const { return !aborted && !mediumChanged && c2PointerDataRecorded && !c2Unverified; }
 
     DiscAdvice::Recommendation Advice() const {
+        if (hardwareAdvice) return *hardwareAdvice;
         if (HasPioneerCdCheckLoss(*this)) return DiscAdvice::Uncorrectable;
         const auto* scan = SectorEvidence();
-        if (scan && scan->mediaFailures > 1)
-            return DiscAdvice::Replace("The drive reported medium errors on multiple audio sectors.");
-        if (totalReadFailures || (scan && (scan->differentAudio || scan->recoveredReads || scan->retries)))
+        if (scan && scan->mediaFailures > 1) {
+            // Consecutive failures may be a single damaged area. Keep the
+            // grade and all raw events, but ask for independent confirmation.
+            std::optional<DWORD> previous;
+            int runs=0;
+            for (const auto& event:scan->events) {
+                if (event.readable || !event.medium) continue;
+                if (!previous || event.lba>*previous+1) ++runs;
+                previous=event.lba;
+            }
+            if (runs>1)
+                return DiscAdvice::Replace("The drive reported medium errors in separate audio regions.").For(DiscAdvice::Evidence::AudioRead);
+            return DiscAdvice::Test("Multiple audio sectors failed within one scan.",
+                "Securely back up and recheck the affected range on another drive.").For(DiscAdvice::Evidence::AudioRead);
+        }
+        if ((scan && (scan->mediaFailures || scan->differentAudio)) ||
+            (totalReadFailures && (!scan || totalReadFailures > scan->otherFailures)))
             return DiscAdvice::CheckAudio;
+        if (scan && scan->otherFailures) return DiscAdvice::CheckMeasurement;
+        if (scan && (scan->recoveredReads || scan->retries)) return DiscAdvice::CheckRetries;
         if (totalC2Errors || (scan && (scan->unconfirmedPointers || scan->probe.pointers)))
             return DiscAdvice::CheckC2;
         if (scan && (!CanAssessC2() || scan->conflicts || scan->ProbeConflict() ||
@@ -991,6 +1010,7 @@ struct ComprehensiveScanResult {
 // ── Subchannel burn status result ───────────────────────────────────────────
 // First-read evidence stays separate from Q recovery.
 struct SubchannelBurnResult {
+    DiscAdvice::Starts starts;
 	// A finished scan can still have unresolved Q or unconfirmed P/R-W.
 	enum class Execution { NotStarted, Completed, Cancelled, Aborted, Failed };
 	Execution execution = Execution::NotStarted;
@@ -1011,6 +1031,11 @@ struct SubchannelBurnResult {
 	int sourceTracksMissingPositions = 0;
 	int timingExcludedQ = 0; // Raw packets lacking a track clock on either side
 	int confirmedLayoutDifferences = 0; // Subset of confirmed Q differences
+	int indexOnlyDifferences = 0; // Secondary indexes or INDEX 00 countdown, no demonstrated start shift
+	int missingReads = 0; // No Q packet to inspect, even after retries
+	bool Recordable() const { return mediaProfile == 0x0009 || mediaProfile == 0x000a; }
+	bool SourceProblem() const { return sourceCrcErrors || sourceLayoutErrors || sourceTracksMissingPositions; }
+	bool StartDifference() const { return !SourceProblem() && confirmedLayoutDifferences > indexOnlyDifferences; }
 	// Only real packets at the requested LBA that passed the final timeline.
 	// The four outcomes partition ValidatedQ() when a reference was loaded.
 	int validatedQMatches = 0, invalidSourceQDifferences = 0;

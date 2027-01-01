@@ -57,6 +57,7 @@ bool WriteCounters(std::ostream& log,const BlerResult& result) {
 	log << "# C2 Measurement:        "
 		<< result.C2MeasurementLabel() << "\n";
 	if (!result.CanAssessC2()) PrintUnverifiedC2Summary(log, result, "# ", false);
+	if (result.hardwareAdvice) result.hardwareAdvice->Print(log, "# ");
 	log << "# Total Sectors:         " << result.totalSectors << "\n";
 	log << "# Disc Length:           "
 		<< (result.totalSeconds / 60) << ":"

@@ -929,6 +929,11 @@ int OpticalDrive::RunFeTeWorkflow(DiscInfo& disc, bool& hasTOC, const std::wstri
 }
 
 void OpticalDrive::PrintFeTeReport(const FeTeResult& r) {
+    if (r.completed && !r.mediumChanged && !r.cleanupFailed && r.servoSweep) {
+        DiscAdvice::Recommendation advice;
+        advice.detail="Exploratory servo measurements cannot verify audio. Use menu 12, option 3 for audio consistency.";
+        advice.Print(std::cout);
+    }
     if (r.servoSweep) {
         const auto& sweep=*r.servoSweep;
         size_t boundary=0,index=0;

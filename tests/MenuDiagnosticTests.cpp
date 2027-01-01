@@ -2328,6 +2328,45 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
             PlayerCompatibility::Print(layout,16,MenuOutcome::Completed(outcome()),SubchannelBurnCheck::Advice(r));
         });
     };
+    {
+        auto compare=[&](BYTE index, bool invalidSource) {
+            SubchannelBurnResult result;
+            result.mediaProfile=9;
+            result.referenceLoaded=true;
+            result.sourceCrcErrors=invalidSource;
+            std::ostringstream log;
+            SubchannelBurnCheck::Check probe(result,log);
+            auto source=Position(0);
+            source[2]=index;
+            auto observed=source;
+            if (index==2) observed[2]=1;
+            else observed[5]=1;
+            probe.reference.resize(1);
+            BurnFidelity::Overlay(probe.reference[0],source);
+            probe.sourceQuality.push_back(SubchannelBurnCheck::Check::SourceQ::Valid);
+            probe.CompareValidated(0,observed,{.repeatedQ=true});
+            return SubchannelBurnCheck::Advice(result);
+        };
+        auto secondary=compare(2,false), countdown=compare(0,false), invalid=compare(1,true);
+        check(secondary.action==DiscAdvice::Action::Test && secondary.starts.items.empty() &&
+            !secondary.timingWarning,"secondary indexes alone do not prove a shifted track start");
+        check(countdown.action==DiscAdvice::Action::Test && countdown.starts.items.size()==1 &&
+            countdown.starts.items.front().cause=="INDEX 00 countdown differs","countdown differences are not INDEX 01 shifts");
+        check(invalid.evidence==DiscAdvice::Evidence::ReferenceFile && invalid.starts.items.empty() &&
+            !invalid.timingWarning,"an invalid reference cannot attribute a shifted start to a disc");
+        SubchannelBurnResult partial;
+        partial.mediaProfile=8;
+        check(!SubchannelBurnCheck::Advice(partial).recordable && secondary.recordable,
+            "the listening checklist distinguishes CD-ROM from a recordable profile");
+        partial.unresolved=partial.missingReads=1;
+        const auto coverage=SubchannelBurnCheck::Advice(partial);
+        check(coverage.incompleteQ && coverage.evidence==DiscAdvice::Evidence::Coverage &&
+            !coverage.timingWarning,"a missing raw command is a coverage gap");
+        partial.sourceCrcErrors=partial.remainingTimingErrors=1;
+        const auto independent=SubchannelBurnCheck::Advice(partial);
+        check(independent.timingWarning && independent.evidence==DiscAdvice::Evidence::Subchannel &&
+            !independent.detail.empty(),"a bad source does not suppress the disc's own timing errors");
+    }
     auto scanLog=[&]() -> std::string {
         const auto mark=text.find("Subchannel log: ");
         if (mark==std::string::npos) return {};
@@ -2393,6 +2432,10 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     begin();
     source(1000,[](DWORD at,PW& pw){if (at==13) pw[95]^=0x40;});
     scan(false);
+    check(playerPanel().find("MODERATE")==std::string::npos &&
+        playerPanel().find("Pre-gap Extraction 4")==std::string::npos &&
+        SubchannelBurnCheck::Advice(r).evidence==DiscAdvice::Evidence::ReferenceFile,
+        "18: a defective reference outside the sample does not implicate recorded timing");
     check(ok && !attempts.count(13) && r.sourceCrcErrors==1 && r.exactMatches==r.planned && !r.verified &&
         logSummaryMatches([](const auto& s) {
             return s.find("Sector coverage (quick)")!=s.npos && s.find("SAMPLED MATCH")!=s.npos &&
@@ -2683,6 +2726,9 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         };
         scan();
         const bool p=(mask&0x80)!=0, rw=(mask&1)!=0;
+        if (!p && rw) check(playerPanel().find("MODERATE")==std::string::npos &&
+            playerPanel().find("Pre-gap Extraction 4")==std::string::npos &&
+            playerPanel().find("CD+G")!=std::string::npos,"18: unstable graphics do not imply timing failure");
         check(!ok && !r.complete && !r.verified && !r.affected && r.unstableP==int(p) && r.unstableRW==int(rw) &&
             field("Scan status","COMPLETED WITH UNRESOLVED CHECKS") && field("  Unresolved","0") &&
             field("Unconfirmed P repeats","1")==p && field("Unconfirmed R-W repeats","1")==rw &&
@@ -2822,6 +2868,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
             logged("LBA 499 | confirmed track, index or relative time difference") &&
             !has("suspect source packets"),"a one-frame track start change is a repeatable layout difference");
         const auto panel=playerPanel();
+        check(panel.find("Track 2 - track start differs (1 frame later than reference) at LBA 499-999 (501 positions)")!=panel.npos &&
+            r.starts.Tracks()==std::vector<int>{2},"group 501 Q differences as one track shift");
         check(panel.find("Track seeking risk    HIGH")!=panel.npos &&
             panel.find("NOT TESTED BY THIS CHECK")!=panel.npos &&
             panel.find("Write disc (3) > original CUE")!=panel.npos &&
@@ -4068,6 +4116,41 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         };
         call(1);
         check(!ok && rows.empty() && !summary.complete && !audioReads,"12: invalid pass count fails before reading");
+        for(int operation: {10,15}) {
+            Reset(Mode::Good);
+            scripted=[](DWORD at,unsigned n) {
+                auto q=Position(at);
+                if (at<4 && n==1) q[11]^=3;
+                return q;
+            };
+            auto testDisc=disc;
+            testDisc.tracks[0].pregapStatus=PregapStatus::Verified;
+            testDisc.pregapAdvice=DiscAdvice::Clean;
+            int errors=0;
+            bool clean=false, timing=false;
+            auto diag=folder/L"playbackcheck";
+            std::filesystem::create_directories(diag);
+            text=Capture([&]{
+                DiscAdvice::ConsoleSummary console;
+                if (operation==10) ok=drive.RunMultiPassVerification(testDisc,rows,3,8,MultiPassMode::Full,&summary,diag.wstring());
+                else ok=drive.VerifySubchannelIntegrity(testDisc,errors,4);
+                if (console.Scan()) {clean=console.Scan()->clean; timing=console.Scan()->timingWarning;}
+                if(console.Finish(ok,false,testDisc.pregapAdvice))
+                    PlayerCompatibility::Print(PlayerCompatibility::Inspect(testDisc),operation,ok,console.Scan());
+            });
+            check(ok && clean && timing && text.find("Tracks to test        1")!=text.npos &&
+                text.find("Q recovered by matching rereads at LBA 0-3")!=text.npos,
+                "12/17: fully recovered Track 1 Q faults survive a verified prescan");
+        }
+        Reset(Mode::Good);
+        scripted=[](DWORD at,unsigned n) {auto q=Position(at); if(at==27 && n==1) q[11]^=3; return q;};
+        {
+            DiscAdvice::ConsoleSummary console;
+            int errors=0;
+            text=Capture([&]{ok=drive.VerifySubchannelIntegrity(disc,errors,4);});
+            check(ok && console.Scan() && console.Scan()->starts.items.empty(),
+                "17: isolated body reread does not implicate a track start");
+        }
         Reset(Mode::Good);
         scripted=[](DWORD at,unsigned n) {
             auto q=Position(at);

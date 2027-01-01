@@ -260,6 +260,40 @@ int RunBurnFidelityTests() {
         toc[30]=0xff;
         test(moved.status==diff && action(moved.RecheckedWith(parse(sizeof(toc))))==Action::Replace,
             "Two matching changed layouts confirm a TOC difference regardless of trailing padding");
+        auto advice=ReadbackAdvice(Recording::Differences,true,false);
+        advice.matchedSource=true;
+        DescribeRecordedTOC(advice,expected,moved,moved.RecheckedWith(parse()),false);
+        test(advice.matchedSource && advice.timingWarning && advice.starts.Tracks()==std::vector<int>{2} &&
+            advice.starts.items.front().shift==1,"Readback retains audio agreement and names the changed start");
+        auto control=moved;
+        control.mismatch[19]=100;
+        control.mismatch[13]|=4;
+        advice={};
+        DescribeRecordedTOC(advice,expected,control,control.RecheckedWith(control),false);
+        test(advice.controlDifference && !advice.timingWarning && advice.starts.items.empty(),
+            "Track control alone is not a timing change");
+        auto planned=expected;
+        planned.playbackPlanned=true;
+        planned.tracks[1].playbackEdge=85;
+        planned.tracks[1].cueEdge=90;
+        planned.tracks[1].edge=92;
+        planned.tracks[1].index01=102;
+        for (bool raw:{true,false}) {
+            advice={};
+            DescribeRecordedTrack(advice,planned.Expected(planned.tracks[1],raw),{diff,diff,diff,unknown});
+            test(advice.confirmedTimingDifference && advice.starts.items.size()==2 &&
+                std::any_of(advice.starts.items.begin(),advice.starts.items.end(),[](auto& s){return s.first==85;}) &&
+                std::any_of(advice.starts.items.begin(),advice.starts.items.end(),[](auto& s){return s.first==100;}),
+                "Playback warnings name the generated pause and program start, independent of the capture");
+        }
+        advice={};
+        DescribeRecordedTrack(advice,expected.tracks[1],{diff,diff,diff,unknown});
+        test(advice.starts.items.size()==1 && advice.starts.items.front().cause.find("INDEX 01")!=std::string::npos,
+            "A shifted zero gap does not invent another pause address");
+        advice={};
+        DescribeRecordedTrack(advice,planned.tracks[1],{same,same,diff,same});
+        test(advice.timingWarning && !advice.confirmedTimingDifference && advice.starts.items.front().first==100,
+            "Preserved captured timing can differ from the TOC without indicating a new recording defect");
         toc[19]=102;
         test(action(moved.RecheckedWith(parse()))==Action::Test &&
             action(moved.RecheckedWith({}))==Action::Test &&

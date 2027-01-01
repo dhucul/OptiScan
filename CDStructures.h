@@ -76,6 +76,12 @@ struct TrackInfo {
 	// when both use the TOC start as the extraction boundary.
 	bool pregapUnresolved = false;
 	PregapStatus pregapStatus = PregapStatus::NotScanned;
+	// Preserve how the scan arrived at the boundary, even for Verified/NoGap.
+	struct PregapProbeHistory {
+		bool advanced = false, metadataExplained = false, pSupported = false;
+		bool focusedConflict = false;
+		std::optional<DWORD> initialEdge;
+	} probeHistory;
 };
 
 // ── CD-TEXT metadata ────────────────────────────────────────────────────────
@@ -148,6 +154,7 @@ struct DiscInfo {
 	// Retain confirmed source problems across checks sharing a validated TOC.
 	bool confirmedReadRisk = false;
 	bool confirmedBurnLayoutMismatch = false;
+	DiscAdvice::Starts earlierStarts;
 	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
 	std::optional<Track1PregapAnchor> track1PregapAnchor;

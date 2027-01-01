@@ -556,6 +556,12 @@ int OpticalDrive::RunJitterWorkflow(DiscInfo& disc, bool& hasTOC, const std::wst
 }
 
 void OpticalDrive::PrintJitterReport(const JitterResult& r) {
+    if (r.completed && !r.mediumChanged && !r.cleanupFailed) {
+        auto advice=r.retries.audio ? DiscAdvice::Test("A sampled audio read required a retry.",
+            "Verify the audio with Full Multi-Pass (12, option 3).") : DiscAdvice::Recommendation{};
+        advice.detail="Jitter and beta readings alone do not establish audio damage.";
+        advice.Print(std::cout);
+    }
     std::ostringstream report;
     const bool havePeak=r.maxJitterSampleIndex>=0 &&
         static_cast<size_t>(r.maxJitterSampleIndex)<r.samples.size();

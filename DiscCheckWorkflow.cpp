@@ -105,6 +105,8 @@ int DispatchDiscCheck(OpticalDrive& copier, DiscInfo& disc, bool& hasTOC) {
     if (!current()) return failed();
     if (check.accurateRipPressings.empty()) {
         Console::Warning("CD NOT VERIFIED. No AccurateRip reference records are available.\n");
+        DiscAdvice::Test("No audio reference was available.",
+            "Check audio consistency with Full Multi-Pass (12, option 3).").For(DiscAdvice::Evidence::Coverage).Print(std::cout);
         return 1;
     }
     const auto skipped = std::erase_if(check.tracks,

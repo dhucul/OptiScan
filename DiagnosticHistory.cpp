@@ -333,20 +333,42 @@ std::string CompareHistory(const History& old,const History& now,DiscAdvice::Rec
             for (auto [at,bits]:old.sites) if (!flags(now,at)) before+=bool(bits&bit);
         // Compare positive observations on the same grid only. A first
         // isolated C2 hit after a clean baseline still needs confirmation.
-        if (advice && bit==C2 && (repeated || (before && after>before)))
-            advice->Consider(DiscAdvice::Replace(repeated ?
-                "C2 activity recurred at the same address in compatible scans." :
-                "More sectors showed C2 activity than in the previous positive scan.",
-                "Confirm both scans used this disc. Securely back up and verify the audio."));
+        if (advice && bit==C2 && (repeated || (before && after>before))) {
+            auto observation = repeated ? DiscAdvice::Replace(
+                "C2 activity recurred at the same address in compatible scans.",
+                "Confirm both scans used this disc. Securely back up and verify the audio.") :
+                DiscAdvice::Test("C2 activity increased at different addresses.",
+                    "Back up and confirm these ranges independently on the same physical disc.");
+            observation.detail="C2-flagged sectors " + std::to_string(before) + " -> " + std::to_string(after) +
+                ", shared affected addresses " + std::to_string(repeated) +
+                ". Confirm the same physical disc, back up and recheck affected LBAs independently.";
+            if (!repeated) {
+                auto locations=[&](const History& h,const History& other) {
+                    std::ostringstream text;
+                    unsigned count=0;
+                    for (auto [at,bits]:h.sites) {
+                        if (!(bits&C2) || (multi && !(bits&flags(other,at)&Sampled))) continue;
+                        if (++count>5) {text<<" ...";break;}
+                        text<<" "<<at;
+                    }
+                    return text.str();
+                };
+                observation.detail+=" Earlier LBAs"+locations(old,now)+". Current LBAs"+locations(now,old)+".";
+            }
+            advice->Consider(observation);
+        }
         // Multi-pass uses SampleFailure for an unresolved vote. Only Disc
         // Rot uses it to report a failed adaptive read.
         const bool failedRead = bit==Failure || (!multi && bit==SampleFailure) ||
             (multi && bit==ConfirmationFailure);
-        if (advice && repeated && (failedRead || bit==Different))
-            advice->Consider(DiscAdvice::Replace(failedRead ?
+        if (advice && repeated && (failedRead || bit==Different || bit==ConfirmationDifference)) {
+            auto conflict=DiscAdvice::Replace(failedRead ?
                 "The same audio address failed in compatible scans." :
                 "Audio reads disagreed at the same address in compatible scans.",
-                "Confirm both scans used this disc. Securely back up and verify the audio."));
+                "Confirm both scans used this disc. Securely back up and verify the audio.").For(DiscAdvice::Evidence::AudioRead);
+            conflict.audioConflict=!failedRead;
+            advice->Consider(conflict);
+        }
         out<<label<<": ";
         if (required && !shared) out<<"no shared samples";
         else {
@@ -367,7 +389,7 @@ std::string CompareHistory(const History& old,const History& now,DiscAdvice::Rec
         metric("Repeated faults",Persistent,Confirmed);
         if (multi) {
             metric("Confirmation failed reads",ConfirmationFailure,Sampled|Confirmed);
-            metric("Confirmation audio differences",ConfirmationDifference,Confirmed);
+            metric("Confirmation audio differences",ConfirmationDifference,Sampled|Confirmed);
         }
     } else out<<"Repeated faults: no matching confirmation speeds\n";
     if (!multi) metric("Sample read failures",SampleFailure,Sampled);

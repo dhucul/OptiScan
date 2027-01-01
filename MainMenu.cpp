@@ -1,4 +1,5 @@
 #include "MainMenu.h"
+#include "BoundaryRescan.h"
 #include "BuildInfo.h"
 #include "CdRwErase.h"
 #include "Recording.h"
@@ -144,9 +145,11 @@ bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
         Console::Info("  Severe uncorrectable or tracking errors were detected.\n");
         break;
     }
-    const auto advice = summary.worstC2Bytes > 0 ? DiscAdvice::Uncorrectable :
+    auto advice = summary.worstC2Bytes > 0 ? DiscAdvice::Uncorrectable :
         grade == PioneerCdCheckGrade::D ? DiscAdvice::Test("Pioneer CD Check reported severe tracking errors.") :
         DiscAdvice::Clean;
+    if (mode==PioneerCdCheckScanMode::Quick)
+        advice.detail="Quick CD Check covers sampled windows only. Other sectors remain untested.";
     advice.Print(std::cout, "  ");
     return !summary.sawInvalidMeasurement;
 }
@@ -643,8 +646,16 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			// The minimum-speed probe itself changes the drive setting. Let the
 			// analyzer save it before requesting 1x and reporting the readback.
 			AudioAnalysisResult result;
-			if (!copier.AnalyzeAudioContent(disc, result))
-				dispatchStatus = 1;
+			if (!copier.AnalyzeAudioContent(disc, result)) dispatchStatus = 1;
+			if (!g_interrupt.IsInterrupted() && result.sampledSectors && disc.mediaIdentity &&
+				copier.GetDriveRef().ReadMediaIdentity()==disc.mediaIdentity) {
+				auto advice=result.readFailures ? DiscAdvice::CheckAudio :
+					result.recoveredWindows ? DiscAdvice::CheckRetries :
+					DiscAdvice::Recommendation{};
+				advice.detail="Audio content analysis sampled "+std::to_string(result.analyzedSectors)+
+					" sectors. Silence, clipping and DC offset alone cannot establish disc damage.";
+				advice.Print(std::cout);
+			}
 			break;
 		}
 
@@ -779,7 +790,19 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 			   // ── 21. Speed comparison test ─────────────────────────────
 		case 21: {
 			std::vector<SpeedComparisonResult> results;
-			if (!copier.RunSpeedComparisonTest(disc, results)) dispatchStatus = 1;
+			SpeedComparisonSummary summary;
+			if (!copier.RunSpeedComparisonTest(disc, results, &summary)) dispatchStatus = 1;
+			if (summary.Complete() || summary.status==SpeedComparisonSummary::Status::Incomplete) {
+				const bool pointers=std::any_of(results.begin(),results.end(),[](const auto& row) {
+					return row.lowSpeedC2>0 || row.highSpeedC2>0;
+				});
+				auto advice=!summary.Complete() ? DiscAdvice::CheckMeasurement :
+					pointers ? DiscAdvice::CheckC2 : summary.warning ? DiscAdvice::Test(
+						"Speed comparison encountered a read or probe warning.",
+						"Repeat at a stable speed and verify the audio independently.") : DiscAdvice::Clean;
+				advice.detail="Speed comparison uses sampled positions. Compare at stable speeds before judging the disc.";
+				advice.Print(std::cout);
+			}
 			break;
 		}
 
@@ -952,6 +975,42 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 					dispatchStatus = 1;
 					Console::Error("The media changed or became unavailable during the scan.\n");
 					break;
+				}
+				if (disc.mediaIdentity && disc.pregapAdvice && !DiscAdvice::ConsoleSummary::InBatch()) {
+					const auto targets=PlayerCompatibility::Inspect(disc).checkTracks;
+					if (!targets.empty()) {
+						const int choice=GuiInput::PromptYesNoCancel("Check recovered track starts",
+							"Repeat raw Q reads at flagged boundaries?\n\n"
+							"Yes compares two raw Q passes with the scan, without changing track timing. "
+							"No keeps the scan. Cancel stops this operation.",true);
+						if (choice<0) { hasTOC=false; disc={}; dispatchStatus=2; break; }
+						auto& drive=copier.GetDriveRef();
+						const auto same=[&]{return !g_interrupt.IsInterrupted() && drive.IsOpen() &&
+							drive.ReadMediaIdentity()==disc.mediaIdentity;};
+						std::optional<BoundaryRescan::Result> report;
+						// The disc may have changed during the prompt, including
+						// when the user declined the additional reads.
+						if (choice && same()) {
+							ScopedDriveSpeed speed(drive,4);
+							report=BoundaryRescan::Run(drive,disc,targets,same,[] {return g_interrupt.IsInterrupted();});
+						}
+						if ((choice && !report) || !same()) {
+							hasTOC=false; disc={}; dispatchStatus=g_interrupt.IsInterrupted() ? 2 : 1;
+							Console::Warning("Boundary check interrupted or media identity lost. Results discarded.\n");
+							break;
+						}
+						if (report) {
+							disc.pregapAdvice->detail=report->text;
+							if (report->conflict) {
+								disc.pregapAdvice->Consider(DiscAdvice::CheckQ);
+								disc.pregapAdvice->timingWarning=true;
+								const auto& conflicts=report->conflictingTracks;
+								for (auto& track:disc.tracks)
+									track.probeHistory.focusedConflict=std::find(conflicts.begin(),conflicts.end(),
+										track.trackNumber)!=conflicts.end();
+							}
+						}
+					}
 				}
 				PrintDiscInfo(disc);
 				Console::Success("Disc rescan complete.\n");

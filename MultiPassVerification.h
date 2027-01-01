@@ -483,9 +483,15 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
     else if (result.limited || scan.missingC2)
         result.advice = DiscAdvice::Test("Multi-pass verification had limited measurement confidence.",
             "Repeat verification on a different drive or at a stable read speed.");
-    else if (!q.complete) result.advice = DiscAdvice::CheckQ;
+    else if (!q.complete) result.advice = DiscAdvice::Test("Incomplete Q coverage.",
+        "Run Subchannel Integrity Check (17).").For(DiscAdvice::Evidence::Coverage);
     else result.advice = DiscAdvice::Clean;
-    result.advice.timingWarning = !q.complete || q.unresolved || q.inferred;
+    result.advice.starts=q.starts;
+    result.advice.incompleteQ=!q.complete;
+    result.advice.timingWarning = q.unresolved || q.inferred || !q.starts.items.empty();
+    result.advice.sampled = total.total<h.coverage;
+    result.advice.audioConflict = conflicts || repeatedDisagreement;
+    result.advice.detail = "Audio coverage " + std::to_string(total.total) + "/" + std::to_string(h.coverage) + " sectors.";
     result.advice.consistentAudio = result.complete && !result.limited && !result.unresolved &&
         total.identical == total.total && !total.failures && !additionalAudio;
     h.comparable=result.complete && !scan.speedLimited && !scan.unprepared && !scan.missingC2;

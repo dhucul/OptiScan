@@ -760,6 +760,22 @@ int main() {
             if (!QuickC2::Save(result,path)) throw std::runtime_error("Cannot save option 8 report");
             return contents();
         };
+        for (bool bler : {false,true}) for(bool loss : {false,true}) {
+            state={}; state.pioneer=true;state.cdCheckUnsupported=!loss;state.cdCheckComplete=loss;state.cdCheckErrors=loss?7:0;
+            disc=savedDisc;
+            OpticalDrive drive;drive.Open(L'X');disc.mediaIdentity=drive.GetDriveRef().ReadMediaIdentity();
+            std::ostringstream text; auto* original=std::cout.rdbuf(text.rdbuf());
+            DiscAdvice::ConsoleSummary advice;
+            bool ok= bler ? drive.RunBlerScan(disc,result,4) : drive.RunC2Scan(disc,result,4);
+            advice.Finish(ok,false); std::cout.rdbuf(original);
+            bool saved = ok && drive.SaveBlerLog(result,path.wstring());
+            auto csv=contents();
+            const std::string action=loss ? "Replacement disc recommended" : "Further testing recommended";
+            check(saved && advice.Scan() && csv.find(action)!=csv.npos && text.str().find(action)!=csv.npos &&
+                csv.find(advice.Scan()->reason)!=csv.npos && csv.find(advice.Scan()->next)!=csv.npos &&
+                csv.find(advice.Scan()->detail)!=csv.npos, "8/9: Pioneer CSV preserves console guidance with or without CD Check");
+        }
+        disc=savedDisc;state={};
         // Exercise both production workflows, including the nested hardware scan monitor.
         for (bool noGeneration : {true,false}) {
             state={};state.pioneer=true;state.cdCheckUnsupported=true;
@@ -1202,6 +1218,7 @@ int main() {
         audio.tracks[0].endLBA=45+length-1;
         audio.leadOutLBA=45+length;
         OpticalDrive drive;drive.Open(L'D');
+        if (scenario==Radial::LateFailure) audio.mediaIdentity=drive.GetDriveRef().ReadMediaIdentity();
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
         try {success=drive.RunStandalonePioneerCdCheck(audio,scan,quick);}
@@ -1307,6 +1324,9 @@ int main() {
     check(!runQuick(Radial::LateFailure,100) && quick.validSamples==1 && quick.worstC2Bytes==9 &&
         output.find("sample 2/2 at LBA 107")!=std::string::npos,
         "Pioneer Quick retains partial uncorrectable evidence on a later missed sample");
+    check(output.find("Make a secure backup now")!=std::string::npos &&
+        output.find("No whole-disc grade")!=std::string::npos,
+        "30: incomplete positive windows retain recovery advice without grading the disc");
     check(!runQuick(Radial::StopFailure) && state.cdStarts==1 && !quick.reliable &&
         output.find("stop failed")!=std::string::npos,
         "Pioneer Quick never starts another window after failed cleanup");

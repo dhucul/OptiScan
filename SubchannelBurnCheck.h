@@ -9,32 +9,53 @@
 namespace SubchannelBurnCheck {
 using BurnFidelity::PW;
 using BurnFidelity::Q;
-inline DiscAdvice::Recommendation Advice(const SubchannelBurnResult& r) {
-    if (r.referenceLoaded && r.confirmedLayoutDifferences &&
-        (r.mediaProfile == 0x0009 || r.mediaProfile == 0x000a) &&
-        !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions)
+inline DiscAdvice::Recommendation Verdict(const SubchannelBurnResult& r) {
+    if (r.referenceLoaded && r.StartDifference() && r.Recordable())
         return DiscAdvice::Replace("Repeated reads confirm different track timing from the reference SUB.",
             "Verify the SUB belongs to this recording before writing a replacement.").For(DiscAdvice::Evidence::BurnLayout);
     if (r.IncorrectPStates() > 0)
         return DiscAdvice::Test("The P-channel pause state disagrees with the expected track layout.",
-            "Check the track transitions and repeat the subchannel burn check (18) on another drive.");
-    if (r.unresolved || r.singleBit || r.multiBit || r.tracksMissingPositions ||
-        r.confirmedQDifferences || r.repeatedPDifferences)
+            "Check the track transitions and repeat the subchannel burn check (18) on another drive.").For(DiscAdvice::Evidence::Subchannel);
+    if (r.unresolved > r.missingReads || r.singleBit || r.multiBit || r.remainingTimingErrors)
         return DiscAdvice::CheckQ;
-    if (r.repeatedRWDifferences) {
-        // Only separate optional content when the P and Q comparisons support it.
-        if (!r.complete || r.unstableP || r.timingExcludedQ || r.sourceCrcErrors ||
-            r.sourceLayoutErrors || r.sourceTracksMissingPositions || r.ValidatedQ() <= 0 ||
-            r.validatedQMatches != r.ValidatedQ() || r.pMatches != r.compared)
-            return DiscAdvice::CheckQ;
-        return DiscAdvice::Test("Repeated differences are confined to R-W content.",
+    if (r.SourceProblem())
+        return DiscAdvice::Test("The reference SUB contains invalid or insufficient position data.",
+            "Validate the original BIN/CUE/SUB set before judging this recording.").For(DiscAdvice::Evidence::ReferenceFile);
+    if (r.StartDifference() || r.repeatedPDifferences) return DiscAdvice::CheckQ;
+    if (r.indexOnlyDifferences)
+        return DiscAdvice::Test("Index or countdown differences do not establish a shifted track start.",
+            "Compare the indexes and pause timing against the original SUB.").For(DiscAdvice::Evidence::Control);
+    if (r.missingReads || r.tracksMissingPositions || r.unstableP || r.timingExcludedQ)
+        return DiscAdvice::Test("Timing coverage or P repeatability is insufficient.",
+            "Repeat a full subchannel check on another drive.").For(DiscAdvice::Evidence::Coverage);
+    if (r.confirmedQDifferences || r.unconfirmedQDifferences)
+        return DiscAdvice::Test("Q content differs without a confirmed timing change.",
+            "Check the source, track flags and metadata.").For(DiscAdvice::Evidence::Control);
+    if (r.repeatedRWDifferences || r.unstableRW) {
+        if (r.ValidatedQ() <= 0 || (r.referenceLoaded &&
+            (r.validatedQMatches != r.ValidatedQ() || r.pMatches != r.compared)))
+            return DiscAdvice::Test("The comparison did not establish stable P/Q coverage.",
+                "Check the reference and repeat the full comparison.").For(DiscAdvice::Evidence::Coverage);
+        return DiscAdvice::Test(r.unstableRW ? "R-W content was unstable on repeat." :
+            "Repeated differences are confined to R-W content.",
             "Check the original SUB and any CD+G graphics before making another copy.")
             .For(DiscAdvice::Evidence::RWOnly);
     }
     if (r.complete && r.HasRawPW() && !r.affected && r.compared == r.exactMatches &&
-        !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions &&
+        !r.SourceProblem() &&
         !r.timingExcludedQ) return DiscAdvice::Clean;
     return {};
+}
+
+inline DiscAdvice::Recommendation Advice(const SubchannelBurnResult& r) {
+    auto advice=Verdict(r);
+    if (r.SourceProblem() && advice.evidence!=DiscAdvice::Evidence::ReferenceFile)
+        advice.detail="Also validate the reference SUB. It cannot establish a recording fault.";
+    advice.recordable=r.Recordable();
+    advice.incompleteQ=r.missingReads || r.tracksMissingPositions;
+    advice.starts=r.starts;
+    advice.timingWarning=!r.starts.items.empty() || r.IncorrectPStates()>0 || r.remainingTimingErrors>0;
+    return advice;
 }
 
 struct Check {

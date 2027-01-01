@@ -441,6 +441,25 @@ int main() {
             output==&console ? "comprehensive console keeps confirmed detection with incomplete coverage"
                              : "comprehensive file keeps confirmed detection with incomplete coverage");
     }
+    {
+        BlerResult example;
+        auto& scan=example.blerScan.emplace();
+        scan.otherFailures=example.totalReadFailures=1;
+        check(example.Advice().reason==DiscAdvice::CheckMeasurement.reason,
+            "A failed device command alone calls for measurement on another drive");
+        scan.otherFailures=example.totalReadFailures=0;
+        scan.recoveredReads=1;
+        check(example.Advice().reason==DiscAdvice::CheckRetries.reason,
+            "Recovered reads alone do not establish an audio mismatch");
+        scan.recoveredReads=0;
+        scan.mediaFailures=2;
+        scan.events={{.lba=45,.medium=true},{.lba=46,.medium=true}};
+        check(example.Advice().action==DiscAdvice::Action::Test,
+            "Adjacent medium errors prompt an independent range check");
+        scan.events.back().lba=95;
+        check(example.Advice().action==DiscAdvice::Action::Replace,
+            "Separate medium error regions retain the backup and replacement warning");
+    }
     for (bool adjacent : {false,true}) {
         setup(Reply::Medium,true);
         dev.pointerAfterFailure=adjacent;

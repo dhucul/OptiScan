@@ -176,9 +176,19 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
         return result;
     };
     const bool suspectSource = image.missingAudio || image.partial || image.mode == BurnMode::RawAsSaved;
+    DiscAdvice::Recommendation observations;
     auto report = [&](Recording result, bool confirmedDifference = false) {
-        return finish(result, ReadbackAdvice(result, confirmedDifference, suspectSource,
-            g_interrupt.IsInterrupted()));
+        if (g_interrupt.IsInterrupted()) return finish(result, {});
+        auto advice=ReadbackAdvice(result, confirmedDifference, suspectSource);
+        advice.Consider(observations);
+        if (advice.action==DiscAdvice::Action::Replace) {
+            if (observations.audioConflict) advice.reason="Repeated audio comparison differs from the write source.";
+            else if (observations.confirmedTimingDifference) advice.reason="Recorded track timing differs from the write source.";
+            else if (observations.controlDifference) advice.reason="Recorded track control flags differ from the write source.";
+            else advice.reason="Recorded disc layout differs from the write source.";
+        }
+        if (suspectSource) advice.detail+=" Verify the original source independently before writing.";
+        return finish(result, advice);
     };
     ReadbackRetries retries(log, !rawWritten);
     BoundaryReader reader(drive, image, retries);
@@ -385,13 +395,24 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
     }
     const bool confirmed = audio.confirmedDifference || toc == Match::Different ||
         gaps.Status() == Match::Different || indexes.Status() == Match::Different;
+    observations.matchedSource=audio.match==Match::Same;
+    observations.audioConflict=audio.confirmedDifference;
+    DescribeRecordedTOC(observations,image,initialTOC,toc,rawWritten);
+    for (size_t i=0;i<checks.size();++i)
+        DescribeRecordedTrack(observations,image.Expected(image.tracks[i],rawWritten),checks[i]);
     if (!image.comprehensive) return report(overall, confirmed);
     if (!medium.Unchanged()) return changed();
     SubchannelBurnResult q;
     recorder.VerifyPreparedSubchannels(image,rawWritten,q,log,[&]{return medium.Unchanged();});
     if (!medium.Unchanged()) return changed();
     log<<"Standard readback: "<<Describe(overall)<<'\n';
-    return report(WithSubchannels(overall,q,rawWritten), confirmed || q.confirmedLayoutDifferences > 0);
+    observations.starts.Merge(q.starts);
+    observations.confirmedTimingDifference |= q.StartDifference();
+    observations.timingWarning |= q.StartDifference() || q.IncorrectPStates() ||
+        (!q.SourceProblem() && q.repeatedPDifferences) || q.remainingTimingErrors || !q.starts.items.empty();
+    if (q.repeatedRWDifferences || q.unstableRW)
+        observations.detail+=" Check recorded R-W and CD+G separately against the source.";
+    return report(WithSubchannels(overall,q,rawWritten), confirmed || q.StartDifference());
 }
 
 void ReportRecording(Recording result, int* outcome) {

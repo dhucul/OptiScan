@@ -57,6 +57,7 @@ struct MultiPassResult {
 
 // Indexed by LBA to preserve holes in sampled subchannel evidence.
 struct MultiPassQ {
+    DiscAdvice::Starts starts;
     enum Flag : unsigned { Selected=1, Checked=2, Original=4, Reread=8, Inferred=16, Unresolved=32, Missing=64 };
     std::vector<unsigned char> sites;
     unsigned planned=0, scanned=0, affected=0, crc=0, missing=0, reread=0, inferred=0, unresolved=0;

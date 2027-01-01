@@ -182,6 +182,8 @@
     <ClInclude Include="DiagnosticAssessment.h" />
     <ClInclude Include="DiscAdvice.h" />
     <ClInclude Include="PlayerCompatibility.h" />
+    <ClInclude Include="ListeningChecklist.h" />
+    <ClInclude Include="BoundaryRescan.h" />
     <ClInclude Include="DiscBalanceAssessment.h" />
     <ClInclude Include="DiagnosticHistory.h" />
     <ClInclude Include="DiagnosticEvidence.h" />

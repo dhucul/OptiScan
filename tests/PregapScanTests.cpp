@@ -3,6 +3,8 @@
 #include "BuildInfo.h"
 #include "DiscAdvice.h"
 #include "PlayerCompatibility.h"
+#include "BoundaryRescan.h"
+#include "ListeningChecklist.h"
 #include "ConsoleFormat.h"
 #include "MenuHelpers.h"
 #include "PregapHistory.h"
@@ -1380,6 +1382,82 @@ static void TestLargeHistory(OpticalDrive& drive, DiscInfo& disc, std::ostringst
 
 static void PlayerAssessmentTests() {
     using namespace PlayerCompatibility;
+    {
+        struct Reader {
+            bool change=false, mixedCountdown=false, flipPass=false, lastZero=false;
+            int commands=0;
+            bool GetModePage2A(std::vector<BYTE>& page) {page.resize(14);page[13]=16;return true;}
+            bool ReadSectorsAudioOnly(DWORD,DWORD,BYTE*) {return true;}
+            std::vector<ScsiDrive::QPosition> ReadPregapQBlock(DWORD at,DWORD,ScsiDrive::PregapRead,
+                                                                ScsiDrive::PregapReadStats&) {
+                ++commands;
+                const int offset=lastZero || (mixedCountdown && at==999) || (flipPass && commands>4);
+                return {{at,at<990 ? 1 : 2,at<990 || at>=1000 ? 1 : 0,0,
+                         at<990 ? int(at) : at<1000 ? int(1000-at)-offset : int(change),true}};
+            }
+        } reader;
+        DiscInfo disc;
+        disc.mediaIdentity=MediaIdentity{1,1};
+        disc.leadOutLBA=2000;
+        disc.tracks.resize(2);
+        disc.tracks[0].trackNumber=1;
+        disc.tracks[0].endLBA=989;
+        auto& t=disc.tracks[1];
+        t.trackNumber=2;t.startLBA=t.index01LBA=1000;t.endLBA=1999;t.pregapLBA=990;
+        auto run=[&](bool same,bool cancel){return BoundaryRescan::Run(reader,disc,{2},[&]{return same;},[&]{return cancel;});};
+        const auto valid=run(true,false);
+        Expect("focused rereads retain both sides and the final pause countdown without changing layout",
+            valid && !valid->conflict && valid->text.find("4/4 addresses agree twice")!=std::string::npos &&
+            reader.commands==8 && t.pregapLBA==990);
+        reader.change=true;
+        const auto conflict=run(true,false);
+        Expect("a conflicting position holds writing, cancellation and swaps discard the result",
+            conflict && conflict->conflict && !run(false,false) && !run(true,true) && reader.commands==16);
+        reader={}; reader.lastZero=true;
+        const auto zero=run(true,false);
+        reader={}; reader.mixedCountdown=true;
+        const auto mixed=run(true,false);
+        reader={}; reader.flipPass=true;
+        const auto flipped=run(true,false);
+        Expect("zero and one countdown conventions are valid but cannot change within or between passes",
+            zero && !zero->conflict && mixed && mixed->conflictingTracks==std::vector<int>{2} &&
+            flipped && flipped->conflict);
+        reader={};
+        const auto swapped=BoundaryRescan::Run(reader,disc,{2},[&]{return reader.commands<4;},[]{return false;});
+        Expect("media change between focused passes discards the first pass", !swapped && reader.commands==4);
+        t.pregapStatus=PregapStatus::Verified;
+        t.probeHistory.focusedConflict=true;
+        const auto flagged=Inspect(disc);
+        Expect("a focused conflict identifies the affected track and withholds copy timing",
+            flagged.checkTracks==std::vector<int>{2} && flagged.conflicting &&
+            Assess(flagged,25,true,{}).copy==Copy::Hold);
+        DiscAdvice::Starts groups;
+        groups.Add({3,DiscAdvice::Priority::Active,"shift",2,5,4});
+        groups.Add({3,DiscAdvice::Priority::Active,"shift",4,8,5});
+        Expect("overlapping observations count the same LBA once",groups.items.front().count==7);
+        groups.Add({3,DiscAdvice::Priority::Active,"shift",7,12,2});
+        Expect("sparse overlapping observations omit unknown totals",groups.items.front().Describe().find("positions")==std::string::npos);
+        const auto html=ListeningChecklist::Page("<test>",{1,2},true,true,false,false);
+        Expect("offline checklist preserves scope and escapes text",
+            html.find("&lt;test&gt;")!=html.npos && html.find("selected>Recorded copy")!=html.npos &&
+            html.find("Track 2</legend>")!=html.npos && html.find("scanned disc only")!=html.npos &&
+            html.find("Verify uncertain timing")!=html.npos);
+    }
+    {
+        auto changed=DiscAdvice::BurnMismatch;
+        changed.matchedSource=true;
+        changed.timingWarning=changed.confirmedTimingDifference=true;
+        changed.starts.Add({2,DiscAdvice::Priority::Active,"recorded INDEX 01",101,101,1,1});
+        const auto report=Report({},3,false,changed);
+        Expect("confirmed post-burn timing mismatch preserves audio match on the recorded disc",
+            report.find("MATCHED WRITE SOURCE")!=report.npos && report.find("Track seeking risk    HIGH")!=report.npos &&
+            report.find("Tracks to test        2")!=report.npos && report.find("reference SUB")==report.npos);
+        auto audioOnly=DiscAdvice::AudioDisagreement;
+        audioOnly.timingWarning=true;
+        audioOnly.starts.Add({3,DiscAdvice::Priority::Recovered,"Recovered Q",123});
+        Expect("audio differences alone cannot turn a recovered start into a confirmed shift",
+            Assess({},3,false,audioOnly).risk==Risk::Moderate);
+    }
     DiscInfo sample;
     sample.tracks.resize(2);
     sample.tracks[0].trackNumber = 1;
@@ -1563,6 +1641,16 @@ int main(int argc, char**) {
         disc.tracks.size() == twelve.size() && disc.tracks[8].qIndexes &&
         disc.tracks[8].qIndexes->index00LBA == disc.tracks[8].qIndexes->index01LBA &&
         std::none_of(disc.tracks.begin(), disc.tracks.end(), [](const auto& t) { return t.pregapUnresolved; }));
+    {
+        using namespace PlayerCompatibility;
+        const auto layout=Inspect(disc);
+        const auto report=Report(layout,34,true,DiscAdvice::Clean);
+        Expect("verified audio and a genuine zero gap retain all five recovered stereo checks",
+            layout.checkTracks==std::vector<int>{3,5,9,10,12} &&
+            Assess(layout,25,true,{}).risk==Risk::Moderate &&
+            report.find("VERIFIED (AccurateRip)")!=report.npos && report.find("confirmed zero pregap")!=report.npos &&
+            report.find("regular CD player")!=report.npos && disc.pregapAdvice->clean);
+    }
     for (size_t t = 0; t < twelve.size(); ++t) {
         const auto& tr = disc.tracks[t];
         Expect("contiguous image, unchanged INDEX 01 track " + std::to_string(t + 1),
@@ -1694,12 +1782,17 @@ int main(int argc, char**) {
         display.str().find("Track 14: 2:54 (204 frames) [verified]") != std::string::npos &&
         display.str().find("Track 19: 2:54 (204 frames) [verified]") != std::string::npos &&
         display.str().find("TOC: 19 tracks | 1 reconstructed") != std::string::npos);
+    Expect("19 tracks prioritize reconstruction and keep all advanced recoveries",
+        PlayerCompatibility::Inspect(disc).checkTracks==std::vector<int>{13,8,14,19});
     for (auto method : {Recovery::LateDirect,Recovery::LateDirectBadRise,Recovery::LateDirectBadEnd}) {
         const bool matched = method == Recovery::LateDirect;
         Expect("both P transitions must match before upgrading a directly recovered Q edge " + std::to_string(int(method)),
             reconstruct(204,0,method) && disc.tracks[1].pregapLBA == 2796 &&
             display.str().find(matched ? "204 frames) [verified]" : "204 frames) [recovered]") != std::string::npos &&
             (disc.pregapDiagnostics.find("P corroborates INDEX 00 with one-frame delay") != std::string::npos) == matched);
+        Expect("both supported and unsupported P recovery require listening",
+            PlayerCompatibility::Inspect(disc).checkTracks==std::vector<int>{2} &&
+            disc.tracks[1].probeHistory.pSupported==matched);
     }
     Expect("a different duration also reconstructs with matching Q clocks and a delayed P window",
         reconstruct(137,0,Recovery::LatePause) && disc.tracks[1].pregapLBA == 2863 &&
@@ -1840,6 +1933,8 @@ int main(int argc, char**) {
             rescan.substr(begin,rescan.find('\n',begin)-begin).ends_with(i==4 ? "[reconstructed]" : "[verified]");
     }
     Expect("D: copy verifies eleven tracks, reconstructs Track 5 and preserves every boundary", layout);
+    Expect("recorded disc retains all seven starts, reconstructed track first",
+        PlayerCompatibility::Inspect(disc).checkTracks==std::vector<int>{5,2,3,9,10,11,12});
     Expect("confirmed recovery and agreeing sweeps produce no quality warning",
         rescan.find("TOC: 12 tracks | 1 reconstructed\n") != std::string::npos &&
         rescan.find("[WARN]") == std::string::npos && disc.subchannelWarnings &&
@@ -2450,6 +2545,7 @@ int main(int argc, char**) {
     for (auto code : {BoundaryCode::Mcn, BoundaryCode::Isrc}) {
         Expect("validated metadata at INDEX 01 preserves a reconstructed two-frame gap without warning",
             metadataScan(code, Fault::ShortEndMissing, 2) && disc.tracks[1].pregapLBA == 2998 &&
+            PlayerCompatibility::Inspect(disc).checkTracks.empty() &&
             display.str().find("[reconstructed]") != std::string::npos &&
             display.str().find("[WARN]") == std::string::npos &&
             disc.subchannelWarnings->advancedRecovery.empty() &&

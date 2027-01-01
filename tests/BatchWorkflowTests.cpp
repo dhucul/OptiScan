@@ -170,9 +170,13 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
         disc.tracks.front().pregapStatus = PregapStatus::Verified;
         disc.pregapAdvice = DiscAdvice::Clean;
     }
-    if (sim.Is("player")) {
+    if (sim.Is("player") || sim.Is("advice-fail-recovered")) {
         disc.tracks.front().trackNumber = 1;
         disc.tracks.front().pregapStatus = PregapStatus::Reconstructed;
+        if (sim.Is("advice-fail-recovered")) {
+            disc.tracks.front().pregapStatus = PregapStatus::NoGap;
+            disc.tracks.front().probeHistory.advanced = true;
+        }
         disc.pregapAdvice = DiscAdvice::Clean;
     }
     return true;
@@ -366,9 +370,9 @@ void Check(bool ok, const std::string& label) {
 void Tests() {
     constexpr auto panel = "=== Standalone CD Player Compatibility Assessment ===";
     Check(Run("7 1","copy-failure") == 0 && sim.reads == 1 && CountLinesContaining(panel) == 2 &&
-          CountLinesContaining("Playback copy recommended") == 2 && CountLinesContaining("Secure - Paranoid") == 2 &&
-          CountLinesContaining("Pre-gap Extraction 4") == 2 && CountLinesContaining("2 - Comprehensive") == 2 &&
-          !CountLinesContaining("Optional backup") && !CountLinesContaining("Keep the original"),
+          CountLinesContaining("Secure a backup now") == 2 && CountLinesContaining("Secure - Paranoid") == 2 &&
+          CountLinesContaining("Pre-gap Extraction 1") == 2 && !CountLinesContaining("Pre-gap Extraction 4") &&
+          !CountLinesContaining("Optional backup"),
           "Confirmed read damage follows the verified source into Copy Disc");
     Check(Run("7 8 1","copy-failure") == 0 && sim.reads == 1 &&
           CountLinesContaining("No action suggested by this scan") == 1 &&
@@ -382,9 +386,18 @@ void Tests() {
           CountLinesContaining("Do not copy this recording") == 2 &&
           CountLinesContaining("Write disc (3) > original CUE") == 2 && !CountLinesContaining("Copy disc (1)"),
           "The failed recording remains unsuitable as a timing source when Copy Disc starts");
+    for (const auto input : {"18 4","18 13","7 4"}) {
+        Check(Run(input,input[0]=='7' ? "copy-failure" : "copy-layout")==0 && sim.reads==1 &&
+            CountLinesContaining("Source disc recommendation")==1 &&
+            CountLinesContaining(input[3]=='1' ? "Original comparison disc" : "Do not reuse suspect timing")==1,
+            std::string(input)+" retains confirmed source advice at point of use");
+    }
+    Check(Run("34 7","player")==0 && CountLinesContaining("Batch listening summary")==1 &&
+          CountLinesContaining("Outstanding stereo checks: 1")==1,
+          "A source retains one listening list across the AccurateRip and quality checks");
     Check(Run("27","player-rescan") == 0 && CountLinesContaining(panel) == 1 &&
           sim.log.str().find("Further testing recommended") < sim.log.str().find(panel) &&
-          CountLinesContaining("Audiolab 9000CDT") && CountLinesContaining("NOT TESTED BY THIS CHECK") &&
+          CountLinesContaining("Standalone CD player") && CountLinesContaining("NOT TESTED BY THIS CHECK") &&
           CountLinesContaining("CRC-RECOVERED") && CountLinesContaining("MODERATE") &&
           CountLinesContaining("Pre-gap Extraction 4") && CountLinesContaining("Secure - Standard") &&
           CountLinesContaining("_Playback.cue") && CountLinesContaining("1. Playback compatibility") &&
@@ -413,6 +426,9 @@ void Tests() {
           "A new disc replaces the first disc's warning");
     Check(Run("7", "advice-strong") == 0 && CountLinesContaining("Replacement disc recommended") == 1 &&
           !CountLinesContaining("Further testing recommended"), "A confirmed failure outranks the pregap warning");
+    Check(Run("7", "advice-fail-recovered") == 1 && CountLinesContaining("regular CD player") &&
+          CountLinesContaining("Track 1") && !CountLinesContaining("No action suggested"),
+          "An unavailable diagnostic retains an advanced zero-gap listening check on the same disc");
     Check(Run("7", "advice-fail") == 1 && CountLinesContaining("Further testing recommended") == 1 &&
           sim.log.str().find("Scan unavailable.") < sim.log.str().find("Further testing recommended"),
           "Failed diagnostic preserves the independently verified source warning");

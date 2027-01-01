@@ -447,6 +447,8 @@ bool OpticalDrive::RecheckC2(QCheckResult& result, int bufferKB, Diagnostics::Qu
 // transferring any audio data.  This matches QPXTool's C1/C2 scan.
 // ============================================================================
 
+static DiscAdvice::Recommendation QualityAdvice(const QCheckResult&, QCheckC2Stability);
+
 bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int scanSpeed) {
 	// Callers may reuse a result object. Never mix a new measurement with stale
 	// samples, totals, or backend flags from an earlier scan.
@@ -1051,6 +1053,7 @@ bool OpticalDrive::RunQCheckScan(const DiscInfo& disc, QCheckResult& result, int
         return false;
     }
     result.partialReportReady=result.primaryResetFailed;
+    result.hardwareAdvice = QualityAdvice(result, ClassifyQCheckC2Stability(result));
     PrintQCheckReport(result);
     return !result.primaryResetFailed;
 }
@@ -1075,6 +1078,14 @@ bool OpticalDrive::RunStandalonePioneerCdCheck(const DiscInfo& disc,
 		std::cout << "  Use menu item 7 (Quality Scan) for Pioneer C1/BLER and E22 measurements.\n"
 			<< "  Those counters cannot provide a CD Check grade or uncorrectable-byte count.\n";
 	}
+    if (!measured && !summary.cancelled && !summary.mediumChanged && !summary.cleanupFailed &&
+        !g_interrupt.IsInterrupted() && summary.validSamples>0 && summary.worstC2Bytes>0 &&
+        disc.mediaIdentity && m_drive.IsOpen() && m_drive.ReadMediaIdentity()==disc.mediaIdentity) {
+        auto advice=DiscAdvice::Test("Incomplete Pioneer CD Check retained valid uncorrectable bytes.",
+            "Make a secure backup now and verify the audio independently. No whole-disc grade.").For(DiscAdvice::Evidence::AudioRead);
+        advice.detail=std::to_string(summary.worstC2Bytes)+" uncorrectable bytes in the worst valid window.";
+        advice.Print(std::cout,"  ");
+    }
     if (summary.cleanupFailed) {
         summary.completed = summary.reliable = false;
         m_drive.CloseAfterScanFailure();
@@ -1666,7 +1677,7 @@ bool OpticalDrive::RunPioneerCdCheckCrosscheck(const DiscInfo& disc, QCheckResul
 //   8. Final quality verdict with colour-coded rating
 // ============================================================================
 
-static DiscAdvice::Recommendation QualityAdvice(const QCheckResult& result, QCheckC2Stability stability) {
+static DiscAdvice::Recommendation QualityVerdict(const QCheckResult& result, QCheckC2Stability stability) {
     if (result.probe.cu || (result.cuMeasured && (result.totalCU || result.c2RecheckTotalCU)) ||
         HasPioneerCdCheckLoss(result)) return DiscAdvice::Uncorrectable;
     if (stability == QCheckC2Stability::Reproducible) return DiscAdvice::RepeatedC2;
@@ -1679,6 +1690,52 @@ static DiscAdvice::Recommendation QualityAdvice(const QCheckResult& result, QChe
     if (IsPioneerScanMethod(result.scanMethod) && !result.pioneerCdCheckRun)
         return DiscAdvice::Test("Pioneer CD Check did not confirm whether any audio was uncorrectable.");
     return DiscAdvice::Clean;
+}
+
+static DiscAdvice::Recommendation QualityAdvice(const QCheckResult& result, QCheckC2Stability stability) {
+    auto advice=QualityVerdict(result,stability);
+    if (advice.action==DiscAdvice::Action::None) return advice;
+    std::ostringstream details;
+    if (result.probe.cu || result.probe.c2)
+        details << "Discovery probe: " << result.probe.cu << " uncorrectable, " << result.probe.c2
+            << " C2. Exact position unverified. ";
+    if (result.totalC2 || result.c2RecheckTotal) {
+        if (stability==QCheckC2Stability::RecheckCountersUnverified)
+            details << "Silent recheck counters cannot confirm that corrections cleared. ";
+        else details << C2StabilityText(stability,result) << ". ";
+        if (stability==QCheckC2Stability::Reproducible) {
+            auto b=result.c2RecheckSamples.begin();
+            for (const auto& a:result.samples) {
+                if (!a.c2 || !a.measuredSectors) continue;
+                while (b!=result.c2RecheckSamples.end() && (!b->c2 || !b->measuredSectors ||
+                    b->lba+b->measuredSectors<=a.lba)) ++b;
+                if (b==result.c2RecheckSamples.end()) break;
+                if (b->lba>=a.lba+a.measuredSectors) continue;
+                details << "First overlapping correction windows at LBA " << (std::max)(a.lba,b->lba)
+                    << "-" << (std::min)(a.lba+a.measuredSectors,b->lba+b->measuredSectors)-1
+                    << ". Exact sector and audio loss are unproven. ";
+                break;
+            }
+        }
+    }
+    if (result.cuMeasured && (result.totalCU || result.c2RecheckTotalCU)) {
+        for (const auto& sample:result.totalCU ? result.samples : result.c2RecheckSamples)
+            if (sample.cu && sample.measuredSectors) {
+                details << "First uncorrectable window LBA " << sample.lba << "-"
+                    << sample.lba+sample.measuredSectors-1 << ". ";
+                break;
+            }
+    }
+    if (HasPioneerCdCheckLoss(result)) details << "Pioneer CD Check reported uncorrectable bytes. ";
+    if (result.c1.RateAvailable())
+        details << "Average C1 " << std::fixed << std::setprecision(2) << result.avgC1PerSecond << "/s. ";
+    details << "Primary coverage " << AudioScanCoverage(result).Describe();
+    if (result.requestedSpeed>0) details << ", requested " << result.requestedSpeed << "x";
+    if (result.speed.minimumKB && result.speed.maximumKB)
+        details << ", observed " << result.speed.minimumKB << "-" << result.speed.maximumKB << " KB/s";
+    details << ". Verify audio independently with Full Multi-Pass (12, option 3).";
+    advice.detail=details.str();
+    return advice;
 }
 
 void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
