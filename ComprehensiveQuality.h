@@ -135,6 +135,13 @@ inline int CalculateScore(const ComprehensiveScanResult& result) {
 	return std::max(0, std::min(100, score));
 }
 
+inline DiscAdvice::Recommendation Advice(const ComprehensiveScanResult& result) {
+    auto advice = result.rot.advice;
+    advice.Consider(result.verification.advice);
+    advice.Consider(result.bler.Advice());
+    return advice;
+}
+
 inline void Finalize(ComprehensiveScanResult& result) {
 	// Recompute every derived field; a reused result cannot retain an older
 	// incomplete or successful assessment after its evidence changes.

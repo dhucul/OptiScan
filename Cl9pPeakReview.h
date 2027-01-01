@@ -84,9 +84,14 @@ struct PairedReader {
     const DiscInfo* cdrToc;
     static constexpr DWORD batch=16, ext=AUDIO_SECTOR_SIZE+C2_ERROR_SIZE, compactStride=AUDIO_SECTOR_SIZE+C2_POINTER_BYTES;
     struct Buffers {
-        alignas(64) BYTE plain[3*AUDIO_SECTOR_SIZE];
-        alignas(64) BYTE extended[batch*ext];
-        alignas(64) BYTE compact[batch*compactStride];
+        // Round storage to whole 64-byte blocks. READ CD still uses the
+        // exact sector strides, and the destructor clears the padding too.
+        static constexpr size_t alignment = 64;
+        template<size_t bytes>
+        using Storage = BYTE[(bytes + alignment - 1) / alignment * alignment];
+        alignas(alignment) Storage<3*AUDIO_SECTOR_SIZE> plain;
+        alignas(alignment) Storage<batch*ext> extended;
+        alignas(alignment) Storage<batch*compactStride> compact;
         ~Buffers() {
             SecureZeroMemory(plain,sizeof plain);
             SecureZeroMemory(extended,sizeof extended);

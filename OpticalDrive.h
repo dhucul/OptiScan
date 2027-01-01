@@ -167,7 +167,7 @@ public:
 	ScsiDrive& GetDriveRef() { return m_drive; }
 
 	// Enhanced disc rot detection
-	bool RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int scanSpeed);
+	bool RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int scanSpeed, bool deferAdvice = false);
 	bool TestReadConsistency(DWORD lba, int passes, int& inconsistentCount,
 		const std::vector<std::pair<DWORD, DWORD>>& audioRanges, int bufferSizeKB, bool& cacheCleared);
 	void AnalyzeErrorPatterns(const std::vector<DWORD>& errorLBAs, DiscRotAnalysis& result);

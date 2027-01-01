@@ -835,6 +835,8 @@ int main() {
             "8: recovered pointers are included once in the graph and sector export without a copy verdict");
         setupQuick(QuickReply::Media);
         check(runQuick() && result.qualityRating=="BAD" && result.quickC2->readable==149 &&
+            output.find("Further testing recommended")!=std::string::npos &&
+            output.find("Replacement disc recommended")==std::string::npos &&
             output.find("[BAD] The drive could not read some audio sectors.")!=std::string::npos &&
             output.find("Drive C2 reporting  INCONCLUSIVE")!=std::string::npos &&
             output.find("couldn't verify the drive's ability to flag errors")!=std::string::npos &&
@@ -1431,6 +1433,9 @@ int main() {
         state.stops==3 && result.c2RecheckSamples.size()==3 && result.c2RecheckCompleted &&
         AudioScanCoverage(result,true).covered==225 && result.c2RecheckSamples[2].lba==900 &&
         result.totalC2==3 && result.c2RecheckTotal==2 &&
+        output.find("Replacement disc recommended")!=std::string::npos &&
+        savedLog(result).find("# Replacement disc recommended")!=std::string::npos &&
+        output.find("Further testing recommended")==std::string::npos &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::Reproducible &&
         output.find("C2 corrections recurred in the same area.")!=std::string::npos &&
         output.find("225 of 1500 audio sectors in 2 flagged range")!=std::string::npos &&
@@ -1544,11 +1549,16 @@ int main() {
 
     state={};state.primaryC2=true;state.recheckC2=true;
     check(run(result,output) && !result.recheckStartupCacheCleared && result.c2RecheckTotal==2 &&
+        output.find("Further testing recommended")!=std::string::npos &&
+        savedLog(result).find("# Further testing recommended")!=std::string::npos &&
+        output.find("Replacement disc recommended")==std::string::npos &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::OverlapUnverified &&
         savedLog(result).find("OVERLAPPING WINDOWS, REPEATABILITY UNVERIFIED")!=std::string::npos,
         "Positive C2 on an unverified-cache recheck remains observed evidence in the saved report");
     state={};state.primaryC2=true;state.recheckC2=true;state.recheckCU=true;
     check(run(result,output) && !result.recheckStartupCacheCleared && result.c2RecheckTotalCU==2 &&
+        output.find("Replacement disc recommended")!=std::string::npos &&
+        savedLog(result).find("# Replacement disc recommended")!=std::string::npos &&
         ClassifyQCheckC2Stability(result)==QCheckC2Stability::Unrecoverable &&
         output.find("[BAD] Uncorrectable errors were detected.")!=std::string::npos &&
         savedLog(result).find("UNRECOVERABLE ACTIVITY ON VERIFICATION PASS")!=std::string::npos,
@@ -1688,12 +1698,16 @@ int main() {
     const auto originalDisc=disc;
     state={};state.probeCu=true;
     check(runRot(rot) && rot.qualityProbe.cu==2 && !rot.qualityCUCount &&
+        output.find("Replacement disc recommended")!=std::string::npos &&
+        savedLog(rot).find("# Replacement disc recommended")!=std::string::npos &&
         DiscRot::HasConfirmedFailure(rot) && !rot.history.comparable &&
         savedLog(rot).find("preliminary probe: C2 corrections 0, CU 2")!=std::string::npos,
         "10: Disc Rot retains the same separate preliminary probe warning");
     state={};state.sectors=1500;disc.leadOutLBA=1500;disc.tracks.front().endLBA=1499;
     state.c2Locations={75};state.silentRecheck=true;
     check(runRot(rot) && rot.qualityC2Count==1 && rot.qualityRecheck.limited &&
+        output.find("Further testing recommended")!=std::string::npos &&
+        savedLog(rot).find("# Replacement disc recommended")==std::string::npos &&
         output.find("Phase 0 C2 corrections: 1")!=std::string::npos &&
         output.find("Original scan         1 C2 correction")!=std::string::npos &&
         output.find("The drive reported corrections on the first read.")!=std::string::npos &&
@@ -2482,6 +2496,7 @@ int main() {
     check(runBalance(balanceReport) && inBoth("C2 VERIFICATION (4x requested)") &&
         inBoth("Track 1               ") && inBoth("Targeted rescan       0 C2 corrections") &&
         inBoth("The drive reported corrections on the first read.") &&
+        inBoth("Further testing recommended") && !inBoth("Replacement disc recommended") &&
         inBoth("Neither read reported uncorrectable errors.") &&
         inBoth("[CAUTION] All rescan counters were zero.") &&
         inBoth("or the counters may have been inactive.") && withheld(),
@@ -2494,6 +2509,7 @@ int main() {
         inBoth("Targeted rescan       0 C2 corrections") && inBoth("0 original, 1 on rescan") &&
         balanceReport.find("Neither read reported uncorrectable errors.")==std::string::npos &&
         output.find("Neither read reported uncorrectable errors.")==std::string::npos &&
+        inBoth("Replacement disc recommended") && !inBoth("Further testing recommended") &&
         inBoth("[BAD] Uncorrectable errors were detected.") && inBoth("Hardware CU observed: 1") && withheld() &&
         balanceReport.find(",Verification,1,")!=std::string::npos,
         "26: Disc Balance rechecks only the flagged interval at that speed and retains CU separately");

@@ -297,6 +297,7 @@ void C2RecheckEvidence::Capture(const QCheckResult& result, const Diagnostics::B
     speedX=result.recheckSpeed.ActualSpeed();
     c2=result.c2RecheckTotal;
     cu=result.c2RecheckTotalCU;
+    reproducible=ClassifyQCheckC2Stability(result)==QCheckC2Stability::Reproducible;
     limited=!ComparableQCheckPasses(result) || result.silentRecheckRanges;
     report.Build(result,locations);
 }
@@ -1665,6 +1666,14 @@ bool OpticalDrive::RunPioneerCdCheckCrosscheck(const DiscInfo& disc, QCheckResul
 //   8. Final quality verdict with colour-coded rating
 // ============================================================================
 
+static DiscAdvice::Recommendation QualityAdvice(const QCheckResult& result, QCheckC2Stability stability) {
+    if (result.probe.cu || (result.cuMeasured && (result.totalCU || result.c2RecheckTotalCU)) ||
+        HasPioneerCdCheckLoss(result)) return DiscAdvice::Uncorrectable;
+    if (stability == QCheckC2Stability::Reproducible) return DiscAdvice::RepeatedC2;
+    if (result.totalC2 || result.c2RecheckTotal || result.probe.c2) return DiscAdvice::CheckC2;
+    return {};
+}
+
 void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 	// Pioneer exposes BLER plus E22, not verified C2/E32/CU. Keep its diagnostic
 	// presentation separate from the Plextor/LiteOn C2 path.
@@ -2116,6 +2125,7 @@ void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {
 		std::cout << "  Data-Loss Check: " << PioneerCdCheckStatus(result) << "\n";
 	}
 	std::cout << "  Prior Copy:     NOT VERIFIED BY THIS QUALITY SCAN\n";
+    QualityAdvice(result, c2Stability).Print(std::cout, "  ");
 
 	Console::SetColorRGB(Console::Theme::DimR, Console::Theme::DimG, Console::Theme::DimB);
 	std::cout << std::string(60, '-') << "\n";
@@ -2218,6 +2228,7 @@ bool OpticalDrive::SaveQCheckLog(const QCheckResult& result, const std::wstring&
 		log << "# Data-Loss Check:       " << PioneerCdCheckStatus(result) << "\n";
 	}
 	log << "# Prior Copy:            NOT VERIFIED BY THIS QUALITY SCAN\n";
+    QualityAdvice(result, c2Stability).Print(log, "# ");
 	log << "# Total Sectors:         " << result.totalSectors << "\n";
 	log << "# Primary Samples:       " << result.samples.size() << "\n";
 	PrintQCheckCoverage(log, result, "# ");

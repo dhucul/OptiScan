@@ -15,4 +15,6 @@ Scanning pregaps...
 
 TOC: 12 tracks | 3 unverified | 2 unknown (sampled audio OK)
 [WARN] Subchannel anomalies | Unresolved Q readings: 5,10
-       Consider a disc quality scan.
+  Further testing recommended
+  One or more pregap boundaries remain uncertain.
+  Rescan (27) on another drive before copying the exact track timing.

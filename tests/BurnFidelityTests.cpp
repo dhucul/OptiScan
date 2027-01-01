@@ -226,6 +226,47 @@ int RunBurnFidelityTests() {
 
     const auto same = Match::Same, diff = Match::Different, unknown = Match::Unknown;
     const Audio exact{same}, shifted{same,667}, failedAudio{diff,0,50};
+    {
+        using DiscAdvice::Action;
+        test(ReadbackAdvice(Recording::Inconclusive,false,false,false).action==Action::Test &&
+            ReadbackAdvice(Recording::Inconclusive,false,false,true).action==Action::None,
+            "Unavailable recorder or readiness timeout needs testing, cancellation stays quiet");
+        Image expected;
+        expected.sectors=250;
+        expected.tracks={{1,0,0},{2,100,100}};
+        BYTE toc[32]={0,26,1,2, 0,0x10,1,0,0,0,0,0, 0,0x10,2,0,0,0,0,100,
+            0,0x10,0xaa,0,0,0,0,250};
+        auto parse=[&](size_t length=28){return RecordedTOC::Parse(expected,toc,length,false);};
+        auto action=[&](Match layout) {
+            return ReadbackAdvice(Verdict(layout,same,same,exact,true),layout==diff,false).action;
+        };
+        const auto match=parse();
+        test(match.status==same && action(match.RecheckedWith(parse()))==Action::None,
+            "A matching formatted TOC needs no recommendation");
+        toc[1]=2;
+        const auto header=parse(4);
+        toc[1]=26;
+        test(header.status==unknown && action(header.RecheckedWith(header))==Action::Test &&
+            parse(27).status==unknown && parse(3).status==unknown,
+            "Repeated header-only or truncated TOCs cannot establish a layout change");
+        toc[22]=3;
+        const auto noLeadOut=parse();
+        toc[22]=0xaa;
+        toc[19]=0;
+        test(noLeadOut.status==unknown && parse().status==unknown,
+            "Reject a missing lead-out and non-increasing recorded track starts");
+        toc[19]=101;
+        const auto moved=parse();
+        toc[30]=0xff;
+        test(moved.status==diff && action(moved.RecheckedWith(parse(sizeof(toc))))==Action::Replace,
+            "Two matching changed layouts confirm a TOC difference regardless of trailing padding");
+        toc[19]=102;
+        test(action(moved.RecheckedWith(parse()))==Action::Test &&
+            action(moved.RecheckedWith({}))==Action::Test &&
+            action(match.RecheckedWith(moved))==Action::Test &&
+            action(moved.RecheckedWith(match))==Action::Test,
+            "Failed or conflicting TOC rechecks cannot recommend replacement");
+    }
     using WriteDiscInternal::WriteMethod;
     {
         auto saved = Example();
@@ -1523,6 +1564,11 @@ int RunBurnFidelityTests() {
             const auto a=CompareAudio(160,from(source),from(scenario==5?disc:initial),collect,block);
             const auto arResult=readback.Finish(a);
             const bool shouldMatch=scenario<2 || scenario==5;
+            const auto advice=ReadbackAdvice(shouldMatch ? Recording::Verified : Recording::Differences,
+                a.confirmedDifference, false);
+            test(advice.action==(shouldMatch ? DiscAdvice::Action::None : scenario==2 ?
+                DiscAdvice::Action::Replace : DiscAdvice::Action::Test),
+                "only agreeing rereads that still differ from the BIN recommend a replacement");
             test(a.shift==delta && retries.audioBlocks==(scenario==5?0u:1u) &&
                 (shouldMatch ? (a.match==same && arResult==Database::Verified) :
                     (a.match==diff && a.firstDifference==47 && arResult!=Database::Verified)),

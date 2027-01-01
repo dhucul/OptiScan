@@ -2806,6 +2806,7 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
         });
         scan();
         check(ok && !r.sourceLayoutErrors && !r.invalidSourceQDifferences && r.confirmedQDifferences==501 &&
+            has("Replacement disc recommended") && logged("Replacement disc recommended") &&
             r.confirmedLayoutDifferences==501 && r.validatedQMatches==499 && r.ValidatedQ()==1000 &&
             field("Source SUB integrity","NO Q PACKET ERRORS DETECTED") &&
             field("  Of these, layout","501 (track, index or relative time)") &&
@@ -3190,6 +3191,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     mutatePW=[](DWORD,unsigned,PW& pw) { for (auto& symbol:pw) symbol|=0x80; };
     scan(true,false);
     check(ok && !r.affected && !r.unstableP && r.validatedPW==70 && !r.pChannelCorrect &&
+        has("Further testing recommended") && logged("Further testing recommended") &&
+        has("P-channel pause state") && !has("Replacement disc recommended") &&
         field("Incorrect P states","70") && !has("Unconfirmed P repeats") &&
         logged("Incorrect P states: 70") && outcome()==MenuOutcome::CompletedWithWarnings,
         "incorrect pause states are visible even without a reference SUB");
@@ -3381,6 +3384,8 @@ int RunBurnChecks(OpticalDrive& drive,DiscInfo sample) {
     mutatePW=[](DWORD at,unsigned,PW& pw){if (at==30) pw[0]|=0x80;};
     scan();
     check(ok && r.verified && field("Exact copy verified","YES") && field("Incorrect P states","1") &&
+        has("Further testing recommended") && logged("Further testing recommended") &&
+        !has("Replacement disc recommended") &&
         outcome()==MenuOutcome::CompletedWithWarnings,
         "a pause state copied exactly from the SUB can still disagree with the expected layout");
     begin();
@@ -3757,6 +3762,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         Publish(limitedScan,disc,limitedGrade.verification,limitedGrade.multiPass,limitedText);
         limitedGrade.verification.started=true;
         ComprehensiveQuality::Finalize(limitedGrade);
+        check(limitedGrade.verification.advice.action==DiscAdvice::Action::Test,
+              "12: a single independent read failure recommends further testing");
         check(limitedGrade.overallRating=="INCOMPLETE" && limitedGrade.verification.warnings==1,
               "12: a failed cache eviction and one independent failure cannot force an F");
 
@@ -3780,6 +3787,31 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
               std::string(split.ConfirmationLabel())=="conflicting" &&
               std::string(noWinner(a).ConfirmationLabel())=="warning",
               "12: split confirmations cannot report consistent even without a primary winner");
+        auto adviceFor = [&](const Point& p, bool c2) {
+            Scan scan(MultiPassMode::Quick,3,Extents(disc));
+            scan.c2=c2;
+            scan.data[0]=p;
+            scan.initial=scan.q.planned=scan.history.coverage=1;
+            MultiPassSummary summary;
+            std::vector<MultiPassResult> rows;
+            std::ostringstream text;
+            Publish(scan,disc,summary,rows,text);
+            return summary.advice.action;
+        };
+        check(adviceFor(noWinner(a),false)==DiscAdvice::Action::Replace,
+              "12: recurring disagreement survives a follow-up majority");
+        auto c2Point=[&](bool fresh) {
+            Point p;
+            p.r.totalPasses=3;
+            p.Record(0,a,true,1,true,storage);
+            p.Record(1,a,true,1,fresh,storage);
+            p.Record(2,a,true,0,true,storage);
+            p.Evaluate();
+            return p;
+        };
+        check(adviceFor(c2Point(false),true)==DiscAdvice::Action::Test &&
+              adviceFor(c2Point(true),true)==DiscAdvice::Action::Replace,
+              "12: C2 must recur on independent reads of the same sector");
         auto speedTest=[&](int middle) {
             Point p;
             p.r.totalPasses=3;
@@ -3811,6 +3843,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         std::ostringstream report;
         std::vector<MultiPassResult> published;
         Publish(audit,disc,result,published,report);
+        check(result.advice.action==DiscAdvice::Action::Replace,
+              "12: confirmed audio failure outranks uncertain Q evidence");
         check(result.unresolved==3 && result.confirmedFailures==1 && published[0].allMatch &&
               published[0].FinalVerdict()==AudioVerdict::Unresolved && published[1].Unresolved() &&
               report.str().find("Requested passes: identical 2")!=std::string::npos &&
@@ -4014,6 +4048,8 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
         check(ok && summary.complete && !summary.unresolved && rows.size()==1000 && rows[27].allMatch &&
             (rows[27].q&MultiPassQ::Reread) && (rows[40].q&MultiPassQ::Inferred) &&
             text.find("Q integrity: RECOVERABLE")!=std::string::npos && text.find("C2 activity: NOT MEASURED")!=std::string::npos &&
+            summary.report.find("Further testing recommended")!=std::string::npos &&
+            text.find("Replacement disc recommended")==std::string::npos &&
             summary.report.find("Track 1:")!=std::string::npos && summary.report.find("outer:")!=std::string::npos &&
             disc.rawSectors==before && drive.GetDriveRef().GetCurrentSpeed()==16*CD_SPEED_1X,
             "12: production Q recovery, inference, coverage and region reports leave audio and settings intact");

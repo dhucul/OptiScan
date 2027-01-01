@@ -21,6 +21,38 @@
 // Disc Balance Check - Compares read timing and stability across speed settings
 // ============================================================================
 
+static DiscAdvice::Recommendation BalanceAdvice(const Diagnostics::BalanceReadEvidence& reads,
+    const Diagnostics::BalanceMeasurements& observations, const Diagnostics::History& history,
+    const std::vector<Diagnostics::HardwareSweepPass>& passes, bool secondStageIsC2) {
+    if (reads.HasUncorrectable()) return DiscAdvice::Uncorrectable;
+    // Even one correction merits a check below the rip-speed warning
+    // threshold. Pioneer E22 is a separate diagnostic counter.
+    bool hardwareC2 = false;
+    if (secondStageIsC2) {
+        for (const auto& pass : passes) {
+            if (pass.recheck.reproducible) return DiscAdvice::RepeatedC2;
+            hardwareC2 |= pass.secondStageTotal > 0 || pass.recheck.c2 > 0;
+        }
+    }
+
+    // A repeated timing outlier can lower the mechanical score without
+    // establishing an audio problem. Require the same fault at the same LBA.
+    if (observations.confirmedSpeeds && !observations.TransportLimited()) {
+        for (const auto& [at, faults] : observations.confirmationFaults) {
+            const auto primary = history.sites.find(at);
+            if (primary == history.sites.end()) continue;
+            const auto repeated = primary->second & faults;
+            if (repeated & Diagnostics::Failure) return DiscAdvice::ReadFailures;
+            if (repeated & Diagnostics::Different) return DiscAdvice::AudioDisagreement;
+            if (repeated & Diagnostics::C2) return DiscAdvice::RepeatedC2;
+        }
+    }
+    if (reads.failedReads || reads.mismatchSites) return DiscAdvice::CheckAudio;
+    if (hardwareC2 || reads.readCdC2Total || reads.probePointers || reads.startupC2Total)
+        return DiscAdvice::CheckC2;
+    return {};
+}
+
 bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::string* savedReport, Diagnostics::History* output) {
     Diagnostics::History local;
     auto& history=output ? *output : local;
@@ -1082,6 +1114,7 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     if (balanceScore<75 && assessment.recommendationAvailable)
         summary<<"  Use secure extraction and verify the recovered audio.\n";
     summary<<"  Physical balance and rip accuracy remain unverified.\n";
+    BalanceAdvice(readEvidence, observations, history, hwPasses, hasLiteOnHwC1).Print(summary, "  ");
 	if (balanceCdCheckAttempted) {
 		report << "--- Pioneer CD Check Data-Loss Cross-Check ---\n";
 		if (balanceCdCheck.reliable) {

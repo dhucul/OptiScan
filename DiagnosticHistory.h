@@ -1,6 +1,7 @@
 #pragma once
 #include "Constants.h"
 #include "ScanTelemetry.h"
+#include "DiscAdvice.h"
 #include <vector>
 #include <cstdint>
 #include <filesystem>
@@ -38,7 +39,9 @@ struct History {
 };
 using SaveReport = std::function<bool(const std::filesystem::path&)>;
 bool SaveDiagnostic(const std::wstring& root, bool balance, const History& current,
-    const SaveReport& save, std::filesystem::path& path, std::string& comparison);
-std::string CompareHistory(const History& previous,const History& current);
+    const SaveReport& save, std::filesystem::path& path, std::string& comparison,
+    DiscAdvice::Recommendation* advice = nullptr);
+std::string CompareHistory(const History& previous,const History& current,
+    DiscAdvice::Recommendation* advice = nullptr);
 std::string HistoryKey(const History& scan);
 }

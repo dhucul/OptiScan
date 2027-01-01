@@ -1186,9 +1186,14 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
         disc.subchannelWarnings && disc.subchannelWarnings->crcRepair == std::vector<int>{1} &&
         disc.subchannelWarnings->advancedRecovery.empty() &&
         display.str().find("[WARN] Subchannel anomalies | CRC repair: 1") != std::string::npos);
+    Expect("Track 1 CRC repair suggests testing only",
+        display.str().find("Further testing recommended") != std::string::npos &&
+        display.str().find("Replacement disc recommended") == std::string::npos);
     Expect("a split offset inside the calibration window supplies no raw repair votes",
         run(FirstCase::LocalSplit) && status("TOC only") &&
         disc.pregapDiagnostics.find("raw P-W requested 4x calibration=unavailable") != std::string::npos);
+    Expect("Track 1 TOC-only fallback offers a conditional timing check",
+        display.str().find("If exact Track 1 timing matters") != std::string::npos);
     for (int rate : {2,4,8}) {
         Expect("all four raw layouts and fresh validation with only " + std::to_string(rate) + "x working",
             run(FirstCase::OneSpeed,32,0,rate) && status("CRC-recovered") &&
@@ -1410,6 +1415,17 @@ int main(int argc, char**) {
         disc.subchannelWarnings->crcRepair.empty() && disc.subchannelWarnings->tocQMismatch.empty() &&
         disc.subchannelWarnings->conflictingPregaps.empty() &&
         display.str().find("[WARN]") == std::string::npos && firstText.find("[WARN]") == std::string::npos);
+    constexpr auto further = "Further testing recommended";
+    constexpr auto replace = "Replacement disc recommended";
+    auto testingOnly = [&] {
+        const auto text = display.str();
+        return text.find(further) != text.npos && text.find(further) == text.rfind(further) &&
+            text.find(replace) == text.npos && disc.pregapDiagnostics.find(further) != text.npos &&
+            ReadLog(ReportedLog()).find(further) != text.npos;
+    };
+    Expect("no action for verified pregaps and a confirmed zero",
+        display.str().find(further) == std::string::npos && display.str().find(replace) == std::string::npos &&
+        firstText.find(further) == std::string::npos && firstText.find(replace) == std::string::npos);
     Expect("original track display", display.str().find("  Track  2: 1:70 (145 frames) [verified]\n") != std::string::npos);
     Expect("first track status on the same row", display.str().find("  Track  1: 0:00 (  0 frames) [verified]\n") != std::string::npos);
     if (argc > 1) { std::cout.rdbuf(previousOutput); return failures ? 1 : 0; }
@@ -1896,13 +1912,14 @@ int main(int argc, char**) {
         disc.tracks[3].pregapLBA == 52280 && disc.tracks[6].startLBA == 87245 &&
         display.str().find("[unknown]") == std::string::npos);
     const std::string warning = "[WARN] Subchannel anomalies"
-        " | CRC repair: 4 | TOC/Q mismatch: 3,5,7,10\n       Consider a disc quality scan.";
+        " | CRC repair: 4 | TOC/Q mismatch: 3,5,7,10\n";
     Expect("one compact warning reaches console and logs without raw sector detail",
         display.str().find(warning) != std::string::npos &&
         display.str().find("[WARN]") == display.str().rfind("[WARN]") &&
         display.str().find("LBA") == std::string::npos &&
         disc.pregapDiagnostics.find(warning) != std::string::npos &&
         ReadLog(ReportedLog()).find(warning) != std::string::npos);
+    Expect("multiple anomalies produce a single testing recommendation in both reports", testingOnly());
     std::ofstream("pregap-warning-display.txt") << display.str();
     Expect("new TOC-only scan clears earlier Q indexes", drive.ReadTOC(disc, true) &&
         !disc.subchannelWarnings && !disc.tracks[4].qIndexes && !disc.tracks[9].qIndexes);
@@ -2159,6 +2176,7 @@ int main(int argc, char**) {
         disc.subchannelWarnings && disc.subchannelWarnings->conflictingPregaps == std::vector<int>{2} &&
         display.str().find("[WARN] Subchannel anomalies | Conflicting pregaps: 2") != std::string::npos &&
         ReadLog(ReportedLog()).find("Conflicting pregaps: 2") != std::string::npos);
+    Expect("conflicting pregaps need a rescan, never automatic replacement", testingOnly());
     Expect("cancel during independent confirmation", !verify(7,7,Recovery::CancelPass) &&
         !readsAfterCancel && !hiddenCalls && !audioProbes && speed == 0);
     Expect("narrow reads recover final 15 frames", verify(15,0,Recovery::TailOnly) &&
@@ -2173,6 +2191,7 @@ int main(int argc, char**) {
     Expect("P alone cannot certify a measured gap", verify(5,5,Recovery::POnly) &&
         disc.tracks[1].pregapLBA == 2995 && display.str().find("[unverified]") != std::string::npos &&
         disc.pregapDiagnostics.find("CRC=0") == std::string::npos);
+    Expect("a retained unverified measurement prompts testing", testingOnly());
     Expect("noisy P does not override Q", verify(5,5,Recovery::PNoise) &&
         disc.tracks[1].pregapLBA == 2995 && disc.pregapDiagnostics.find("P corroborates") == std::string::npos);
     Expect("diagnose partial transfers", verify(5,5,Recovery::ShortTransfer) &&
@@ -2189,6 +2208,7 @@ int main(int argc, char**) {
         display.str().find("Track  2: --:--") != std::string::npos &&
         display.str().find("1 unknown (sampled audio OK)") != std::string::npos &&
         display.str().find("Stopped at LBA") == std::string::npos);
+    Expect("unknown timing with readable audio prompts testing", testingOnly());
     Expect("unsuccessful recovery also preserves the warning",
         disc.subchannelWarnings && disc.subchannelWarnings->advancedRecovery == std::vector<int>{2} &&
         display.str().find("[WARN] Subchannel anomalies") != std::string::npos);
@@ -2198,6 +2218,7 @@ int main(int argc, char**) {
     Expect("audio failure remains visible on unknown rows", drive.ReadTOC(disc) &&
         display.str().find("sampled audio unreadable") != std::string::npos &&
         display.str().find("sampled audio OK") == std::string::npos);
+    Expect("a failed audio probe alone cannot establish repeated failures", testingOnly());
     Expect("skipped scans clear the previous diagnostic log",
         drive.ReadTOC(disc, true) && disc.pregapDiagnostics.empty());
     for (auto method : {Recovery::RawDelayed, Recovery::QOnly, Recovery::AudioSingle,
@@ -2402,6 +2423,8 @@ int main(int argc, char**) {
     Expect("preserve first-track audio on Q failure", disc.tracks[0].pregapLBA == 0 && disc.tracks[0].index01LBA == 750);
     Expect("cancelled recovery clears old warnings without publishing partial warnings",
         !disc.subchannelWarnings && display.str().find("[WARN]") == std::string::npos);
+    Expect("cancelled scans publish no recommendation",
+        display.str().find(further) == std::string::npos && display.str().find(replace) == std::string::npos);
     Expect("cancelled recovery leaves no partial report", logs.Count() == beforeCancel && notices.str().empty());
     Reset({0,3000}, {0,35}, Fault::NoQ);
     disc = {};

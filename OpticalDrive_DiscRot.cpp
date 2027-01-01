@@ -75,7 +75,7 @@ void RecalculateQCheckTotals(QCheckResult& result) {
 // both judge the sustained level instead of the raw peak.
 }  // namespace
 
-bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int scanSpeed) {
+bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int scanSpeed, bool deferAdvice) {
 	result = DiscRotAnalysis{};
     BalanceProbeEvidence evidence;
     ScopedBalanceReads monitor(m_drive,&evidence,true);
@@ -611,6 +611,7 @@ bool OpticalDrive::RunDiscRotScan(DiscInfo& disc, DiscRotAnalysis& result, int s
 	DiscRot::Finalize(result);
 
 	PrintDiscRotReport(result);
+    if (!deferAdvice) result.advice.Print(std::cout, "  ");
 
 	// Print C1 graph if available
 	if (!c1Result.samples.empty()) {
@@ -980,6 +981,7 @@ bool OpticalDrive::SaveDiscRotLog(const DiscRotAnalysis& analysis, const std::ws
         analysis.qualityScanMethod.find("Pioneer")!=std::string::npos?"E22":"C2",analysis.qualityCuMeasured,true,"# ");
 	ScanQuality::PrintC1Summary(c1Summary, analysis.c1, analysis.c1RequestedSectors, "# ");
 	DiscRot::PrintReadEvidence(c1Summary, analysis, "# ");
+    analysis.advice.Print(c1Summary, "# ");
 	fputs(c1Summary.str().c_str(), f);
 	fprintf(f, "# ==============================\n");
 	fprintf(f, "#\n");

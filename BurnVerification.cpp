@@ -86,6 +86,27 @@ bool AlignForDirectCheck(DiscInfo& disc, int shift) {
 }
 }
 
+RecordedTOC RecordedTOC::Parse(const Image& image, const BYTE* data, size_t length, bool rawWritten) {
+    if (!data || length < 4 || image.tracks.empty()) return {};
+    const int first = data[2], last = data[3];
+    if (first < 1 || last < first || last > 99) return {};
+    // Validate the drive's own track range, including exactly one lead-out.
+    // A different track count can itself be a legitimate layout difference.
+    const size_t declared = data[0] * 256u + data[1] + 2u;
+    if (declared > length || declared != 4u + 8u * (last - first + 2)) return {};
+    DWORD previous = 0;
+    for (int track = first; track <= last + 1; ++track) {
+        const BYTE* desc = data + 4 + 8 * (track - first);
+        if ((desc[1] >> 4) != 1 || desc[2] != (track > last ? 0xaa : track)) return {};
+        const DWORD start = (DWORD(desc[4]) << 24) | (DWORD(desc[5]) << 16) |
+            (DWORD(desc[6]) << 8) | desc[7];
+        if (start > 449849 || (track > first && start <= previous)) return {};
+        previous = start;
+    }
+    if (SameTOC(image, data, declared, rawWritten)) return {Match::Same, {}};
+    return {Match::Different, {data, data + declared}};
+}
+
 Recording EvaluateReadback(const Image& image, WriteDiscInternal::WriteMethod method, Match toc,
     const TrackReadback& checks, const Audio& audio) {
     using WriteDiscInternal::WriteMethod;

@@ -478,6 +478,7 @@ inline QCheckC2Stability CompareQCheckC2Windows(const QCheckResult& result) {
 // Never include them in the primary scan rates or the balance speed trend.
 struct C2RecheckEvidence {
     int c2=0, cu=0;
+    bool reproducible=false;
     bool limited=false;
     int speedX=0;
     C2VerificationReport report;
@@ -831,6 +832,18 @@ struct BlerResult {
 
 	bool CanAssessC2() const { return !aborted && !mediumChanged && c2PointerDataRecorded && !c2Unverified; }
 
+    DiscAdvice::Recommendation Advice() const {
+        if (HasPioneerCdCheckLoss(*this)) return DiscAdvice::Uncorrectable;
+        const auto* scan = SectorEvidence();
+        if (scan && scan->mediaFailures > 1)
+            return DiscAdvice::Replace("The drive reported medium errors on multiple audio sectors.");
+        if (totalReadFailures || (scan && (scan->differentAudio || scan->recoveredReads || scan->retries)))
+            return DiscAdvice::CheckAudio;
+        if (totalC2Errors || (scan && (scan->unconfirmedPointers || scan->probe.pointers)))
+            return DiscAdvice::CheckC2;
+        return {};
+    }
+
     const QuickC2::Evidence* SectorEvidence() const {
         if (blerScan) return &*blerScan;
         return quickC2 ? &*quickC2 : nullptr;
@@ -945,6 +958,7 @@ struct DiscRotAnalysis {
 
 	std::string rotRiskLevel;                   // "NONE", "LOW", "MODERATE", "HIGH", "CRITICAL"
 	std::string recommendation;                 // Human-readable advice
+    DiscAdvice::Recommendation advice;
 };
 
 // ── Comprehensive scan result ───────────────────────────────────────────────

@@ -291,7 +291,7 @@ std::string HistoryKey(const History& h) {
     return Digest(key.str());
 }
 
-std::string CompareHistory(const History& old,const History& now) {
+std::string CompareHistory(const History& old,const History& now,DiscAdvice::Recommendation* advice) {
     const auto key=CandidateKey(now);
     if (key.empty() || key!=CandidateKey(old) || !CompatibleSpeeds(old,now)) return "History unavailable: incompatible or incomplete scans.\n";
     if (now.score>=0 || old.score>=0) {
@@ -320,16 +320,33 @@ std::string CompareHistory(const History& old,const History& now) {
     }
     out<<"Previous -> current (matching sampled audio and measurement settings)\n";
     auto metric=[&](const char* label,unsigned bit,unsigned required) {
-        unsigned before=0,after=0,shared=0;
+        unsigned before=0,after=0,shared=0,repeated=0;
         for (auto [at,bits]:now.sites) {
             const auto prior=flags(old,at);
-            if (required && !(bits&prior&required)) continue;
+            if ((bits & prior & required) != required) continue;
             before+=bool(prior&bit);
             after+=bool(bits&bit);
+            repeated+=bool(bits&prior&bit);
             ++shared;
         }
         if (!required)
             for (auto [at,bits]:old.sites) if (!flags(now,at)) before+=bool(bits&bit);
+        // Compare positive observations on the same grid only. A first
+        // isolated C2 hit after a clean baseline still needs confirmation.
+        if (advice && bit==C2 && (repeated || (before && after>before)))
+            advice->Consider(DiscAdvice::Replace(repeated ?
+                "C2 activity recurred at the same address in compatible scans." :
+                "More sectors showed C2 activity than in the previous positive scan.",
+                "Confirm both scans used this disc. Securely back up and verify the audio."));
+        // Multi-pass uses SampleFailure for an unresolved vote. Only Disc
+        // Rot uses it to report a failed adaptive read.
+        const bool failedRead = bit==Failure || (!multi && bit==SampleFailure) ||
+            (multi && bit==ConfirmationFailure);
+        if (advice && repeated && (failedRead || bit==Different))
+            advice->Consider(DiscAdvice::Replace(failedRead ?
+                "The same audio address failed in compatible scans." :
+                "Audio reads disagreed at the same address in compatible scans.",
+                "Confirm both scans used this disc. Securely back up and verify the audio."));
         out<<label<<": ";
         if (required && !shared) out<<"no shared samples";
         else {
@@ -349,7 +366,7 @@ std::string CompareHistory(const History& old,const History& now) {
     if (!now.confirmation.empty() && now.confirmation==old.confirmation) {
         metric("Repeated faults",Persistent,Confirmed);
         if (multi) {
-            metric("Confirmation failed reads",ConfirmationFailure,Confirmed);
+            metric("Confirmation failed reads",ConfirmationFailure,Sampled|Confirmed);
             metric("Confirmation audio differences",ConfirmationDifference,Confirmed);
         }
     } else out<<"Repeated faults: no matching confirmation speeds\n";
@@ -369,7 +386,7 @@ std::string CompareHistory(const History& old,const History& now) {
 }
 
 bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
-    const SaveReport& save,fs::path& path,std::string& comparison) {
+    const SaveReport& save,fs::path& path,std::string& comparison,DiscAdvice::Recommendation* advice) {
     std::error_code ec;
     const auto folder=fs::path(root)/L"DiagnosticHistory";
     fs::create_directories(folder,ec);
@@ -401,7 +418,7 @@ bool SaveDiagnostic(const std::wstring& root,bool balance,const History& h,
                     reportBaseline=baseline;
                     comparison="=== Previous scan - "+LocalScanTime(filename.substr(prefix.size()))+" ===\n";
                 } else comparison=baseline;
-                comparison+=CompareHistory(prior,h);
+                comparison+=CompareHistory(prior,h,advice);
                 break;
             }
         }

@@ -379,6 +379,7 @@ int main() {
     Check(r.status == 1 && !dev.prompts && dev.audio.empty() && !dev.verifies,
         "missing references stop before capture");
     r = Run(Fault::Mismatch);
-    Check(r.status == 1 && r.shows("did not match"), "checksum mismatch remains a failure");
+    Check(r.status == 1 && r.shows("did not match") && r.shows("Further testing recommended") &&
+        !r.shows("Replacement disc recommended"), "a checksum mismatch alone recommends testing, not replacement");
     return failures ? 1 : 0;
 }

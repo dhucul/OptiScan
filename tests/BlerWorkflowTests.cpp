@@ -341,6 +341,7 @@ int main() {
             r.c1.measuredSectors==1499 && !r.totalC2Errors && !r.maxC2PerSecond &&
             r.perSecondReadFailures[11].second==1 && r.errorClusters.empty()!=medium &&
             r.qualityRating==(medium?"BAD":"NOT RATED") &&
+            both("Further testing recommended") && !contains(csv,"Replacement disc recommended") &&
             both(medium?"Medium errors: 1":"Device or transfer failures: 1") &&
             contains(csv,reply==Reply::Short?"Short transfer":medium?"03/11/00":"04/44/00") &&
             contains(csv,"Sector,00:10.013,2,751,1,,,") && !contains(csv,"No errors detected"),
@@ -357,6 +358,8 @@ int main() {
         !r.HasConfirmedFailure() && !r.CanAssessC2() && r.c1Samples.empty() && r.blerScan->intervals.empty() &&
         both("No readings available") && !contains(csv,"Interval,00:") && r.qualityRating=="NOT RATED",
         "a sweep with no valid transfers cannot fabricate zero C1 or C2 measurements");
+    check(both("Further testing recommended") && !contains(screen,"Replacement disc recommended"),
+        "repeated transport failures alone cannot justify replacing a disc");
     const auto prior=contents();
     for (auto reply:{Reply::Change,Reply::Swap,Reply::UnlockSwap,Reply::Cancel}) {
         setup(reply,true);

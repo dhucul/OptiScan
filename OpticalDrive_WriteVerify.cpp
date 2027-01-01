@@ -62,15 +62,14 @@ bool OpticalDrive::VerifyWrittenDisc(const std::vector<TrackWriteInfo>& tracks) 
 namespace {
 using namespace BurnFidelity;
 
-Match CheckLayout(ScsiDrive& drive, const Image& image, bool rawWritten) {
-    // Formatted TOC, binary LBA addresses. Do not repair or rescan this TOC.
+RecordedTOC CheckLayout(ScsiDrive& drive, const Image& image, bool rawWritten) {
+    // Formatted TOC, binary LBA addresses. Never repair the recorded layout.
     BYTE toc[804]{};
     BYTE cdb[10] = {0x43, 0, 0, 0, 0, 0, 0, BYTE(sizeof(toc) >> 8), BYTE(sizeof(toc)), 0};
     DWORD actual = 0;
     if (!drive.SendSCSIWithSense(cdb, sizeof(cdb), toc, sizeof(toc),
-        nullptr, nullptr, nullptr, true, 10, &actual) || actual < 4 ||
-        actual < DWORD(toc[0] * 256 + toc[1] + 2)) return Match::Unknown;
-    return SameTOC(image, toc, actual, rawWritten) ? Match::Same : Match::Different;
+        nullptr, nullptr, nullptr, true, 10, &actual) || actual > sizeof(toc)) return {};
+    return RecordedTOC::Parse(image, toc, actual, rawWritten);
 }
 
 class BoundaryReader {
@@ -167,29 +166,37 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
     if (archival && !rawWritten) log << "Captured P-W preservation cannot be confirmed.\n";
     if (archival && method == WriteMethod::SAO)
         log << "Pregap and track start readback use the written CUE. Captured SUB evidence is separate.\n";
-    auto finish = [&](Recording result) {
+    auto finish = [&](Recording result, DiscAdvice::Recommendation advice) {
         log << "\nResult: " << Describe(result) << '\n';
+        advice.Print(log);
+        advice.Print(std::cout);
         const auto path = SaveBurnLog(GetWorkingDirectory(), log.str());
         if (path.empty()) Console::Warning("Could not save burn verification log.\n");
         else std::wcout << L"Burn log: " << path.native() << std::endl;
         return result;
+    };
+    const bool suspectSource = image.missingAudio || image.partial || image.mode == BurnMode::RawAsSaved;
+    auto report = [&](Recording result, bool confirmedDifference = false) {
+        return finish(result, ReadbackAdvice(result, confirmedDifference, suspectSource,
+            g_interrupt.IsInterrupted()));
     };
     ReadbackRetries retries(log, !rawWritten);
     BoundaryReader reader(drive, image, retries);
     if (!drive.IsOpen()) {
         Console::Warning("Disc recorded. Could not reopen the recorder for verification.\n");
         log << "Recorder reopen failed after recording. Readback unavailable.\n";
-        return finish(Recording::Inconclusive);
+        return report(Recording::Inconclusive);
     }
     if (g_interrupt.IsInterrupted() || !WaitForDriveReady(drive, 60)) {
-        log << "Verification stopped before reading the disc.\n";
-        return finish(Recording::Inconclusive);
+        log << (g_interrupt.IsInterrupted() ? "Verification cancelled before readback.\n" :
+            "Recorder did not become ready for readback.\n");
+        return report(Recording::Inconclusive);
     }
     ReadbackMedia medium(drive);
     auto changed = [&] {
         Console::Warning("Cannot confirm the same disc throughout readback. Verification inconclusive.\n");
         log << "Media identity unavailable or changed. Discarding readback evidence.\n";
-        return finish(Recording::Inconclusive);
+        return finish(Recording::Inconclusive, {});
     };
     if (!medium.Unchanged()) return changed();
     Match toc = Match::Unknown;
@@ -199,14 +206,17 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
         if (!medium.Unchanged()) return changed();
         reader.Log(log);
         log << (g_interrupt.IsInterrupted() ? "Verification cancelled.\n" : "Drive not ready.\n");
-        return finish(IncompleteReadback(image, method, toc, checks, audioStatus));
+        return report(IncompleteReadback(image, method, toc, checks, audioStatus));
     };
-    toc = CheckLayout(drive, image, rawWritten);
+    const auto initialTOC = CheckLayout(drive, image, rawWritten);
+    if (initialTOC.status == Match::Same) toc = Match::Same;
     if (!medium.Unchanged()) return changed();
     auto label = [](Match match) {
         return match == Match::Same ? "match" : match == Match::Different ? "different" : "unknown";
     };
-    log << "Recorded TOC " << label(toc) << "\nTrack boundaries in LBAs (pregaps in frames)\n";
+    log << "Recorded TOC " << label(initialTOC.status);
+    if (initialTOC.status == Match::Different) log << " (pending confirmation)";
+    log << "\nTrack boundaries in LBAs (pregaps in frames)\n";
     auto checkBoundaries = [&](bool recheck) {
         for (size_t i = 0; i < image.tracks.size(); ++i) {
             if (drive.MonitoredReadStopped()) return false;
@@ -315,11 +325,12 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
         << image.sectors * (AUDIO_SECTOR_SIZE / 4) - std::abs(audio.shift) << '\n';
     if (drive.MonitoredReadStopped()) return incomplete();
     if (!medium.Unchanged()) return changed();
-    // The sequential audio pass moves the head away from the first set of
-    // Q requests. Only revisit missing samples, with the same disc layout.
-    if (toc == Match::Same && retries.CanRecheck()) {
-        toc = CheckLayout(drive, image, rawWritten);
-        log << "Post-audio Q recheck | TOC " << label(toc) << '\n';
+    // Separate the two TOC commands with the audio pass. A failed or
+    // contradictory reread cannot confirm a layout change.
+    if (initialTOC.status == Match::Different || (toc == Match::Same && retries.CanRecheck())) {
+        const auto nextTOC = CheckLayout(drive, image, rawWritten);
+        toc = initialTOC.RecheckedWith(nextTOC);
+        log << "Post-audio TOC " << label(nextTOC.status) << " | combined " << label(toc) << '\n';
         if (drive.MonitoredReadStopped()) return incomplete();
         if (toc == Match::Same) {
             log << "Requesting 4x for missing Q frames.\n";
@@ -370,15 +381,17 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
     if (overall != local) log << "Local readback: " << Describe(local) << '\n';
     if (g_interrupt.IsInterrupted() && overall != Recording::Differences) {
         log << "Verification cancelled after audio readback.\n";
-        return finish(Recording::Inconclusive);
+        return report(Recording::Inconclusive);
     }
-    if (!image.comprehensive) return finish(overall);
+    const bool confirmed = audio.confirmedDifference || toc == Match::Different ||
+        gaps.Status() == Match::Different || indexes.Status() == Match::Different;
+    if (!image.comprehensive) return report(overall, confirmed);
     if (!medium.Unchanged()) return changed();
     SubchannelBurnResult q;
     recorder.VerifyPreparedSubchannels(image,rawWritten,q,log,[&]{return medium.Unchanged();});
     if (!medium.Unchanged()) return changed();
     log<<"Standard readback: "<<Describe(overall)<<'\n';
-    return finish(WithSubchannels(overall,q,rawWritten));
+    return report(WithSubchannels(overall,q,rawWritten), confirmed || q.confirmedLayoutDifferences > 0);
 }
 
 void ReportRecording(Recording result, int* outcome) {

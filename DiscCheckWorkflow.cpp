@@ -175,6 +175,7 @@ int DispatchDiscCheck(OpticalDrive& copier, DiscInfo& disc, bool& hasTOC) {
         if (!current()) return false;
         if (!readOk || check.errorCount) {
             Console::Warning("CD NOT VERIFIED. Audio read failed.\n");
+            DiscAdvice::CheckAudio.Print(std::cout);
             return false;
         }
         if (check.driveOffset != 0)
@@ -184,8 +185,10 @@ int DispatchDiscCheck(OpticalDrive& copier, DiscInfo& disc, bool& hasTOC) {
         const auto result = AccurateRip::VerifyCRCs(check, check.accurateRipPressings);
         if (!current()) return false;
         if (result == AccurateRipVerificationResult::Verified) return true;
-        if (result == AccurateRipVerificationResult::Mismatch)
+        if (result == AccurateRipVerificationResult::Mismatch) {
             Console::Error("CD NOT VERIFIED. One or more AccurateRip track checksums did not match.\n");
+            DiscAdvice::CheckReference.Print(std::cout);
+        }
         else
             Console::Warning("CD NOT VERIFIED. AccurateRip verification was inconclusive.\n");
         return false;

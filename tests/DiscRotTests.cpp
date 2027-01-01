@@ -27,6 +27,40 @@ int RunDiscRotTests() {
         c.bler.c1 = ScanQuality::SummarizeC1(c.bler.c1Samples, true);
         return c;
     };
+    {
+        using DiscAdvice::Action;
+        auto r = base();
+        auto action = [&] { DiscRot::Finalize(r); return r.advice.action; };
+        check(action() == Action::None, "A quiet scan has no disc recommendation");
+        r.totalReadFailures = 1;
+        check(action() == Action::Test && action() == Action::Test,
+            "One primary failure cannot corroborate its own HIGH warning on re-evaluation");
+        r.edgeConcentration = r.progressivePattern = true;
+        check(action() == Action::Replace, "A high-risk pattern plus unreadable audio prompts replacement");
+        r = base();
+        r.rotRiskLevel = "CRITICAL";
+        check(action() == Action::Test, "A heuristic pattern alone cannot call for replacement");
+        r.totalReadFailures = 1;
+        check(action() == Action::Replace, "High risk with failed primary audio calls for replacement");
+        r = base();
+        r.qualityC2Count = 2;
+        check(action() == Action::Test, "An isolated C2 observation needs further testing");
+        r.qualityRecheck.reproducible = true;
+        check(action() == Action::Replace, "A reproducible C2 window prompts replacement");
+        r = base();
+        r.recurringAudio = 1;
+        check(action() == Action::Replace, "Repeated independent audio disagreements prompt replacement");
+        r.recurringAudio = 0;
+        r.rawQErrors = 3;
+        check(action() == Action::Test, "Q-only warnings do not inherit previous audio advice");
+        r.rawQErrors = 0;
+        check(action() == Action::None, "A new quiet result clears the previous recommendation");
+        auto composite = goodComposite();
+        composite.verification.advice = DiscAdvice::CheckQ;
+        composite.rot.advice = DiscAdvice::ReadFailures;
+        check(ComprehensiveQuality::Advice(composite).action == Action::Replace,
+            "Confirmed failure outranks testing advice in the composite result");
+    }
     // Every limitation must coexist with every kind of observed evidence.
     // A confirmed failure wins the grade; it does not erase the limitation.
     for (int limitation = 0; limitation < 3; ++limitation) {

@@ -104,6 +104,7 @@
     <ClInclude Include="ScanQualityRating.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ScanResults.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticAssessment.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DiscAdvice.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiscBalanceAssessment.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticHistory.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DiagnosticEvidence.h"><Filter>Header Files</Filter></ClInclude>

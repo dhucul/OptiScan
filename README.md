@@ -6,9 +6,15 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.73 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.74 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.73-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.74-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.74**
+
+- Scan results and reports now explain when [further testing or a replacement disc is recommended](#automatic-disc-recommendations). An uncertain pregap alone can only prompt further testing.
+- Disc Rot and Multi-Pass Verification check compatible scan history for recurring read failures and C2 activity.
+- After a burn, OptiScan checks a changed TOC twice before recommending replacement. Inconclusive readback and incorrect P-channel pause states prompt further testing.
 
 **New in 3.73**
 
@@ -1095,6 +1101,21 @@ A prior scan can support one current direct observation if it used a different f
 For conflicting and unknown results, the preceding track retains the audio up to the next track start. OptiScan omits the uncertain marker and adds no silence. Try a different drive if the exact countdown matters.
 
 The console shows one row per track. The summary counts recovered, reconstructed, Q-confirmed, CRC-recovered, unverified, conflicting and unknown gaps separately. Audio read errors appear on the affected rows.
+
+### Automatic disc recommendations
+
+OptiScan shows a recommendation, the reason and a next step in the results panel and in the corresponding report when one is saved. A scan with no qualifying findings stays quiet. These messages leave the scan grade, AccurateRip result and track layout unchanged. They never start a write.
+
+| Recommendation | When it appears | What to do |
+|---|---|---|
+| **Further testing recommended** | A pregap is unverified, unknown or conflicting, a CRC repair or another subchannel warning occurred, or Track 1 relies on the TOC alone. Incorrect P-channel pause states, transient read failures, isolated C2 warnings, inconclusive readback and an AccurateRip mismatch alone also call for a check. | For exact timing, rescan (27) on another drive. For audio, run Full Multi-Pass Verification (12). Quality Scan (7) and Subchannel Integrity Check (17) can help separate the findings. |
+| **Replacement disc recommended** | The drive reports uncorrectable errors, independent reads show repeated failures, inconsistent audio or recurring C2 activity, or high preservation risk includes unreadable primary audio. Multiple medium errors in a C2 or BLER scan also qualify. Disc Balance (26) uses read evidence separately from the mechanical score. After writing, confirmed audio or track layout differences can trigger this advice. | Securely extract and verify the audio. Check the source image and track timing before writing a new disc. Keep the original until the replacement verifies. |
+
+A pregap label alone can only prompt testing. Verified boundaries, confirmed zero gaps and successful Q confirmation, recovery or reconstruction need no action by themselves. A TOC-only result matters when you need the exact Track 1 start. A subchannel warning can coexist with verified audio.
+
+Disc Rot (10) and Multi-Pass Verification (12) also compare compatible [diagnostic history](#reading-scan-speeds-and-comparing-reports) when available. Failures, audio disagreements or C2 activity that repeat at the same address can raise the recommendation to replacement. This includes failed adaptive reads in Disc Rot and failed confirmation reads at matching speeds in Multi-Pass Verification. An increase in sectors with C2 activity also qualifies when both scans showed C2 activity. Multi-pass comparisons use only positions sampled in both scans. Confirm both scans used the same physical disc because identical pressings can share a fingerprint.
+
+After a burn, a TOC difference can prompt replacement only when two valid reads agree on the changed layout. A malformed TOC, conflicting reads, a recorder that cannot reopen or a readiness timeout prompt further testing. Cancelling verification suppresses the recommendation.
 
 ### Automatic subchannel warnings
 

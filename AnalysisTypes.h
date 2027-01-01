@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <vector>
 #include <string>
+#include "DiscAdvice.h"
 
 // ── Speed comparison test result ────────────────────────────────────────────
 // Only paired rows contribute to the comparison. Negative C2 means the
@@ -66,6 +67,7 @@ struct MultiPassSummary {
     bool started=false, complete=false, limited=false;
     bool saveFailed=false; // Independent of audio and Q measurement quality.
     unsigned confirmedFailures=0, unresolved=0, warnings=0;
+    DiscAdvice::Recommendation advice;
     std::string report;
 };
 

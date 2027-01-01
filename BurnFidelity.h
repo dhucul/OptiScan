@@ -201,6 +201,7 @@ struct Audio {
     int shift = 0;
     DWORD firstDifference = MAXDWORD;
     bool alignmentUncertain = false;
+    bool confirmedDifference = false; // Matching rereads still differed from the BIN.
 };
 inline Recording Verdict(Match toc, Match gaps, Match indexes, const Audio& audio,
     bool completeSource, Match timing = Match::Same) {

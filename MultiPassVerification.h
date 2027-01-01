@@ -431,6 +431,7 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
     auto& q=scan.q;
     unsigned confirmed=0,recurring=0,variation=0,limited=0,distinctProblems=0;
     unsigned additionalAudio=0,conflicts=0,unresolved=0;
+    bool repeatedDisagreement=false;
     rows.reserve(scan.data.size());
     for (auto& [at,p]:scan.data) {
         auto& r=p.r;
@@ -441,6 +442,10 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
         confirmed+=r.confirmedFailure;
         additionalAudio+=p.FollowUpAudioIssue();
         conflicts+=r.confirmationConflict;
+        // A majority can win both votes while fresh reads disagree in
+        // each set. Unprepared primary outliers cannot establish recurrence.
+        repeatedDisagreement |= r.independent > r.passesMatched && r.confirmationDifferent &&
+            !r.confirmationLimited;
         unresolved+=r.Unresolved();
         recurring+=r.recurring;
         variation+=r.speedDependent;
@@ -468,6 +473,13 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
     result.confirmedFailures=confirmed;
     result.unresolved=unresolved;
     result.warnings=distinctProblems;
+    result.advice = {};
+    if (confirmed) result.advice = DiscAdvice::ReadFailures;
+    else if (conflicts || repeatedDisagreement) result.advice = DiscAdvice::AudioDisagreement;
+    else if (scan.c2 && total.recurringC2) result.advice = DiscAdvice::RepeatedC2;
+    else if (total.failures || total.disagree || additionalAudio) result.advice = DiscAdvice::CheckAudio;
+    else if (total.c2) result.advice = DiscAdvice::CheckC2;
+    else if (q.unresolved || q.inferred) result.advice = DiscAdvice::CheckQ;
     h.comparable=result.complete && !scan.speedLimited && !scan.unprepared && !scan.missingC2;
     out<<"\n=== Multi-Pass Verification | "<<Name(scan.mode)<<" | "<<scan.passes<<" passes ===\n"
        <<"Audio coverage: "<<total.total<<" / "<<h.coverage<<" sectors ("

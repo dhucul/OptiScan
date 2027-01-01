@@ -144,6 +144,7 @@ bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
         Console::Info("  Severe uncorrectable or tracking errors were detected.\n");
         break;
     }
+    if (summary.worstC2Bytes > 0) DiscAdvice::Uncorrectable.Print(std::cout, "  ");
     return !summary.sawInvalidMeasurement;
 }
 
@@ -353,14 +354,15 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc,
 		case 8: {
 			int speed = copier.SelectScanSpeed();
 			DiscRotAnalysis result;
-			if (copier.RunDiscRotScan(disc, result, speed)) {
+			if (copier.RunDiscRotScan(disc, result, speed, /*deferAdvice=*/true)) {
                 std::filesystem::path path;
                 std::string comparison;
                 if (Diagnostics::SaveDiagnostic(workDir,false,result.history,
-                    [&](const auto& file){return copier.SaveDiscRotLog(result,file.wstring());},path,comparison)) {
+                    [&](const auto& file){return copier.SaveDiscRotLog(result,file.wstring());},path,comparison,&result.advice)) {
                     std::cout<<comparison;
                     std::wcout<<L"Disc rot report saved to: "<<path.wstring()<<L"\n";
                 } else MenuOutcome::ReportSaveFailed(dispatchStatus, "Disc rot scan completed, but its report could not be saved.\n");
+                result.advice.Print(std::cout, "  ");
 			}
 			else {
 				Console::Error("Disc rot scan failed.\n");

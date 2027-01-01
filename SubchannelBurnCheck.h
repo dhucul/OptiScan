@@ -9,6 +9,21 @@
 namespace SubchannelBurnCheck {
 using BurnFidelity::PW;
 using BurnFidelity::Q;
+inline DiscAdvice::Recommendation Advice(const SubchannelBurnResult& r) {
+    if (r.referenceLoaded && r.confirmedLayoutDifferences &&
+        (r.mediaProfile == 0x0009 || r.mediaProfile == 0x000a) &&
+        !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions)
+        return DiscAdvice::Replace("Repeated reads confirm different track timing from the reference SUB.",
+            "Verify the SUB belongs to this recording before writing a replacement.");
+    if (r.IncorrectPStates() > 0)
+        return DiscAdvice::Test("The P-channel pause state disagrees with the expected track layout.",
+            "Check the track transitions and repeat the subchannel burn check (18) on another drive.");
+    if (r.unresolved || r.singleBit || r.multiBit || r.tracksMissingPositions ||
+        r.confirmedQDifferences || r.repeatedPDifferences || r.repeatedRWDifferences)
+        return DiscAdvice::CheckQ;
+    return {};
+}
+
 struct Check {
     SubchannelBurnResult& result;
     std::ostream& log;

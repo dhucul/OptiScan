@@ -594,6 +594,27 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     d.badQ=497;
     int preparations=0;
     auto prepare=[&](DWORD,DWORD,BYTE*){++preparations;return true;};
+    {
+        DiscRotAnalysis transient;
+        transient.totalRereadTests=1500;
+        const std::vector<DWORD> failedSites{200,300};
+        for (DWORD at:failedSites) {
+            DiscRot::RecordPhase1Evidence({},transient);
+            transient.history.sites[at]=Failure;
+        }
+        const bool finished=DiscRot::FollowUp(d,disc,transient,ranges,failedSites,settings,read,8,
+            [](DWORD,DWORD,BYTE*){return true;},stop,[](size_t){});
+        DiscRot::Finalize(transient);
+        DiscRot::Finalize(transient);
+        check(finished && transient.totalReadFailures==2 && transient.transient==2 &&
+            transient.confirmedAudio==2 && !transient.recurringFailures &&
+            transient.advice.action==DiscAdvice::Action::Test,
+            "10: two first-pass failures followed by six clean reads need testing only");
+        transient.recurringFailures=1;
+        DiscRot::Finalize(transient);
+        check(transient.advice.action==DiscAdvice::Action::Replace,
+            "10: a failure repeated on independent reads still warrants replacement");
+    }
     bool ok=DiscRot::FollowUp(d,disc,r,ranges,plan,settings,read,8,prepare,stop,[](size_t){});
     check(preparations==3,"10: a whole confirmation group shares one cache preparation per speed pass");
     check(ok && r.targeted==int(plan.size()) && seen[497]==3 && seen[1001]==3 &&
@@ -672,6 +693,50 @@ int RunDiagnosticEvidenceTests(const std::filesystem::path& temp) {
     check(CompareHistory(h,d8).find("incompatible")!=std::string::npos &&
         CompareHistory(d8,d8).find("C2 sectors: 1 -> 1")!=std::string::npos,
         "10/26: compare C2 counts only across identical acquisition modes");
+    {
+        using DiscAdvice::Action;
+        auto advice = [](const History& before, const History& after) {
+            auto result = DiscAdvice::CheckC2;
+            CompareHistory(before, after, &result);
+            return result.action;
+        };
+        auto a = d8;
+        a.sites = {{12,C2}};
+        auto b = a;
+        check(advice(a,b)==Action::Replace, "Repeated C2 at the same sector in compatible history");
+        b.sites = {{13,C2}};
+        check(advice(a,b)==Action::Test, "One C2 hit moving to a new sector is not persistent");
+        b.sites[14]=C2;
+        check(advice(a,b)==Action::Replace, "More positive C2 sectors on the same measurement grid");
+        a.sites.clear();
+        check(advice(a,b)==Action::Test, "A clean baseline cannot corroborate new C2 activity");
+        a.sites=b.sites;
+        b.fingerprint+="different";
+        check(advice(a,b)==Action::Test, "Incompatible history cannot escalate a recommendation");
+        a.sites={{14,Sampled|SampleFailure}};
+        b=a;
+        check(advice(a,b)==Action::Replace, "10: the same adaptive read failed in compatible scans");
+        b.sites={{15,Sampled|SampleFailure}};
+        check(advice(a,b)==Action::Test, "10: adaptive failures at different addresses are not repeats");
+        b.sites={{14,SampleFailure}};
+        check(advice(a,b)==Action::Test, "10: both scans must have sampled the failed address");
+        a.method="MultiPass Quick / 3 passes / READ-CD-C2";
+        check(advice(a,a)==Action::Test, "12: unresolved votes alone are not failed reads");
+        a.sites={{14,Sampled|Confirmed|ConfirmationFailure}};
+        b=a;
+        check(advice(a,b)==Action::Replace, "12: confirmation reads failed at the same address and speeds");
+        b.confirmation="4 2 1";
+        check(advice(a,b)==Action::Test, "12: different confirmation speeds cannot establish recurrence");
+        b=a;
+        b.sites[14]=Sampled|ConfirmationFailure;
+        check(advice(a,b)==Action::Test, "12: a limited confirmation cannot establish recurrence");
+        b.sites[14]=Confirmed|ConfirmationFailure;
+        check(advice(a,b)==Action::Test, "12: confirmation history requires a shared sample");
+        a.sites={{12,Sampled},{13,Sampled|C2}};
+        b=a;
+        b.sites={{12,Sampled},{15,Sampled|C2},{16,Sampled|C2}};
+        check(advice(a,b)==Action::Test, "Extra adaptive samples cannot inflate the C2 trend");
+    }
     const auto key=HistoryKey(h);
     auto incompatible=[&](auto modify){auto changed=h;modify(changed);return HistoryKey(changed)!=key;};
     check(!key.empty() && incompatible([](History& x){x.drive+=" new firmware";}) &&

@@ -777,6 +777,8 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         else if (missing) out<<"[WARN] INCOMPLETE - insufficient per-track Q timing evidence.\n";
         else if (raw.affected) out << "[WARN] RECOVERABLE - original Q defects detected. CRC reconstructions are inferred.\n";
         else out << "[OK] CLEAN - all scanned raw Q packets passed.\n";
+        if (!mp && !burn && (unresolved || missing || single || multi))
+            DiscAdvice::CheckQ.Print(out);
     } else {
         if (currentPass && !recoveryFinished)
             out<<"Q recovery interrupted. Last pass "<<currentPass<<" attempted "<<passReads<<" / "<<passTotal<<" rereads.\n";
@@ -825,9 +827,18 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         }
         check->WriteDisplacements(log.file);
         check->Finish(log.file);
+        if (!sameMedium && complete) {
+            // Standalone menu 18. Comprehensive readback combines this with
+            // the audio evidence after checking the medium again.
+            const auto advice = SubchannelBurnCheck::Advice(*burn);
+            advice.Print(log.file);
+        }
     } else std::cout<<out.str();
     if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
     // Keep the verdict last in the output panel, even when saving failed.
-    if (check) check->WriteConsole(std::cout);
+    if (check) {
+        check->WriteConsole(std::cout);
+        if (!sameMedium && complete) SubchannelBurnCheck::Advice(*burn).Print(std::cout);
+    }
     return burn ? burn->complete : complete && (!missing || unresolved);
 }

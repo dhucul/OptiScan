@@ -80,16 +80,24 @@ bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc,std::vector<MultiPass
         std::ostringstream report;
         Publish(scan,disc,summary,results,report);
         if (stop()) {results.clear();summary.complete=false;return false;}
-        summary.report=report.str();
-        std::cout<<summary.report;
+        // Resolve history before displaying the recommendation or saving the report.
+        auto publishReport = [&] {
+            summary.advice.Print(report);
+            summary.report=report.str();
+            std::cout<<summary.report;
+        };
         std::filesystem::path path;
         std::string comparison;
         if (Diagnostics::SaveDiagnostic(workDir.empty() ? GetWorkingDirectory() : workDir,false,history,
-                [&](const auto& file){return SaveMap(file,scan,disc,summary.report);},path,comparison)) {
+                [&](const auto& file){
+                    publishReport();
+                    return SaveMap(file,scan,disc,summary.report);
+                },path,comparison,&summary.advice)) {
             std::cout<<comparison;
             std::wcout<<L"Multi-pass report: "<<path.wstring()<<L"\n";
         } else {
             summary.saveFailed=true;
+            if (summary.report.empty()) publishReport();
             Console::Warning("Could not save the multi-pass report.\n");
         }
         return summary.complete;

@@ -9,6 +9,8 @@
 #include "PregapHistory.h"
 #include "PregapCrc.h"
 #include "PregapBudget.h"
+#include "DiscAdvice.h"
+#include <string_view>
 #include <iostream>
 #include <fstream>
 #include <filesystem>
@@ -2039,7 +2041,7 @@ static double ProbePregapAudioReadable(ScsiDrive& drive, DWORD windowStart, DWOR
 // Write each result as one complete row. Keep troubleshooting detail out
 // of the live display without losing it from the standard and secure logs.
 static void PrintPregapRow(std::ostream& details, int track, std::optional<DWORD> frames,
-	const std::string& status) {
+	std::string_view status) {
 	std::ostringstream row;
 	row << "  Track " << std::setw(2) << track << ": ";
 	if (frames) {
@@ -2073,7 +2075,7 @@ static std::string SubchannelWarningText(const SubchannelWarnings& warnings) {
 	group("TOC/Q mismatch", warnings.tocQMismatch);
 	group("Conflicting pregaps", warnings.conflictingPregaps);
 	if (text.str().empty()) return {};
-	return "Subchannel anomalies" + text.str() + "\n       Consider a disc quality scan.\n";
+	return "Subchannel anomalies" + text.str() + "\n";
 }
 
 // A prescan runs before a copy has a destination or any sector read log.
@@ -2149,7 +2151,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 	int recoveredCount = 0, unknownCount = 0, audioWarnings = 0;
 	int unverifiedCount = 0, conflictingCount = 0, reconstructedCount = 0, qConfirmedCount = 0;
 	SubchannelWarnings warnings;
-	const char* firstStatus = "TOC";
+	std::string_view firstStatus = "TOC";
 	bool votedFirstPregap = false;
 	std::optional<Track1PregapAnchor> firstAnchor;
 	ScopedDriveSpeed restoreOnFailure(m_drive, 4);
@@ -2702,6 +2704,16 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				Console::Warning(notice.c_str());
 				details << "[WARN] " << notice;
 			}
+
+			const auto advice = DiscAdvice::Pregap({
+				.audioErrors = audioWarnings > 0,
+				.unresolved = unknownCount || conflictingCount,
+				.unverified = unverifiedCount > 0,
+				.subchannelWarning = !notice.empty(),
+				.tocOnly = firstStatus == "TOC only"
+			});
+			advice.Print(std::cout, "  ");
+			advice.Print(details, "  ");
 		}
 		disc.pregapDiagnostics = PregapHistory::GroupObservations(details.view());
 		if (saveLog) {

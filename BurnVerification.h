@@ -2,6 +2,7 @@
 #include "AccurateRip.h"
 #include "ScsiDrive.h"
 #include "BurnFidelity.h"
+#include "DiscAdvice.h"
 #include <filesystem>
 #include <map>
 #include <sstream>
@@ -15,6 +16,30 @@ inline Recording WithDatabase(Recording local, Database reference) {
         return Recording::ReferenceMismatch;
     return local;
 }
+// A mismatch can survive failed retries. Only a confirmed audio or layout
+// difference justifies replacing the disc. Other discrepancies need review.
+inline DiscAdvice::Recommendation ReadbackAdvice(Recording result, bool confirmedDifference,
+    bool suspectSource, bool cancelled = false) {
+    if (cancelled) return {};
+    if (result == Recording::ReferenceMismatch) return DiscAdvice::CheckReference;
+    if (result == Recording::Differences && confirmedDifference && !suspectSource)
+        return DiscAdvice::BurnMismatch;
+    if (result == Recording::Differences || result == Recording::Inconclusive)
+        return DiscAdvice::CheckBurn;
+    return {};
+}
+
+// A valid mismatch needs the same layout on a second read. Keep only the
+// declared bytes so padding left by the drive cannot affect confirmation.
+struct RecordedTOC {
+    Match status = Match::Unknown;
+    std::vector<BYTE> mismatch;
+    static RecordedTOC Parse(const Image& image, const BYTE* data, size_t length, bool rawWritten);
+    Match RecheckedWith(const RecordedTOC& next) const {
+        return status == next.status && mismatch == next.mismatch ? status : Match::Unknown;
+    }
+};
+
 const char* Describe(Database result);
 const char* Describe(Recording result);
 std::string Describe(const Audio& audio);

@@ -109,6 +109,28 @@ inline int RiskRank(const std::string& risk) {
     return 0;
 }
 
+inline DiscAdvice::Recommendation Advice(const DiscRotAnalysis& r) {
+    if (r.qualityCUCount || r.qualityRecheck.cu || r.qualityProbe.cu || HasPioneerCdCheckLoss(r))
+        return DiscAdvice::Uncorrectable;
+    if (r.recurringFailures) return DiscAdvice::ReadFailures;
+    if (r.recurringAudio) return DiscAdvice::AudioDisagreement;
+    if (r.recurringC2 || r.qualityRecheck.reproducible) return DiscAdvice::RepeatedC2;
+    // Several first-pass commands can fail transiently. Only a repeat at the
+    // same address (above) or independent pattern evidence corroborates them.
+    // Finalize itself raises the displayed risk to HIGH for a failed read.
+    if (r.totalReadFailures &&
+        (r.rotRiskLevel == "CRITICAL" || RiskRank(AssessPatternRisk(r)) >= RiskRank("HIGH")))
+        return DiscAdvice::Replace("High preservation risk with unreadable primary audio sectors.");
+    if (HasConfirmedFailure(r) || HasRecoveredReadFailure(r) || r.inconsistentSectors || r.targetMismatches)
+        return DiscAdvice::CheckAudio;
+    if (r.qualityC2Count || r.qualityProbe.c2 || r.qualityRecheck.c2 || r.targetC2 ||
+        r.phase1C2Sectors || r.maxC2InSingleSector) return DiscAdvice::CheckC2;
+    if (RiskRank(r.rotRiskLevel) >= RiskRank("HIGH"))
+        return DiscAdvice::Test("Elevated error patterns need independent verification.");
+    if (r.rawQErrors) return DiscAdvice::CheckQ;
+    return {};
+}
+
 inline void Finalize(DiscRotAnalysis& result) {
     auto atLeast = [&](const char* risk) {
         if (RiskRank(result.rotRiskLevel) < RiskRank(risk)) result.rotRiskLevel = risk;
@@ -116,6 +138,7 @@ inline void Finalize(DiscRotAnalysis& result) {
     if (result.rotRiskLevel.empty()) result.rotRiskLevel = "NONE";
     const bool corrections = result.qualityC2Count > 0 || result.qualityProbe.c2 > 0;
     const bool pointers = result.targetC2 > 0 || result.phase1C2Sectors > 0 || result.maxC2InSingleSector > 0;
+    result.advice = Advice(result);
     if (HasConfirmedFailure(result)) {
         atLeast("HIGH");
         result.readabilityStatus = "READ FAILURE OR UNCORRECTABLE ERRORS OBSERVED";
@@ -149,6 +172,7 @@ inline void Finalize(DiscRotAnalysis& result) {
         else
             result.recommendation = "No degradation pattern was detected in measured data. This does not establish a healthy disc or predict remaining life.";
     }
+
     if (result.c2Unavailable)
         result.recommendation += " READ CD C2 unavailable. Audio-only coverage cannot exclude C2 activity.";
     if (result.followUpLimited)

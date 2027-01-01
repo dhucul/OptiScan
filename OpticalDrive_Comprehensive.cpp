@@ -135,6 +135,7 @@ void OpticalDrive::PrintComprehensiveReport(const ComprehensiveScanResult& resul
 
 	// Final Recommendation
 	std::cout << "\n--- Recommendation ---\n";
+    ComprehensiveQuality::Advice(result).Print(std::cout, "  ");
 	if (ComprehensiveQuality::HasConfirmedPioneerLoss(result)) {
 		std::cout << "  Pioneer CD Check confirmed uncorrectable data loss.\n";
 		std::cout << "  Use Paranoid rip mode and verify the rip independently.\n";
@@ -255,6 +256,7 @@ bool OpticalDrive::SaveComprehensiveReport(const ComprehensiveScanResult& result
 
 	file << "Recommendation\n";
 	file << "--------------\n";
+    ComprehensiveQuality::Advice(result).Print(file);
 	if (ComprehensiveQuality::HasConfirmedPioneerLoss(result))
 		file << "Pioneer CD Check confirmed uncorrectable data loss. Use Paranoid rip mode and verify independently.\n";
 	else if (ComprehensiveQuality::HasConfirmedFailure(result))

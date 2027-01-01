@@ -15,4 +15,6 @@ Scanning pregaps...
 
 TOC: 12 tracks | 1 reconstructed | 4 Q-confirmed | 1 CRC-recovered
 [WARN] Subchannel anomalies | CRC repair: 4 | TOC/Q mismatch: 3,5,7,10
-       Consider a disc quality scan.
+  Further testing recommended
+  The scan found a subchannel anomaly.
+  Run Quality Scan (7) and Subchannel Integrity Check (17).

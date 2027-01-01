@@ -147,6 +147,7 @@ inline void Summary(std::ostream& out,const BlerResult& result,const char* inden
             out<<indent<<"Use secure extraction and verify the affected audio.\n";
     }
     out.flags(flags);
+    result.Advice().Print(out,indent);
     out.fill(fill);
 }
 

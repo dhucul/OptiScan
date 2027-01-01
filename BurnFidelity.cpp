@@ -1258,7 +1258,9 @@ Audio CompareAudio(DWORD sectors, const Read& source, const Read& disc,
                     }
                     // Keep the first difference, but still recover later transient
                     // reads before handing the sequential disc PCM to AccurateRip.
-                    if (result.match != Match::Different && (!confirmed || memcmp(a, b, to - from))) {
+                    const bool stillDifferent = !confirmed || memcmp(a, b, to - from);
+                    if (confirmed && !uncertain && stillDifferent) result.confirmedDifference = true;
+                    if (result.match != Match::Different && stillDifferent) {
                         if (uncertain) {
                             result.alignmentUncertain = true;
                             comparing = false;
