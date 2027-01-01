@@ -26,6 +26,8 @@ inline DiscAdvice::Recommendation ReadbackAdvice(Recording result, bool confirme
         return DiscAdvice::BurnMismatch;
     if (result == Recording::Differences || result == Recording::Inconclusive)
         return DiscAdvice::CheckBurn;
+    if (!suspectSource && (result == Recording::Verified || result == Recording::VerifiedWithOffset))
+        return DiscAdvice::Clean;
     return {};
 }
 

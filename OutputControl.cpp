@@ -54,6 +54,8 @@ namespace {
 
         if (view.rfind(L">>>", 0) == 0) return LogCommand;
         if (view.rfind(L"===", 0) == 0 || view.rfind(L"---", 0) == 0) return LogHeading;
+        if (view == L"Replacement disc recommended") return LogError;
+        if (view == L"Further testing recommended") return LogWarn;
 
         // Explicit status tags at the start of a line — these are emitted
         // deliberately by the workflow code and never false-positive.

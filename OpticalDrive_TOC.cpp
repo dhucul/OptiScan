@@ -2712,7 +2712,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 				.subchannelWarning = !notice.empty(),
 				.tocOnly = firstStatus == "TOC only"
 			});
-			advice.Print(std::cout, "  ");
+			disc.pregapAdvice = advice;
+			if (!DiscAdvice::ConsoleSummary::Active()) advice.Print(std::cout, "  ");
 			advice.Print(details, "  ");
 		}
 		disc.pregapDiagnostics = PregapHistory::GroupObservations(details.view());
@@ -2735,6 +2736,7 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool skipPregapScan) {
 }
 
 bool OpticalDrive::ReadFullTOC(DiscInfo& disc) {
+	disc.pregapAdvice.reset();
 	// Preserve caller options but invalidate every old layout before I/O.
 	disc.tracks.clear();
 	disc.rawTocEntries.clear();

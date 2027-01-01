@@ -144,7 +144,10 @@ bool RunPioneerCdCheck(OpticalDrive& copier, DiscInfo& disc) {
         Console::Info("  Severe uncorrectable or tracking errors were detected.\n");
         break;
     }
-    if (summary.worstC2Bytes > 0) DiscAdvice::Uncorrectable.Print(std::cout, "  ");
+    const auto advice = summary.worstC2Bytes > 0 ? DiscAdvice::Uncorrectable :
+        grade == PioneerCdCheckGrade::D ? DiscAdvice::Test("Pioneer CD Check reported severe tracking errors.") :
+        DiscAdvice::Clean;
+    advice.Print(std::cout, "  ");
     return !summary.sawInvalidMeasurement;
 }
 

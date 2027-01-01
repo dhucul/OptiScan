@@ -332,6 +332,7 @@ int main() {
         "one recovered pointer is included once even when the D8 block counter is seven");
     setup(Reply::BlocksOnly,true);
     check(run() && !r.totalC2Errors && r.blerScan->conflicts==1 && !r.CanAssessC2() &&
+        both("Further testing recommended") && !contains(screen,"No action suggested") &&
         both("Counters disagree") && contains(csv,"00/00/00,9,"),
         "D8 blocks without matching pointers limit confidence and never inflate pointer totals");
     for (auto reply:{Reply::Hardware,Reply::Short,Reply::Medium}) {

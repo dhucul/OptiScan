@@ -82,9 +82,10 @@ bool OpticalDrive::RunMultiPassVerification(DiscInfo& disc,std::vector<MultiPass
         if (stop()) {results.clear();summary.complete=false;return false;}
         // Resolve history before displaying the recommendation or saving the report.
         auto publishReport = [&] {
+            std::cout << report.view();
+            summary.advice.Print(std::cout);
             summary.advice.Print(report);
             summary.report=report.str();
-            std::cout<<summary.report;
         };
         std::filesystem::path path;
         std::string comparison;

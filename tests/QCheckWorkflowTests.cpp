@@ -742,7 +742,9 @@ int main() {
             auto& drive=existing ? *existing : local;
             std::ostringstream text;
             auto* original=std::cout.rdbuf(text.rdbuf());
+            DiscAdvice::ConsoleSummary advice;
             bool ok=drive.RunC2Scan(disc,result,speed);
+            advice.Finish(ok,g_interrupt.IsInterrupted());
             std::cout.rdbuf(original);output=text.str();
             return ok;
         };
@@ -785,6 +787,8 @@ int main() {
             "8: single pass has no phantom final second and no perfect verdict for zero-only readings");
         setupQuick(QuickReply::Quiet,299110);
         check(runQuick(10) && result.qualityRating=="UNVERIFIED" &&
+            output.find("Further testing recommended")!=std::string::npos &&
+            output.find("No action suggested")==std::string::npos &&
             output.find("[OK] All 299,110 audio sectors were readable.")<output.find("Audio checked") &&
             output.find("Audio checked       66:28.133")!=std::string::npos &&
             output.find("10x requested, ~10x reported")!=std::string::npos &&
@@ -802,6 +806,9 @@ int main() {
             "8: the plain summary and the precise measurement limits survive in the CSV");
         setupQuick(QuickReply::Conflict);
         check(runQuick() && result.quickC2->conflicts==1 && result.qualityRating=="NOT RATED" &&
+            output.find("Further testing recommended")!=std::string::npos &&
+            output.find("No action suggested")==std::string::npos &&
+            save().find("Further testing recommended")!=std::string::npos &&
             output.find("[CAUTION] The drive returned conflicting C2 readings.")!=std::string::npos &&
             output.find("[OK] All")==std::string::npos &&
             save().find("Counters disagree")!=std::string::npos,
@@ -1141,7 +1148,11 @@ int main() {
         OpticalDrive drive;drive.Open(L'D');
         std::ostringstream log;auto* original=std::cout.rdbuf(log.rdbuf());
         bool success=false;
-        try {success=drive.RunQCheckScan(disc,result,10);}
+        try {
+            DiscAdvice::ConsoleSummary advice;
+            success=drive.RunQCheckScan(disc,result,10);
+            advice.Finish(success,g_interrupt.IsInterrupted());
+        }
         catch (...) {std::cout.rdbuf(original);throw;}
         std::cout.rdbuf(original);output=log.str();return success;
     };
@@ -1309,6 +1320,17 @@ int main() {
     check(result.startup.Complete() && result.startup.c1==8 && result.totalC1==8 &&
         output.find("included in the full-pass totals; none are subtracted")!=std::string::npos,
         "Q-Check keeps the complete first two seconds in both startup detail and full-disc totals");
+    check(output.find("No action suggested by this scan.")!=std::string::npos,
+        "7: a verified normal scan can report no action");
+    for (bool poor : {true,false}) {
+        state={};state.uniformPoorC1=poor;state.silentPass=poor ? 0 : 1;
+        check(run(result,output) && result.qualityRating==(poor ? "POOR" : "UNVERIFIED") &&
+            output.find("Further testing recommended")!=std::string::npos &&
+            output.find("No action suggested")==std::string::npos &&
+            output.find("Replacement disc recommended")==std::string::npos &&
+            savedLog(result).find("Further testing recommended")!=std::string::npos,
+            poor ? "7: high C1 alone calls for testing" : "7: silent counters cannot yield a clean verdict");
+    }
     state={};state.invalidSample=true;state.failStop=true;g_interrupt.SetInterrupted(false);
     check(!run(result,output) && state.stops==2 && state.closes==1 && state.vendorCommandsAfterClose==0,
         "An invalid sample and failed cleanup close the drive once with no later vendor commands");

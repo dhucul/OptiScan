@@ -1114,7 +1114,13 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     if (balanceScore<75 && assessment.recommendationAvailable)
         summary<<"  Use secure extraction and verify the recovered audio.\n";
     summary<<"  Physical balance and rip accuracy remain unverified.\n";
-    BalanceAdvice(readEvidence, observations, history, hwPasses, hasLiteOnHwC1).Print(summary, "  ");
+    auto advice = BalanceAdvice(readEvidence, observations, history, hwPasses, hasLiteOnHwC1);
+    if (advice.action == DiscAdvice::Action::None) {
+        if (assessment.highestPoorC1 > 0) advice = DiscAdvice::CheckQuality;
+        else if (limited || balanceScore < 75 || !assessment.recommendationAvailable)
+            advice = DiscAdvice::Test("The balance scan could not establish reliable extraction conditions.");
+        else advice = DiscAdvice::Clean;
+    }
 	if (balanceCdCheckAttempted) {
 		report << "--- Pioneer CD Check Data-Loss Cross-Check ---\n";
 		if (balanceCdCheck.reliable) {
@@ -1277,7 +1283,9 @@ bool OpticalDrive::CheckDiscBalance(DiscInfo& disc, int& balanceScore, std::stri
     if (assessment.haveFullScore)
         printScore("Wider range",balanceScoreFull,coverage.allErrors,showWider,assessment.fullUsingHwEcc,assessment.widerLimitedByPrimary);
     std::cout<<summary.str();
+    advice.Print(std::cout, "  ");
     if (savedReport) {
+        advice.Print(summary, "  ");
         std::ostringstream calculation;
         Diagnostics::PrintBalanceCalculation(calculation,assessment,showWider,observations.locations);
         report<<"\n--- Drive speed checks ---\n"<<speedLog.str();

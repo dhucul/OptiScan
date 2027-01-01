@@ -841,6 +841,15 @@ struct BlerResult {
             return DiscAdvice::CheckAudio;
         if (totalC2Errors || (scan && (scan->unconfirmedPointers || scan->probe.pointers)))
             return DiscAdvice::CheckC2;
+        if (scan && (!CanAssessC2() || scan->conflicts || scan->ProbeConflict() ||
+            DriveC2Reporting() != QuickC2::Reporting::Confirmed))
+            return DiscAdvice::CheckMeasurement;
+        if (qualityRating == "POOR" || qualityRating == "BAD" || qualityRating == "FAIR")
+            return DiscAdvice::CheckQuality;
+        if (qualityRating == "UNVERIFIED" || qualityRating == "NOT RATED")
+            return DiscAdvice::CheckMeasurement;
+        if (scan && scan->completed && (qualityRating == "EXCELLENT" || qualityRating == "GOOD" ||
+            qualityRating == "NO C2 POINTERS REPORTED")) return DiscAdvice::Clean;
         return {};
     }
 

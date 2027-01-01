@@ -7,6 +7,7 @@
 #include "../GuiInput.h"
 #include "../GuiWorker.h"
 #include "../MainMenu.h"
+#include "../DiscAdvice.h"
 #include "../InterruptHandler.h"
 #include "../Drive.h"
 #include "../DriveReadiness.h"
@@ -141,7 +142,7 @@ std::optional<MediaIdentity> ScsiDrive::ReadMediaIdentity() const {
     if (g_hasTOC && sim.Is("servo-replaced")) return MediaIdentity{m_openSession, sim.medium + 1};
     // Warm start queries once before refresh, then twice for each full scan.
     if (sim.Is("unstable-counter") && sim.ids > 1 && sim.ids % 2 == 1) return {};
-    if (sim.Is("no-counter") || (sim.Is("first-missing") && sim.ids == 1) ||
+    if (sim.Is("no-counter") || sim.Is("advice-fail-no-id") || (sim.Is("first-missing") && sim.ids == 1) ||
         (sim.Is("refresh-missing") && sim.ids == 2) ||
         (sim.Is("missing-at-dispatch") && sim.ids == 4) ||
         (sim.Is("returns-at-dispatch") && sim.ids < 3)) return {};
@@ -159,6 +160,8 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
     disc.tracks.front().isAudio = !sim.dataOnly && !sim.Is("mixed");
     if (sim.Is("mixed")) disc.tracks.back().isAudio = true;
     disc.leadOutLBA = 10000 * sim.medium;
+    if (sim.fault.starts_with("advice-") || sim.Is("cancel-advice"))
+        disc.pregapAdvice = sim.medium == 1 ? DiscAdvice::Pregap({.unverified = true}) : DiscAdvice::Clean;
     return true;
 }
 bool OpticalDrive::ReadCDText(DiscInfo&) {
@@ -214,6 +217,42 @@ wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
                        wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     sim.operations.push_back(op);
+    if (op == 25 && sim.fault.starts_with("recovered-")) {
+        disc = {};
+        hasTOC = true;
+        disc.tracks.resize(1);
+        disc.tracks.front().isAudio = !sim.Is("recovered-data");
+        std::cout << "Disc rescan complete.\n";
+        return 0;
+    }
+    if (sim.fault.starts_with("advice-fail")) {
+        if (sim.Is("advice-fail-swap")) ++sim.medium;
+        if (sim.Is("advice-fail-invalid")) hasTOC = false;
+        std::cout << "Scan unavailable.\n";
+        return 1;
+    }
+    if (sim.fault.starts_with("advice-")) {
+        std::cout << "Starting " << op << '\n';
+        if (sim.Is("advice-swap") && sim.operations.size() == 1) ++sim.medium;
+        if (sim.Is("advice-strong")) DiscAdvice::ReadFailures.Print(std::cout);
+        else if (op == 4) DiscAdvice::BurnMismatch.Print(std::cout);
+        else if (op == 5 || op == 6) DiscAdvice::Clean.Print(std::cout);
+        return 0;
+    }
+    if (sim.Is("cancel-advice")) {
+        DiscAdvice::CheckAudio.Print(std::cout);
+        return 2;
+    }
+    if (sim.Is("advice")) {
+        if (op == 5) {
+            DiscAdvice::ReadFailures.Print(std::cout);
+        } else {
+            DiscAdvice::CheckQ.Print(sim.log);
+            DiscAdvice::Clean.Print(std::cout);
+        }
+        std::cout << "Finished " << op << '\n';
+        return 0;
+    }
     if (op == FeTeMenuOperation && (sim.Is("blank-servo") || sim.Is("servo-spin-blank") ||
                                     sim.Is("servo-attention"))) {
         sim.wrongSource=hasTOC || !disc.tracks.empty();
@@ -290,6 +329,44 @@ void Check(bool ok, const std::string& label) {
 }
 
 void Tests() {
+    Check(Run("7 8", "advice") == 0 && CountLinesContaining("=== Disc recommendation ===") == 2 &&
+          CountLinesContaining("Replacement disc recommended") == 1 &&
+          CountLinesContaining("Further testing recommended") == 1 &&
+          sim.log.str().find("Finished 5\n\n=== Disc recommendation ===\nReplacement disc recommended\n") != std::string::npos &&
+          sim.log.str().find("Finished 6\n\n=== Disc recommendation ===\nNo action suggested by this scan.\n") != std::string::npos,
+          "Batch steps show the strongest recommendation last and keep log-only advice separate");
+    Check(Run("7", "cancel-advice") == 2 && !CountLinesContaining("Disc recommendation") &&
+          !CountLinesContaining("Further testing recommended"), "Cancelled step has no recommendation");
+    Check(Run("7 8", "advice-same") == 0 && sim.reads == 1 &&
+          CountLinesContaining("Further testing recommended") == 2 && !CountLinesContaining("No action suggested"),
+          "Reusing the same TOC preserves its warning for both diagnostic steps");
+    Check(Run("7 8", "advice-swap") == 0 && sim.reads == 2 &&
+          CountLinesContaining("Further testing recommended") == 1 &&
+          CountLinesContaining("No action suggested by this scan") == 1,
+          "A new disc replaces the first disc's warning");
+    Check(Run("7", "advice-strong") == 0 && CountLinesContaining("Replacement disc recommended") == 1 &&
+          !CountLinesContaining("Further testing recommended"), "A confirmed failure outranks the pregap warning");
+    Check(Run("7", "advice-fail") == 1 && CountLinesContaining("Further testing recommended") == 1 &&
+          sim.log.str().find("Scan unavailable.") < sim.log.str().find("Further testing recommended"),
+          "Failed diagnostic preserves the independently verified source warning");
+    for (auto fault : {"advice-fail-swap", "advice-fail-invalid", "advice-fail-no-id"})
+        Check(Run("7", fault) == 1 && !CountLinesContaining("Further testing recommended"),
+              std::string(fault) + " suppresses a stale source result after failure");
+    for (auto input : {"1", "4", "13"}) {
+        Check(Run(input, "advice-source") == 0 && CountLinesContaining("Source disc recommendation") == 1 &&
+              CountLinesContaining("Further testing recommended") == 1 &&
+              sim.log.str().find("Further testing recommended") < sim.log.str().find("Starting ") &&
+              sim.log.str().find("Starting ") != std::string::npos &&
+              (input[0] != '4' || (CountLinesContaining("Replacement disc recommended") == 1 &&
+               sim.log.str().find("Replacement disc recommended") > sim.log.str().find("Starting "))),
+              std::string(input) + " warns before using the source timing and separates any readback result");
+    }
+    Check(Run("27", "recovered-audio") == 0 &&
+          sim.log.str().find("Disc rescan complete.\n\n=== Disc recommendation ===\nFurther testing recommended") != std::string::npos &&
+          CountLinesContaining("recovered track boundaries") == 1 && !CountLinesContaining("No action suggested"),
+          "A recovered audio layout without a normal pregap report needs further testing");
+    Check(Run("27", "recovered-data") == 0 && !CountLinesContaining("Disc recommendation"),
+          "No audio timing verdict for a data-only rescan");
     for (auto input : {"", " ", "-32", "disc32x", "3.2", "7-10", "7+8", "15,0", "15 35 999 17",
                        "7 9999999999999999999999 8", "29,32,", "7,,8", ",15", "7;8", "34 36 37"}) {
         Check(Run(input) == 1 && sim.operations.empty() && !sim.starts && !sim.scans && !sim.opens,

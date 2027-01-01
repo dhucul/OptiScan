@@ -480,6 +480,11 @@ inline void Publish(Scan& scan,const DiscInfo& disc,MultiPassSummary& result,
     else if (total.failures || total.disagree || additionalAudio) result.advice = DiscAdvice::CheckAudio;
     else if (total.c2) result.advice = DiscAdvice::CheckC2;
     else if (q.unresolved || q.inferred) result.advice = DiscAdvice::CheckQ;
+    else if (result.limited || scan.missingC2)
+        result.advice = DiscAdvice::Test("Multi-pass verification had limited measurement confidence.",
+            "Repeat verification on a different drive or at a stable read speed.");
+    else if (!q.complete) result.advice = DiscAdvice::CheckQ;
+    else result.advice = DiscAdvice::Clean;
     h.comparable=result.complete && !scan.speedLimited && !scan.unprepared && !scan.missingC2;
     out<<"\n=== Multi-Pass Verification | "<<Name(scan.mode)<<" | "<<scan.passes<<" passes ===\n"
        <<"Audio coverage: "<<total.total<<" / "<<h.coverage<<" sectors ("

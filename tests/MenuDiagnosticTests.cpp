@@ -4044,7 +4044,16 @@ int RunMenuDiagnosticTests(const std::filesystem::path& folder) {
             return q;
         };
         const auto before=disc.rawSectors;
-        call();
+        text=Capture([&]{
+            DiscAdvice::ConsoleSummary console;
+            ok=drive.RunMultiPassVerification(disc,rows,3,8,MultiPassMode::Full,&summary,folder.wstring());
+            std::cout<<"Finished verification\n";
+            console.Finish(ok,false);
+        });
+        check(text.find("Finished verification\n\n=== Disc recommendation ===\nFurther testing recommended\n")!=text.npos &&
+            text.find("Further testing recommended")==text.rfind("Further testing recommended") &&
+            summary.report.find("=== Disc recommendation ===")==std::string::npos,
+            "12: console recommendation follows verification output and stays separate from the saved report");
         check(ok && summary.complete && !summary.unresolved && rows.size()==1000 && rows[27].allMatch &&
             (rows[27].q&MultiPassQ::Reread) && (rows[40].q&MultiPassQ::Inferred) &&
             text.find("Q integrity: RECOVERABLE")!=std::string::npos && text.find("C2 activity: NOT MEASURED")!=std::string::npos &&

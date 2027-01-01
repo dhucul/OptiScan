@@ -1,6 +1,9 @@
 #define NOMINMAX
 #include "OpticalDrive.h"
 #include "BuildInfo.h"
+#include "DiscAdvice.h"
+#include "ConsoleFormat.h"
+#include "MenuHelpers.h"
 #include "PregapHistory.h"
 #include "PregapCrc.h"
 #include "PregapBudget.h"
@@ -2447,6 +2450,36 @@ int main(int argc, char**) {
         notices.str().empty() && display.str().find("Could not save the pregap log") != std::string::npos &&
         logs.Count() == beforeCancel && ReadLog(reportRoot) == "blocking file");
     reportRoot = logs.root;
+    Reset({0,3000}, {0,150}, Fault::NoQ);
+    disc = {};
+    display.str("");
+    {
+        DiscAdvice::ConsoleSummary console(true);
+        const bool ok = drive.ReadTOC(disc);
+        const bool deferred = display.str().find(further) == std::string::npos;
+        PrintDiscInfo(disc);
+        Console::Success("Disc rescan complete.\n");
+        console.Finish(ok, false, disc.pregapAdvice);
+        const auto screen = display.str();
+        const auto footer = screen.find("[OK] Disc rescan complete.\n\n=== Disc recommendation ===\nFurther testing recommended\n");
+        Expect("rescan shows one recommendation below the track list and completion message",
+            ok && deferred && footer != screen.npos && screen.find("=== Disc Info ===") < footer && testingOnly());
+        Expect("console heading stays out of the saved pregap report",
+            ReadLog(ReportedLog()).find("=== Disc recommendation ===") == screen.npos);
+        Expect("skipping the next pregap scan clears the previous recommendation",
+            drive.ReadTOC(disc, true) && !disc.pregapAdvice);
+    }
+    Reset({0,3000}, {0,10});
+    recovery = Recovery::Good;
+    disc = {};
+    display.str("");
+    {
+        DiscAdvice::ConsoleSummary console(true);
+        const bool ok = drive.ReadTOC(disc);
+        console.Finish(ok, false, disc.pregapAdvice);
+        Expect("clean rescan limits its conclusion to pregaps", ok &&
+            display.str().ends_with("=== Disc recommendation ===\nNo action suggested by the pregap scan.\n"));
+    }
     for (const auto missing : {Fault::FirstQMissing, Fault::FirstSeparated}) {
         Reset({0,3000}, {0,150}, missing);
         disc = {}; Expect("incomplete first-track Q scan completes", drive.ReadTOC(disc));

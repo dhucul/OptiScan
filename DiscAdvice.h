@@ -1,5 +1,7 @@
 #pragma once
-#include <ostream>
+#include <iostream>
+#include <optional>
+#include <sstream>
 
 // Advice explains the strongest observation. It never changes the scan grade,
 // audio verification, track layout or the decision to start a write.
@@ -10,18 +12,71 @@ struct Recommendation {
     Action action = Action::None;
     const char* reason = "";
     const char* next = "";
+    // A missing verdict is not evidence that the scan was clean.
+    bool clean = false;
 
     void Consider(Recommendation other) {
         if (other.action > action) *this = other;
     }
 
-    void Print(std::ostream& out, const char* prefix = "") const {
-        if (action == Action::None) return;
-        out << prefix << (action == Action::Replace ? "Replacement disc recommended" :
-            "Further testing recommended") << '\n'
-            << prefix << reason << '\n' << prefix << next << '\n';
+    void Print(std::ostream& out, const char* prefix = "") const;
+};
+
+// Keep the console verdict until the menu has finished printing tracks,
+// graphs, history and file paths. Log streams still receive their own advice
+// immediately. Each button press or batch step owns a separate scope.
+class ConsoleSummary {
+    inline static thread_local ConsoleSummary* current = nullptr;
+    ConsoleSummary* previous = current;
+    std::optional<Recommendation> scan;
+    bool rescan;
+    friend struct Recommendation;
+public:
+    explicit ConsoleSummary(bool isRescan = false) : rescan(isRescan) { current = this; }
+    ~ConsoleSummary() { current = previous; }
+    ConsoleSummary(const ConsoleSummary&) = delete;
+    ConsoleSummary& operator=(const ConsoleSummary&) = delete;
+
+    static bool Active() { return current != nullptr; }
+
+    static void PrintSource(const Recommendation& finding) {
+        if (finding.action == Action::None) return;
+        std::ostringstream block;
+        block << "\n=== Source disc recommendation ===\n";
+        finding.Print(block);
+        std::cout << block.view() << std::flush;
+    }
+
+    // The caller supplies only the pregap result for the validated source.
+    void Finish(bool completed, bool cancelled, std::optional<Recommendation> pregap = {}) const {
+        if (cancelled || (!scan && !pregap)) return;
+        Recommendation result = scan ? *scan : *pregap;
+        if (scan && pregap) result.Consider(*pregap);
+        // Only Rescan can present a clean pregap probe as the main result.
+        if (result.action == Action::None && (!completed || (!scan && !rescan))) return;
+
+        std::ostringstream block;
+        block << "\n=== Disc recommendation ===\n";
+        if (result.action != Action::None) result.Print(block);
+        else if (!result.clean) block << "This scan did not establish a disc recommendation.\n";
+        else block << (scan ? "No action suggested by this scan.\n" :
+            "No action suggested by the pregap scan.\n");
+        std::cout << block.view() << std::flush;
     }
 };
+
+inline void Recommendation::Print(std::ostream& out, const char* prefix) const {
+    if (&out == &std::cout && ConsoleSummary::current) {
+        auto& scan = ConsoleSummary::current->scan;
+        if (!scan) scan = *this;
+        else scan->Consider(*this);
+        return;
+    }
+    if (action == Action::None) return;
+    out << prefix << (action == Action::Replace ? "Replacement disc recommended" :
+        "Further testing recommended") << '\n'
+        << prefix << reason << '\n' << prefix << next << '\n';
+}
 
 constexpr Recommendation Test(const char* reason,
     const char* next = "Run Full Multi-Pass Verification (12), preferably on another drive.") {
@@ -33,6 +88,13 @@ constexpr Recommendation Replace(const char* reason,
     return {Action::Replace, reason, next};
 }
 
+inline constexpr Recommendation Clean{.clean = true};
+inline constexpr auto CheckMeasurement = Test("The drive could not establish a reliable quality measurement.",
+    "Repeat the scan on a compatible drive or run Full Multi-Pass Verification (12).");
+inline constexpr auto CheckQuality = Test("The scan reported elevated error levels.",
+    "Make a secure backup and verify the audio independently with Full Multi-Pass Verification (12).");
+inline constexpr auto CheckLayout = Test("The original table of contents could not establish reliable track timing.",
+    "Verify the recovered track boundaries on another drive before copying the disc.");
 inline constexpr auto Uncorrectable = Replace("The drive reported uncorrectable errors.");
 inline constexpr auto ReadFailures = Replace("Audio reads failed repeatedly.");
 inline constexpr auto AudioDisagreement = Replace("Independent reads repeatedly returned different audio.");
@@ -65,6 +127,6 @@ constexpr Recommendation Pregap(PregapFindings findings) {
     if (findings.tocOnly)
         return Test("Track 1 uses the TOC start without Q confirmation.",
             "If exact Track 1 timing matters, rescan (27) on another drive.");
-    return {};
+    return Clean;
 }
 } // namespace DiscAdvice

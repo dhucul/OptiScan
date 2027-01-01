@@ -777,8 +777,6 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
         else if (missing) out<<"[WARN] INCOMPLETE - insufficient per-track Q timing evidence.\n";
         else if (raw.affected) out << "[WARN] RECOVERABLE - original Q defects detected. CRC reconstructions are inferred.\n";
         else out << "[OK] CLEAN - all scanned raw Q packets passed.\n";
-        if (!mp && !burn && (unresolved || missing || single || multi))
-            DiscAdvice::CheckQ.Print(out);
     } else {
         if (currentPass && !recoveryFinished)
             out<<"Q recovery interrupted. Last pass "<<currentPass<<" attempted "<<passReads<<" / "<<passTotal<<" rereads.\n";
@@ -833,7 +831,15 @@ bool OpticalDrive::RunSubchannelScan(const DiscInfo& disc, int& errorCount, int 
             const auto advice = SubchannelBurnCheck::Advice(*burn);
             advice.Print(log.file);
         }
-    } else std::cout<<out.str();
+    } else {
+        std::cout<<out.str();
+        if (!mp && complete) {
+            const auto advice = (unresolved || missing || single || multi) ?
+                DiscAdvice::CheckQ : DiscAdvice::Clean;
+            advice.Print(log.file);
+            advice.Print(std::cout);
+        }
+    }
     if (!log.Finish() && logSaveFailed) *logSaveFailed=true;
     // Keep the verdict last in the output panel, even when saving failed.
     if (check) {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "Constants.h"
+#include "DiscAdvice.h"
 #include "MediaIdentity.h"
 #include <windows.h>
 #include <cstdint>
@@ -135,6 +136,7 @@ struct DiscInfo {
 	std::vector<RawTocEntry> rawTocEntries;             // Original LBAs before clamping/recovery
 	DWORD rawLeadOutLBA = 0;                            // Original lead-out LBA before clamping
 	std::string pregapDiagnostics; // Detailed Q/P scan evidence for rip log headers
+	std::optional<DiscAdvice::Recommendation> pregapAdvice; // Reused only with this TOC and media identity.
 	std::optional<SubchannelWarnings> subchannelWarnings; // No value if no audio scan completed
 	std::optional<MediaIdentity> mediaIdentity; // Media generation observed across the prescan
 	std::optional<Track1PregapAnchor> track1PregapAnchor;

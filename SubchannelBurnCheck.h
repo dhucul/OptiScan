@@ -21,6 +21,9 @@ inline DiscAdvice::Recommendation Advice(const SubchannelBurnResult& r) {
     if (r.unresolved || r.singleBit || r.multiBit || r.tracksMissingPositions ||
         r.confirmedQDifferences || r.repeatedPDifferences || r.repeatedRWDifferences)
         return DiscAdvice::CheckQ;
+    if (r.complete && r.HasRawPW() && !r.affected && r.compared == r.exactMatches &&
+        !r.sourceCrcErrors && !r.sourceLayoutErrors && !r.sourceTracksMissingPositions &&
+        !r.timingExcludedQ) return DiscAdvice::Clean;
     return {};
 }
 

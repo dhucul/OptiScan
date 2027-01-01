@@ -203,7 +203,10 @@ int DispatchDiscCheck(OpticalDrive& copier, DiscInfo& disc, bool& hasTOC) {
     if (!pureOk) Console::Error("Could not restore Pioneer PureRead settings.\n");
     const int status = MenuOutcome::Finish(verified ? 0 : 1, speedOk && pureOk,
         g_interrupt.IsInterrupted(), 34);
-    if (status == 0) Console::Success("CD VERIFIED against AccurateRip.\n");
+    if (status == 0) {
+        Console::Success("CD VERIFIED against AccurateRip.\n");
+        DiscAdvice::Clean.Print(std::cout);
+    }
     if (status == 2) Console::Warning("AccurateRip check cancelled.\n");
     return status;
 }

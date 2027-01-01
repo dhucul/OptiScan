@@ -8,6 +8,7 @@
 
 #include "AccessibleAnnounce.h"
 #include "BuildInfo.h"
+#include "DiscAdvice.h"
 #include "Drive.h"
 #include "FileUtils.h"
 #include "FontLoader.h"
@@ -808,6 +809,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         return;
                                     }
 
+                                    DiscAdvice::ConsoleSummary advice(choice == 25);
+                                    auto dispatch = [&] {
+                                        const int status = DispatchWithAdvice(advice, choice, needsPrescan);
+                                        GuiWorker::SetOutcome(status, MenuOutcome::Published(choice, status));
+                                    };
                                     // Rescan disc (op id 25) already does a full drive
                                     // scan, drive selection, open, TOC read and
                                     // AccurateRip lookup — exactly what EnsureDriveOpen
@@ -822,9 +828,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                     // Erase and file-based writers also own their pickers.
                                     if (OwnsDriveSelection(choice)) {
                                         if (FileWriter(choice) && g_workDir.empty()) g_workDir = GetWorkingDirectory();
-                                        const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir,
-                                                           g_audioDrive, g_hasTOC, choice);
-                                        GuiWorker::SetOutcome(status, MenuOutcome::Published(choice, status));
+                                        dispatch();
                                         g_driveOpen = g_copier.GetDriveRef().IsOpen();
                                         if (g_driveOpen && g_workDir.empty()) g_workDir = GetWorkingDirectory();
                                         return;
@@ -861,9 +865,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                         // pregap scan. Reused handles still need a per-item line.
                                         if (!freshlyScanned)
                                             PrintDriveIdentity(g_audioDrive);
-                                        const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir,
-                                                           g_audioDrive, g_hasTOC, choice);
-                                        GuiWorker::SetOutcome(status, MenuOutcome::Published(choice,status));
+                                        dispatch();
                                     }
                                 }, [hWndCopy, choice](uint64_t id, int outcome) {
                                     NotifyCompletion(hWndCopy, id, outcome,

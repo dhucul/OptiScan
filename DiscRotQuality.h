@@ -128,7 +128,11 @@ inline DiscAdvice::Recommendation Advice(const DiscRotAnalysis& r) {
     if (RiskRank(r.rotRiskLevel) >= RiskRank("HIGH"))
         return DiscAdvice::Test("Elevated error patterns need independent verification.");
     if (r.rawQErrors) return DiscAdvice::CheckQ;
-    return {};
+    if (HasLimitedReadConfidence(r))
+        return DiscAdvice::Test("The disc rot scan could not independently verify all read results.");
+    if (RiskRank(r.rotRiskLevel) > RiskRank("NONE"))
+        return DiscAdvice::Test("The disc rot scan found a pattern that needs independent verification.");
+    return DiscAdvice::Clean;
 }
 
 inline void Finalize(DiscRotAnalysis& result) {

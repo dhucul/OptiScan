@@ -3,6 +3,7 @@
 #include "OptiScanUi.h"
 #include "BatchPrescan.h"
 #include "ConsoleFormat.h"
+#include "DiscAdvice.h"
 #include "Drive.h"
 #include "FileUtils.h"
 #include "GuiWorker.h"
@@ -249,6 +250,42 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
     return !g_interrupt.IsInterrupted();
 }
 
+// Both GUI buttons and batch steps enter here after validating the source.
+int DispatchWithAdvice(DiscAdvice::ConsoleSummary& advice, int operation, bool prescanned,
+                       std::shared_ptr<const SurfaceMapPlot>* finalMap) {
+    auto pregap = prescanned && g_hasTOC ? g_disc.pregapAdvice : std::nullopt;
+    const auto source = g_disc.mediaIdentity;
+    // Copy, write using the source layout, and compare original vs copy.
+    // The source warning belongs before the timing is used or the disc changes.
+    if (pregap && (operation == 1 || operation == 4 || operation == 11)) {
+        DiscAdvice::ConsoleSummary::PrintSource(*pregap);
+        pregap.reset();
+    }
+
+    const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir, g_audioDrive,
+                                          g_hasTOC, operation, finalMap);
+    const int step = MenuOutcome::StepOutcome(operation, status, g_interrupt.IsInterrupted());
+    const bool completed = MenuOutcome::Completed(step);
+    if (operation == 25 && completed && g_hasTOC) {
+        // A successful TOC-less recovery or clamped TOC bypasses the normal
+        // audio pregap report. Never present those boundaries as verified.
+        if (!g_disc.pregapAdvice && std::any_of(g_disc.tracks.begin(), g_disc.tracks.end(),
+                [](const auto& track) { return track.isAudio; }))
+            g_disc.pregapAdvice = DiscAdvice::CheckLayout;
+        pregap = g_disc.pregapAdvice;
+    }
+    if (!completed && step != 2 && pregap && pregap->action != DiscAdvice::Action::None) {
+        // A diagnostic may be unsupported even after a valid source scan.
+        // Preserve the warning only if we can still identify the scanned disc.
+        if (!source || !g_hasTOC || g_disc.mediaIdentity != source ||
+            !g_copier.GetDriveRef().IsOpen() || g_copier.GetDriveRef().ReadMediaIdentity() != source)
+            pregap.reset();
+    }
+    const bool cancelled = MenuOutcome::StepOutcome(operation, status, g_interrupt.IsInterrupted()) == 2;
+    advice.Finish(completed, cancelled, pregap);
+    return status;
+}
+
 void RunMenuBatch(HWND owner, const std::string& raw) {
     std::string error;
     const auto choices = ParseBatchChoices(raw, &error);
@@ -280,13 +317,14 @@ void RunMenuBatch(HWND owner, const std::string& raw) {
         bool dispatched = false;
         int step = 1;
         try {
+            DiscAdvice::ConsoleSummary advice(op == 25);
             ScopedBalanceRefresh balanceRefresh(g_copier.GetDriveRef(), op);
             ScopedMeasurementPrescan holdSpeed(g_copier.GetDriveRef(), op);
             if (PrepareBatchStep(owner, choice - 1, op, prescan) && !g_interrupt.IsInterrupted()) {
                 dispatched = true;
                 ++stepsRun;
-                const int status = DispatchMenuChoice(g_copier, g_disc, g_workDir, g_audioDrive,
-                    g_hasTOC, op, op == 9 && i + 1 == choices.size() ? &finalMap : nullptr);
+                const int status = DispatchWithAdvice(advice, op, ButtonNeedsPrescan(choice - 1),
+                    op == 9 && i + 1 == choices.size() ? &finalMap : nullptr);
                 step = MenuOutcome::StepOutcome(op, status, g_interrupt.IsInterrupted());
             } else if (g_interrupt.IsInterrupted()) {
                 step = 2;

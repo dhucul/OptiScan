@@ -1671,7 +1671,14 @@ static DiscAdvice::Recommendation QualityAdvice(const QCheckResult& result, QChe
         HasPioneerCdCheckLoss(result)) return DiscAdvice::Uncorrectable;
     if (stability == QCheckC2Stability::Reproducible) return DiscAdvice::RepeatedC2;
     if (result.totalC2 || result.c2RecheckTotal || result.probe.c2) return DiscAdvice::CheckC2;
-    return {};
+    if (result.qualityRating == "POOR" || result.qualityRating == "BAD" || result.qualityRating == "FAIR")
+        return DiscAdvice::CheckQuality;
+    if (!PrimaryCoverageComplete(result) || result.c1Unverified || result.samples.empty() ||
+        (result.qualityRating != "GOOD" && result.qualityRating != "EXCELLENT"))
+        return DiscAdvice::CheckMeasurement;
+    if (IsPioneerScanMethod(result.scanMethod) && !result.pioneerCdCheckRun)
+        return DiscAdvice::Test("Pioneer CD Check did not confirm whether any audio was uncorrectable.");
+    return DiscAdvice::Clean;
 }
 
 void OpticalDrive::PrintQCheckReport(const QCheckResult& result) {

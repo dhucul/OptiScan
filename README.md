@@ -1104,7 +1104,11 @@ The console shows one row per track. The summary counts recovered, reconstructed
 
 ### Automatic disc recommendations
 
-OptiScan shows a recommendation, the reason and a next step in the results panel and in the corresponding report when one is saved. A scan with no qualifying findings stays quiet. These messages leave the scan grade, AccurateRip result and track layout unchanged. They never start a write.
+Look for **Disc recommendation** at the bottom of the OptiScan console. In **Rescan disc (27)** it appears below the track list and the completion message. An audio layout recovered without a normal pregap assessment calls for further testing. When both the pregap scan and the selected check have findings, the console shows the stronger recommendation with its reason and next step. Saved reports retain their own findings.
+
+Batch steps that reuse a validated table of contents also reuse its pregap findings. If a diagnostic fails, OptiScan retains a source warning only when it can still confirm the same disc. Before copying (1), writing tracks with the source pregaps (4) or comparing two discs (13), OptiScan shows any **Source disc recommendation** before using the source layout or changing discs. A readback result refers to the recorded disc.
+
+Only a clean assessment can suggest no action. Poor quality, unverified counters or conflicting C2 measurements prompt further testing. A pregap scan alone cannot certify audio quality. Recommendations leave the scan grade, AccurateRip result and track layout unchanged. They never start a write.
 
 | Recommendation | When it appears | What to do |
 |---|---|---|
