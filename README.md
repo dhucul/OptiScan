@@ -6,9 +6,16 @@ A Windows **GUI application** for high-quality audio CD ripping, writing, and ad
 
 OptiScan reads and writes audio CDs at the raw sector level using SCSI/MMC commands and provides multiple quality scanning modes to assess disc health before, during, or after extraction.
 
-**OptiScan 3.76 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
+**OptiScan 3.77 for Windows x64** · [Download the latest published release](https://github.com/dhucul/OptiScan/releases/latest)
 
-Run `OptiScan-3.76-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+Run `OptiScan-3.77-Setup.exe` on 64-bit Windows 10 or later. Setup requires administrator rights and installs the bundled Microsoft Visual C++ x64 Redistributable when needed.
+
+**New in 3.77**
+
+- The [stereo track diagram](#standalone-cd-player-compatibility-assessment) highlights starts to test on a regular CD player, including tracks that OptiScan recovered successfully. Select a highlighted track in the offline checklist to see its timing and playback instructions.
+- The checklist shows confirmed Track 1 pregap lengths. Both the report and checklist tell you to start from stop when the preceding track is data or missing.
+- Burn verification reports tracks confirmed missing from the recorded table of contents as recording defects and excludes them from listening tests.
+- On long discs, the checklist scrolls the selected controls into view, keeps your entries as you switch tracks and prints every flagged track.
 
 **New in 3.76**
 
