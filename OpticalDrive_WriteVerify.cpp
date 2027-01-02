@@ -183,6 +183,7 @@ Recording WriteDiscInternal::VerifyBurn(OpticalDrive& recorder, const std::wstri
         advice.Consider(observations);
         if (advice.action==DiscAdvice::Action::Replace) {
             if (observations.audioConflict) advice.reason="Repeated audio comparison differs from the write source.";
+            else if (!observations.starts.missing.empty()) advice.reason="The recorded TOC omits one or more source tracks.";
             else if (observations.confirmedTimingDifference) advice.reason="Recorded track timing differs from the write source.";
             else if (observations.controlDifference) advice.reason="Recorded track control flags differ from the write source.";
             else advice.reason="Recorded disc layout differs from the write source.";

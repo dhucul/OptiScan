@@ -1,6 +1,7 @@
 #pragma once
 #include "CDStructures.h"
 #include <algorithm>
+#include <map>
 #include <sstream>
 
 // Estimate the risk of selecting tracks on a standalone player. This does
@@ -13,6 +14,16 @@ using DiscAdvice::Recommendation;
 enum class Risk { NotAssessed, Low, Moderate, High };
 enum class Copy { Hold, Mixed, Backup, Playback, Readback, OriginalImage, PreserveRW, Reference };
 
+// Only tracks present in the selected audio session or in an actual
+// readback observation belong on the strip. Never fill in skipped numbers.
+struct TrackMark {
+    std::optional<DWORD> gap;
+    bool advanced = false;
+    bool test = false;
+    bool fromStop = false;
+};
+using TrackMap = std::map<int, TrackMark>;
+
 struct Layout {
     int audio = 0, assessed = 0, repaired = 0, unverified = 0;
     bool mixed = false, firstSession = false, emphasis = false;
@@ -22,6 +33,24 @@ struct Layout {
     bool priorReadRisk = false, priorBurnMismatch = false, advanced = false;
     DiscAdvice::Starts starts;
     std::vector<int> checkTracks;
+    TrackMap audioTracks;
+
+    bool FromStop(int n, const DiscAdvice::Starts& findings) const {
+        return n==1 || findings.IsMissing(n-1) || (!audioTracks.empty() && !audioTracks.contains(n-1));
+    }
+
+    TrackMap ListeningMap(const std::vector<int>& tracks, const DiscAdvice::Starts& findings = {}) const {
+        if (tracks.empty()) return {};
+        auto map=audioTracks;
+        for (int n : findings.missing) map.erase(n);
+        // A post-burn report can supply only the affected track numbers.
+        for (int n : tracks) {
+            if (n<1 || n>99 || findings.IsMissing(n)) continue;
+            map[n].test=true;
+            map[n].fromStop=FromStop(n,findings);
+        }
+        return map;
+    }
 
     bool Unresolved() const { return conflicting || unknown || recoveredLayout; }
     bool CheckTiming() const { return Unresolved() || tocOnly || unverified || assessed != audio; }
@@ -128,6 +157,20 @@ inline Layout Inspect(const DiscInfo& disc) {
             if (suspect) reason << ", Q warnings remain";
             if (probe.focusedConflict) reason << ", focused rereads conflict";
             layout.starts.Add({track.trackNumber, priority, reason.str()});
+        }
+        if (track.trackNumber>=1 && track.trackNumber<=99) {
+            auto& mark=layout.audioTracks[track.trackNumber];
+            mark.advanced=advanced;
+            // Track 1 has its own Q verification path. It retains the
+            // confirmed interval in pregapLBA/index01LBA without qIndexes.
+            const auto status=track.pregapStatus;
+            const bool firstConfirmed=track.trackNumber==1 && track.index01LBA==track.startLBA &&
+                (status==PregapStatus::Verified || status==PregapStatus::QConfirmed ||
+                 status==PregapStatus::Reconstructed || status==PregapStatus::CrcRecovered ||
+                 status==PregapStatus::NoGap);
+            if ((track.qIndexes || firstConfirmed) && start>=edge && !unresolved &&
+                status!=PregapStatus::Unverified && status!=PregapStatus::TocOnly)
+                mark.gap=start-edge;
         }
         if (disc.mediaIdentity)
             for (const auto& earlier : disc.earlierStarts.items)
@@ -273,7 +316,7 @@ inline void PrintTracks(std::ostream& out, const std::vector<int>& tracks) {
 }
 
 inline std::string Report(const Layout& layout, int operation, bool completed,
-                  const std::optional<Recommendation>& scan) {
+                  const std::optional<Recommendation>& scan, size_t* afterTracks = nullptr) {
     const auto a = Assess(layout, operation, completed, scan);
     std::ostringstream out;
     out << "\n=== Standalone CD Player Compatibility Assessment ===\n"
@@ -285,11 +328,22 @@ inline std::string Report(const Layout& layout, int operation, bool completed,
     auto starts = layout.starts;
     if (scan) starts.Merge(scan->starts);
     const auto tracks = starts.Tracks();
+    starts.PrintMissing(out);
     PrintTracks(out, tracks);
+    if (afterTracks) *afterTracks=out.view().size();
     starts.Print(out, "  ");
     if (!tracks.empty()) {
-        out << "OptiScan recovery does not repair the physical CD. Test these starts on a regular CD player.\n"
-            << "Play through from the previous track (Track 1: start from stop), then select directly from another track.\n"
+        out << "OptiScan recovery does not repair the physical CD. Test these starts on a regular CD player.\n";
+        size_t stopped=0;
+        for (int n : tracks) {
+            if (!layout.FromStop(n,starts)) continue;
+            ++stopped;
+            out << "Start Track " << n << " from stop.\n";
+        }
+        if (stopped<tracks.size())
+            out << (stopped ? "For the other listed tracks, play" : "Play")
+                << " through from the preceding audio track.\n";
+        out << "Then select each listed track directly from another track.\n"
             << "Repeat clipped or late starts. Listen for missing notes, pauses, skips or dropouts.\n"
             << "If both modes skip, verify audio first. New timing cannot restore missing audio.\n";
         if (!a.replace && !layout.Unresolved() && a.copy!=Copy::Hold)
@@ -319,7 +373,7 @@ inline std::string Report(const Layout& layout, int operation, bool completed,
         out << "Test track starts before deciding whether to make a listening copy.\n";
     else if (a.risk == Risk::Low && a.copy!=Copy::Readback && a.copy!=Copy::Reference)
         out << "Keep the original if it plays and seeks reliably.\n";
-    if (tracks.empty() && (a.risk == Risk::High || a.risk == Risk::Moderate))
+    if (tracks.empty() && starts.missing.empty() && (a.risk == Risk::High || a.risk == Risk::Moderate))
         out << "Test direct selection and continuous playback on a regular CD player.\n";
     PrintCopy(out, layout, a);
     return out.str();

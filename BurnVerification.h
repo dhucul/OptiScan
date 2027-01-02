@@ -57,7 +57,8 @@ inline void DescribeRecordedTOC(DiscAdvice::Recommendation& advice, const Image&
     for (const auto& t:image.tracks) {
         if (t.number<firstTrack || t.number>lastTrack) {
             advice.timingWarning=true;
-            advice.starts.Add({t.number,DiscAdvice::Priority::Unresolved,"missing from recorded TOC"});
+            advice.confirmedTimingDifference=true;
+            advice.starts.MarkMissing(t.number);
             continue;
         }
         const BYTE* d=bytes.data()+4+8*(t.number-firstTrack);

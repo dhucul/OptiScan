@@ -1166,10 +1166,21 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
     Expect("the zero-gap fast path validates only LBA zero",
         run(FirstCase::Off,0) && anchorReads == 1 && !prefixReads && slowdowns == 1 &&
         display.str().find("Track  1: 0:00 (  0 frames) [verified]") != std::string::npos);
+    Expect("a verified first track can have a known zero-length gap without qIndexes",
+        PlayerCompatibility::Inspect(disc).audioTracks.at(1).gap==0u);
     Expect("first track recovers after the basic check fails at LBA 31",
         run(FirstCase::Clean) && status("Q-confirmed") && prefixReads > 0 && prefixReads <= 79 &&
         std::all_of(firstCoverage.begin(), firstCoverage.end(), [](bool read) { return read; }) &&
         readsAtSpeed.size() == 3 && sweepReads.size() == 3 && !readsAtSpeed[2].empty());
+    {
+        const auto layout=PlayerCompatibility::Inspect(disc);
+        const auto map=layout.ListeningMap(layout.checkTracks);
+        const auto html=ListeningChecklist::Page("",layout.checkTracks,map,false,false,false,false);
+        Expect("recovered Track 1 shows its verified 32-frame interval and from-stop instruction",
+            !disc.tracks.front().qIndexes && map.at(1).gap==32u && map.at(1).fromStop &&
+            html.find("32-frame pregap after advanced recovery")!=html.npos &&
+            html.find("Start Track 1 from stop")!=html.npos);
+    }
     const auto text = ReadLog(ReportedLog());
     Expect("pregap logs keep the history header and identify the running build before the scan data",
         text.starts_with(PregapHistory::Header) && text.find(BuildInfo::Current().log)<text.find("# === Pregap scan ===") &&
@@ -1202,6 +1213,8 @@ static void TestFirstTrackRecovery(OpticalDrive& drive, DiscInfo& disc, std::ost
     Expect("a split offset inside the calibration window supplies no raw repair votes",
         run(FirstCase::LocalSplit) && status("TOC only") &&
         disc.pregapDiagnostics.find("raw P-W requested 4x calibration=unavailable") != std::string::npos);
+    Expect("a TOC-only first track does not display a confirmed gap",
+        !PlayerCompatibility::Inspect(disc).audioTracks.at(1).gap);
     Expect("Track 1 TOC-only fallback offers a conditional timing check",
         display.str().find("If exact Track 1 timing matters") != std::string::npos);
     for (int rate : {2,4,8}) {
@@ -1437,7 +1450,7 @@ static void PlayerAssessmentTests() {
         Expect("overlapping observations count the same LBA once",groups.items.front().count==7);
         groups.Add({3,DiscAdvice::Priority::Active,"shift",7,12,2});
         Expect("sparse overlapping observations omit unknown totals",groups.items.front().Describe().find("positions")==std::string::npos);
-        const auto html=ListeningChecklist::Page("<test>",{1,2},true,true,false,false);
+        const auto html=ListeningChecklist::Page("<test>",{1,2},flagged.ListeningMap({1,2}),true,true,false,false);
         Expect("offline checklist preserves scope and escapes text",
             html.find("&lt;test&gt;")!=html.npos && html.find("selected>Recorded copy")!=html.npos &&
             html.find("Track 2</legend>")!=html.npos && html.find("scanned disc only")!=html.npos &&
@@ -1452,6 +1465,23 @@ static void PlayerAssessmentTests() {
         Expect("confirmed post-burn timing mismatch preserves audio match on the recorded disc",
             report.find("MATCHED WRITE SOURCE")!=report.npos && report.find("Track seeking risk    HIGH")!=report.npos &&
             report.find("Tracks to test        2")!=report.npos && report.find("reference SUB")==report.npos);
+        DiscAdvice::Starts missing;
+        missing.MarkMissing(2);
+        changed.starts.Merge(missing);
+        const auto defect=Report({},3,false,changed);
+        Expect("a missing recorded track replaces an earlier test and suppresses general playback prompts",
+            changed.starts.Tracks().empty() && defect.find("Recording defect - Track 2")!=defect.npos &&
+            defect.find("Tracks to test")==defect.npos && defect.find("regular CD player")==defect.npos);
+        changed.starts.Add({3,DiscAdvice::Priority::Active,"recorded start differs"});
+        const auto remaining=changed.starts.Tracks();
+        const auto map=Layout{}.ListeningMap(remaining,changed.starts);
+        const auto mixed=Report({},3,false,changed);
+        const auto sheet=ListeningChecklist::Page(mixed,remaining,map,true,false,false,true);
+        Expect("a selectable track after a missing one starts from stop in report and checklist",
+            remaining==std::vector<int>{3} && map.size()==1 && map.at(3).fromStop &&
+            mixed.find("Start Track 3 from stop")!=mixed.npos &&
+            sheet.find("Start Track 3 from stop, then select Track 3")!=sheet.npos &&
+            sheet.find("track-2")==sheet.npos && sheet.find("Play through from Track 2")==sheet.npos);
         auto audioOnly=DiscAdvice::AudioDisagreement;
         audioOnly.timingWarning=true;
         audioOnly.starts.Add({3,DiscAdvice::Priority::Recovered,"Recovered Q",123});
@@ -1533,7 +1563,24 @@ static void PlayerAssessmentTests() {
                       "                      20, 21, 23\n");
 }
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
+    // Feed the browser regression test a full-length production checklist.
+    if (argc==2 && std::strcmp(argv[1],"--listening-checklist")==0) {
+        DiscInfo disc;
+        for (int n=1; n<=99; ++n) {
+            auto& t=disc.tracks.emplace_back();
+            t.trackNumber=n;
+            t.pregapStatus=PregapStatus::Verified;
+            t.probeHistory.advanced=true;
+            t.startLBA=t.index01LBA=32+(n-1)*3000;
+            t.pregapLBA=t.startLBA-32;
+            if (n>1) t.qIndexes=QTrackIndexes{t.pregapLBA,t.startLBA};
+        }
+        const auto layout=PlayerCompatibility::Inspect(disc);
+        std::cout << ListeningChecklist::Page("Simulated disc",layout.checkTracks,
+            layout.ListeningMap(layout.checkTracks),false,false,false,false);
+        return 0;
+    }
     PlayerAssessmentTests();
     {
         using std::chrono::seconds;
@@ -1645,6 +1692,34 @@ int main(int argc, char**) {
         using namespace PlayerCompatibility;
         const auto layout=Inspect(disc);
         const auto report=Report(layout,34,true,DiscAdvice::Clean);
+        const auto map=layout.ListeningMap(layout.checkTracks);
+        const auto html=ListeningChecklist::Page(report,layout.checkTracks,map,false,false,false,false);
+        std::vector<int> highlighted;
+        for (auto& [n,mark] : map) if (mark.test) highlighted.push_back(n);
+        Expect("track diagram uses every audio track but only highlights the five recovered starts",
+            map.size()==twelve.size() && highlighted==layout.checkTracks &&
+            html.find("<span>8</span><a href=\"#track-9\"")!=html.npos &&
+            html.find("Zero gap confirmed after advanced recovery")!=html.npos &&
+            html.find("21-frame pregap after advanced recovery")!=html.npos &&
+            html.find("Play through from Track 8, then select Track 9")!=html.npos);
+        auto mixedDisc=disc;
+        mixedDisc.tracks[1].isAudio=false;
+        const auto sparse=Inspect(mixedDisc);
+        const auto subset=sparse.ListeningMap(sparse.checkTracks);
+        Expect("diagram skips non-audio numbers and avoids suggesting a transition from a data track",
+            !subset.contains(2) && subset.at(3).fromStop && !subset.at(12).fromStop);
+        const auto mixedReport=Report(sparse,25,true,{});
+        const auto mixedSheet=ListeningChecklist::Page(mixedReport,sparse.checkTracks,subset,false,false,false,false);
+        Expect("mixed-mode playback instructions agree in text and HTML for both kinds of start",
+            mixedReport.find("Start Track 3 from stop.")!=mixedReport.npos &&
+            mixedReport.find("For the other listed tracks, play through from the preceding audio track.")!=mixedReport.npos &&
+            mixedSheet.find("Start Track 3 from stop, then select Track 3")!=mixedSheet.npos &&
+            mixedSheet.find("Play through from Track 4, then select Track 5")!=mixedSheet.npos &&
+            mixedSheet.find("Play through from Track 2")==mixedSheet.npos);
+        const auto copy=Layout{}.ListeningMap({9,3});
+        Expect("post-burn diagram never invents unobserved tracks or gap lengths",
+            copy.size()==2 && !copy.at(9).gap && !copy.at(3).fromStop && copy.at(9).test);
+        Expect("clean scan needs no listening diagram",layout.ListeningMap({}).empty());
         Expect("verified audio and a genuine zero gap retain all five recovered stereo checks",
             layout.checkTracks==std::vector<int>{3,5,9,10,12} &&
             Assess(layout,25,true,{}).risk==Risk::Moderate &&

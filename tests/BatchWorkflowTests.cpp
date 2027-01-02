@@ -47,7 +47,7 @@ int SimulatedDialog(HWND, LPCWSTR, LPCWSTR, UINT) { ++sim.dialogs; return IDOK; 
 #undef MessageBoxW
 #undef Sleep
 
-namespace Accessibility { bool IsEnabled() { return true; } }
+namespace Accessibility { bool IsEnabled() { return !sim.Is("player-map"); } }
 HWND hInfoEdit = nullptr;
 void AppendInfoText(HWND, LPCWSTR text) {
     sim.markers += text;
@@ -170,9 +170,17 @@ bool OpticalDrive::ReadTOC(DiscInfo& disc, bool) {
         disc.tracks.front().pregapStatus = PregapStatus::Verified;
         disc.pregapAdvice = DiscAdvice::Clean;
     }
-    if (sim.Is("player") || sim.Is("advice-fail-recovered")) {
+    if (sim.Is("player") || sim.Is("player-map") || sim.Is("advice-fail-recovered")) {
         disc.tracks.front().trackNumber = 1;
         disc.tracks.front().pregapStatus = PregapStatus::Reconstructed;
+        if (sim.Is("player-map")) {
+            for (int n=2; n<=13; ++n) {
+                auto& t=disc.tracks.emplace_back();
+                t.trackNumber=n;
+                t.pregapStatus=PregapStatus::Verified;
+                t.probeHistory.advanced=n==13;
+            }
+        }
         if (sim.Is("advice-fail-recovered")) {
             disc.tracks.front().pregapStatus = PregapStatus::NoGap;
             disc.tracks.front().probeHistory.advanced = true;
@@ -234,6 +242,13 @@ wchar_t WaitForDisc(const std::vector<wchar_t>&, int) { return 0; }
 int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring& folder,
                        wchar_t& letter, bool& hasTOC, int op, std::shared_ptr<const SurfaceMapPlot>* finalMap) {
     sim.operations.push_back(op);
+    if (sim.Is("missing-copy") && op==3) {
+        auto finding=DiscAdvice::BurnMismatch;
+        finding.starts.MarkMissing(4);
+        finding.timingWarning=finding.confirmedTimingDifference=true;
+        finding.Print(std::cout);
+        return 0;
+    }
     if (sim.fault.starts_with("copy-")) {
         if (op == 5) DiscAdvice::Uncorrectable.Print(std::cout);
         if (op == 6) DiscAdvice::Clean.Print(std::cout);
@@ -242,7 +257,7 @@ int DispatchMenuChoice(OpticalDrive& copier, DiscInfo& disc, const std::wstring&
         if (sim.Is("copy-swap") && sim.operations.size() == 1) ++sim.medium;
         return 0;
     }
-    if (sim.Is("player")) {
+    if (sim.Is("player") || sim.Is("player-map")) {
         DiscAdvice::Clean.Print(std::cout);
         return 0;
     }
@@ -392,7 +407,15 @@ void Tests() {
             CountLinesContaining(input[3]=='1' ? "Original comparison disc" : "Do not reuse suspect timing")==1,
             std::string(input)+" retains confirmed source advice at point of use");
     }
+    Check(Run("3","missing-copy")==0 && CountLinesContaining("Track 4 is missing from the recorded TOC")==2 &&
+          !CountLinesContaining("Outstanding stereo checks") && !CountLinesContaining("Tracks to test") &&
+          !CountLinesContaining("regular CD player"),
+          "A missing recorded track is a defect in both the panel and batch recap, never a listening task");
+    Check(Run("34","player-map")==0 && CountLinesContaining("███")==2 && CountLinesContaining("───")==1 &&
+          CountLinesContaining("Tracks to test        1, 13")==1,
+          "The visual stereo strip wraps after 12 tracks and keeps the text list");
     Check(Run("34 7","player")==0 && CountLinesContaining("Batch listening summary")==1 &&
+          !CountLinesContaining("███") &&
           CountLinesContaining("Outstanding stereo checks: 1")==1,
           "A source retains one listening list across the AccurateRip and quality checks");
     Check(Run("27","player-rescan") == 0 && CountLinesContaining(panel) == 1 &&

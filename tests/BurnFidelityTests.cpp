@@ -265,6 +265,27 @@ int RunBurnFidelityTests() {
         DescribeRecordedTOC(advice,expected,moved,moved.RecheckedWith(parse()),false);
         test(advice.matchedSource && advice.timingWarning && advice.starts.Tracks()==std::vector<int>{2} &&
             advice.starts.items.front().shift==1,"Readback retains audio agreement and names the changed start");
+        {
+            BYTE shortened[]={0,18,1,1, 0,0x10,1,0,0,0,0,0, 0,0x10,0xaa,0,0,0,0,250};
+            auto reread=[&]{return RecordedTOC::Parse(expected,shortened,sizeof(shortened),false);};
+            const auto omitted=reread();
+            DiscAdvice::Recommendation defect;
+            DescribeRecordedTOC(defect,expected,omitted,omitted.RecheckedWith(match),false);
+            test(defect.starts.missing.empty() && !defect.confirmedTimingDifference,
+                "One shortened TOC cannot establish a missing track");
+            DescribeRecordedTOC(defect,expected,omitted,omitted.RecheckedWith(reread()),false);
+            DescribeRecordedTrack(defect,expected.tracks[1],{diff,diff,diff,unknown});
+            DiscAdvice::Starts later;
+            later.Add({2,DiscAdvice::Priority::Recovered,"recovered Q"});
+            defect.starts.Merge(later);
+            std::ostringstream log;
+            defect.Print(log);
+            test(defect.confirmedTimingDifference && defect.timingWarning &&
+                defect.starts.missing==std::vector<int>{2} && defect.starts.Tracks().empty() &&
+                log.str().find("Track 2 is missing from the recorded TOC")!=std::string::npos &&
+                log.str().find("regular CD player")==std::string::npos,
+                "Repeated TOC omission remains a recording defect after boundary and Q checks");
+        }
         auto control=moved;
         control.mismatch[19]=100;
         control.mismatch[13]|=4;

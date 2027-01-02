@@ -1119,12 +1119,14 @@ The console shows one row per track. The summary counts recovered, reconstructed
 
 **Try each flagged track on your regular CD player, even when OptiScan recovered the start successfully.** OptiScan can recover a reliable track boundary using reads that a stereo may never attempt. The original disc is unchanged. The panel separates audio integrity, boundary confidence and an estimate of seeking risk. It cannot measure your stereo's performance.
 
-1. Play from the preceding track through the transition. Start Track 1 from stop.
+1. Play through from the preceding audio track. Start from stop for Track 1 or whenever the preceding track is data or missing.
 2. Select the same track directly from another track. Repeat any late or clipped opening, pause, skip or dropout. Compare with verified audio if needed.
 3. If both modes work, keep listening to the original. If direct selection alone repeatedly fails, verify timing on another drive before considering a listening copy. If both modes skip, prioritize secure audio recovery and verification. Changing the timing cannot restore missing samples.
 4. Use **Check CD against AccurateRip (34)** when a reference exists or **Multi-Pass Verification (12) → Full (3)** for consistency. Neither check clears the stereo test list.
 
-When a completed assessment lists affected starts, the console also gives the path to an optional offline **Listening-…html** checklist. Enter a player or model and a physical disc label, select original or recorded copy, then record both listening modes. Print or download the results before changing the player or disc. Changing an existing label, player or disc type resets observations. The first label entered for the scanned disc identifies its drive report. Changing that label or switching between original and recorded copy hides the report and omits it from downloads. Listening observations stay local and do not modify scan history or grades.
+The numbered strip below **Tracks to test** highlights flagged starts with solid orange bars. Thin lines mark the other audio tracks in the scan. A readback without a full disc layout shows only the reported starts. A track confirmed missing from the recorded TOC appears as a recording defect and is excluded from listening tests. Accessible output keeps the numbered text list.
+
+When a completed assessment lists affected starts, the console also gives the path to an optional offline **Listening-…html** checklist. Select a highlighted track to bring its playback controls into view. The checklist shows confirmed gap lengths, including recovered Track 1 pregaps. Switching tracks keeps your observations. The checklist lists unfinished tests and reported symptoms. Printing includes every flagged track. Enter a player or model and a physical disc label, select original or recorded copy, then record both listening modes. Print or download the results before changing the player or disc. Changing an existing label, player or disc type resets observations. The first label entered for the scanned disc identifies its drive report. Changing that label or switching between original and recorded copy hides the report and omits it from downloads. Listening observations stay local and do not modify scan history or grades.
 
 **Rescan disc (27)** offers an optional focused check when a stable media counter is available and the new scan flags starts. It compares two raw Q passes at the scanned INDEX 00 (pause) and INDEX 01 (program) boundaries. Each pass reports LBAs, positions, agreement and whether cache preparation succeeded. Missing positions remain unverified. The check leaves the scan boundaries unchanged. A conflicting position calls for verification on another drive. Batch Run skips this extra prompt.
 
@@ -1715,6 +1717,8 @@ The Release build writes `OptiScan.exe` and eighteen test executables to `x64\Re
 .\x64\Release\OptiScan.WriteTracks.Tests.exe
 .\x64\Release\OptiScan.WriteFromCue.Tests.exe
 ```
+
+To test the listening checklist in a browser, build the Release x64 pregap test project and run `node --test tests/ListeningChecklistTests.cjs` with Microsoft Edge and Playwright. This uses a simulated 99-track disc.
 
 To test the surface map in a browser, run `node --test tests/SurfaceMapTests.cjs` with Microsoft Edge and the Node.js `playwright` package available. These optional checks use simulated sectors and a generated photo. They cover selection, unscanned areas, scratch tracing and PNG export.
 

@@ -3,6 +3,7 @@
 #include "OptiScanUi.h"
 #include "BatchPrescan.h"
 #include "ConsoleFormat.h"
+#include "Accessibility.h"
 #include "DiscAdvice.h"
 #include "PlayerCompatibility.h"
 #include "ListeningChecklist.h"
@@ -252,19 +253,50 @@ static bool PrepareBatchStep(HWND owner, int index, int op, BatchPrescan& presca
     return !g_interrupt.IsInterrupted();
 }
 
+// Keep the numbered text list in the report, exported sheet and accessible
+// output. The GUI alone adds a compact, colour- and shape-coded strip.
+static void DrawStereoTracks(const PlayerCompatibility::TrackMap& map) {
+    using namespace Console;
+    for (auto row=map.begin(); row!=map.end();) {
+        auto next=row;
+        std::cout << "  ";
+        for (int col=0; next!=map.end() && col<12; ++next, ++col) {
+            if (next->second.test) {
+                SetColorRGB(Theme::BgR>150 ? 173 : 255, Theme::BgR>150 ? 78 : 163, 32);
+                std::cout << "███";
+            } else {
+                SetColorRGB(Theme::DimR, Theme::DimG, Theme::DimB);
+                std::cout << "───";
+            }
+            std::cout << ' ';
+        }
+        Reset();
+        std::cout << "\n  ";
+        for (; row!=next; ++row)
+            std::cout << (row->first<10 ? " " : "") << row->first << "  ";
+        std::cout << '\n';
+    }
+}
+
 static void ShowPlayback(const PlayerCompatibility::Layout& layout, int operation, bool completed,
                          const std::optional<DiscAdvice::Recommendation>& scan,
                          const std::optional<DiscAdvice::Recommendation>& source) {
-    const auto report=PlayerCompatibility::Report(layout,operation,completed,scan);
-    std::cout << report << std::flush;
+    auto starts=layout.starts;
+    if (scan) starts.Merge(scan->starts);
+    const auto tracks=starts.Tracks();
+    const auto map=layout.ListeningMap(tracks,starts);
+    size_t afterTracks=0;
+    const auto report=PlayerCompatibility::Report(layout,operation,completed,scan,&afterTracks);
+    const std::string_view text=report;
+    std::cout << text.substr(0,afterTracks);
+    if (!map.empty() && !Accessibility::IsEnabled()) DrawStereoTracks(map);
+    std::cout << text.substr(afterTracks) << std::flush;
     const bool readback=operation==3 || operation==4 || operation==33;
     // A recorded disc with confirmed differences returns a non-success
     // status. Its observed starts still belong on a recorded-copy sheet.
     if ((!completed && !(readback && scan && scan->action!=DiscAdvice::Action::None)) ||
         g_interrupt.IsInterrupted()) return;
-    auto starts=layout.starts;
-    if (scan) starts.Merge(scan->starts);
-    if (starts.items.empty()) return;
+    if (tracks.empty()) return;
     auto decision=scan.value_or(DiscAdvice::Recommendation{});
     if (source) decision.Consider(*source);
     decision.starts={};
@@ -273,7 +305,7 @@ static void ShowPlayback(const PlayerCompatibility::Layout& layout, int operatio
     saved << report;
     const auto a=PlayerCompatibility::Assess(layout,operation,completed,scan);
     const bool recording=readback || (scan && scan->recordable) || layout.priorBurnMismatch;
-    ListeningChecklist::Save(g_workDir.empty() ? GetWorkingDirectory() : g_workDir, saved.str(), starts.Tracks(),
+    ListeningChecklist::Save(g_workDir.empty() ? GetWorkingDirectory() : g_workDir, saved.str(), tracks, map,
         recording,a,a.copy==PlayerCompatibility::Copy::OriginalImage || (readback && a.replace));
 }
 
@@ -310,6 +342,7 @@ struct BatchFindings {
             else if (!f.starts.items.empty()) out << "Check recovered starts on the stereo.";
             else out << "See individual scan coverage.";
             out << '\n';
+            f.starts.PrintMissing(out,"  ");
             const auto tracks=f.starts.Tracks();
             if (!tracks.empty()) {
                 out << "  Outstanding stereo checks:";

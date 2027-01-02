@@ -44,8 +44,19 @@ struct Start {
 };
 struct Starts {
     std::vector<Start> items;
+    // A confirmed TOC omission is a recording defect. Neither a later Q
+    // observation nor merging reports can make that track selectable.
+    std::vector<int> missing;
+    bool IsMissing(int track) const {
+        return std::find(missing.begin(), missing.end(), track) != missing.end();
+    }
+    void MarkMissing(int track) {
+        if (track < 1 || track > 99 || IsMissing(track)) return;
+        missing.push_back(track);
+        std::erase_if(items, [track](const Start& item) { return item.track == track; });
+    }
     void Add(Start item) {
-        if (item.track < 1 || item.track > 99) return;
+        if (item.track < 1 || item.track > 99 || IsMissing(item.track)) return;
         if (item.last < 0) item.last = item.first;
         for (auto& old : items) {
             if (old.track != item.track || old.cause != item.cause) continue;
@@ -72,6 +83,7 @@ struct Starts {
         items.insert(pos, std::move(item));
     }
     void Merge(const Starts& other) {
+        for (int track : other.missing) MarkMissing(track);
         for (const auto& i : other.items) Add(i);
     }
     std::vector<int> Tracks() const {
@@ -79,6 +91,10 @@ struct Starts {
         for (const auto& i : items)
             if (std::find(result.begin(), result.end(), i.track) == result.end()) result.push_back(i.track);
         return result;
+    }
+    void PrintMissing(std::ostream& out, const char* prefix = "") const {
+        for (int track : missing)
+            out << prefix << "Recording defect - Track " << track << " is missing from the recorded TOC.\n";
     }
     void Print(std::ostream& out, const char* prefix = "") const {
         for (const auto& i : items) out << prefix << i.Describe() << '\n';
@@ -203,6 +219,7 @@ inline void Recommendation::Print(std::ostream& out, const char* prefix) const {
         "Audio consistent in tested reads.") << '\n';
     if (matchedSource) out << prefix << "Audio matched the write source.\n";
     if (controlDifference) out << prefix << "Check track control flags, including pre-emphasis.\n";
+    starts.PrintMissing(out, prefix);
     if (!starts.items.empty()) {
         out << prefix << "Test these starts on a regular CD player, including recovered starts.\n";
         starts.Print(out, prefix);
